@@ -1,0 +1,75 @@
+{% extends "base.html" %}
+{% block title %}API Keys{% endblock %}
+{% block page_title %}REST API v1 Keys{% endblock %}
+
+{% block content %}
+{% include "_settings_tabs.html" %}
+{% if new_key %}
+<div class="alert alert-success mb-6">
+    <div>
+        <strong>New Bearer API Key (copy now — shown only once):</strong>
+        <div class="mt-2"><code style="font-size:14px;padding:6px 10px;background:#fff;border-radius:4px;display:inline-block">{{ new_key }}</code></div>
+        <div class="text-xs mt-2">Usage: <code>Authorization: Bearer {{ new_key }}</code> against <code>{{ url('/api/v1/posts') }}</code></div>
+    </div>
+</div>
+{% endif %}
+
+<div class="card mb-6">
+    <div class="card-header">
+        <h2 class="text-base font-semibold">Create API Key</h2>
+    </div>
+    <div class="card-body">
+        <form method="post" action="{{ url('/admin/settings/api/create') }}" class="flex flex-wrap items-end gap-3">
+            <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
+            <div>
+                <label class="form-label" for="name">Key Name</label>
+                <input id="name" name="name" type="text" required placeholder="e.g. Static Site Builder" class="form-input" style="width:240px">
+            </div>
+            <div>
+                <label class="form-label" for="permissions">Permissions (optional, comma-separated or *)</label>
+                <input id="permissions" name="permissions" type="text" placeholder="* (all role permissions)" class="form-input" style="width:280px">
+            </div>
+            <button type="submit" class="btn btn-primary">Generate Key</button>
+        </form>
+    </div>
+</div>
+
+<div class="card">
+    <div class="card-header">
+        <h2 class="text-base font-semibold">Active API Keys</h2>
+    </div>
+    <div class="card-body p-0">
+        {% if api_keys %}
+        <table class="data-table" style="width:100%">
+            <thead>
+                <tr>
+                    <th>Name</th>
+                    <th>Prefix</th>
+                    <th>Last Used</th>
+                    <th>Created</th>
+                    <th style="text-align:right">Actions</th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for k in api_keys %}
+                <tr>
+                    <td class="font-medium">{{ k.Name }}</td>
+                    <td><code>{{ k.KeyPrefix }}...</code></td>
+                    <td class="text-sm text-slate-500">{{ k.LastUsedAt|default:"Never" }}</td>
+                    <td class="text-sm text-slate-500">{{ k.CreatedAt }}</td>
+                    <td style="text-align:right">
+                        <form method="post" action="{{ url('/admin/settings/api/' + k.ID + '/revoke') }}" style="display:inline">
+                            <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
+                            <button type="submit" class="btn btn-danger btn-sm">Revoke</button>
+                        </form>
+                    </td>
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+        {% else %}
+        <div class="p-6 text-sm text-slate-500">No API keys created yet.</div>
+        {% endif %}
+    </div>
+</div>
+{% endblock %}

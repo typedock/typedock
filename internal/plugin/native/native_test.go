@@ -1,0 +1,410 @@
+package native
+
+import (
+	"archive/zip"
+	"bytes"
+	"image"
+	"image/color"
+	"image/jpeg"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/typedock/typedock/internal/component"
+	"github.com/typedock/typedock/internal/content"
+	"github.com/typedock/typedock/internal/core"
+	"github.com/typedock/typedock/internal/db"
+	"github.com/typedock/typedock/internal/media"
+	"github.com/typedock/typedock/internal/plugin"
+)
+
+func setupNativeTestEnv(t *testing.T) (*plugin.Manager, *core.Config, *db.DB, *content.PostService, *media.Service) {
+	t.Helper()
+	tmp := t.TempDir()
+	cfg, err := core.LoadConfig(tmp, filepath.Join(tmp, "storage"))
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	if err := cfg.EnsureDirs(); err != nil {
+		t.Fatalf("EnsureDirs: %v", err)
+	}
+	database, err := db.Open(cfg)
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = database.Close() })
+	if _, err := database.Migrate(); err != nil {
+		t.Fatalf("Migrate: %v", err)
+	}
+	site := content.NewSiteService(database)
+	posts := content.NewPostService(database)
+	cats := content.NewCategoryService(database)
+	tags := content.NewTagService(database)
+	med := media.NewService(database, cfg.UploadsDir(), cfg.UploadMaxBytes)
+	comps := component.NewRegistry()
+	mgr := plugin.NewManager(cfg, database, site, posts, cats, tags, med, comps, nil)
+	return mgr, cfg, database, posts, med
+}
+
+func makeTestJPEG(t *testing.T, w, h int) []byte {
+	t.Helper()
+	img := image.NewRGBA(image.Rect(0, 0, w, h))
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			img.SetRGBA(x, y, color.RGBA{R: uint8(x % 256), G: uint8(y % 256), B: 180, A: 255})
+		}
+	}
+	var jpgBuf bytes.Buffer
+	if err := jpeg.Encode(&jpgBuf, img, &jpeg.Options{Quality: 98}); err != nil {
+		t.Fatalf("encode test jpeg: %v", err)
+	}
+	return jpgBuf.Bytes()
+}
+
+func TestBackupPluginCreateVerifyDelete(t *testing.T) {
+	mgr, cfg, _, _, _ := setupNativeTestEnv(t)
+	bp := NewBackupPlugin()
+	mgr.RegisterNative(bp)
+	if err := mgr.Enable("backup"); err != nil {
+		t.Fatalf("Enable backup: %v", err)
+	}
+
+	// Place a sample file in uploads
+	sampleUpload := filepath.Join(cfg.UploadsDir(), "2026", "hello.txt")
+	if err := os.MkdirAll(filepath.Dir(sampleUpload), 0o755); err != nil {
+		t.Fatalf("mkdir upload: %v", err)
+	}
+	if err := os.WriteFile(sampleUpload, []byte("sample-upload-bytes"), 0o644); err != nil {
+		t.Fatalf("write upload: %v", err)
+	}
+
+	rec, err := bp.CreateBackup("pre-release snapshot")
+	if err != nil {
+		t.Fatalf("CreateBackup: %v", err)
+	}
+	if rec.SizeBytes <= 0 {
+		t.Fatalf("expected non-empty backup zip, got %d bytes", rec.SizeBytes)
+	}
+
+	// Inspect ZIP contents
+	zr, err := zip.OpenReader(filepath.Join(cfg.BackupsDir(), rec.Filename))
+	if err != nil {
+		t.Fatalf("open backup zip: %v", err)
+	}
+	entries := map[string]bool{}
+	for _, f := range zr.File {
+		entries[f.Name] = true
+	}
+	_ = zr.Close()
+
+	for _, want := range []string{"cms.db", "site_options.json", "uploads/2026/hello.txt"} {
+		if !entries[want] {
+			t.Errorf("expected %q in backup zip, got entries: %#v", want, entries)
+		}
+	}
+
+	list, err := bp.ListBackups()
+	if err != nil || len(list) != 1 || list[0].Note != "pre-release snapshot" {
+		t.Fatalf("ListBackups unexpected: %v %#v", err, list)
+	}
+
+	if err := bp.DeleteBackup(rec.ID); err != nil {
+		t.Fatalf("DeleteBackup: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(cfg.BackupsDir(), rec.Filename)); !os.IsNotExist(err) {
+		t.Fatalf("expected zip file removed after DeleteBackup")
+	}
+}
+
+func TestWordPressImportPluginWXR(t *testing.T) {
+	mgr, _, _, posts, _ := setupNativeTestEnv(t)
+	wp := NewWordPressImportPlugin()
+	mgr.RegisterNative(wp)
+	if err := mgr.Enable("import-wordpress"); err != nil {
+		t.Fatalf("Enable import-wordpress: %v", err)
+	}
+
+	wxr := `<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"
+	xmlns:excerpt="http://wordpress.org/export/1.2/excerpt/"
+	xmlns:content="http://purl.org/rss/1.0/modules/content/"
+	xmlns:wp="http://wordpress.org/export/1.2/">
+<channel>
+	<item>
+		<title>Migrating from WordPress</title>
+		<wp:post_id>101</wp:post_id>
+		<wp:post_name>migrating-from-wp</wp:post_name>
+		<wp:post_type>post</wp:post_type>
+		<wp:status>publish</wp:status>
+		<wp:post_date_gmt>2026-01-15 09:00:00</wp:post_date_gmt>
+		<content:encoded><![CDATA[<!-- wp:heading --><h2>Hello Go</h2><!-- /wp:heading --><p>Fast <strong>single binary</strong> with <a href="https://typedock.dev">TypeDock</a>.</p><ul><li>FastCGI</li><li>SQLite</li></ul>]]></content:encoded>
+		<excerpt:encoded><![CDATA[Quick migration guide]]></excerpt:encoded>
+		<category domain="category" nicename="engineering"><![CDATA[Engineering]]></category>
+		<category domain="post_tag" nicename="golang"><![CDATA[Golang]]></category>
+	</item>
+	<item>
+		<title>About Us</title>
+		<wp:post_id>102</wp:post_id>
+		<wp:post_name>about-us</wp:post_name>
+		<wp:post_type>page</wp:post_type>
+		<wp:status>publish</wp:status>
+		<content:encoded><![CDATA[<p>Welcome to our site.</p>]]></content:encoded>
+	</item>
+</channel>
+</rss>`
+
+	rep, err := wp.ImportWXR(strings.NewReader(wxr), "")
+	if err != nil {
+		t.Fatalf("ImportWXR: %v", err)
+	}
+	if rep.Imported != 2 || rep.Skipped != 0 || len(rep.Errors) != 0 {
+		t.Fatalf("unexpected import report: %#v", rep)
+	}
+
+	p, err := posts.GetBySlug("migrating-from-wp", "post", false)
+	if err != nil || p == nil {
+		t.Fatalf("imported post not found: %v", err)
+	}
+	if !strings.Contains(p.Body, `"type":"heading"`) || !strings.Contains(p.Body, `"type":"bulletList"`) || !strings.Contains(p.Body, `"type":"bold"`) {
+		t.Fatalf("unexpected Tiptap JSON: %s", p.Body)
+	}
+	if len(p.Categories) != 1 || p.Categories[0].Name != "Engineering" {
+		t.Fatalf("expected Engineering category attached, got: %#v", p.Categories)
+	}
+	if len(p.Tags) != 1 || p.Tags[0].Name != "Golang" {
+		t.Fatalf("expected Golang tag attached, got: %#v", p.Tags)
+	}
+
+	// Second run must skip both duplicates
+	rep2, err := wp.ImportWXR(strings.NewReader(wxr), "")
+	if err != nil {
+		t.Fatalf("second ImportWXR: %v", err)
+	}
+	if rep2.Imported != 0 || rep2.Skipped != 2 {
+		t.Fatalf("expected duplicate guard to skip 2 items, got: %#v", rep2)
+	}
+}
+
+func TestImageOptimizerPluginResizeAndAutoHook(t *testing.T) {
+	mgr, _, _, _, med := setupNativeTestEnv(t)
+	opt := NewImageOptimizerPlugin()
+	mgr.RegisterNative(opt)
+	_ = mgr.Site.Set("plugin.image-optimizer.max_width", 400, "plugin:image-optimizer")
+	_ = mgr.Site.Set("plugin.image-optimizer.jpeg_quality", 75, "plugin:image-optimizer")
+
+	jpgBytes := makeTestJPEG(t, 1200, 600)
+
+	// 1. Upload BEFORE enabling plugin -> untouched 1200x600
+	uploaded, err := med.Upload("wide-before.jpg", bytes.NewReader(jpgBytes), "", "")
+	if err != nil {
+		t.Fatalf("media Upload before enable: %v", err)
+	}
+	if uploaded.Width != 1200 || uploaded.Height != 600 {
+		t.Fatalf("unexpected dims before enable: %dx%d", uploaded.Width, uploaded.Height)
+	}
+
+	// 2. Enable plugin -> OptimizeAll resizes previously uploaded media
+	if err := mgr.Enable("image-optimizer"); err != nil {
+		t.Fatalf("Enable image-optimizer: %v", err)
+	}
+	stats, err := opt.OptimizeAll()
+	if err != nil {
+		t.Fatalf("OptimizeAll: %v", err)
+	}
+	if stats.Scanned != 1 || stats.Optimized != 1 || stats.BytesSaved <= 0 {
+		t.Fatalf("unexpected optimize stats: %#v", stats)
+	}
+	updated, err := med.GetByID(uploaded.ID, "")
+	if err != nil || updated.Width != 400 || updated.Height != 200 {
+		t.Fatalf("expected resized dims 400x200 after OptimizeAll, got %#v (%v)", updated, err)
+	}
+
+	// 3. Upload WHILE plugin is enabled -> automatically resized & compressed on upload!
+	autoItem, err := med.Upload("wide-auto.jpg", bytes.NewReader(jpgBytes), "", "")
+	if err != nil {
+		t.Fatalf("media Upload while enabled: %v", err)
+	}
+	if autoItem.Width != 400 || autoItem.Height != 200 {
+		t.Fatalf("expected auto-hook dims 400x200, got %dx%d", autoItem.Width, autoItem.Height)
+	}
+	if autoItem.FileSize >= int64(len(jpgBytes)) {
+		t.Fatalf("expected compressed size < %d, got %d", len(jpgBytes), autoItem.FileSize)
+	}
+
+	// 4. Disable plugin -> hook cleared, subsequent upload stays 1200x600
+	if err := mgr.Disable("image-optimizer"); err != nil {
+		t.Fatalf("Disable image-optimizer: %v", err)
+	}
+	afterDisable, err := med.Upload("wide-after.jpg", bytes.NewReader(jpgBytes), "", "")
+	if err != nil {
+		t.Fatalf("media Upload after disable: %v", err)
+	}
+	if afterDisable.Width != 1200 || afterDisable.Height != 600 {
+		t.Fatalf("expected untouched 1200x600 after disable, got %dx%d", afterDisable.Width, afterDisable.Height)
+	}
+}
+
+func TestCloudStorageS3SigV4(t *testing.T) {
+	var mu sync.Mutex
+	store := map[string][]byte{}
+	var lastAuth, lastDate, lastHash string
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		lastAuth = r.Header.Get("Authorization")
+		lastDate = r.Header.Get("X-Amz-Date")
+		lastHash = r.Header.Get("X-Amz-Content-Sha256")
+		switch r.Method {
+		case http.MethodHead:
+			w.WriteHeader(http.StatusOK)
+		case http.MethodPut:
+			b, _ := io.ReadAll(r.Body)
+			store[r.URL.Path] = b
+			w.WriteHeader(http.StatusOK)
+		case http.MethodGet:
+			b, ok := store[r.URL.Path]
+			if !ok {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			_, _ = w.Write(b)
+		case http.MethodDelete:
+			delete(store, r.URL.Path)
+			w.WriteHeader(http.StatusNoContent)
+		}
+	}))
+	defer srv.Close()
+
+	client := NewS3Client(S3Config{
+		Endpoint:  srv.URL,
+		Region:    "auto",
+		Bucket:    "typedock-media",
+		AccessKey: "AKIA_TEST_KEY",
+		SecretKey: "SECRET_TEST_KEY",
+		PathStyle: true,
+	})
+
+	if err := client.TestConnection(); err != nil {
+		t.Fatalf("TestConnection: %v", err)
+	}
+	if !strings.HasPrefix(lastAuth, "AWS4-HMAC-SHA256 Credential=AKIA_TEST_KEY/") || lastDate == "" || lastHash == "" {
+		t.Fatalf("invalid SigV4 headers: auth=%q date=%q hash=%q", lastAuth, lastDate, lastHash)
+	}
+
+	if err := client.PutObject("2026/logo.txt", "text/plain", []byte("cloud-bytes")); err != nil {
+		t.Fatalf("PutObject: %v", err)
+	}
+	got, err := client.GetObject("2026/logo.txt")
+	if err != nil || string(got) != "cloud-bytes" {
+		t.Fatalf("GetObject mismatch: %v %q", err, string(got))
+	}
+	if err := client.DeleteObject("2026/logo.txt"); err != nil {
+		t.Fatalf("DeleteObject: %v", err)
+	}
+	if _, err := client.GetObject("2026/logo.txt"); err == nil {
+		t.Fatal("expected 404 after DeleteObject")
+	}
+}
+
+func TestCloudStorageMediaUploadAndDeleteHook(t *testing.T) {
+	var mu sync.Mutex
+	store := map[string][]byte{}
+	deletedPaths := []string{}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch r.Method {
+		case http.MethodPut:
+			b, _ := io.ReadAll(r.Body)
+			store[r.URL.Path] = b
+			w.WriteHeader(http.StatusOK)
+		case http.MethodDelete:
+			delete(store, r.URL.Path)
+			deletedPaths = append(deletedPaths, r.URL.Path)
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			w.WriteHeader(http.StatusOK)
+		}
+	}))
+	defer srv.Close()
+
+	mgr, cfg, _, _, med := setupNativeTestEnv(t)
+	cs := NewCloudStoragePlugin()
+	cs.TestHTTPClient = srv.Client()
+	opt := NewImageOptimizerPlugin()
+	mgr.RegisterNative(cs)
+	mgr.RegisterNative(opt)
+
+	if err := mgr.Enable("cloud-storage"); err != nil {
+		t.Fatalf("Enable cloud-storage: %v", err)
+	}
+	if err := mgr.Enable("image-optimizer"); err != nil {
+		t.Fatalf("Enable image-optimizer: %v", err)
+	}
+	_ = mgr.Site.Set("plugin.image-optimizer.max_width", 300, "plugin:image-optimizer")
+
+	// 1. Before S3 credentials are configured -> graceful fallback to local storage
+	localItem, err := med.Upload("local.txt", strings.NewReader("hello local"), "", "")
+	if err != nil {
+		t.Fatalf("Upload fallback: %v", err)
+	}
+	if strings.HasPrefix(localItem.Path, "http") {
+		t.Fatalf("expected local relative path when S3 unconfigured, got %q", localItem.Path)
+	}
+	if _, err := os.Stat(filepath.Join(cfg.UploadsDir(), filepath.FromSlash(localItem.Path))); err != nil {
+		t.Fatalf("expected local file to exist: %v", err)
+	}
+
+	// 2. Configure S3 credentials + CDN PublicURL -> upload optimizes AND offloads to S3
+	_ = mgr.Site.Set("plugin.cloud-storage.endpoint", srv.URL, "plugin:cloud-storage")
+	_ = mgr.Site.Set("plugin.cloud-storage.region", "auto", "plugin:cloud-storage")
+	_ = mgr.Site.Set("plugin.cloud-storage.bucket", "td-bucket", "plugin:cloud-storage")
+	_ = mgr.Site.Set("plugin.cloud-storage.access_key", "AKIA_HOOK", "plugin:cloud-storage")
+	_ = mgr.Site.Set("plugin.cloud-storage.secret_key", "SECRET_HOOK", "plugin:cloud-storage")
+	_ = mgr.Site.Set("plugin.cloud-storage.public_url", "https://cdn.example.com", "plugin:cloud-storage")
+	_ = mgr.Site.Set("plugin.cloud-storage.path_style", "1", "plugin:cloud-storage")
+
+	jpgBytes := makeTestJPEG(t, 900, 600)
+	cloudItem, err := med.Upload("hero.jpg", bytes.NewReader(jpgBytes), "", "/sub")
+	if err != nil {
+		t.Fatalf("Upload with cloud-storage + optimizer: %v", err)
+	}
+	if !strings.HasPrefix(cloudItem.URL, "https://cdn.example.com/uploads/") {
+		t.Fatalf("expected CDN URL, got %q", cloudItem.URL)
+	}
+	if cloudItem.Width != 300 || cloudItem.Height != 200 {
+		t.Fatalf("expected optimizer to resize before offload (300x200), got %dx%d", cloudItem.Width, cloudItem.Height)
+	}
+
+	mu.Lock()
+	storeCount := len(store)
+	mu.Unlock()
+	if storeCount != 1 {
+		t.Fatalf("expected 1 object in mock S3, got %d", storeCount)
+	}
+
+	// Verify DB persists CDN URL directly
+	fetched, err := med.GetByID(cloudItem.ID, "/sub")
+	if err != nil || fetched == nil || fetched.URL != cloudItem.URL {
+		t.Fatalf("GetByID mismatch: %#v (%v)", fetched, err)
+	}
+
+	// 3. Delete media -> deletes from mock S3
+	if err := med.Delete(cloudItem.ID); err != nil {
+		t.Fatalf("Delete cloud media: %v", err)
+	}
+	mu.Lock()
+	remaining := len(store)
+	delCount := len(deletedPaths)
+	mu.Unlock()
+	if remaining != 0 || delCount != 1 {
+		t.Fatalf("expected S3 object deleted (remaining=%d, deleted=%v)", remaining, deletedPaths)
+	}
+}

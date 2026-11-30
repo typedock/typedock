@@ -1,0 +1,32 @@
+{% extends "base.html" %}
+{% block title %}{{ post.title }} - {{ site.name }}{% endblock %}
+{% block description %}{{ post.meta_description|default:post.excerpt }}{% endblock %}
+{% block content %}
+<div class="container post-layout">
+    <article class="post">
+        {% include "../partials/breadcrumb.html" %}
+        <header class="entry-header">
+            <h1 class="entry-title">{{ post.title }}</h1>
+            <div class="entry-meta">
+                {% if post.date %}<time datetime="{{ post.published_at }}">{{ post.date }}</time>{% endif %}
+                {% if post.author_name %}
+                    <span class="entry-meta-sep" aria-hidden="true">&middot;</span>
+                    <span class="entry-author">
+                        {% if post.author_url %}<a href="{{ post.author_url }}">{{ post.author_name }}</a>{% else %}{{ post.author_name }}{% endif %}
+                    </span>
+                {% endif %}
+            </div>
+            {% if post.excerpt %}<p class="entry-lede">{{ post.excerpt }}</p>{% endif %}
+        </header>
+        <div class="slot-before-content">{{ slot("before_content") }}</div>
+        <div class="entry-content">{{ post.rendered_body|safe }}</div>
+        <footer class="entry-footer">
+            {{ slot("after_content") }}
+            {{ slot("after_post") }}
+        </footer>
+    </article>
+    <aside class="sidebar" aria-label="Sidebar">
+        {{ slot("sidebar") }}
+    </aside>
+</div>
+{% endblock %}

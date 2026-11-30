@@ -1,0 +1,45 @@
+{% extends "base.html" %}
+{% block title %}Tags{% endblock %}
+{% block page_title %}Tags{% endblock %}
+{% block content %}
+<div style="display:grid;grid-template-columns:1fr 2fr;gap:1.5rem;align-items:start">
+    <div class="card" style="padding:1.25rem">
+        <h2 style="font-size:1rem;font-weight:600;margin-bottom:1rem">Add Tag</h2>
+        <form method="post" action="{{ url('/admin/tags') }}">
+            <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
+            <div class="form-group">
+                <label>Name</label>
+                <input type="text" name="name" required>
+            </div>
+            <div class="form-group">
+                <label>Slug (optional)</label>
+                <input type="text" name="slug" placeholder="auto-generated">
+            </div>
+            <button type="submit" class="btn btn-primary btn-sm">Create Tag</button>
+        </form>
+    </div>
+
+    <div class="card" style="padding:0;overflow:hidden">
+        <table class="data-table" style="width:100%">
+            <thead><tr><th>Name</th><th>Slug</th><th>Posts</th><th></th></tr></thead>
+            <tbody>
+            {% for t in tags %}
+                <tr>
+                    <td><strong>#{{ t.Name }}</strong></td>
+                    <td><code>{{ t.Slug }}</code></td>
+                    <td>{{ t.PostCount }}</td>
+                    <td style="text-align:right">
+                        <form method="post" action="{{ url('/admin/tags/' + t.ID + '/delete') }}" onsubmit="return confirm('Delete tag?')">
+                            <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
+                            <button type="submit" class="btn btn-danger btn-sm">Delete</button>
+                        </form>
+                    </td>
+                </tr>
+            {% empty %}
+                <tr><td colspan="4" style="text-align:center;color:#64748b;padding:1.5rem">No tags yet.</td></tr>
+            {% endfor %}
+            </tbody>
+        </table>
+    </div>
+</div>
+{% endblock %}

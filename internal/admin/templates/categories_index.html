@@ -1,0 +1,85 @@
+{% extends "base.html" %}
+{% block title %}Categories{% endblock %}
+{% block page_title %}Categories{% endblock %}
+{% block content %}
+<div style="display:grid;grid-template-columns:1fr 2fr;gap:1.5rem;align-items:start">
+    <div class="card" style="padding:1.25rem">
+        {% if edit_category %}
+        <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:1rem">
+            <h2 style="font-size:1rem;font-weight:600;margin:0">Edit Category</h2>
+            <a href="{{ url('/admin/categories') }}" class="btn btn-ghost btn-sm">Cancel</a>
+        </div>
+        <form method="post" action="{{ url('/admin/categories/' + edit_category.ID) }}">
+            <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
+            <div class="form-group">
+                <label>Name</label>
+                <input type="text" name="name" value="{{ edit_category.Name }}" required>
+            </div>
+            <div class="form-group">
+                <label>Slug</label>
+                <input type="text" name="slug" value="{{ edit_category.Slug }}" required>
+            </div>
+            <div class="form-group">
+                <label>Description</label>
+                <textarea name="description" rows="4" placeholder="Shown at the top of the category archive page (SEO / intro text)">{{ edit_category.Description }}</textarea>
+            </div>
+            <button type="submit" class="btn btn-primary btn-sm">Save Changes</button>
+        </form>
+        {% else %}
+        <h2 style="font-size:1rem;font-weight:600;margin-bottom:1rem">Add Category</h2>
+        <form method="post" action="{{ url('/admin/categories') }}">
+            <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
+            <div class="form-group">
+                <label>Name</label>
+                <input type="text" name="name" required>
+            </div>
+            <div class="form-group">
+                <label>Slug (optional)</label>
+                <input type="text" name="slug" placeholder="auto-generated">
+            </div>
+            <div class="form-group">
+                <label>Description</label>
+                <textarea name="description" rows="4" placeholder="Shown at the top of the category archive page (SEO / intro text)"></textarea>
+            </div>
+            <button type="submit" class="btn btn-primary btn-sm">Create Category</button>
+        </form>
+        {% endif %}
+    </div>
+
+    <div class="card" style="padding:0;overflow:hidden">
+        <table class="data-table" style="width:100%">
+            <thead><tr><th>Name &amp; Description</th><th>URL / Slug</th><th>Posts</th><th></th></tr></thead>
+            <tbody>
+            {% for c in categories %}
+                <tr{% if edit_category and edit_category.ID == c.ID %} style="background:#f0f9ff"{% endif %}>
+                    <td>
+                        <strong>{{ c.Name }}</strong>
+                        {% if c.HubPageID %}
+                        <span class="badge" style="background:#e0f2fe;color:#0369a1;margin-left:6px" title="Static page shares slug '/{{ c.Slug }}'">
+                            Hub Page: <a href="{{ url('/admin/posts/' + c.HubPageID + '/edit') }}" style="color:inherit;text-decoration:underline">{{ c.HubPageTitle }}</a>
+                        </span>
+                        {% endif %}
+                        {% if c.Description %}
+                        <div style="font-size:.8rem;color:#64748b;margin-top:2px;max-width:360px;white-space:pre-line">{{ c.Description }}</div>
+                        {% endif %}
+                    </td>
+                    <td>
+                        <a href="{{ c.PublicURL }}" target="_blank" rel="noopener" style="text-decoration:none"><code>{{ c.PublicPath }}</code></a>
+                    </td>
+                    <td>{{ c.PostCount }}</td>
+                    <td style="text-align:right;white-space:nowrap">
+                        <a href="{{ url('/admin/categories') }}?edit={{ c.ID }}" class="btn btn-secondary btn-sm">Edit</a>
+                        <form method="post" action="{{ url('/admin/categories/' + c.ID + '/delete') }}" style="display:inline" onsubmit="return confirm('Delete category?')">
+                            <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
+                            <button type="submit" class="btn btn-danger btn-sm">Delete</button>
+                        </form>
+                    </td>
+                </tr>
+            {% empty %}
+                <tr><td colspan="4" style="text-align:center;color:#64748b;padding:1.5rem">No categories yet.</td></tr>
+            {% endfor %}
+            </tbody>
+        </table>
+    </div>
+</div>
+{% endblock %}

@@ -1,0 +1,458 @@
+package component
+
+import (
+	"fmt"
+	"strings"
+
+	"github.com/typedock/typedock/internal/auth"
+	"github.com/typedock/typedock/internal/content"
+)
+
+// ProviderDeps bundles services required by the 9 core TypeDock component providers.
+type ProviderDeps struct {
+	Posts      *content.PostService
+	Categories *content.CategoryService
+	Tags       *content.TagService
+	Menus      *content.MenuService
+	Users      *auth.Service
+	Site       *content.SiteService
+}
+
+// RegisterCoreComponents registers all 9 core TypeDock providers plus custom_html and link_list.
+func RegisterCoreComponents(reg *Registry, deps ProviderDeps) {
+	// 1. latest_posts
+	reg.Register(&Definition{
+		Type:        "latest_posts",
+		Label:       "Latest Posts",
+		Icon:        "📰",
+		Description: "Displays the most recently published posts.",
+		Template:    "latest-posts.html",
+		Params: []ParamSpec{
+			{Name: "title", Label: "Heading", Type: "text", Default: "Latest Posts"},
+			{Name: "count", Label: "Number of posts", Type: "number", Default: 5},
+			{Name: "category", Label: "Category slug (optional)", Type: "text", Default: "", Hint: "Filter by category slug (e.g. guide) for category hub pages."},
+		},
+		Provider: func(ctx *RenderContext, params map[string]any) (map[string]any, error) {
+			limit := paramInt(params, "count", paramInt(params, "limit", 5))
+			if limit <= 0 || limit > 50 {
+				limit = 5
+			}
+			filter := content.PostFilter{
+				PostType: "post",
+				Status:   "published",
+				Limit:    limit,
+			}
+			if catSlug := strings.TrimSpace(paramString(params, "category", "")); catSlug != "" && deps.Categories != nil {
+				if cat, cerr := deps.Categories.GetBySlug(catSlug); cerr == nil && cat != nil {
+					filter.CategoryID = cat.ID
+				} else {
+					return map[string]any{
+						"title": paramString(params, "title", "Latest Posts"),
+						"posts": []map[string]any{},
+					}, nil
+				}
+			}
+			posts, _, err := deps.Posts.List(filter)
+			if err != nil {
+				return nil, err
+			}
+			title := paramString(params, "title", "Latest Posts")
+			return map[string]any{
+				"title": title,
+				"posts": wrapPostSummaries(posts, ctx),
+			}, nil
+		},
+	})
+
+	// 2. related_posts
+	reg.Register(&Definition{
+		Type:        "related_posts",
+		Label:       "Related Posts",
+		Icon:        "🔗",
+		Description: "Displays posts sharing categories or tags with the current post.",
+		Template:    "related-posts.html",
+		Params: []ParamSpec{
+			{Name: "title", Label: "Heading", Type: "text", Default: "Related Posts"},
+			{Name: "count", Label: "Number of posts", Type: "number", Default: 6},
+		},
+		Provider: func(ctx *RenderContext, params map[string]any) (map[string]any, error) {
+			if ctx.Post == nil {
+				return map[string]any{"title": paramString(params, "title", "Related Posts"), "posts": []map[string]any{}}, nil
+			}
+			limit := paramInt(params, "count", paramInt(params, "limit", 6))
+			if limit <= 0 || limit > 20 {
+				limit = 6
+			}
+			posts, err := deps.Posts.RelatedPosts(ctx.Post.ID, limit)
+			if err != nil {
+				return nil, err
+			}
+			return map[string]any{
+				"title": paramString(params, "title", "Related Posts"),
+				"posts": wrapPostSummaries(posts, ctx),
+			}, nil
+		},
+	})
+
+	// 3. category_list
+	reg.Register(&Definition{
+		Type:        "category_list",
+		Label:       "Category List",
+		Icon:        "🗂",
+		Description: "Lists categories with optional post counts.",
+		Template:    "category-list.html",
+		Params: []ParamSpec{
+			{Name: "title", Label: "Heading", Type: "text", Default: "Categories"},
+			{Name: "show_count", Label: "Show post counts", Type: "boolean", Default: true},
+		},
+		Provider: func(ctx *RenderContext, params map[string]any) (map[string]any, error) {
+			cats, err := deps.Categories.List()
+			if err != nil {
+				return nil, err
+			}
+			items := make([]map[string]any, 0, len(cats))
+			for _, c := range cats {
+				items = append(items, map[string]any{
+					"id":         c.ID,
+					"name":       c.Name,
+					"slug":       c.Slug,
+					"post_count": c.PostCount,
+					"url":        ctx.CategoryURL(c.Slug),
+				})
+			}
+			return map[string]any{
+				"title":      paramString(params, "title", "Categories"),
+				"show_count": paramBool(params, "show_count", true),
+				"categories": items,
+			}, nil
+		},
+	})
+
+	// 4. tag_cloud
+	reg.Register(&Definition{
+		Type:        "tag_cloud",
+		Label:       "Tag Cloud",
+		Icon:        "🏷",
+		Description: "Displays tags linked to their archive pages.",
+		Template:    "tag-cloud.html",
+		Params: []ParamSpec{
+			{Name: "title", Label: "Heading", Type: "text", Default: "Tags"},
+			{Name: "limit", Label: "Max tags", Type: "number", Default: 20},
+		},
+		Provider: func(ctx *RenderContext, params map[string]any) (map[string]any, error) {
+			tags, err := deps.Tags.List()
+			if err != nil {
+				return nil, err
+			}
+			limit := paramInt(params, "limit", 20)
+			if limit > 0 && len(tags) > limit {
+				tags = tags[:limit]
+			}
+			items := make([]map[string]any, 0, len(tags))
+			for _, t := range tags {
+				items = append(items, map[string]any{
+					"id":         t.ID,
+					"name":       t.Name,
+					"slug":       t.Slug,
+					"post_count": t.PostCount,
+					"url":        ctx.URL("/tag/" + content.EncodeSlugPath(t.Slug)),
+				})
+			}
+			return map[string]any{
+				"title": paramString(params, "title", "Tags"),
+				"tags":  items,
+			}, nil
+		},
+	})
+
+	// 5. archive_list
+	reg.Register(&Definition{
+		Type:        "archive_list",
+		Label:       "Archive List",
+		Icon:        "📅",
+		Description: "Monthly archive links for published posts.",
+		Template:    "archive-list.html",
+		Params: []ParamSpec{
+			{Name: "title", Label: "Heading", Type: "text", Default: "Archives"},
+			{Name: "limit", Label: "Months to show", Type: "number", Default: 12},
+		},
+		Provider: func(ctx *RenderContext, params map[string]any) (map[string]any, error) {
+			limit := paramInt(params, "limit", 12)
+			months, err := deps.Posts.ArchiveMonths(limit)
+			if err != nil {
+				return nil, err
+			}
+			postsSlug := ctx.PostsArchiveSlug
+			if postsSlug == "" {
+				postsSlug = "posts"
+			}
+			items := make([]map[string]any, 0, len(months))
+			for _, m := range months {
+				items = append(items, map[string]any{
+					"year_month": m.YearMonth,
+					"year":       m.Year,
+					"month":      m.Month,
+					"count":      m.Count,
+					"url":        ctx.URL("/" + postsSlug + "?month=" + m.YearMonth),
+				})
+			}
+			return map[string]any{
+				"title":    paramString(params, "title", "Archives"),
+				"archives": items,
+			}, nil
+		},
+	})
+
+	// 6. author_profile
+	reg.Register(&Definition{
+		Type:        "author_profile",
+		Label:       "Author Profile",
+		Icon:        "👤",
+		Description: "Displays the post author's bio and profile link.",
+		Template:    "author-profile.html",
+		Provider: func(ctx *RenderContext, params map[string]any) (map[string]any, error) {
+			author := ctx.Author
+			if author == nil && ctx.Post != nil && ctx.Post.AuthorID != "" && deps.Users != nil {
+				if u, err := deps.Users.GetUserByID(ctx.Post.AuthorID); err == nil {
+					author = u
+				}
+			}
+			if author == nil {
+				return map[string]any{"author": nil}, nil
+			}
+			authorURL := ""
+			if author.Slug != "" {
+				authorURL = ctx.URL("/author/" + content.EncodeSlugPath(author.Slug))
+			}
+			return map[string]any{
+				"author": map[string]any{
+					"id":          author.ID,
+					"name":        author.EffectiveName(),
+					"slug":        author.Slug,
+					"bio":         author.Bio,
+					"website_url": author.WebsiteURL,
+					"avatar_url":  author.AvatarPath,
+					"url":         authorURL,
+				},
+			}, nil
+		},
+	})
+
+	// 7. menu
+	reg.Register(&Definition{
+		Type:        "menu",
+		Label:       "Menu",
+		Icon:        "☰",
+		Description: "Renders a configured navigation menu.",
+		Template:    "menu.html",
+		Params: []ParamSpec{
+			{
+				Name:    "location",
+				Label:   "Menu Location",
+				Type:    "select",
+				Default: "header",
+				Options: []ParamOption{
+					{Value: "header", Label: "Header"},
+					{Value: "footer", Label: "Footer"},
+					{Value: "sidebar", Label: "Sidebar"},
+				},
+			},
+			{Name: "title", Label: "Heading (optional)", Type: "text", Default: ""},
+		},
+		Provider: func(ctx *RenderContext, params map[string]any) (map[string]any, error) {
+			loc := paramString(params, "location", "header")
+			m, err := deps.Menus.GetByLocation(loc)
+			if err != nil {
+				return nil, err
+			}
+			var items []*content.MenuItem
+			title := paramString(params, "title", "")
+			if m != nil {
+				items = m.Items
+				if title == "" {
+					title = m.Name
+				}
+			}
+			return map[string]any{
+				"title": title,
+				"items": wrapMenuItems(items, ctx),
+			}, nil
+		},
+	})
+
+	// 8. search_form
+	reg.Register(&Definition{
+		Type:        "search_form",
+		Label:       "Search Form",
+		Icon:        "🔍",
+		Description: "Site search input form.",
+		Template:    "search-form.html",
+		Params: []ParamSpec{
+			{Name: "placeholder", Label: "Placeholder", Type: "text", Default: "Search..."},
+		},
+		Provider: func(ctx *RenderContext, params map[string]any) (map[string]any, error) {
+			return map[string]any{
+				"action":      ctx.URL("/search"),
+				"placeholder": paramString(params, "placeholder", "Search..."),
+				"query":       ctx.Query,
+			}, nil
+		},
+	})
+
+	// 9. toc
+	reg.Register(&Definition{
+		Type:        "toc",
+		Label:       "Table of Contents",
+		Icon:        "📑",
+		Description: "Automatically generated heading outline for the current post.",
+		Template:    "toc.html",
+		Params: []ParamSpec{
+			{Name: "title", Label: "Heading", Type: "text", Default: "Table of Contents"},
+		},
+		Provider: func(ctx *RenderContext, params map[string]any) (map[string]any, error) {
+			var headings []map[string]any
+			if ctx.Post != nil {
+				for _, h := range content.ExtractHeadings(ctx.Post.Body) {
+					headings = append(headings, map[string]any{
+						"level": h.Level,
+						"id":    h.ID,
+						"text":  h.Text,
+					})
+				}
+			}
+			return map[string]any{
+				"title":    paramString(params, "title", "Table of Contents"),
+				"headings": headings,
+			}, nil
+		},
+	})
+
+	// 10. link_list (used in kinari footer defaults)
+	reg.Register(&Definition{
+		Type:        "link_list",
+		Label:       "Link List",
+		Icon:        "📎",
+		Description: "Static list of labeled links.",
+		Placeable:   []string{"slot"},
+		Template:    "link-list.html",
+		Provider: func(ctx *RenderContext, params map[string]any) (map[string]any, error) {
+			var links []map[string]any
+			if raw, ok := params["links"].([]any); ok {
+				for _, item := range raw {
+					if m, ok := item.(map[string]any); ok {
+						u, _ := m["url"].(string)
+						lbl, _ := m["label"].(string)
+						if lbl != "" {
+							links = append(links, map[string]any{
+								"label": lbl,
+								"url":   ctx.URL(u),
+							})
+						}
+					}
+				}
+			}
+			return map[string]any{
+				"title":  paramString(params, "title", ""),
+				"layout": paramString(params, "layout", "vertical"),
+				"links":  links,
+			}, nil
+		},
+	})
+
+	// 11. custom_html (gated by content:unfiltered_html capability)
+	reg.Register(&Definition{
+		Type:               "custom_html",
+		Label:              "Custom HTML",
+		Icon:               "</>",
+		Description:        "Renders raw HTML (Admin/Editor only).",
+		Template:           "custom-html.html",
+		RequiresCapability: "content:unfiltered_html",
+		Params: []ParamSpec{
+			{Name: "html", Label: "HTML Markup", Type: "text", Default: "", Hint: "Raw HTML snippet (Admin/Editor only)."},
+		},
+		Provider: func(ctx *RenderContext, params map[string]any) (map[string]any, error) {
+			return map[string]any{
+				"html": paramString(params, "html", ""),
+			}, nil
+		},
+	})
+}
+
+func wrapPostSummaries(posts []*content.Post, ctx *RenderContext) []map[string]any {
+
+	out := make([]map[string]any, 0, len(posts))
+	for _, p := range posts {
+		pubDate := p.PublishedAt
+		if pubDate == "" {
+			pubDate = p.CreatedAt
+		}
+		shortDate := pubDate
+		if len(shortDate) >= 10 {
+			shortDate = shortDate[:10]
+		}
+		thumb := p.OGImageURL
+		if thumb != "" && strings.HasPrefix(thumb, "/") && ctx != nil && ctx.BasePath != "" {
+			thumb = ctx.URL(thumb)
+		}
+		out = append(out, map[string]any{
+			"id":           p.ID,
+			"title":        p.Title,
+			"slug":         p.Slug,
+			"excerpt":      p.Excerpt,
+			"published_at": pubDate,
+			"date":         shortDate,
+			"author_name":  p.AuthorName,
+			"thumbnail":    thumb,
+			"url":          ctx.PostURL(p),
+		})
+	}
+	return out
+}
+
+func wrapMenuItems(items []*content.MenuItem, ctx *RenderContext) []map[string]any {
+	out := make([]map[string]any, 0, len(items))
+	for _, it := range items {
+		out = append(out, map[string]any{
+			"id":        it.ID,
+			"label":     it.Label,
+			"url":       ctx.URL(it.URL),
+			"css_class": it.CSSClass,
+			"icon":      it.Icon,
+			"children":  wrapMenuItems(it.Children, ctx),
+		})
+	}
+	return out
+}
+
+func paramString(m map[string]any, key, def string) string {
+	if v, ok := m[key]; ok && v != nil {
+		if s, ok := v.(string); ok && s != "" {
+			return s
+		}
+		return fmt.Sprint(v)
+	}
+	return def
+}
+
+func paramInt(m map[string]any, key string, def int) int {
+	if v, ok := m[key]; ok && v != nil {
+		switch x := v.(type) {
+		case float64:
+			return int(x)
+		case int:
+			return x
+		case int64:
+			return int(x)
+		}
+	}
+	return def
+}
+
+func paramBool(m map[string]any, key string, def bool) bool {
+	if v, ok := m[key]; ok && v != nil {
+		if b, ok := v.(bool); ok {
+			return b
+		}
+	}
+	return def
+}

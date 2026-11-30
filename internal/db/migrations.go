@@ -1,0 +1,556 @@
+package db
+
+import (
+	"fmt"
+	"net/url"
+	"strings"
+
+	"github.com/typedock/typedock/internal/core"
+)
+
+// Migration represents a single forward-only schema migration compatible with TypeDock PHP.
+type Migration struct {
+	Version string
+	Name    string
+	SQL     []string
+	Fn      func(d *DB) error
+}
+
+// MigrationResult reports applied migrations.
+type MigrationResult struct {
+	Applied []string
+}
+
+// Migrate runs all unapplied TypeDock-compatible migrations in version order.
+func (d *DB) Migrate() (*MigrationResult, error) {
+	if _, err := d.Exec(TranslateDDL(d.Driver, `
+		CREATE TABLE IF NOT EXISTS migrations (
+			version VARCHAR(20) PRIMARY KEY,
+			name VARCHAR(255) NOT NULL,
+			applied_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+		)
+	`)); err != nil {
+		return nil, fmt.Errorf("ensure migrations table: %w", err)
+	}
+
+	applied := make(map[string]bool)
+	rows, err := d.Query(`SELECT version FROM migrations`)
+	if err != nil {
+		return nil, fmt.Errorf("query applied migrations: %w", err)
+	}
+	for rows.Next() {
+		var v string
+		if err := rows.Scan(&v); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		applied[v] = true
+	}
+	_ = rows.Close()
+
+	res := &MigrationResult{}
+	for _, m := range allMigrations() {
+		if applied[m.Version] {
+			continue
+		}
+		for _, stmt := range m.SQL {
+			if strings.TrimSpace(stmt) == "" {
+				continue
+			}
+			if _, err := d.Exec(TranslateDDL(d.Driver, stmt)); err != nil {
+				return res, fmt.Errorf("migration %s (%s) failed: %w", m.Version, m.Name, err)
+			}
+		}
+		if m.Fn != nil {
+			if err := m.Fn(d); err != nil {
+				return res, fmt.Errorf("migration %s (%s) fn failed: %w", m.Version, m.Name, err)
+			}
+		}
+		if _, err := d.Exec(
+			`INSERT INTO migrations (version, name, applied_at) VALUES (?, ?, ?)`,
+			m.Version, m.Name, core.NowUTC(),
+		); err != nil {
+			return res, fmt.Errorf("record migration %s: %w", m.Version, err)
+		}
+		res.Applied = append(res.Applied, m.Version+"_"+m.Name)
+	}
+
+	return res, nil
+}
+
+func allMigrations() []Migration {
+	return []Migration{
+		{
+			Version: "20240001000001",
+			Name:    "CreateUsers",
+			SQL: []string{
+				`CREATE TABLE users (
+					id VARCHAR(36) PRIMARY KEY,
+					email VARCHAR(254) NOT NULL,
+					password_hash VARCHAR(255) NOT NULL,
+					name VARCHAR(255) NOT NULL,
+					display_name VARCHAR(120) NULL,
+					slug VARCHAR(120) NULL,
+					bio TEXT NULL,
+					avatar_media_id VARCHAR(36) NULL,
+					website_url VARCHAR(500) NULL,
+					social_links TEXT NULL,
+					role VARCHAR(20) NOT NULL DEFAULT 'contributor',
+					avatar_path VARCHAR(1000) NULL,
+					two_factor_secret VARCHAR(255) NULL,
+					two_factor_enabled INTEGER NOT NULL DEFAULT 0,
+					login_attempts INTEGER NOT NULL DEFAULT 0,
+					locked_until DATETIME NULL,
+					last_login_at DATETIME NULL,
+					created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+					updated_at DATETIME NOT NULL
+				)`,
+				`CREATE UNIQUE INDEX ux_users_email ON users (email)`,
+				`CREATE UNIQUE INDEX ux_users_slug ON users (slug)`,
+				`CREATE TABLE sessions (
+					id VARCHAR(36) PRIMARY KEY,
+					user_id VARCHAR(36) NOT NULL,
+					token_hash VARCHAR(255) NOT NULL,
+					ip_address VARCHAR(45) NULL,
+					user_agent VARCHAR(500) NULL,
+					two_factor_verified INTEGER NOT NULL DEFAULT 0,
+					expires_at DATETIME NOT NULL,
+					created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+					FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+				)`,
+				`CREATE INDEX ix_sessions_token_hash ON sessions (token_hash)`,
+				`CREATE TABLE password_resets (
+					id VARCHAR(36) PRIMARY KEY,
+					user_id VARCHAR(36) NOT NULL,
+					token_hash VARCHAR(255) NOT NULL,
+					expires_at DATETIME NOT NULL,
+					used_at DATETIME NULL,
+					created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+					FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+				)`,
+				`CREATE TABLE api_keys (
+					id VARCHAR(36) PRIMARY KEY,
+					user_id VARCHAR(36) NOT NULL,
+					name VARCHAR(255) NOT NULL,
+					key_hash VARCHAR(255) NOT NULL,
+					key_prefix VARCHAR(8) NOT NULL,
+					permissions TEXT NULL,
+					expires_at DATETIME NULL,
+					last_used_at DATETIME NULL,
+					created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+					FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+				)`,
+				`CREATE INDEX ix_api_keys_key_prefix ON api_keys (key_prefix)`,
+			},
+		},
+		{
+			Version: "20240001000002",
+			Name:    "CreatePosts",
+			SQL: []string{
+				`CREATE TABLE posts (
+					id VARCHAR(36) PRIMARY KEY,
+					slug VARCHAR(1000) NOT NULL,
+					title VARCHAR(500) NOT NULL,
+					body TEXT NULL,
+					body_markdown TEXT NULL,
+					excerpt TEXT NULL,
+					post_type VARCHAR(20) NOT NULL DEFAULT 'post',
+					status VARCHAR(20) NOT NULL DEFAULT 'draft',
+					author_id VARCHAR(36) NULL,
+					parent_id VARCHAR(36) NULL,
+					template VARCHAR(255) NULL,
+					layout VARCHAR(100) NULL,
+					locale VARCHAR(10) NOT NULL DEFAULT 'en',
+					translation_group_id VARCHAR(36) NULL,
+					published_at DATETIME NULL,
+					scheduled_at DATETIME NULL,
+					created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+					updated_at DATETIME NOT NULL,
+					FOREIGN KEY (author_id) REFERENCES users(id) ON DELETE SET NULL,
+					FOREIGN KEY (parent_id) REFERENCES posts(id) ON DELETE SET NULL
+				)`,
+				`CREATE INDEX ix_posts_slug ON posts (slug)`,
+				`CREATE INDEX ix_posts_translation_group ON posts (translation_group_id)`,
+				`CREATE INDEX ix_posts_type_status_pub ON posts (post_type, status, published_at)`,
+				`CREATE TABLE post_revisions (
+					id VARCHAR(36) PRIMARY KEY,
+					post_id VARCHAR(36) NOT NULL,
+					title VARCHAR(500) NOT NULL,
+					body TEXT NULL,
+					body_markdown TEXT NULL,
+					author_id VARCHAR(36) NULL,
+					created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+					FOREIGN KEY (post_id) REFERENCES posts(id) ON DELETE CASCADE,
+					FOREIGN KEY (author_id) REFERENCES users(id) ON DELETE SET NULL
+				)`,
+			},
+		},
+		{
+			Version: "20240001000003",
+			Name:    "CreateCategoriesTags",
+			SQL: []string{
+				`CREATE TABLE categories (
+					id VARCHAR(36) PRIMARY KEY,
+					slug VARCHAR(255) NOT NULL,
+					name VARCHAR(255) NOT NULL,
+					description TEXT NULL,
+					parent_id VARCHAR(36) NULL,
+					locale VARCHAR(10) NOT NULL DEFAULT 'en',
+					sort_order INTEGER NOT NULL DEFAULT 0,
+					created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+					FOREIGN KEY (parent_id) REFERENCES categories(id) ON DELETE SET NULL
+				)`,
+				`CREATE UNIQUE INDEX ux_categories_slug_locale ON categories (slug, locale)`,
+				`CREATE TABLE tags (
+					id VARCHAR(36) PRIMARY KEY,
+					slug VARCHAR(255) NOT NULL,
+					name VARCHAR(255) NOT NULL,
+					locale VARCHAR(10) NOT NULL DEFAULT 'en',
+					created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+				)`,
+				`CREATE UNIQUE INDEX ux_tags_slug_locale ON tags (slug, locale)`,
+				`CREATE TABLE post_categories (
+					post_id VARCHAR(36) NOT NULL,
+					category_id VARCHAR(36) NOT NULL,
+					PRIMARY KEY (post_id, category_id),
+					FOREIGN KEY (post_id) REFERENCES posts(id) ON DELETE CASCADE,
+					FOREIGN KEY (category_id) REFERENCES categories(id) ON DELETE CASCADE
+				)`,
+				`CREATE TABLE post_tags (
+					post_id VARCHAR(36) NOT NULL,
+					tag_id VARCHAR(36) NOT NULL,
+					PRIMARY KEY (post_id, tag_id),
+					FOREIGN KEY (post_id) REFERENCES posts(id) ON DELETE CASCADE,
+					FOREIGN KEY (tag_id) REFERENCES tags(id) ON DELETE CASCADE
+				)`,
+			},
+		},
+		{
+			Version: "20240001000004",
+			Name:    "CreateMedia",
+			SQL: []string{
+				`CREATE TABLE media (
+					id VARCHAR(36) PRIMARY KEY,
+					path VARCHAR(1000) NOT NULL,
+					original_filename VARCHAR(500) NOT NULL,
+					mime_type VARCHAR(127) NOT NULL,
+					file_size INTEGER NOT NULL,
+					width INTEGER NULL,
+					height INTEGER NULL,
+					alt_text VARCHAR(500) NULL,
+					caption TEXT NULL,
+					focal_point_x REAL NULL,
+					focal_point_y REAL NULL,
+					folder VARCHAR(500) NOT NULL DEFAULT '/',
+					thumbnails TEXT NULL,
+					uploaded_by VARCHAR(36) NULL,
+					created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+					FOREIGN KEY (uploaded_by) REFERENCES users(id) ON DELETE SET NULL
+				)`,
+				`CREATE INDEX ix_media_folder ON media (folder)`,
+				`CREATE INDEX ix_media_mime_type ON media (mime_type)`,
+			},
+		},
+		{
+			Version: "20240001000005",
+			Name:    "CreateMenus",
+			SQL: []string{
+				`CREATE TABLE menus (
+					id VARCHAR(36) PRIMARY KEY,
+					name VARCHAR(255) NOT NULL,
+					location VARCHAR(100) NOT NULL,
+					locale VARCHAR(10) NOT NULL DEFAULT 'en',
+					created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+					updated_at DATETIME NOT NULL
+				)`,
+				`CREATE UNIQUE INDEX ux_menus_location_locale ON menus (location, locale)`,
+				`CREATE TABLE menu_items (
+					id VARCHAR(36) PRIMARY KEY,
+					menu_id VARCHAR(36) NOT NULL,
+					parent_id VARCHAR(36) NULL,
+					label VARCHAR(255) NOT NULL,
+					url VARCHAR(2000) NULL,
+					target_type VARCHAR(20) NULL,
+					target_id VARCHAR(36) NULL,
+					css_class VARCHAR(255) NULL,
+					icon VARCHAR(100) NULL,
+					sort_order INTEGER NOT NULL DEFAULT 0,
+					created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+					FOREIGN KEY (menu_id) REFERENCES menus(id) ON DELETE CASCADE,
+					FOREIGN KEY (parent_id) REFERENCES menu_items(id) ON DELETE CASCADE
+				)`,
+				`CREATE INDEX ix_menu_items_menu_sort ON menu_items (menu_id, sort_order)`,
+			},
+		},
+		{
+			Version: "20240001000006",
+			Name:    "CreateSiteOptions",
+			SQL: []string{
+				`CREATE TABLE site_options (
+					key_name VARCHAR(255) PRIMARY KEY,
+					value TEXT NULL,
+					group_name VARCHAR(100) NULL,
+					updated_at DATETIME NOT NULL
+				)`,
+				`CREATE INDEX ix_site_options_group ON site_options (group_name)`,
+			},
+		},
+		{
+			Version: "20240001000007",
+			Name:    "CreateSeoMeta",
+			SQL: []string{
+				`CREATE TABLE seo_meta (
+					id VARCHAR(36) PRIMARY KEY,
+					target_type VARCHAR(50) NOT NULL,
+					target_id VARCHAR(36) NULL,
+					seo_title VARCHAR(500) NULL,
+					meta_description TEXT NULL,
+					canonical_url VARCHAR(2000) NULL,
+					robots VARCHAR(100) NULL,
+					og_title VARCHAR(500) NULL,
+					og_description TEXT NULL,
+					og_image_id VARCHAR(36) NULL,
+					twitter_card VARCHAR(50) NULL,
+					focus_keyword VARCHAR(255) NULL,
+					schema_type VARCHAR(100) NULL,
+					created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+					updated_at DATETIME NOT NULL,
+					FOREIGN KEY (og_image_id) REFERENCES media(id) ON DELETE SET NULL
+				)`,
+				`CREATE UNIQUE INDEX ux_seo_meta_target ON seo_meta (target_type, target_id)`,
+			},
+		},
+		{
+			Version: "20240001000008",
+			Name:    "CreateSlotPlacements",
+			SQL: []string{
+				`CREATE TABLE slot_placements (
+					id VARCHAR(36) PRIMARY KEY,
+					slot_name VARCHAR(100) NOT NULL,
+					component_type VARCHAR(100) NOT NULL,
+					params TEXT NULL,
+					sort_order INTEGER NOT NULL DEFAULT 0,
+					conditions TEXT NULL,
+					created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+				)`,
+				`CREATE INDEX ix_slot_placements_name_sort ON slot_placements (slot_name, sort_order)`,
+			},
+		},
+		{
+			Version: "20240001000010",
+			Name:    "CreateChangeLog",
+			SQL: []string{
+				`CREATE TABLE change_log (
+					id VARCHAR(36) PRIMARY KEY,
+					target_type VARCHAR(100) NOT NULL,
+					target_id VARCHAR(36) NOT NULL,
+					action VARCHAR(50) NOT NULL,
+					changes TEXT NULL,
+					user_id VARCHAR(36) NULL,
+					user_name VARCHAR(255) NULL,
+					created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+				)`,
+				`CREATE INDEX ix_change_log_target ON change_log (target_type, target_id)`,
+				`CREATE INDEX ix_change_log_user ON change_log (user_id)`,
+				`CREATE INDEX ix_change_log_created ON change_log (created_at)`,
+			},
+		},
+		{
+			Version: "20240001000011",
+			Name:    "CreateSnapshots",
+			SQL: []string{
+				`CREATE TABLE snapshots (
+					id VARCHAR(36) PRIMARY KEY,
+					type VARCHAR(100) NOT NULL,
+					data TEXT NOT NULL,
+					label VARCHAR(255) NULL,
+					auto_generated INTEGER NOT NULL DEFAULT 0,
+					user_id VARCHAR(36) NULL,
+					created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+				)`,
+				`CREATE INDEX ix_snapshots_type ON snapshots (type)`,
+				`CREATE INDEX ix_snapshots_created ON snapshots (created_at)`,
+			},
+		},
+		{
+			Version: "20240001000012",
+			Name:    "CreateBackups",
+			SQL: []string{
+				`CREATE TABLE backups (
+					id VARCHAR(36) PRIMARY KEY,
+					filename VARCHAR(255) NOT NULL,
+					size_bytes INTEGER NOT NULL DEFAULT 0,
+					kind VARCHAR(20) NOT NULL DEFAULT 'full',
+					note VARCHAR(500) NULL,
+					created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+				)`,
+				`CREATE INDEX ix_backups_created ON backups (created_at)`,
+			},
+		},
+		{
+			Version: "20240001000013",
+			Name:    "CreateExternalSources",
+			SQL: []string{
+				`CREATE TABLE external_sources (
+					id VARCHAR(36) PRIMARY KEY,
+					slug VARCHAR(120) NOT NULL,
+					name VARCHAR(255) NOT NULL,
+					provider VARCHAR(50) NOT NULL DEFAULT 'contentful',
+					status VARCHAR(20) NOT NULL DEFAULT 'active',
+					config TEXT NULL,
+					field_mapping TEXT NULL,
+					detail_template TEXT NULL,
+					cache_ttl_seconds INTEGER NOT NULL DEFAULT 600,
+					created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+					updated_at DATETIME NOT NULL
+				)`,
+				`CREATE UNIQUE INDEX ux_external_sources_slug ON external_sources (slug)`,
+				`CREATE INDEX ix_external_sources_status_slug ON external_sources (status, slug)`,
+				`CREATE TABLE external_source_credentials (
+					source_id VARCHAR(36) PRIMARY KEY,
+					payload TEXT NOT NULL,
+					created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+					updated_at DATETIME NOT NULL,
+					FOREIGN KEY (source_id) REFERENCES external_sources(id) ON DELETE CASCADE
+				)`,
+			},
+		},
+		{
+			Version: "20240001000014",
+			Name:    "CreateLocales",
+			SQL: []string{
+				`CREATE TABLE locales (
+					code VARCHAR(10) PRIMARY KEY,
+					name VARCHAR(100) NOT NULL,
+					is_default INTEGER NOT NULL DEFAULT 0,
+					is_active INTEGER NOT NULL DEFAULT 1,
+					sort_order INTEGER NOT NULL DEFAULT 0,
+					created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+				)`,
+			},
+		},
+		{
+			Version: "20240001000015",
+			Name:    "AddExternalSourceDescription",
+			SQL: []string{
+				`ALTER TABLE external_sources ADD COLUMN description TEXT NULL`,
+			},
+		},
+		{
+			Version: "20240001000016",
+			Name:    "CreateJobs",
+			SQL: []string{
+				`CREATE TABLE jobs (
+					id VARCHAR(36) PRIMARY KEY,
+					queue VARCHAR(50) NOT NULL DEFAULT 'default',
+					handler VARCHAR(100) NOT NULL,
+					payload TEXT NULL,
+					status VARCHAR(16) NOT NULL DEFAULT 'pending',
+					batch_id VARCHAR(36) NULL,
+					attempts INTEGER NOT NULL DEFAULT 0,
+					run_after DATETIME NULL,
+					lease_until DATETIME NULL,
+					worker_id VARCHAR(64) NULL,
+					last_error TEXT NULL,
+					created_at DATETIME NOT NULL,
+					updated_at DATETIME NOT NULL
+				)`,
+				`CREATE INDEX ix_jobs_queue_status_run ON jobs (queue, status, run_after)`,
+				`CREATE INDEX ix_jobs_batch_status ON jobs (batch_id, status)`,
+			},
+		},
+		{
+			Version: "20240001000017",
+			Name:    "CreateImports",
+			SQL: []string{
+				`CREATE TABLE imports (
+					id VARCHAR(36) PRIMARY KEY,
+					importer VARCHAR(50) NOT NULL,
+					source_name VARCHAR(255) NULL,
+					source_file VARCHAR(1000) NULL,
+					status VARCHAR(16) NOT NULL DEFAULT 'ready',
+					processed INTEGER NOT NULL DEFAULT 0,
+					lease_until DATETIME NULL,
+					options TEXT NULL,
+					summary TEXT NULL,
+					created_by VARCHAR(36) NULL,
+					created_at DATETIME NOT NULL,
+					updated_at DATETIME NOT NULL
+				)`,
+				`CREATE INDEX ix_imports_status ON imports (status)`,
+				`ALTER TABLE posts ADD COLUMN external_source VARCHAR(50) NULL`,
+				`ALTER TABLE posts ADD COLUMN external_id VARCHAR(255) NULL`,
+				`ALTER TABLE posts ADD COLUMN external_parent_id VARCHAR(255) NULL`,
+				`ALTER TABLE posts ADD COLUMN import_batch_id VARCHAR(36) NULL`,
+				`CREATE UNIQUE INDEX ux_posts_external ON posts (external_source, external_id)`,
+				`CREATE INDEX ix_posts_import_batch ON posts (import_batch_id)`,
+			},
+		},
+		{
+			Version: "20240001000018",
+			Name:    "AddMediaImportColumns",
+			SQL: []string{
+				`ALTER TABLE media ADD COLUMN source_url VARCHAR(2000) NULL`,
+				`ALTER TABLE media ADD COLUMN source_hash VARCHAR(64) NULL`,
+				`ALTER TABLE media ADD COLUMN status VARCHAR(16) NOT NULL DEFAULT 'ready'`,
+				`ALTER TABLE media ADD COLUMN import_batch_id VARCHAR(36) NULL`,
+				`CREATE UNIQUE INDEX ux_media_source_hash ON media (source_hash)`,
+				`CREATE INDEX ix_media_import_batch ON media (import_batch_id)`,
+			},
+		},
+		{
+			Version: "20240001000019",
+			Name:    "AddPostExternalUrl",
+			SQL: []string{
+				`ALTER TABLE posts ADD COLUMN external_url VARCHAR(2000) NULL`,
+			},
+		},
+		{
+			Version: "20240001000020",
+			Name:    "AddImportFeaturedImages",
+			SQL: []string{
+				`ALTER TABLE posts ADD COLUMN external_featured_id VARCHAR(255) NULL`,
+				`ALTER TABLE media ADD COLUMN external_source VARCHAR(50) NULL`,
+				`ALTER TABLE media ADD COLUMN external_id VARCHAR(255) NULL`,
+				`CREATE UNIQUE INDEX ux_media_external ON media (external_source, external_id)`,
+			},
+		},
+		{
+			Version: "20240001000021",
+			Name:    "DecodeTermSlugs",
+			Fn:      decodeTermSlugs,
+		},
+	}
+}
+
+func decodeTermSlugs(d *DB) error {
+	for _, table := range []string{"categories", "tags"} {
+		rows, err := d.Query("SELECT id, slug, locale FROM " + table)
+		if err != nil {
+			continue
+		}
+		type row struct{ id, slug, locale string }
+		var items []row
+		for rows.Next() {
+			var r row
+			if err := rows.Scan(&r.id, &r.slug, &r.locale); err == nil {
+				items = append(items, r)
+			}
+		}
+		_ = rows.Close()
+
+		for _, it := range items {
+			decoded, err := url.PathUnescape(it.slug)
+			if err != nil || decoded == it.slug || decoded == "" || strings.ContainsAny(decoded, "/\x00") {
+				continue
+			}
+			var exists int
+			_ = d.QueryRow("SELECT 1 FROM "+table+" WHERE slug = ? AND locale = ? LIMIT 1", decoded, it.locale).Scan(&exists)
+			if exists == 1 {
+				continue
+			}
+			_, _ = d.Exec("UPDATE "+table+" SET slug = ? WHERE id = ?", decoded, it.id)
+		}
+	}
+	return nil
+}

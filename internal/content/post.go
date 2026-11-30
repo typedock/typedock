@@ -1,0 +1,936 @@
+package content
+
+import (
+	"database/sql"
+	"errors"
+	"fmt"
+	"strings"
+
+	"github.com/typedock/typedock/internal/core"
+	"github.com/typedock/typedock/internal/db"
+)
+
+// Post represents a blog post or static page in TypeDock.
+type Post struct {
+	ID              string
+	Slug            string
+	Title           string
+	Body            string
+	BodyMarkdown    string
+	Excerpt         string
+	PostType        string // "post" | "page"
+	Status          string // "draft" | "published" | "scheduled" | "trash"
+	AuthorID        string
+	AuthorName      string
+	AuthorSlug      string
+	ParentID        string
+	Template        string
+	Layout          string
+	Locale          string
+	PublishedAt     string
+	ScheduledAt     string
+	CreatedAt       string
+	UpdatedAt       string
+	OGImageID       string
+	OGImageURL      string
+	SEOTitle        string
+	MetaDescription string
+	CanonicalURL    string
+	Robots          string
+	Categories      []*Category
+	Tags            []*Tag
+}
+
+type PostRevision struct {
+	ID           string
+	PostID       string
+	Title        string
+	Body         string
+	BodyMarkdown string
+	AuthorID     string
+	CreatedAt    string
+}
+
+type ArchiveMonth struct {
+	YearMonth string // YYYY-MM
+	Year      string
+	Month     string
+	Count     int
+}
+
+type PostFilter struct {
+	PostType   string
+	Status     string // "" means all non-trash; "all" means everything including trash
+	AuthorID   string
+	CategoryID string
+	TagID      string
+	Query      string
+	YearMonth  string // YYYY-MM
+	Limit      int
+	Offset     int
+}
+
+type PostInput struct {
+	Title           string
+	Slug            string
+	Body            string
+	BodyMarkdown    string
+	Excerpt         string
+	PostType        string
+	Status          string
+	AuthorID        string
+	ParentID        string
+	Template        string
+	Layout          string
+	Locale          string
+	PublishedAt     string
+	ScheduledAt     string
+	CategoryIDs     []string
+	TagIDs          []string
+	OGImageID       string
+	SEOTitle        string
+	MetaDescription string
+	CanonicalURL    string
+	Robots          string
+	SaveRevision    bool
+}
+
+type PostService struct {
+	db *db.DB
+}
+
+func NewPostService(database *db.DB) *PostService {
+	return &PostService{db: database}
+}
+
+const postSelectSQL = `
+	SELECT p.id, p.slug, p.title, p.body, p.body_markdown, p.excerpt,
+	       p.post_type, p.status, p.author_id,
+	       COALESCE(NULLIF(u.display_name, ''), u.name, '') AS author_name,
+	       COALESCE(u.slug, '') AS author_slug,
+	       p.parent_id, p.template, p.layout, p.locale,
+	       p.published_at, p.scheduled_at, p.created_at, p.updated_at,
+	       COALESCE(sm.og_image_id, '') AS og_image_id,
+	       COALESCE(m.path, '') AS og_image_url,
+	       COALESCE(sm.seo_title, '') AS seo_title,
+	       COALESCE(sm.meta_description, '') AS meta_description,
+	       COALESCE(sm.canonical_url, '') AS canonical_url,
+	       COALESCE(sm.robots, '') AS robots
+	FROM posts p
+	LEFT JOIN users u ON u.id = p.author_id
+	LEFT JOIN seo_meta sm ON sm.target_type = p.post_type AND sm.target_id = p.id
+	LEFT JOIN media m ON m.id = sm.og_image_id
+`
+
+func scanPost(scanner interface{ Scan(dest ...any) error }) (*Post, error) {
+	var (
+		p                                                            Post
+		body, bodyMD, excerpt, authorID, parentID, tpl, layout       sql.NullString
+		publishedAt, scheduledAt                                     sql.NullString
+		ogImageID, ogImageURL, seoTitle, metaDesc, canonical, robots string
+		authorName, authorSlug                                       string
+	)
+	err := scanner.Scan(
+		&p.ID, &p.Slug, &p.Title, &body, &bodyMD, &excerpt,
+		&p.PostType, &p.Status, &authorID,
+		&authorName, &authorSlug,
+		&parentID, &tpl, &layout, &p.Locale,
+		&publishedAt, &scheduledAt, &p.CreatedAt, &p.UpdatedAt,
+		&ogImageID, &ogImageURL, &seoTitle, &metaDesc, &canonical, &robots,
+	)
+	if err != nil {
+		return nil, err
+	}
+	p.Body = body.String
+	p.BodyMarkdown = bodyMD.String
+	p.Excerpt = excerpt.String
+	p.AuthorID = authorID.String
+	p.AuthorName = authorName
+	p.AuthorSlug = authorSlug
+	p.ParentID = parentID.String
+	p.Template = tpl.String
+	p.Layout = layout.String
+	p.PublishedAt = publishedAt.String
+	p.ScheduledAt = scheduledAt.String
+	p.OGImageID = ogImageID
+	p.OGImageURL = normalizeMediaURL(ogImageURL)
+	p.SEOTitle = seoTitle
+	p.MetaDescription = metaDesc
+	p.CanonicalURL = canonical
+	p.Robots = robots
+	return &p, nil
+}
+
+func normalizeMediaURL(p string) string {
+	if p == "" {
+		return ""
+	}
+	if strings.HasPrefix(p, "http://") || strings.HasPrefix(p, "https://") || strings.HasPrefix(p, "/") {
+		return p
+	}
+	return "/uploads/" + strings.TrimPrefix(p, "uploads/")
+}
+
+func (s *PostService) GetByID(id string) (*Post, error) {
+	row := s.db.QueryRow(postSelectSQL+` WHERE p.id = ? LIMIT 1`, id)
+	p, err := scanPost(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	_ = s.hydrateTaxonomies([]*Post{p})
+	return p, nil
+}
+
+func (s *PostService) GetBySlug(slug, postType string, publishedOnly bool) (*Post, error) {
+	q := postSelectSQL + ` WHERE p.slug = ? AND p.post_type = ?`
+	args := []any{slug, postType}
+	if publishedOnly {
+		q += ` AND p.status = 'published'`
+	}
+	q += ` LIMIT 1`
+	row := s.db.QueryRow(q, args...)
+	p, err := scanPost(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	_ = s.hydrateTaxonomies([]*Post{p})
+	return p, nil
+}
+
+func (s *PostService) List(f PostFilter) ([]*Post, int, error) {
+	where, args := buildPostWhere(f)
+
+	var total int
+	countSQL := `SELECT COUNT(DISTINCT p.id) FROM posts p` + where
+	if err := s.db.QueryRow(countSQL, args...).Scan(&total); err != nil {
+		return nil, 0, err
+	}
+
+	orderBy := ` ORDER BY COALESCE(p.published_at, p.created_at) DESC, p.created_at DESC`
+	if f.PostType == "page" {
+		orderBy = ` ORDER BY p.title ASC, p.created_at DESC`
+	}
+	limit := f.Limit
+	if limit <= 0 {
+		limit = 20
+	}
+	offset := f.Offset
+	if offset < 0 {
+		offset = 0
+	}
+
+	query := postSelectSQL + where + orderBy + fmt.Sprintf(" LIMIT %d OFFSET %d", limit, offset)
+	rows, err := s.db.Query(query, args...)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer rows.Close()
+
+	var posts []*Post
+	for rows.Next() {
+		p, err := scanPost(rows)
+		if err != nil {
+			return nil, 0, err
+		}
+		posts = append(posts, p)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, 0, err
+	}
+	_ = s.hydrateTaxonomies(posts)
+	return posts, total, nil
+}
+
+func buildPostWhere(f PostFilter) (string, []any) {
+	var joins []string
+	var conds []string
+	var args []any
+
+	if f.CategoryID != "" {
+		joins = append(joins, ` INNER JOIN post_categories pc ON pc.post_id = p.id`)
+		conds = append(conds, `pc.category_id = ?`)
+		args = append(args, f.CategoryID)
+	}
+	if f.TagID != "" {
+		joins = append(joins, ` INNER JOIN post_tags pt ON pt.post_id = p.id`)
+		conds = append(conds, `pt.tag_id = ?`)
+		args = append(args, f.TagID)
+	}
+	if f.PostType != "" {
+		conds = append(conds, `p.post_type = ?`)
+		args = append(args, f.PostType)
+	}
+	switch f.Status {
+	case "":
+		conds = append(conds, `p.status != 'trash'`)
+	case "all":
+		// no status filter
+	default:
+		conds = append(conds, `p.status = ?`)
+		args = append(args, f.Status)
+	}
+	if f.AuthorID != "" {
+		conds = append(conds, `p.author_id = ?`)
+		args = append(args, f.AuthorID)
+	}
+	if f.YearMonth != "" {
+		conds = append(conds, `substr(COALESCE(p.published_at, p.created_at), 1, 7) = ?`)
+		args = append(args, f.YearMonth)
+	}
+	if q := strings.TrimSpace(f.Query); q != "" {
+		like := "%" + q + "%"
+		conds = append(conds, `(p.title LIKE ? OR p.excerpt LIKE ? OR p.body LIKE ? OR p.slug LIKE ?)`)
+		args = append(args, like, like, like, like)
+	}
+
+	var b strings.Builder
+	for _, j := range joins {
+		b.WriteString(j)
+	}
+	if len(conds) > 0 {
+		b.WriteString(" WHERE ")
+		b.WriteString(strings.Join(conds, " AND "))
+	}
+	return b.String(), args
+}
+
+// Create inserts a new post or page, syncs taxonomies and SEO meta, and stores an initial revision.
+func (s *PostService) Create(in PostInput) (*Post, error) {
+	if strings.TrimSpace(in.Title) == "" {
+		return nil, errors.New("title is required")
+	}
+	postType := in.PostType
+	if postType != "page" {
+		postType = "post"
+	}
+	status := normalizePostStatus(in.Status)
+	locale := in.Locale
+	if locale == "" {
+		locale = "ja"
+	}
+	parentID := strings.TrimSpace(in.ParentID)
+	var slug string
+	if postType == "page" {
+		resolvedSlug, resolvedParent, err := s.resolvePageSlugAndParent("", in.Slug, in.Title, parentID)
+		if err != nil {
+			return nil, err
+		}
+		slug = resolvedSlug
+		parentID = resolvedParent
+	} else {
+		parentID = ""
+		slug = strings.TrimSpace(in.Slug)
+		if slug == "" {
+			slug = Slugify(in.Title, postType)
+		} else {
+			slug = Slugify(slug, postType)
+		}
+	}
+	slug = s.ensureUniqueSlug(slug, postType, "")
+
+	now := core.NowUTC()
+	publishedAt := in.PublishedAt
+	if status == "published" && publishedAt == "" {
+		publishedAt = now
+	}
+	excerpt := in.Excerpt
+	if strings.TrimSpace(excerpt) == "" && strings.TrimSpace(in.Body) != "" {
+		plain := ToPlainText(in.Body)
+		if len([]rune(plain)) > 160 {
+			excerpt = string([]rune(plain)[:160]) + "..."
+		} else {
+			excerpt = plain
+		}
+	}
+
+	id := core.NewID()
+	_, err := s.db.Exec(`
+		INSERT INTO posts (
+			id, slug, title, body, body_markdown, excerpt,
+			post_type, status, author_id, parent_id, template, layout,
+			locale, published_at, scheduled_at, created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`, id, slug, strings.TrimSpace(in.Title), nullStr(in.Body), nullStr(in.BodyMarkdown), nullStr(excerpt),
+		postType, status, nullStr(in.AuthorID), nullStr(parentID), nullStr(in.Template), nullStr(in.Layout),
+		locale, nullStr(publishedAt), nullStr(in.ScheduledAt), now, now)
+	if err != nil {
+		return nil, err
+	}
+
+	_ = s.syncCategories(id, in.CategoryIDs)
+	_ = s.syncTags(id, in.TagIDs)
+	_ = s.upsertSEOMeta(postType, id, in.OGImageID, in.SEOTitle, in.MetaDescription, in.CanonicalURL, in.Robots)
+	if in.SaveRevision {
+		_ = s.createRevision(id, in.Title, in.Body, in.BodyMarkdown, in.AuthorID)
+	}
+
+	return s.GetByID(id)
+}
+
+// Update updates an existing post or page and optionally appends a revision.
+func (s *PostService) Update(id string, in PostInput) (*Post, error) {
+	existing, err := s.GetByID(id)
+	if err != nil {
+		return nil, err
+	}
+	if existing == nil {
+		return nil, errors.New("post not found")
+	}
+
+	title := strings.TrimSpace(in.Title)
+	if title == "" {
+		title = existing.Title
+	}
+	postType := existing.PostType
+	if in.PostType == "post" || in.PostType == "page" {
+		postType = in.PostType
+	}
+	status := normalizePostStatus(in.Status)
+	parentID := strings.TrimSpace(in.ParentID)
+	var slug string
+	if postType == "page" {
+		rawSlug := strings.TrimSpace(in.Slug)
+		if rawSlug == "" {
+			// Preserve current leaf segment if slug input was blank
+			rawSlug = existing.Slug
+			if parentID != "" {
+				parts := strings.Split(existing.Slug, "/")
+				rawSlug = parts[len(parts)-1]
+			}
+		}
+		resolvedSlug, resolvedParent, err := s.resolvePageSlugAndParent(id, rawSlug, title, parentID)
+		if err != nil {
+			return nil, err
+		}
+		slug = resolvedSlug
+		parentID = resolvedParent
+	} else {
+		parentID = ""
+		slug = strings.TrimSpace(in.Slug)
+		if slug == "" {
+			slug = existing.Slug
+		} else {
+			slug = Slugify(slug, existing.Slug)
+		}
+	}
+	if slug != existing.Slug {
+		slug = s.ensureUniqueSlug(slug, postType, id)
+	}
+
+	now := core.NowUTC()
+	publishedAt := in.PublishedAt
+	if publishedAt == "" {
+		publishedAt = existing.PublishedAt
+	}
+	if status == "published" && publishedAt == "" {
+		publishedAt = now
+	}
+
+	_, err = s.db.Exec(`
+		UPDATE posts SET
+			slug = ?, title = ?, body = ?, body_markdown = ?, excerpt = ?,
+			post_type = ?, status = ?, parent_id = ?, template = ?, layout = ?,
+			published_at = ?, scheduled_at = ?, updated_at = ?
+		WHERE id = ?
+	`, slug, title, nullStr(in.Body), nullStr(in.BodyMarkdown), nullStr(in.Excerpt),
+		postType, status, nullStr(parentID), nullStr(in.Template), nullStr(in.Layout),
+		nullStr(publishedAt), nullStr(in.ScheduledAt), now, id)
+	if err != nil {
+		return nil, err
+	}
+	if postType == "page" && slug != existing.Slug {
+		s.cascadeChildPageSlugs(id, existing.Slug, slug)
+	}
+
+	if in.CategoryIDs != nil {
+		_ = s.syncCategories(id, in.CategoryIDs)
+	}
+	if in.TagIDs != nil {
+		_ = s.syncTags(id, in.TagIDs)
+	}
+	_ = s.upsertSEOMeta(postType, id, in.OGImageID, in.SEOTitle, in.MetaDescription, in.CanonicalURL, in.Robots)
+	if in.SaveRevision {
+		_ = s.createRevision(id, title, in.Body, in.BodyMarkdown, in.AuthorID)
+	}
+
+	return s.GetByID(id)
+}
+
+// Autosave updates title, body, and excerpt for the given post and records a revision.
+func (s *PostService) Autosave(id, title, body, excerpt, authorID string) error {
+	now := core.NowUTC()
+	_, err := s.db.Exec(`UPDATE posts SET title = ?, body = ?, excerpt = ?, updated_at = ? WHERE id = ?`,
+		strings.TrimSpace(title), nullStr(body), nullStr(excerpt), now, id)
+	if err != nil {
+		return err
+	}
+	return s.createRevision(id, title, body, "", authorID)
+}
+
+func (s *PostService) Trash(id string) error {
+	_, err := s.db.Exec(`UPDATE posts SET status = 'trash', updated_at = ? WHERE id = ?`, core.NowUTC(), id)
+	return err
+}
+
+func (s *PostService) Restore(id string) error {
+	_, err := s.db.Exec(`UPDATE posts SET status = 'draft', updated_at = ? WHERE id = ?`, core.NowUTC(), id)
+	return err
+}
+
+func (s *PostService) Delete(id string) error {
+	_, _ = s.db.Exec(`DELETE FROM seo_meta WHERE target_id = ?`, id)
+	_, err := s.db.Exec(`DELETE FROM posts WHERE id = ?`, id)
+	return err
+}
+
+func (s *PostService) ListRevisions(postID string, limit int) ([]*PostRevision, error) {
+	if limit <= 0 {
+		limit = 20
+	}
+	rows, err := s.db.Query(`
+		SELECT id, post_id, title, body, body_markdown, author_id, created_at
+		FROM post_revisions WHERE post_id = ? ORDER BY created_at DESC LIMIT ?
+	`, postID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []*PostRevision
+	for rows.Next() {
+		var r PostRevision
+		var body, bodyMD, authorID sql.NullString
+		if err := rows.Scan(&r.ID, &r.PostID, &r.Title, &body, &bodyMD, &authorID, &r.CreatedAt); err != nil {
+			return nil, err
+		}
+		r.Body = body.String
+		r.BodyMarkdown = bodyMD.String
+		r.AuthorID = authorID.String
+		out = append(out, &r)
+	}
+	return out, rows.Err()
+}
+
+// GetRevision returns a single revision belonging to postID, or nil if not found.
+func (s *PostService) GetRevision(postID, revID string) (*PostRevision, error) {
+	var r PostRevision
+	var body, bodyMD, authorID sql.NullString
+	err := s.db.QueryRow(`
+		SELECT id, post_id, title, body, body_markdown, author_id, created_at
+		FROM post_revisions WHERE id = ? AND post_id = ? LIMIT 1
+	`, revID, postID).Scan(&r.ID, &r.PostID, &r.Title, &body, &bodyMD, &authorID, &r.CreatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	r.Body = body.String
+	r.BodyMarkdown = bodyMD.String
+	r.AuthorID = authorID.String
+	return &r, nil
+}
+
+// RestoreRevision saves the current post state as a safety revision and restores title & body from revID.
+func (s *PostService) RestoreRevision(postID, revID, authorID string) (*Post, error) {
+	existing, err := s.GetByID(postID)
+	if err != nil {
+		return nil, err
+	}
+	if existing == nil {
+		return nil, errors.New("post not found")
+	}
+	rev, err := s.GetRevision(postID, revID)
+	if err != nil {
+		return nil, err
+	}
+	if rev == nil {
+		return nil, errors.New("revision not found")
+	}
+	// Save a safety snapshot before overwriting
+	_ = s.createRevision(existing.ID, existing.Title, existing.Body, existing.BodyMarkdown, authorID)
+
+	now := core.NowUTC()
+	_, err = s.db.Exec(`
+		UPDATE posts SET title = ?, body = ?, body_markdown = ?, updated_at = ? WHERE id = ?
+	`, rev.Title, nullStr(rev.Body), nullStr(rev.BodyMarkdown), now, postID)
+	if err != nil {
+		return nil, err
+	}
+	return s.GetByID(postID)
+}
+
+// RelatedPosts returns published posts sharing categories or tags with postID (fallback: latest).
+func (s *PostService) RelatedPosts(postID string, limit int) ([]*Post, error) {
+	if limit <= 0 {
+		limit = 4
+	}
+	rows, err := s.db.Query(postSelectSQL+`
+		WHERE p.post_type = 'post' AND p.status = 'published' AND p.id != ?
+		  AND (
+		    p.id IN (
+		      SELECT pc2.post_id FROM post_categories pc1
+		      JOIN post_categories pc2 ON pc1.category_id = pc2.category_id
+		      WHERE pc1.post_id = ?
+		    )
+		    OR p.id IN (
+		      SELECT pt2.post_id FROM post_tags pt1
+		      JOIN post_tags pt2 ON pt1.tag_id = pt2.tag_id
+		      WHERE pt1.post_id = ?
+		    )
+		  )
+		ORDER BY COALESCE(p.published_at, p.created_at) DESC
+		LIMIT ?
+	`, postID, postID, postID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []*Post
+	for rows.Next() {
+		p, err := scanPost(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, p)
+	}
+	_ = s.hydrateTaxonomies(out)
+	return out, rows.Err()
+}
+
+// ArchiveMonths returns monthly published post counts ordered newest first.
+func (s *PostService) ArchiveMonths(limit int) ([]ArchiveMonth, error) {
+	if limit <= 0 {
+		limit = 12
+	}
+	rows, err := s.db.Query(`
+		SELECT substr(COALESCE(published_at, created_at), 1, 7) AS ym, COUNT(*) AS cnt
+		FROM posts
+		WHERE post_type = 'post' AND status = 'published'
+		GROUP BY ym
+		ORDER BY ym DESC
+		LIMIT ?
+	`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []ArchiveMonth
+	for rows.Next() {
+		var ym string
+		var cnt int
+		if err := rows.Scan(&ym, &cnt); err != nil {
+			return nil, err
+		}
+		parts := strings.Split(ym, "-")
+		m := ArchiveMonth{YearMonth: ym, Count: cnt}
+		if len(parts) == 2 {
+			m.Year = parts[0]
+			m.Month = parts[1]
+		}
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
+// PublishDueScheduled transitions due scheduled posts into published status.
+func (s *PostService) PublishDueScheduled() (int64, error) {
+	now := core.NowUTC()
+	res, err := s.db.Exec(`
+		UPDATE posts
+		SET status = 'published', published_at = COALESCE(published_at, scheduled_at, ?), updated_at = ?
+		WHERE status = 'scheduled' AND scheduled_at IS NOT NULL AND scheduled_at != '' AND REPLACE(scheduled_at, 'T', ' ') <= ?
+	`, now, now, now)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
+// CountByTypeStatus returns dashboard counts.
+func (s *PostService) CountByTypeStatus(postType, status string) int {
+	var n int
+	if status == "" {
+		_ = s.db.QueryRow(`SELECT COUNT(*) FROM posts WHERE post_type = ? AND status != 'trash'`, postType).Scan(&n)
+	} else {
+		_ = s.db.QueryRow(`SELECT COUNT(*) FROM posts WHERE post_type = ? AND status = ?`, postType, status).Scan(&n)
+	}
+	return n
+}
+
+func (s *PostService) hydrateTaxonomies(posts []*Post) error {
+	if len(posts) == 0 {
+		return nil
+	}
+	byID := make(map[string]*Post, len(posts))
+	placeholders := make([]string, len(posts))
+	args := make([]any, len(posts))
+	for i, p := range posts {
+		byID[p.ID] = p
+		placeholders[i] = "?"
+		args[i] = p.ID
+	}
+	inClause := strings.Join(placeholders, ",")
+
+	// Categories
+	rows, err := s.db.Query(`
+		SELECT pc.post_id, c.id, c.slug, c.name, c.description, c.parent_id, c.locale, c.sort_order, c.created_at
+		FROM post_categories pc
+		JOIN categories c ON c.id = pc.category_id
+		WHERE pc.post_id IN (`+inClause+`)
+		ORDER BY c.sort_order ASC, c.name ASC
+	`, args...)
+	if err == nil {
+		for rows.Next() {
+			var postID string
+			var c Category
+			var desc, parent sql.NullString
+			if err := rows.Scan(&postID, &c.ID, &c.Slug, &c.Name, &desc, &parent, &c.Locale, &c.SortOrder, &c.CreatedAt); err == nil {
+				c.Description = desc.String
+				c.ParentID = parent.String
+				if p, ok := byID[postID]; ok {
+					p.Categories = append(p.Categories, &c)
+				}
+			}
+		}
+		_ = rows.Close()
+	}
+
+	// Tags
+	tRows, err := s.db.Query(`
+		SELECT pt.post_id, t.id, t.slug, t.name, t.locale, t.created_at
+		FROM post_tags pt
+		JOIN tags t ON t.id = pt.tag_id
+		WHERE pt.post_id IN (`+inClause+`)
+		ORDER BY t.name ASC
+	`, args...)
+	if err == nil {
+		for tRows.Next() {
+			var postID string
+			var t Tag
+			if err := tRows.Scan(&postID, &t.ID, &t.Slug, &t.Name, &t.Locale, &t.CreatedAt); err == nil {
+				if p, ok := byID[postID]; ok {
+					p.Tags = append(p.Tags, &t)
+				}
+			}
+		}
+		_ = tRows.Close()
+	}
+	return nil
+}
+
+func (s *PostService) syncCategories(postID string, ids []string) error {
+	_, _ = s.db.Exec(`DELETE FROM post_categories WHERE post_id = ?`, postID)
+	for _, cid := range ids {
+		cid = strings.TrimSpace(cid)
+		if cid == "" {
+			continue
+		}
+		_, _ = s.db.Exec(`INSERT OR IGNORE INTO post_categories (post_id, category_id) VALUES (?, ?)`, postID, cid)
+	}
+	return nil
+}
+
+func (s *PostService) syncTags(postID string, ids []string) error {
+	_, _ = s.db.Exec(`DELETE FROM post_tags WHERE post_id = ?`, postID)
+	for _, tid := range ids {
+		tid = strings.TrimSpace(tid)
+		if tid == "" {
+			continue
+		}
+		_, _ = s.db.Exec(`INSERT OR IGNORE INTO post_tags (post_id, tag_id) VALUES (?, ?)`, postID, tid)
+	}
+	return nil
+}
+
+func (s *PostService) upsertSEOMeta(targetType, targetID, ogImageID, seoTitle, metaDesc, canonicalURL, robots string) error {
+	if ogImageID == "" && seoTitle == "" && metaDesc == "" && canonicalURL == "" && robots == "" {
+		_, err := s.db.Exec(`DELETE FROM seo_meta WHERE target_type = ? AND target_id = ?`, targetType, targetID)
+		return err
+	}
+	now := core.NowUTC()
+	_, err := s.db.Exec(`
+		INSERT INTO seo_meta (id, target_type, target_id, seo_title, meta_description, canonical_url, og_image_id, robots, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(target_type, target_id) DO UPDATE SET
+			seo_title = excluded.seo_title,
+			meta_description = excluded.meta_description,
+			canonical_url = excluded.canonical_url,
+			og_image_id = excluded.og_image_id,
+			robots = excluded.robots,
+			updated_at = excluded.updated_at
+	`, core.NewID(), targetType, targetID, nullStr(seoTitle), nullStr(metaDesc), nullStr(canonicalURL), nullStr(ogImageID), nullStr(robots), now, now)
+	return err
+}
+
+func (s *PostService) createRevision(postID, title, body, bodyMD, authorID string) error {
+	_, err := s.db.Exec(`
+		INSERT INTO post_revisions (id, post_id, title, body, body_markdown, author_id, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?)
+	`, core.NewID(), postID, title, nullStr(body), nullStr(bodyMD), nullStr(authorID), core.NowUTC())
+	return err
+}
+
+func (s *PostService) ensureUniqueSlug(baseSlug, postType, excludeID string) string {
+	candidate := baseSlug
+	for i := 2; i < 100; i++ {
+		var count int
+		if excludeID != "" {
+			_ = s.db.QueryRow(`SELECT COUNT(*) FROM posts WHERE slug = ? AND post_type = ? AND id != ?`, candidate, postType, excludeID).Scan(&count)
+		} else {
+			_ = s.db.QueryRow(`SELECT COUNT(*) FROM posts WHERE slug = ? AND post_type = ?`, candidate, postType).Scan(&count)
+		}
+		if count == 0 {
+			return candidate
+		}
+		candidate = fmt.Sprintf("%s-%d", baseSlug, i)
+	}
+	return baseSlug + "-" + core.NewID()[:6]
+}
+
+func normalizePostStatus(s string) string {
+	switch s {
+	case "published", "draft", "scheduled", "trash":
+		return s
+	default:
+		return "draft"
+	}
+}
+
+func (s *PostService) resolvePageSlugAndParent(selfID, rawSlug, title, parentID string) (string, string, error) {
+	parentID = strings.TrimSpace(parentID)
+	rawSlug = strings.Trim(strings.TrimSpace(rawSlug), "/")
+	titleFallback := Slugify(title, "page")
+
+	if parentID == "" {
+		full := SlugifyPath(rawSlug, titleFallback)
+		if IsReservedRootSlug(full) {
+			return "", "", fmt.Errorf("page slug %q uses a reserved system path", full)
+		}
+		return full, "", nil
+	}
+
+	if selfID != "" && parentID == selfID {
+		return "", "", errors.New("a page cannot be its own parent")
+	}
+	parent, err := s.GetByID(parentID)
+	if err != nil {
+		return "", "", err
+	}
+	if parent == nil || parent.PostType != "page" {
+		return "", "", errors.New("selected parent page does not exist")
+	}
+	if selfID != "" {
+		// Prevent parent cycles
+		desc := s.DescendantPageIDs(selfID)
+		if desc[parentID] {
+			return "", "", errors.New("cannot set a descendant page as parent")
+		}
+	}
+
+	// Extract leaf segment when a parent page is selected
+	leafRaw := rawSlug
+	if strings.HasPrefix(leafRaw, parent.Slug+"/") {
+		leafRaw = strings.TrimPrefix(leafRaw, parent.Slug+"/")
+	}
+	if strings.Contains(leafRaw, "/") {
+		parts := strings.Split(leafRaw, "/")
+		leafRaw = parts[len(parts)-1]
+	}
+	leaf := Slugify(leafRaw, titleFallback)
+	full := strings.Trim(parent.Slug, "/") + "/" + leaf
+	if IsReservedRootSlug(full) {
+		return "", "", fmt.Errorf("page path %q uses a reserved system path", full)
+	}
+	return full, parent.ID, nil
+}
+
+// PageAncestors returns ancestor pages from root to immediate parent (max 10 levels).
+func (s *PostService) PageAncestors(p *Post) []*Post {
+	if s == nil || p == nil || p.ParentID == "" {
+		return nil
+	}
+	var chain []*Post
+	seen := map[string]bool{p.ID: true}
+	curParent := p.ParentID
+	for depth := 0; depth < 10 && curParent != ""; depth++ {
+		if seen[curParent] {
+			break
+		}
+		seen[curParent] = true
+		parent, err := s.GetByID(curParent)
+		if err != nil || parent == nil {
+			break
+		}
+		chain = append(chain, parent)
+		curParent = parent.ParentID
+	}
+	for i, j := 0, len(chain)-1; i < j; i, j = i+1, j-1 {
+		chain[i], chain[j] = chain[j], chain[i]
+	}
+	return chain
+}
+
+// DescendantPageIDs returns the set of all descendant page IDs beneath pageID.
+func (s *PostService) DescendantPageIDs(pageID string) map[string]bool {
+	out := map[string]bool{}
+	if s == nil || pageID == "" {
+		return out
+	}
+	queue := []string{pageID}
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		rows, err := s.db.Query(`SELECT id FROM posts WHERE post_type = 'page' AND parent_id = ?`, cur)
+		if err != nil {
+			continue
+		}
+		for rows.Next() {
+			var cid string
+			if rows.Scan(&cid) == nil && cid != "" && !out[cid] {
+				out[cid] = true
+				queue = append(queue, cid)
+			}
+		}
+		rows.Close()
+	}
+	return out
+}
+
+func (s *PostService) cascadeChildPageSlugs(parentID, oldPrefix, newPrefix string) {
+	if parentID == "" || oldPrefix == "" || newPrefix == "" || oldPrefix == newPrefix {
+		return
+	}
+	rows, err := s.db.Query(`SELECT id, slug FROM posts WHERE post_type = 'page' AND parent_id = ?`, parentID)
+	if err != nil {
+		return
+	}
+	type childRow struct {
+		id   string
+		slug string
+	}
+	var children []childRow
+	for rows.Next() {
+		var r childRow
+		if rows.Scan(&r.id, &r.slug) == nil {
+			children = append(children, r)
+		}
+	}
+	rows.Close()
+
+	now := core.NowUTC()
+	for _, ch := range children {
+		parts := strings.Split(strings.Trim(ch.slug, "/"), "/")
+		leaf := parts[len(parts)-1]
+		nextSlug := s.ensureUniqueSlug(strings.Trim(newPrefix, "/")+"/"+leaf, "page", ch.id)
+		if nextSlug != ch.slug {
+			_, _ = s.db.Exec(`UPDATE posts SET slug = ?, updated_at = ? WHERE id = ?`, nextSlug, now, ch.id)
+			s.cascadeChildPageSlugs(ch.id, ch.slug, nextSlug)
+		}
+	}
+}

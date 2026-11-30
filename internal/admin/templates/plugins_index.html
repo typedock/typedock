@@ -1,0 +1,171 @@
+{% extends "base.html" %}
+{% block title %}{{ t('plugins.page_title') }}{% endblock %}
+{% block page_title %}{{ t('plugins.page_title') }}{% endblock %}
+
+{% block content %}
+<div class="card mb-6">
+    <div class="card-header">
+        <div>
+            <h2 class="text-base font-semibold">{{ t('plugins.modules_title') }}</h2>
+            <p class="text-xs text-slate-500 mt-1">{{ t('plugins.modules_desc') }}</p>
+        </div>
+    </div>
+    <div class="card-body p-0">
+        {% if builtin_modules %}
+        <table class="table">
+            <thead>
+                <tr>
+                    <th>{{ t('plugins.modules_col') }}</th>
+                    <th>{{ t('plugins.col.capabilities') }}</th>
+                    <th>{{ t('plugins.col.status') }}</th>
+                    <th style="text-align:right">{{ t('plugins.col.actions') }}</th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for item in builtin_modules %}
+                <tr>
+                    <td>
+                        <div class="font-medium">
+                            {{ item.Manifest.Name }}
+                            <span class="text-xs text-slate-400">v{{ item.Manifest.Version }}</span>
+                            <span class="badge badge-info" style="margin-left:4px">{{ t('plugins.badge.builtin') }}</span>
+                        </div>
+                        <div class="text-xs text-slate-500">{{ item.Manifest.Description }}</div>
+                        <div class="text-xs text-slate-400"><code>{{ item.Manifest.Slug }}</code></div>
+                        {% if item.LoadError %}
+                        <div class="alert alert-error mt-2" style="padding:6px 10px;font-size:12px">{{ item.LoadError }}</div>
+                        {% endif %}
+                    </td>
+                    <td>
+                        {% if item.Manifest.Provides %}
+                            {% for cap in item.Manifest.Provides %}
+                                <span class="badge">{{ cap }}</span>
+                            {% endfor %}
+                        {% else %}
+                            <span class="text-xs text-slate-400">&mdash;</span>
+                        {% endif %}
+                    </td>
+                    <td>
+                        {% if item.Enabled %}
+                            <span class="badge badge-success">{{ t('plugins.status.enabled') }}</span>
+                        {% else %}
+                            <span class="badge">{{ t('plugins.status.disabled') }}</span>
+                        {% endif %}
+                    </td>
+                    <td style="text-align:right;white-space:nowrap">
+                        {% if item.AdminEntry %}
+                        <a href="{{ url(item.AdminEntry) }}" class="btn btn-ghost btn-sm">{{ t('plugins.btn.configure') }}</a>
+                        {% endif %}
+                        {% if item.Enabled %}
+                        <form method="post" action="{{ url('/admin/plugins/' + item.Manifest.Slug + '/disable') }}" style="display:inline">
+                            <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
+                            <button type="submit" class="btn btn-sm">{{ t('plugins.btn.disable') }}</button>
+                        </form>
+                        {% else %}
+                        <form method="post" action="{{ url('/admin/plugins/' + item.Manifest.Slug + '/enable') }}" style="display:inline">
+                            <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
+                            <button type="submit" class="btn btn-primary btn-sm">{{ t('plugins.btn.enable') }}</button>
+                        </form>
+                        {% endif %}
+                    </td>
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+        {% else %}
+        <div class="p-6 text-sm text-slate-500">{{ t('plugins.empty_modules') }}</div>
+        {% endif %}
+    </div>
+</div>
+
+<div class="card mb-6">
+    <div class="card-header">
+        <div>
+            <h2 class="text-base font-semibold">{{ t('plugins.dropin_title') }}</h2>
+            <p class="text-xs text-slate-500 mt-1">{{ t('plugins.dropin_desc') }}</p>
+        </div>
+    </div>
+    <div class="card-body p-0">
+        {% if dropin_plugins %}
+        <table class="table">
+            <thead>
+                <tr>
+                    <th>{{ t('plugins.dropin_col') }}</th>
+                    <th>{{ t('plugins.col.capabilities') }}</th>
+                    <th>{{ t('plugins.col.status') }}</th>
+                    <th style="text-align:right">{{ t('plugins.col.actions') }}</th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for item in dropin_plugins %}
+                <tr>
+                    <td>
+                        <div class="font-medium">
+                            {{ item.Manifest.Name }}
+                            <span class="text-xs text-slate-400">v{{ item.Manifest.Version }}</span>
+                            <span class="badge badge-secondary" style="margin-left:4px">{{ t('plugins.badge.js') }}</span>
+                        </div>
+                        <div class="text-xs text-slate-500">{{ item.Manifest.Description }}</div>
+                        <div class="text-xs text-slate-400"><code>{{ item.Manifest.Slug }}</code></div>
+                        {% if item.LoadError %}
+                        <div class="alert alert-error mt-2" style="padding:6px 10px;font-size:12px">{{ item.LoadError }}</div>
+                        {% endif %}
+                    </td>
+                    <td>
+                        {% if item.Manifest.Provides %}
+                            {% for cap in item.Manifest.Provides %}
+                                <span class="badge">{{ cap }}</span>
+                            {% endfor %}
+                        {% else %}
+                            <span class="text-xs text-slate-400">&mdash;</span>
+                        {% endif %}
+                    </td>
+                    <td>
+                        {% if item.Enabled %}
+                            <span class="badge badge-success">{{ t('plugins.status.enabled') }}</span>
+                        {% else %}
+                            <span class="badge">{{ t('plugins.status.disabled') }}</span>
+                        {% endif %}
+                    </td>
+                    <td style="text-align:right;white-space:nowrap">
+                        {% if item.AdminEntry %}
+                        <a href="{{ url(item.AdminEntry) }}" class="btn btn-ghost btn-sm">{{ t('plugins.btn.configure') }}</a>
+                        {% endif %}
+                        {% if item.Enabled %}
+                        <form method="post" action="{{ url('/admin/plugins/' + item.Manifest.Slug + '/disable') }}" style="display:inline">
+                            <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
+                            <button type="submit" class="btn btn-sm">{{ t('plugins.btn.disable') }}</button>
+                        </form>
+                        {% else %}
+                        <form method="post" action="{{ url('/admin/plugins/' + item.Manifest.Slug + '/enable') }}" style="display:inline">
+                            <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
+                            <button type="submit" class="btn btn-primary btn-sm">{{ t('plugins.btn.enable') }}</button>
+                        </form>
+                        {% endif %}
+                    </td>
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+        {% else %}
+        <div class="p-6 text-sm text-slate-500">{{ t('plugins.empty_plugins') }}</div>
+        {% endif %}
+    </div>
+</div>
+
+<div class="card">
+    <div class="card-header flex items-center justify-between">
+        <div>
+            <h2 class="text-base font-semibold">{{ t('plugins.upload_title') }}</h2>
+            <p class="text-xs text-slate-500 mt-1">{{ t('plugins.upload_desc') }}</p>
+        </div>
+    </div>
+    <div class="card-body">
+        <form method="post" action="{{ url('/admin/plugins/upload') }}" enctype="multipart/form-data" class="flex flex-wrap items-center gap-3">
+            <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
+            <input type="file" name="plugin_zip" accept=".zip" required class="form-input" style="max-width:340px">
+            <button type="submit" class="btn btn-primary btn-sm">{{ t('plugins.upload_btn') }}</button>
+        </form>
+    </div>
+</div>
+{% endblock %}

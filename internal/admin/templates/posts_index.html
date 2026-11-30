@@ -1,0 +1,68 @@
+{% extends "base.html" %}
+{% block title %}{% if active_nav == 'pages' %}{{ t('nav.pages') }}{% else %}{{ t('nav.posts') }}{% endif %}{% endblock %}
+{% block page_title %}{% if active_nav == 'pages' %}{{ t('nav.pages') }}{% else %}{{ t('nav.posts') }}{% endif %}{% endblock %}
+{% block content %}
+<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:1rem;gap:1rem;flex-wrap:wrap">
+    <div style="display:flex;gap:.5rem;align-items:center;flex-wrap:wrap">
+        <a href="{{ base_list_url }}" class="btn btn-sm {% if status_filter == '' %}btn-primary{% else %}btn-secondary{% endif %}">{{ t('list.all') }}</a>
+        <a href="{{ base_list_url }}?status=published" class="btn btn-sm {% if status_filter == 'published' %}btn-primary{% else %}btn-secondary{% endif %}">{{ t('list.published') }}</a>
+        <a href="{{ base_list_url }}?status=draft" class="btn btn-sm {% if status_filter == 'draft' %}btn-primary{% else %}btn-secondary{% endif %}">{{ t('list.draft') }}</a>
+        <a href="{{ base_list_url }}?status=scheduled" class="btn btn-sm {% if status_filter == 'scheduled' %}btn-primary{% else %}btn-secondary{% endif %}">{{ t('list.scheduled') }}</a>
+        <a href="{{ base_list_url }}?status=trash" class="btn btn-sm {% if status_filter == 'trash' %}btn-primary{% else %}btn-secondary{% endif %}">{{ t('list.trash') }}</a>
+    </div>
+    <div style="display:flex;gap:.5rem;align-items:center">
+        <form method="get" action="{{ base_list_url }}" style="display:flex;gap:.5rem">
+            {% if status_filter %}<input type="hidden" name="status" value="{{ status_filter }}">{% endif %}
+            <input type="search" name="q" value="{{ query }}" placeholder="{{ t('list.search') }}">
+            <button type="submit" class="btn btn-secondary btn-sm">{{ t('list.filter') }}</button>
+        </form>
+        <a href="{{ new_url }}" class="btn btn-primary btn-sm">{% if active_nav == 'pages' %}{{ t('list.new_page') }}{% else %}{{ t('list.new_post') }}{% endif %}</a>
+    </div>
+</div>
+
+<div class="card" style="padding:0;overflow:hidden">
+    <table class="data-table" style="width:100%">
+        <thead>
+            <tr>
+                <th>{{ t('list.col.title') }}</th>
+                <th>{{ t('list.col.slug') }}</th>
+                <th>{{ t('list.col.status') }}</th>
+                <th>{{ t('list.col.author') }}</th>
+                <th>{{ t('list.col.updated') }}</th>
+                <th style="text-align:right">{{ t('list.col.actions') }}</th>
+            </tr>
+        </thead>
+        <tbody>
+        {% for p in posts %}
+            <tr>
+                <td><a href="{{ url('/admin/posts/' + p.ID + '/edit') }}"><strong>{{ p.Title }}</strong></a></td>
+                <td><code>{{ p.Slug }}</code></td>
+                <td><span class="badge">{{ p.Status }}</span></td>
+                <td>{{ p.AuthorName }}</td>
+                <td>{{ format_time(p.UpdatedAt) }}</td>
+                <td style="text-align:right;white-space:nowrap">
+                    <a href="{{ url('/admin/posts/' + p.ID + '/edit') }}" class="btn btn-secondary btn-sm">{{ t('list.edit') }}</a>
+                    {% if p.Status == "trash" %}
+                        <form method="post" action="{{ url('/admin/posts/' + p.ID + '/restore') }}" style="display:inline">
+                            <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
+                            <button type="submit" class="btn btn-secondary btn-sm">{{ t('list.restore') }}</button>
+                        </form>
+                        <form method="post" action="{{ url('/admin/posts/' + p.ID + '/delete') }}" style="display:inline" onsubmit="return confirm('{{ t('list.confirm_del') }}')">
+                            <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
+                            <button type="submit" class="btn btn-danger btn-sm">{{ t('list.delete') }}</button>
+                        </form>
+                    {% else %}
+                        <form method="post" action="{{ url('/admin/posts/' + p.ID + '/trash') }}" style="display:inline">
+                            <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
+                            <button type="submit" class="btn btn-ghost btn-sm">{{ t('list.trash_btn') }}</button>
+                        </form>
+                    {% endif %}
+                </td>
+            </tr>
+        {% empty %}
+            <tr><td colspan="6" style="text-align:center;color:#64748b;padding:2rem">{{ t('list.empty') }}</td></tr>
+        {% endfor %}
+        </tbody>
+    </table>
+</div>
+{% endblock %}

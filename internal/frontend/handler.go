@@ -1,0 +1,741 @@
+package frontend
+
+import (
+	"fmt"
+	"html"
+	"math"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+
+	"github.com/typedock/typedock/internal/auth"
+	"github.com/typedock/typedock/internal/component"
+	"github.com/typedock/typedock/internal/content"
+	"github.com/typedock/typedock/internal/core"
+	"github.com/typedock/typedock/internal/db"
+	"github.com/typedock/typedock/internal/external"
+	"github.com/typedock/typedock/internal/seo"
+	"github.com/typedock/typedock/internal/theme"
+)
+
+// Handler serves all public frontend routes and safe static assets.
+type Handler struct {
+	Config     *core.Config
+	DB         *db.DB
+	Site       *content.SiteService
+	Posts      *content.PostService
+	Categories *content.CategoryService
+	Tags       *content.TagService
+	Users      *auth.Service
+	Engine     *theme.Engine
+	Components *component.Renderer
+	SEO        *seo.Service
+	External   *external.Service
+}
+
+// Register mounts static asset routes and public site routes on mux.
+func (h *Handler) Register(mux *http.ServeMux) {
+	// Static assets
+	mux.HandleFunc("GET /themes/", h.serveThemeAsset)
+	mux.HandleFunc("GET /uploads/", h.serveUpload)
+	mux.HandleFunc("GET /admin/dist/", h.serveAdminStatic)
+	mux.HandleFunc("GET /admin/assets/", h.serveAdminStatic)
+
+	// Dedicated public routes
+	mux.HandleFunc("GET /search", h.handleSearch)
+	mux.HandleFunc("GET /category/{slug}", h.handleCategory)
+	mux.HandleFunc("GET /tag/{slug}", h.handleTag)
+	mux.HandleFunc("GET /author/{slug}", h.handleAuthor)
+	mux.HandleFunc("GET /page/{page}", h.handleHomePaged)
+	mux.HandleFunc("GET /sources/{slug}", h.handleExternalSourceList)
+	mux.HandleFunc("GET /sources/{slug}/{item}", h.handleExternalSourceDetail)
+
+	// Catch-all dispatcher for /, /{postsSlug}, /{postsSlug}/{slug}, /{postsSlug}/{slug}.md, and /{pageSlug}
+	mux.HandleFunc("GET /", h.handleCatchAll)
+}
+
+func (h *Handler) handleCatchAll(w http.ResponseWriter, r *http.Request) {
+	p := strings.Trim(r.URL.Path, "/")
+	if p == "" {
+		h.renderHome(w, r, 1)
+		return
+	}
+
+	siteInfo := h.Site.Info()
+	archiveSlug := siteInfo.PostsArchiveSlug
+	catMode := siteInfo.PostPermalinkMode == content.PermalinkModeCategory
+	parts := strings.Split(p, "/")
+	isPostsPrefix := parts[0] == archiveSlug || parts[0] == "posts"
+
+	// In category permalink mode, check published static pages first so a static Hub Page (e.g. /guide)
+	// can intentionally override the auto-generated category archive, and nested pages (/a/b) work cleanly.
+	if catMode && !isPostsPrefix {
+		if h.tryServeStaticPage(w, r, p) {
+			return
+		}
+	}
+
+	// Support both configured posts_archive_slug and legacy "/posts"
+	if isPostsPrefix {
+		if len(parts) == 1 {
+			pageNum := parsePageQuery(r)
+			h.renderArchive(w, r, content.PostFilter{
+				PostType:  "post",
+				Status:    "published",
+				YearMonth: strings.TrimSpace(r.URL.Query().Get("month")),
+			}, siteInfo.PostsArchiveLabel, siteInfo.Description, "/"+archiveSlug, pageNum)
+			return
+		}
+		if len(parts) == 3 && parts[1] == "page" {
+			pageNum, _ := strconv.Atoi(parts[2])
+			h.renderArchive(w, r, content.PostFilter{
+				PostType: "post",
+				Status:   "published",
+			}, siteInfo.PostsArchiveLabel, siteInfo.Description, "/"+archiveSlug, pageNum)
+			return
+		}
+		slug := strings.Join(parts[1:], "/")
+		if strings.HasSuffix(slug, ".md") {
+			h.handlePostMarkdown(w, r, strings.TrimSuffix(slug, ".md"))
+			return
+		}
+		// In category permalink mode, redirect legacy /{posts_slug}/{slug} -> /{category}/{slug} for categorized posts
+		if catMode && r.URL.Query().Get("preview") != "1" {
+			if post, err := h.Posts.GetBySlug(slug, "post", true); err == nil && post != nil && len(post.Categories) > 0 {
+				canon := content.PostPublicPath(post, siteInfo)
+				if strings.Trim(canon, "/") != p {
+					http.Redirect(w, r, core.URL(r.Context(), canon), http.StatusMovedPermanently)
+					return
+				}
+			}
+		}
+		h.handleSinglePost(w, r, slug, "")
+		return
+	}
+
+	// Category permalink mode routes: /{category}, /{category}/page/{n}, /{category}/{slug}(.md)
+	if catMode && h.Categories != nil {
+		if cat, err := h.Categories.GetBySlug(parts[0]); err == nil && cat != nil {
+			if len(parts) == 1 {
+				h.renderArchive(w, r, content.PostFilter{
+					PostType:   "post",
+					Status:     "published",
+					CategoryID: cat.ID,
+				}, cat.Name, cat.Description, "/"+content.EncodeSlugPath(cat.Slug), parsePageQuery(r))
+				return
+			}
+			if len(parts) == 3 && parts[1] == "page" {
+				pageNum, _ := strconv.Atoi(parts[2])
+				h.renderArchive(w, r, content.PostFilter{
+					PostType:   "post",
+					Status:     "published",
+					CategoryID: cat.ID,
+				}, cat.Name, cat.Description, "/"+content.EncodeSlugPath(cat.Slug), pageNum)
+				return
+			}
+			slug := strings.Join(parts[1:], "/")
+			if strings.HasSuffix(slug, ".md") {
+				h.handlePostMarkdown(w, r, strings.TrimSuffix(slug, ".md"))
+				return
+			}
+			h.handleSinglePost(w, r, slug, cat.Slug)
+			return
+		}
+	}
+
+	// Static pages (including nested /parent/child paths)
+	if h.tryServeStaticPage(w, r, p) {
+		return
+	}
+
+	h.render404(w, r)
+}
+
+func (h *Handler) tryServeStaticPage(w http.ResponseWriter, r *http.Request, p string) bool {
+	pagePost, err := h.Posts.GetBySlug(p, "page", true)
+	if err == nil && pagePost != nil {
+		h.renderSinglePage(w, r, pagePost, false)
+		return true
+	}
+	if pu := h.previewUser(r); pu != nil {
+		if cand, cerr := h.Posts.GetBySlug(p, "page", false); cerr == nil && cand != nil && auth.CanEditContent(pu, cand.PostType, cand.AuthorID) {
+			h.renderSinglePage(w, r, cand, true)
+			return true
+		}
+	}
+	return false
+}
+
+func (h *Handler) handleHomePaged(w http.ResponseWriter, r *http.Request) {
+	n, err := strconv.Atoi(r.PathValue("page"))
+	if err != nil || n < 1 {
+		h.render404(w, r)
+		return
+	}
+	h.renderHome(w, r, n)
+}
+
+func (h *Handler) renderHome(w http.ResponseWriter, r *http.Request, pageNum int) {
+	if h.DB != nil && pageNum == 1 {
+		if has, err := h.DB.HasUsers(); err == nil && !has {
+			http.Redirect(w, r, core.URL(r.Context(), "/admin/install"), http.StatusFound)
+			return
+		}
+	}
+	siteInfo := h.Site.Info()
+	rc := h.newRenderContext(r, "home", nil, nil)
+
+	// Static page home mode
+	if siteInfo.HomeMode == "page" && siteInfo.HomePageID != "" && pageNum == 1 {
+		if homePage, err := h.Posts.GetByID(siteInfo.HomePageID); err == nil && homePage != nil && homePage.Status == "published" {
+			rc.Post = homePage
+			layout := "page.html"
+			if h.Engine.HasLayout("home.html") {
+				layout = "home.html"
+			}
+			h.renderLayout(w, r, layout, map[string]any{
+				"body_class": "home page",
+				"page":       h.buildPostView(homePage, rc),
+			}, rc, http.StatusOK)
+			return
+		}
+	}
+
+	perPage := siteInfo.PostsPerPage
+	offset := (pageNum - 1) * perPage
+	posts, total, err := h.Posts.List(content.PostFilter{
+		PostType: "post",
+		Status:   "published",
+		Limit:    perPage,
+		Offset:   offset,
+	})
+	if err != nil {
+		http.Error(w, "Database error", http.StatusInternalServerError)
+		return
+	}
+
+	layout := "archive.html"
+	if h.Engine.HasLayout("home.html") {
+		layout = "home.html"
+	}
+	h.renderLayout(w, r, layout, map[string]any{
+		"body_class":          "home archive",
+		"archive_title":       siteInfo.PostsArchiveLabel,
+		"archive_description": siteInfo.Description,
+		"posts":               h.buildPostViews(posts, rc),
+		"pagination":          buildPagination(pageNum, perPage, total, rc.URL("/page/"), rc.URL("/")),
+	}, rc, http.StatusOK)
+}
+
+func (h *Handler) renderArchive(w http.ResponseWriter, r *http.Request, filter content.PostFilter, title, desc, baseURL string, pageNum int) {
+	if pageNum < 1 {
+		pageNum = 1
+	}
+	siteInfo := h.Site.Info()
+	perPage := siteInfo.PostsPerPage
+	filter.Limit = perPage
+	filter.Offset = (pageNum - 1) * perPage
+
+	posts, total, err := h.Posts.List(filter)
+	if err != nil {
+		http.Error(w, "Database error", http.StatusInternalServerError)
+		return
+	}
+
+	rc := h.newRenderContext(r, "archive", nil, nil)
+	h.renderLayout(w, r, "archive.html", map[string]any{
+		"body_class":          "archive",
+		"archive_title":       title,
+		"archive_description": desc,
+		"posts":               h.buildPostViews(posts, rc),
+		"breadcrumbs": []map[string]any{
+			{"label": "Home", "url": rc.URL("/")},
+			{"label": title, "url": ""},
+		},
+		"pagination": buildPaginationQuery(pageNum, perPage, total, rc.URL(baseURL)),
+	}, rc, http.StatusOK)
+}
+
+func (h *Handler) previewUser(r *http.Request) *auth.User {
+	if r.URL.Query().Get("preview") != "1" || h.Users == nil {
+		return nil
+	}
+	u, _, verified, err := h.Users.AuthenticateRequestFull(r)
+	if err != nil || u == nil || !verified {
+		return nil
+	}
+	return u
+}
+
+func (h *Handler) handleSinglePost(w http.ResponseWriter, r *http.Request, slug string, matchedCatSlug string) {
+	isPreview := false
+	post, err := h.Posts.GetBySlug(slug, "post", true)
+	if err != nil || post == nil {
+		if pu := h.previewUser(r); pu != nil {
+			if cand, cerr := h.Posts.GetBySlug(slug, "post", false); cerr == nil && cand != nil && auth.CanEditContent(pu, cand.PostType, cand.AuthorID) {
+				post = cand
+				isPreview = true
+			}
+		}
+	}
+	if post == nil {
+		h.render404(w, r)
+		return
+	}
+	siteInfo := h.Site.Info()
+	// When accessed via /{cat}/{slug}, verify category matches canonical URL (301 redirect if category changed)
+	if matchedCatSlug != "" && !isPreview {
+		canon := content.PostPublicPath(post, siteInfo)
+		current := "/" + content.EncodeSlugPath(matchedCatSlug) + "/" + content.EncodeSlugPath(post.Slug)
+		if canon != current {
+			http.Redirect(w, r, core.URL(r.Context(), canon), http.StatusMovedPermanently)
+			return
+		}
+	}
+
+	rc := h.newRenderContext(r, "post", post, nil)
+	crumbs := []map[string]any{
+		{"label": "Home", "url": rc.URL("/")},
+	}
+	if siteInfo.PostPermalinkMode == content.PermalinkModeCategory && len(post.Categories) > 0 && post.Categories[0] != nil {
+		cat := post.Categories[0]
+		crumbs = append(crumbs, map[string]any{
+			"label": cat.Name,
+			"url":   rc.CategoryURL(cat.Slug),
+		})
+	} else {
+		crumbs = append(crumbs, map[string]any{
+			"label": siteInfo.PostsArchiveLabel,
+			"url":   rc.URL("/" + siteInfo.PostsArchiveSlug),
+		})
+	}
+	crumbs = append(crumbs, map[string]any{"label": post.Title, "url": ""})
+
+	h.renderLayout(w, r, "single.html", map[string]any{
+		"body_class":   "single single-post",
+		"post":         h.buildPostView(post, rc),
+		"preview_mode": isPreview,
+		"breadcrumbs":  crumbs,
+	}, rc, http.StatusOK)
+}
+
+func (h *Handler) handlePostMarkdown(w http.ResponseWriter, r *http.Request, slug string) {
+	post, err := h.Posts.GetBySlug(slug, "post", true)
+	if err != nil || post == nil {
+		http.NotFound(w, r)
+		return
+	}
+	w.Header().Set("Content-Type", "text/markdown; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write([]byte(content.RenderPostMarkdown(post)))
+}
+
+func (h *Handler) renderSinglePage(w http.ResponseWriter, r *http.Request, pagePost *content.Post, isPreview bool) {
+	rc := h.newRenderContext(r, "page", pagePost, nil)
+	crumbs := []map[string]any{
+		{"label": "Home", "url": rc.URL("/")},
+	}
+	for _, anc := range h.Posts.PageAncestors(pagePost) {
+		crumbs = append(crumbs, map[string]any{
+			"label": anc.Title,
+			"url":   rc.URL("/" + content.EncodeSlugPath(anc.Slug)),
+		})
+	}
+	crumbs = append(crumbs, map[string]any{"label": pagePost.Title, "url": ""})
+
+	h.renderLayout(w, r, "page.html", map[string]any{
+		"body_class":   "page",
+		"page":         h.buildPostView(pagePost, rc),
+		"preview_mode": isPreview,
+		"breadcrumbs":  crumbs,
+	}, rc, http.StatusOK)
+}
+
+func (h *Handler) handleCategory(w http.ResponseWriter, r *http.Request) {
+	slug := r.PathValue("slug")
+	cat, err := h.Categories.GetBySlug(slug)
+	if err != nil || cat == nil {
+		h.render404(w, r)
+		return
+	}
+	h.renderArchive(w, r, content.PostFilter{
+		PostType:   "post",
+		Status:     "published",
+		CategoryID: cat.ID,
+	}, "Category: "+cat.Name, cat.Description, "/category/"+content.EncodeSlugPath(cat.Slug), parsePageQuery(r))
+}
+
+func (h *Handler) handleTag(w http.ResponseWriter, r *http.Request) {
+	slug := r.PathValue("slug")
+	tag, err := h.Tags.GetBySlug(slug)
+	if err != nil || tag == nil {
+		h.render404(w, r)
+		return
+	}
+	h.renderArchive(w, r, content.PostFilter{
+		PostType: "post",
+		Status:   "published",
+		TagID:    tag.ID,
+	}, "#"+tag.Name, "", "/tag/"+content.EncodeSlugPath(tag.Slug), parsePageQuery(r))
+}
+
+func (h *Handler) handleAuthor(w http.ResponseWriter, r *http.Request) {
+	slug := r.PathValue("slug")
+	author, err := h.Users.GetUserBySlug(slug)
+	if err != nil || author == nil {
+		h.render404(w, r)
+		return
+	}
+	siteInfo := h.Site.Info()
+	pageNum := parsePageQuery(r)
+	perPage := siteInfo.PostsPerPage
+	posts, total, err := h.Posts.List(content.PostFilter{
+		PostType: "post",
+		Status:   "published",
+		AuthorID: author.ID,
+		Limit:    perPage,
+		Offset:   (pageNum - 1) * perPage,
+	})
+	if err != nil {
+		http.Error(w, "Database error", http.StatusInternalServerError)
+		return
+	}
+	rc := h.newRenderContext(r, "author", nil, author)
+	h.renderLayout(w, r, "author.html", map[string]any{
+		"body_class": "archive author",
+		"author": map[string]any{
+			"name":        author.EffectiveName(),
+			"slug":        author.Slug,
+			"bio":         author.Bio,
+			"website_url": author.WebsiteURL,
+			"avatar_url":  author.AvatarPath,
+		},
+		"posts":      h.buildPostViews(posts, rc),
+		"pagination": buildPaginationQuery(pageNum, perPage, total, rc.URL("/author/"+content.EncodeSlugPath(author.Slug))),
+	}, rc, http.StatusOK)
+}
+
+func (h *Handler) handleSearch(w http.ResponseWriter, r *http.Request) {
+	q := strings.TrimSpace(r.URL.Query().Get("q"))
+	pageNum := parsePageQuery(r)
+	siteInfo := h.Site.Info()
+	perPage := siteInfo.PostsPerPage
+
+	var posts []*content.Post
+	var total int
+	if q != "" {
+		posts, total, _ = h.Posts.List(content.PostFilter{
+			PostType: "post",
+			Status:   "published",
+			Query:    q,
+			Limit:    perPage,
+			Offset:   (pageNum - 1) * perPage,
+		})
+	}
+	rc := h.newRenderContext(r, "search", nil, nil)
+	rc.Query = q
+
+	h.renderLayout(w, r, "search.html", map[string]any{
+		"body_class":  "search",
+		"query":       q,
+		"total_items": total,
+		"posts":       h.buildPostViews(posts, rc),
+		"breadcrumbs": []map[string]any{
+			{"label": "Home", "url": rc.URL("/")},
+			{"label": "Search", "url": ""},
+		},
+		"pagination": buildPaginationQuery(pageNum, perPage, total, rc.URL("/search?q="+q)),
+	}, rc, http.StatusOK)
+}
+
+func (h *Handler) render404(w http.ResponseWriter, r *http.Request) {
+	rc := h.newRenderContext(r, "404", nil, nil)
+	h.renderLayout(w, r, "404.html", map[string]any{"body_class": "error-404"}, rc, http.StatusNotFound)
+}
+
+func (h *Handler) renderLayout(w http.ResponseWriter, r *http.Request, layout string, data map[string]any, rc *component.RenderContext, status int) {
+	if h.SEO != nil {
+		if data == nil {
+			data = map[string]any{}
+		}
+		titleOv, _ := data["archive_title"].(string)
+		descOv, _ := data["archive_description"].(string)
+		var crumbs []seo.Breadcrumb
+		if rawCrumbs, ok := data["breadcrumbs"].([]map[string]any); ok {
+			for _, c := range rawCrumbs {
+				lbl, _ := c["label"].(string)
+				u, _ := c["url"].(string)
+				if u != "" {
+					u = h.SEO.AbsoluteURL(r, u)
+				}
+				crumbs = append(crumbs, seo.Breadcrumb{Label: lbl, URL: u})
+			}
+		}
+		meta := h.SEO.BuildMeta(r, rc.PageType, rc.Post, titleOv, descOv, crumbs)
+		data["seo"] = meta
+		data["seo_head"] = h.SEO.RenderHeadHTML(meta)
+	}
+	out, err := h.Engine.RenderLayout(layout, data, h.Components, rc)
+	if err != nil {
+		http.Error(w, fmt.Sprintf("Template render error: %v", err), http.StatusInternalServerError)
+		return
+	}
+	if isPreview, _ := data["preview_mode"].(bool); isPreview && rc != nil && rc.Post != nil {
+		w.Header().Set("X-Robots-Tag", "noindex, nofollow")
+		w.Header().Set("Cache-Control", "no-store")
+		editURL := html.EscapeString(core.URL(r.Context(), "/admin/posts/"+rc.Post.ID+"/edit"))
+		statusBadge := html.EscapeString(strings.ToUpper(rc.Post.Status))
+		banner := fmt.Sprintf(`<div id="td-preview-banner" style="position:fixed;bottom:16px;right:16px;z-index:99999;background:#0f172a;color:#f8fafc;padding:10px 16px;border-radius:10px;box-shadow:0 10px 25px rgba(15,23,42,.35);display:flex;align-items:center;gap:12px;font-family:system-ui,-apple-system,sans-serif;font-size:13px"><span style="background:#f59e0b;color:#0f172a;font-weight:700;padding:2px 8px;border-radius:999px;font-size:11px">%s PREVIEW</span><span>Visible only to logged-in editors</span><a href="%s" style="color:#38bdf8;text-decoration:none;font-weight:600">&larr; Back to Editor</a></div>`, statusBadge, editURL)
+		if idx := strings.LastIndex(strings.ToLower(out), "</body>"); idx >= 0 {
+			out = out[:idx] + banner + out[idx:]
+		} else {
+			out += banner
+		}
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.WriteHeader(status)
+	_, _ = w.Write([]byte(out))
+}
+
+func (h *Handler) newRenderContext(r *http.Request, pageType string, post *content.Post, author *auth.User) *component.RenderContext {
+	siteInfo := h.Site.Info()
+	return &component.RenderContext{
+		PageType:          pageType,
+		Post:              post,
+		Author:            author,
+		Origin:            core.RequestOrigin(r),
+		BasePath:          core.BasePath(r.Context()),
+		PostsArchiveSlug:  siteInfo.PostsArchiveSlug,
+		PostPermalinkMode: siteInfo.PostPermalinkMode,
+		CurrentPath:       r.URL.Path,
+		Query:             strings.TrimSpace(r.URL.Query().Get("q")),
+	}
+}
+
+func (h *Handler) buildPostView(p *content.Post, rc *component.RenderContext) map[string]any {
+	tiptap := content.NewTiptapRenderer(func(compType string, params map[string]any) (string, error) {
+		return h.Components.Render(compType, params, rc)
+	})
+	renderedBody := tiptap.Render(p.Body, p.BodyMarkdown)
+
+	pubDate := p.PublishedAt
+	if pubDate == "" {
+		pubDate = p.CreatedAt
+	}
+	shortDate := pubDate
+	if len(shortDate) >= 10 {
+		shortDate = shortDate[:10]
+	}
+
+	postURL := rc.PostURL(p)
+
+	var authorURL string
+	if p.AuthorSlug != "" {
+		authorURL = rc.URL("/author/" + content.EncodeSlugPath(p.AuthorSlug))
+	}
+
+	thumb := p.OGImageURL
+	if thumb != "" && strings.HasPrefix(thumb, "/") {
+		thumb = rc.URL(thumb)
+	}
+
+	cats := make([]map[string]any, 0, len(p.Categories))
+	for _, c := range p.Categories {
+		cats = append(cats, map[string]any{
+			"name": c.Name,
+			"slug": c.Slug,
+			"url":  rc.CategoryURL(c.Slug),
+		})
+	}
+	tags := make([]map[string]any, 0, len(p.Tags))
+	for _, t := range p.Tags {
+		tags = append(tags, map[string]any{
+			"name": t.Name,
+			"slug": t.Slug,
+			"url":  rc.URL("/tag/" + content.EncodeSlugPath(t.Slug)),
+		})
+	}
+
+	return map[string]any{
+		"id":               p.ID,
+		"title":            p.Title,
+		"slug":             p.Slug,
+		"excerpt":          p.Excerpt,
+		"rendered_body":    renderedBody,
+		"published_at":     pubDate,
+		"date":             shortDate,
+		"author_name":      p.AuthorName,
+		"author_slug":      p.AuthorSlug,
+		"author_url":       authorURL,
+		"thumbnail":        thumb,
+		"url":              postURL,
+		"markdown_url":     postURL + ".md",
+		"seo_title":        p.SEOTitle,
+		"meta_description": p.MetaDescription,
+		"categories":       cats,
+		"tags":             tags,
+	}
+}
+
+func (h *Handler) buildPostViews(posts []*content.Post, rc *component.RenderContext) []map[string]any {
+	out := make([]map[string]any, 0, len(posts))
+	for _, p := range posts {
+		pubDate := p.PublishedAt
+		if pubDate == "" {
+			pubDate = p.CreatedAt
+		}
+		shortDate := pubDate
+		if len(shortDate) >= 10 {
+			shortDate = shortDate[:10]
+		}
+		thumb := p.OGImageURL
+		if thumb != "" && strings.HasPrefix(thumb, "/") {
+			thumb = rc.URL(thumb)
+		}
+		out = append(out, map[string]any{
+			"id":           p.ID,
+			"title":        p.Title,
+			"slug":         p.Slug,
+			"excerpt":      p.Excerpt,
+			"published_at": pubDate,
+			"date":         shortDate,
+			"author_name":  p.AuthorName,
+			"thumbnail":    thumb,
+			"url":          rc.PostURL(p),
+		})
+	}
+	return out
+}
+
+func (h *Handler) serveThemeAsset(w http.ResponseWriter, r *http.Request) {
+	// Expected path: /themes/{slug}/assets/{rest...}
+	rel := strings.TrimPrefix(r.URL.Path, "/themes/")
+	parts := strings.SplitN(rel, "/", 3)
+	if len(parts) < 3 || parts[1] != "assets" {
+		http.NotFound(w, r)
+		return
+	}
+	slug, assetRel := parts[0], parts[2]
+	if strings.Contains(slug, "..") || strings.Contains(assetRel, "..") {
+		http.NotFound(w, r)
+		return
+	}
+	full := filepath.Join(h.Config.ThemesDir, slug, "assets", filepath.FromSlash(assetRel))
+	serveSafeFile(w, r, filepath.Join(h.Config.ThemesDir, slug, "assets"), full)
+}
+
+func (h *Handler) serveUpload(w http.ResponseWriter, r *http.Request) {
+	rel := strings.TrimPrefix(r.URL.Path, "/uploads/")
+	if rel == "" || strings.Contains(rel, "..") {
+		http.NotFound(w, r)
+		return
+	}
+	base := h.Config.UploadsDir()
+	full := filepath.Join(base, filepath.FromSlash(rel))
+	serveSafeFile(w, r, base, full)
+}
+
+func (h *Handler) serveAdminStatic(w http.ResponseWriter, r *http.Request) {
+	rel := strings.TrimPrefix(r.URL.Path, "/")
+	if strings.Contains(rel, "..") {
+		http.NotFound(w, r)
+		return
+	}
+	base := filepath.Join(h.Config.PublicDir, "admin")
+	full := filepath.Join(h.Config.PublicDir, filepath.FromSlash(rel))
+	serveSafeFile(w, r, base, full)
+}
+
+func serveSafeFile(w http.ResponseWriter, r *http.Request, allowedRoot, fullPath string) {
+	absRoot, err1 := filepath.Abs(allowedRoot)
+	absFull, err2 := filepath.Abs(fullPath)
+	if err1 != nil || err2 != nil || !strings.HasPrefix(absFull, absRoot+string(filepath.Separator)) {
+		http.NotFound(w, r)
+		return
+	}
+	fi, err := os.Stat(absFull)
+	if err != nil || fi.IsDir() {
+		http.NotFound(w, r)
+		return
+	}
+	w.Header().Set("Cache-Control", "public, max-age=3600")
+	http.ServeFile(w, r, absFull)
+}
+
+func parsePageQuery(r *http.Request) int {
+	n, err := strconv.Atoi(r.URL.Query().Get("page"))
+	if err != nil || n < 1 {
+		return 1
+	}
+	return n
+}
+
+func buildPagination(current, perPage, total int, pagePrefix, firstURL string) map[string]any {
+	totalPages := int(math.Ceil(float64(total) / float64(perPage)))
+	if totalPages < 1 {
+		totalPages = 1
+	}
+	pageURL := func(n int) string {
+		if n <= 1 {
+			return firstURL
+		}
+		return fmt.Sprintf("%s%d", pagePrefix, n)
+	}
+	var pages []map[string]any
+	for i := 1; i <= totalPages; i++ {
+		pages = append(pages, map[string]any{"num": i, "url": pageURL(i), "current": i == current})
+	}
+	prevURL, nextURL := "", ""
+	if current > 1 {
+		prevURL = pageURL(current - 1)
+	}
+	if current < totalPages {
+		nextURL = pageURL(current + 1)
+	}
+	return map[string]any{
+		"current":     current,
+		"total_pages": totalPages,
+		"total_items": total,
+		"prev_url":    prevURL,
+		"next_url":    nextURL,
+		"pages":       pages,
+	}
+}
+
+func buildPaginationQuery(current, perPage, total int, baseURL string) map[string]any {
+	totalPages := int(math.Ceil(float64(total) / float64(perPage)))
+	if totalPages < 1 {
+		totalPages = 1
+	}
+	sep := "?"
+	if strings.Contains(baseURL, "?") {
+		sep = "&"
+	}
+	pageURL := func(n int) string {
+		if n <= 1 {
+			return baseURL
+		}
+		return fmt.Sprintf("%s%spage=%d", baseURL, sep, n)
+	}
+	var pages []map[string]any
+	for i := 1; i <= totalPages; i++ {
+		pages = append(pages, map[string]any{"num": i, "url": pageURL(i), "current": i == current})
+	}
+	prevURL, nextURL := "", ""
+	if current > 1 {
+		prevURL = pageURL(current - 1)
+	}
+	if current < totalPages {
+		nextURL = pageURL(current + 1)
+	}
+	return map[string]any{
+		"current":     current,
+		"total_pages": totalPages,
+		"total_items": total,
+		"prev_url":    prevURL,
+		"next_url":    nextURL,
+		"pages":       pages,
+	}
+}

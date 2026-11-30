@@ -1,0 +1,26 @@
+# Binaries & build artifacts
+/typedock
+/public/app.fcgi
+/public/app.fcgi.sha256
+/dist/
+*.exe
+*.out
+
+# Runtime data & local config
+/config.json
+/.env
+/storage/*
+!/storage/.htaccess
+!/storage/.gitkeep
+/public/uploads/*
+!/public/uploads/.gitkeep
+
+# IDE / OS
+.DS_Store
+.idea/
+.vscode/
+*.swp
+
+# Workspace tooling & internal planning notes
+/skills/
+/docs-internal/

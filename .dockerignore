@@ -1,0 +1,15 @@
+.git
+.github
+dist
+skills
+docs-internal
+storage/*
+!storage/.gitkeep
+public/uploads/*
+!public/uploads/.gitkeep
+public/app.fcgi
+public/app.fcgi.sha256
+config.json
+.env
+*.out
+*.exe

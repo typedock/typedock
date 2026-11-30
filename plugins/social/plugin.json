@@ -1,0 +1,8 @@
+{
+  "slug": "social",
+  "name": "Social Share & Follow",
+  "version": "1.0.0",
+  "description": "Adds social_share and social_follow components with configurable social profile links.",
+  "author": "TypeDock",
+  "entry": "plugin.js"
+}

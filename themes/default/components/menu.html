@@ -1,0 +1,21 @@
+{% if items %}
+<div class="widget widget-menu">
+    {% if title %}<h3 class="widget-title">{{ title }}</h3>{% endif %}
+    <ul class="menu-list">
+        {% for item in items %}
+        <li class="menu-item {{ item.css_class }} {% if item.children %}has-children{% endif %}">
+            <a href="{{ item.url }}">{{ item.label }}</a>
+            {% if item.children %}
+            <ul class="sub-menu">
+                {% for child in item.children %}
+                <li class="menu-item {{ child.css_class }}">
+                    <a href="{{ child.url }}">{{ child.label }}</a>
+                </li>
+                {% endfor %}
+            </ul>
+            {% endif %}
+        </li>
+        {% endfor %}
+    </ul>
+</div>
+{% endif %}

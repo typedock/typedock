@@ -1,0 +1,33 @@
+{% extends "base.html" %}
+{% block title %}Search{% if query %}: {{ query }}{% endif %} - {{ site.name }}{% endblock %}
+{% block content %}
+<div class="container post-layout">
+    <div class="archive">
+        {% include "../partials/breadcrumb.html" %}
+        <header class="archive-header">
+            <h1>{% if query %}Search: "{{ query }}" ({{ total_items }}){% else %}Search{% endif %}</h1>
+        </header>
+        <form class="search-form" action="{{ url('/search') }}" method="get">
+            <input type="search" name="q" value="{{ query }}" placeholder="Enter keywords...">
+            <button type="submit">Search</button>
+        </form>
+        {% if posts %}
+            <div class="post-grid">
+                {% for post in posts %}
+                <article class="post-card">
+                    <h2 class="post-card-title"><a href="{{ post.url }}">{{ post.title }}</a></h2>
+                    {% if post.excerpt %}<p class="post-card-excerpt">{{ post.excerpt }}</p>{% endif %}
+                    <a href="{{ post.url }}" class="post-card-more">Read &rarr;</a>
+                </article>
+                {% endfor %}
+            </div>
+            {% include "../partials/pagination.html" %}
+        {% elif query %}
+            <p class="no-results">No posts matching "{{ query }}" were found.</p>
+        {% endif %}
+    </div>
+    <aside class="sidebar" aria-label="Sidebar">
+        {{ slot("sidebar") }}
+    </aside>
+</div>
+{% endblock %}

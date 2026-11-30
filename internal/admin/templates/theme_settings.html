@@ -1,0 +1,49 @@
+{% extends "base.html" %}
+{% block title %}{{ t('nav.theme_settings') }}{% endblock %}
+{% block page_title %}{{ t('nav.theme_settings') }} — {{ theme_manifest.Name }}{% endblock %}
+{% block content %}
+{% include "_appearance_tabs.html" %}
+{% if not groups %}
+    <div class="card" style="padding:1.5rem">
+        <p style="color:#64748b">The active theme (<strong>{{ theme_manifest.Name }}</strong>) does not declare customizable settings in <code>theme.json</code>. Switch to <strong>Kinari</strong> to customize colors, typography, layout, and custom CSS.</p>
+        <a href="{{ url('/admin/themes') }}" class="btn btn-secondary btn-sm">Browse Themes</a>
+    </div>
+{% else %}
+<form method="post" action="{{ url('/admin/theme-settings') }}" style="max-width:760px">
+    <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
+    {% for g in groups %}
+    <div class="card" style="padding:1.25rem;margin-bottom:1.25rem">
+        <h2 style="font-size:1.05rem;font-weight:700;margin-bottom:1rem">{{ g.Label }}</h2>
+        {% for f in g.Fields %}
+        <div class="form-group">
+            <label>{{ f.Label }}</label>
+            {% if f.Type == "color" %}
+                <div style="display:flex;gap:.5rem;align-items:center">
+                    <input type="color" name="settings[{{ g.Key }}][{{ f.Key }}]" value="{{ f.Value }}" style="width:48px;height:36px;padding:2px">
+                    <code style="font-size:.825rem">{{ f.Value }}</code>
+                </div>
+            {% elif f.Type == "select" %}
+                <select name="settings[{{ g.Key }}][{{ f.Key }}]">
+                    {% for opt in f.Options %}
+                        <option value="{{ opt.Key }}" {% if opt.Key == f.Value %}selected{% endif %}>{{ opt.Label }}</option>
+                    {% endfor %}
+                </select>
+            {% elif f.Type == "boolean" %}
+                <label class="checkbox-label">
+                    <input type="checkbox" name="settings[{{ g.Key }}][{{ f.Key }}]" value="1" {% if f.BoolValue %}checked{% endif %}>
+                    <span>Enabled</span>
+                </label>
+            {% elif f.Type == "textarea" %}
+                <textarea name="settings[{{ g.Key }}][{{ f.Key }}]" rows="5" style="font-family:monospace">{{ f.Value }}</textarea>
+            {% else %}
+                <input type="text" name="settings[{{ g.Key }}][{{ f.Key }}]" value="{{ f.Value }}">
+            {% endif %}
+            {% if f.Hint %}<small style="color:#64748b;display:block;margin-top:.25rem">{{ f.Hint }}</small>{% endif %}
+        </div>
+        {% endfor %}
+    </div>
+    {% endfor %}
+    <button type="submit" class="btn btn-primary">Save Theme Settings</button>
+</form>
+{% endif %}
+{% endblock %}

@@ -1,0 +1,136 @@
+<!DOCTYPE html>
+<html lang="{{ admin_locale|default:'en' }}">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>{% block title %}Admin{% endblock %} — {{ site.name|default:"TypeDock" }}</title>
+    <meta name="csrf-token" content="{{ csrf_token }}">
+    <link rel="stylesheet" href="{{ url('/admin/assets/css/admin.css') }}">
+    {% block head %}{% endblock %}
+</head>
+<body class="{% block body_class %}admin{% endblock %}">
+
+<div class="admin-wrapper {% if not current_user or hide_sidebar %}admin-wrapper-guest{% endif %}">
+    {% if current_user and not hide_sidebar %}
+    <nav class="admin-sidebar">
+        <div class="admin-logo">
+            <a href="{{ url('/admin/dashboard') }}" class="admin-logo-mark" aria-label="TypeDock">
+                <img src="{{ url('/admin/assets/img/typedock_logo_white.svg') }}" alt="TypeDock">
+            </a>
+            <a href="{{ url('/admin/dashboard') }}" class="admin-logo-text">{{ site.name|default:"TypeDock" }}</a>
+        </div>
+
+        <div class="admin-menu">
+            <div class="admin-menu-section">{{ t('nav.section.overview') }}</div>
+            <a href="{{ url('/admin/dashboard') }}" class="menu-item {% if active_nav == 'dashboard' %}is-active{% endif %}">
+                <span>{{ t('nav.dashboard') }}</span>
+            </a>
+
+            <div class="admin-menu-section">{{ t('nav.section.content') }}</div>
+            <a href="{{ url('/admin/posts') }}" class="menu-item {% if active_nav == 'posts' %}is-active{% endif %}">
+                <span>{{ t('nav.posts') }}</span>
+            </a>
+            <a href="{{ url('/admin/pages') }}" class="menu-item {% if active_nav == 'pages' %}is-active{% endif %}">
+                <span>{{ t('nav.pages') }}</span>
+            </a>
+            <a href="{{ url('/admin/media') }}" class="menu-item {% if active_nav == 'media' %}is-active{% endif %}">
+                <span>{{ t('nav.media') }}</span>
+            </a>
+            <a href="{{ url('/admin/categories') }}" class="menu-item {% if active_nav == 'categories' %}is-active{% endif %}">
+                <span>{{ t('nav.categories') }}</span>
+            </a>
+            <a href="{{ url('/admin/tags') }}" class="menu-item {% if active_nav == 'tags' %}is-active{% endif %}">
+                <span>{{ t('nav.tags') }}</span>
+            </a>
+
+            <div class="admin-menu-section">{{ t('nav.section.appearance') }}</div>
+            {% if current_user.Role == "admin" %}
+            <a href="{{ url('/admin/themes') }}" class="menu-item {% if active_nav == 'themes' %}is-active{% endif %}">
+                <span>{{ t('nav.themes') }}</span>
+            </a>
+            <a href="{{ url('/admin/theme-settings') }}" class="menu-item {% if active_nav == 'theme-settings' or active_nav == 'menus' or active_nav == 'slots' %}is-active{% endif %}">
+                <span>{{ t('nav.theme_settings') }}</span>
+            </a>
+            {% else %}
+            <a href="{{ url('/admin/menus') }}" class="menu-item {% if active_nav == 'menus' or active_nav == 'slots' %}is-active{% endif %}">
+                <span>{{ t('nav.menus_and_slots') }}</span>
+            </a>
+            {% endif %}
+
+            {% if current_user.Role == "admin" %}
+            <div class="admin-menu-section">{{ t('nav.section.site') }}</div>
+            <a href="{{ url('/admin/plugins') }}" class="menu-item {% if active_nav == 'plugins' %}is-active{% endif %}">
+                <span>{{ t('nav.plugins') }}</span>
+            </a>
+            <a href="{{ url('/admin/external-sources') }}" class="menu-item {% if active_nav == 'external-sources' %}is-active{% endif %}">
+                <span>{{ t('nav.external_sources') }}</span>
+            </a>
+            <a href="{{ url('/admin/users') }}" class="menu-item {% if active_nav == 'users' %}is-active{% endif %}">
+                <span>{{ t('nav.users') }}</span>
+            </a>
+            <a href="{{ url('/admin/settings/general') }}" class="menu-item {% if active_nav == 'settings' or active_nav == 'mail' or active_nav == 'seo' or active_nav == 'api' or active_nav == 'update' %}is-active{% endif %}">
+                <span>{{ t('nav.settings') }}</span>
+            </a>
+            {% if plugin_admin_menu %}
+            <div class="admin-menu-section">{{ t('nav.section.plugins') }}</div>
+            {% for item in plugin_admin_menu %}
+            <a href="{{ url(item.Path) }}" class="menu-item {% if active_nav == 'plugin:' + item.PluginSlug %}is-active{% endif %}">
+                <span>{{ item.Label }}</span>
+            </a>
+            {% endfor %}
+            {% endif %}
+            {% endif %}
+        </div>
+
+        <div class="admin-user-info" style="align-items:flex-start">
+            <div class="admin-user-avatar" aria-hidden="true">{{ current_user_initial }}</div>
+            <div class="min-w-0 flex-1">
+                <span class="username" title="{{ current_user.Email }}">{{ current_user.Name }} <span style="font-size:10px;opacity:.75">({{ t('users.you') }} · {{ current_user.Role }})</span></span>
+                <div style="display:flex;align-items:center;gap:6px;margin-top:4px;flex-wrap:wrap">
+                    {% if current_user.TwoFactorEnabled %}
+                    <a href="{% if current_user.Role == 'admin' %}{{ url('/admin/users') }}#two-factor{% else %}{{ url('/admin/settings/security') }}{% endif %}" style="display:inline-flex;align-items:center;gap:4px;font-size:11px;padding:1px 7px;border-radius:999px;background:rgba(34,197,94,.18);color:#86efac;text-decoration:none;font-weight:500" title="{{ t('users.2fa_card_title') }}">
+                        <span style="width:6px;height:6px;border-radius:50%;background:#4ade80;display:inline-block"></span>{{ t('users.2fa_enabled') }}
+                    </a>
+                    {% else %}
+                    <span style="display:inline-flex;align-items:center;gap:4px;font-size:11px;padding:1px 7px;border-radius:999px;background:rgba(245,158,11,.18);color:#fcd34d;font-weight:500">{{ t('users.2fa_off') }}</span>
+                    <a href="{% if current_user.Role == 'admin' %}{{ url('/admin/users') }}#two-factor{% else %}{{ url('/admin/settings/security') }}{% endif %}" style="font-size:11px;color:#93c5fd;text-decoration:underline">{{ t('users.2fa_setup') }}</a>
+                    {% endif %}
+                </div>
+                <form method="post" action="{{ url('/admin/logout') }}" style="display:block;margin-top:4px">
+                    <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
+                    <button type="submit" class="logout-link" style="background:none;border:none;padding:0;cursor:pointer">{{ t('nav.logout') }}</button>
+                </form>
+            </div>
+        </div>
+    </nav>
+    {% endif %}
+
+    <div class="{% if current_user and not hide_sidebar %}admin-content{% endif %}">
+        {% if current_user and not hide_sidebar %}
+        <header class="admin-header">
+            <div class="admin-header-title">
+                <strong>{% block page_title %}Admin{% endblock %}</strong>
+            </div>
+            <div class="ml-auto flex items-center gap-2 text-sm text-slate-500" style="display:flex;align-items:center;gap:.5rem;margin-left:auto">
+                <a href="{{ url('/') }}" target="_blank" rel="noopener" class="btn btn-ghost btn-sm">{{ t('nav.view_site') }}</a>
+            </div>
+        </header>
+        {% endif %}
+
+        <main class="{% if current_user and not hide_sidebar %}admin-main{% endif %}">
+            {% if flash_success %}
+                <div class="alert alert-success mb-4"><span>{{ flash_success }}</span></div>
+            {% endif %}
+            {% if flash_error %}
+                <div class="alert alert-error mb-4"><span>{{ flash_error }}</span></div>
+            {% endif %}
+
+            {% block content %}{% endblock %}
+        </main>
+    </div>
+</div>
+
+<script src="{{ url('/admin/assets/js/admin.js') }}"></script>
+{% block scripts %}{% endblock %}
+</body>
+</html>

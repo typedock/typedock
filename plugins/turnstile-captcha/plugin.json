@@ -1,0 +1,9 @@
+{
+  "slug": "turnstile-captcha",
+  "name": "Cloudflare Turnstile Captcha",
+  "version": "1.0.0",
+  "description": "Cloudflare Turnstile widget and server-side token verification (provides: captcha).",
+  "author": "TypeDock",
+  "entry": "plugin.js",
+  "provides": ["captcha"]
+}

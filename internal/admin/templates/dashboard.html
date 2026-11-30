@@ -1,0 +1,51 @@
+{% extends "base.html" %}
+{% block title %}{{ t('dash.title') }}{% endblock %}
+{% block page_title %}{{ t('dash.title') }}{% endblock %}
+{% block content %}
+<div class="stats-grid" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:1rem;margin-bottom:1.5rem">
+    <div class="card" style="padding:1.25rem">
+        <div style="color:#64748b;font-size:.875rem">{{ t('dash.published_posts') }}</div>
+        <div style="font-size:2rem;font-weight:700">{{ stats.published_posts }}</div>
+    </div>
+    <div class="card" style="padding:1.25rem">
+        <div style="color:#64748b;font-size:.875rem">{{ t('dash.draft_posts') }}</div>
+        <div style="font-size:2rem;font-weight:700">{{ stats.draft_posts }}</div>
+    </div>
+    <div class="card" style="padding:1.25rem">
+        <div style="color:#64748b;font-size:.875rem">{{ t('dash.pages') }}</div>
+        <div style="font-size:2rem;font-weight:700">{{ stats.pages }}</div>
+    </div>
+    <div class="card" style="padding:1.25rem">
+        <div style="color:#64748b;font-size:.875rem">{{ t('dash.media') }}</div>
+        <div style="font-size:2rem;font-weight:700">{{ stats.media }}</div>
+    </div>
+</div>
+
+<div class="card" style="padding:1.25rem">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:1rem">
+        <h2 style="font-size:1.1rem;font-weight:600">{{ t('dash.recent_posts') }}</h2>
+        <a href="{{ url('/admin/posts/new') }}" class="btn btn-primary btn-sm">{{ t('dash.new_post') }}</a>
+    </div>
+    {% if recent_posts %}
+    <table class="data-table" style="width:100%">
+        <thead>
+            <tr><th>{{ t('list.col.title') }}</th><th>{{ t('list.col.status') }}</th><th>{{ t('list.col.updated') }}</th><th></th></tr>
+        </thead>
+        <tbody>
+            {% for p in recent_posts %}
+            <tr>
+                <td><a href="{{ url('/admin/posts/' + p.ID + '/edit') }}"><strong>{{ p.Title }}</strong></a></td>
+                <td><span class="badge">{{ p.Status }}</span></td>
+                <td>{{ format_time(p.UpdatedAt) }}</td>
+                <td style="text-align:right">
+                    <a href="{{ url('/admin/posts/' + p.ID + '/edit') }}" class="btn btn-secondary btn-sm">{{ t('list.edit') }}</a>
+                </td>
+            </tr>
+            {% endfor %}
+        </tbody>
+    </table>
+    {% else %}
+        <p style="color:#64748b">{{ t('dash.empty') }}</p>
+    {% endif %}
+</div>
+{% endblock %}

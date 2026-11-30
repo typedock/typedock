@@ -1,0 +1,542 @@
+package content
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"html"
+	"net/url"
+	"regexp"
+	"strings"
+
+	"github.com/yuin/goldmark"
+	"github.com/yuin/goldmark/extension"
+)
+
+// ComponentRenderFunc renders a named component block with params.
+type ComponentRenderFunc func(componentType string, params map[string]any) (string, error)
+
+// Heading represents an extracted heading for table-of-contents generation.
+type Heading struct {
+	Level int
+	ID    string
+	Text  string
+}
+
+// TiptapRenderer renders Tiptap 3 / ProseMirror JSON documents into safe HTML.
+type TiptapRenderer struct {
+	RenderComponent ComponentRenderFunc
+}
+
+var (
+	unsafeSchemeRe = regexp.MustCompile(`(?i)^\s*(javascript|data|vbscript):`)
+	cssIdentRe     = regexp.MustCompile(`[^a-zA-Z0-9_-]`)
+	multiSpaceRe   = regexp.MustCompile(`[ \t\r\n]+`)
+)
+
+// NewTiptapRenderer creates a TiptapRenderer with an optional component callback.
+func NewTiptapRenderer(compFn ComponentRenderFunc) *TiptapRenderer {
+	return &TiptapRenderer{RenderComponent: compFn}
+}
+
+// Render converts a Tiptap JSON string into safe HTML.
+// If raw is empty and fallbackMarkdown is provided, it renders the Markdown via goldmark.
+func (r *TiptapRenderer) Render(raw string, fallbackMarkdown ...string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		if len(fallbackMarkdown) > 0 && strings.TrimSpace(fallbackMarkdown[0]) != "" {
+			return renderMarkdownFallback(fallbackMarkdown[0])
+		}
+		return ""
+	}
+
+	var doc map[string]any
+	if err := json.Unmarshal([]byte(raw), &doc); err != nil {
+		// Graceful fallback for non-JSON legacy/markdown bodies
+		return renderMarkdownFallback(raw)
+	}
+	if strVal(doc["type"]) != "doc" {
+		return ""
+	}
+	return r.renderNodes(sliceVal(doc["content"]))
+}
+
+// ToPlainText extracts plain text from a Tiptap JSON document.
+func ToPlainText(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	var doc map[string]any
+	if err := json.Unmarshal([]byte(raw), &doc); err != nil {
+		return raw
+	}
+	if strVal(doc["type"]) != "doc" {
+		return ""
+	}
+	var parts []string
+	collectPlainText(sliceVal(doc["content"]), &parts)
+	return strings.TrimSpace(multiSpaceRe.ReplaceAllString(strings.Join(parts, " "), " "))
+}
+
+// ExtractHeadings returns all h2-h4 headings with matching anchor IDs for TOC rendering.
+func ExtractHeadings(raw string) []Heading {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil
+	}
+	var doc map[string]any
+	if err := json.Unmarshal([]byte(raw), &doc); err != nil || strVal(doc["type"]) != "doc" {
+		return nil
+	}
+	var headings []Heading
+	extractHeadingsWalk(sliceVal(doc["content"]), &headings)
+	return headings
+}
+
+func extractHeadingsWalk(nodes []any, out *[]Heading) {
+	for _, n := range nodes {
+		m, ok := n.(map[string]any)
+		if !ok {
+			continue
+		}
+		if strVal(m["type"]) == "heading" {
+			attrs := mapVal(m["attrs"])
+			level := intVal(attrs["level"], 2)
+			if level < 2 || level > 4 {
+				level = 2
+			}
+			text := strings.TrimSpace(nodeText(m))
+			if text != "" {
+				*out = append(*out, Heading{
+					Level: level,
+					ID:    SlugifyHeading(text),
+					Text:  text,
+				})
+			}
+		}
+		if children := sliceVal(m["content"]); len(children) > 0 {
+			extractHeadingsWalk(children, out)
+		}
+	}
+}
+
+func collectPlainText(nodes []any, out *[]string) {
+	for _, n := range nodes {
+		m, ok := n.(map[string]any)
+		if !ok {
+			continue
+		}
+		switch strVal(m["type"]) {
+		case "text":
+			if t := strVal(m["text"]); t != "" {
+				*out = append(*out, t)
+			}
+		case "hardBreak":
+			*out = append(*out, "\n")
+		default:
+			if children := sliceVal(m["content"]); len(children) > 0 {
+				collectPlainText(children, out)
+			}
+		}
+	}
+}
+
+func (r *TiptapRenderer) renderNodes(nodes []any) string {
+	var b strings.Builder
+	for _, n := range nodes {
+		m, ok := n.(map[string]any)
+		if !ok {
+			continue
+		}
+		b.WriteString(r.renderNode(m))
+	}
+	return b.String()
+}
+
+func (r *TiptapRenderer) renderNode(node map[string]any) string {
+	switch strVal(node["type"]) {
+	case "heading":
+		return r.renderHeading(node)
+	case "paragraph":
+		inner := r.renderInline(sliceVal(node["content"]))
+		if inner == "" {
+			return ""
+		}
+		return "<p>" + inner + "</p>"
+	case "bulletList":
+		return "<ul>" + r.renderNodes(sliceVal(node["content"])) + "</ul>"
+	case "orderedList":
+		return "<ol>" + r.renderNodes(sliceVal(node["content"])) + "</ol>"
+	case "listItem":
+		return "<li>" + r.renderNodes(sliceVal(node["content"])) + "</li>"
+	case "blockquote":
+		return "<blockquote>" + r.renderNodes(sliceVal(node["content"])) + "</blockquote>"
+	case "codeBlock":
+		return r.renderCodeBlock(node)
+	case "horizontalRule":
+		return "<hr>"
+	case "hardBreak":
+		return "<br>"
+	case "image":
+		return r.renderImage(node)
+	case "bookmark", "linkCard":
+		return r.renderBookmark(node)
+	case "embed", "oembed":
+		return r.renderEmbed(node)
+	case "table":
+		return `<div class="table-wrapper"><table>` + r.renderNodes(sliceVal(node["content"])) + `</table></div>`
+	case "tableRow":
+		return "<tr>" + r.renderNodes(sliceVal(node["content"])) + "</tr>"
+	case "tableHeader":
+		return r.renderTableCell("th", node)
+	case "tableCell":
+		return r.renderTableCell("td", node)
+	case "componentBlock":
+		return r.renderComponentBlock(node)
+	default:
+		return r.renderNodes(sliceVal(node["content"]))
+	}
+}
+
+func (r *TiptapRenderer) renderHeading(node map[string]any) string {
+	attrs := mapVal(node["attrs"])
+	level := intVal(attrs["level"], 2)
+	if level < 2 || level > 4 {
+		level = 2
+	}
+	inner := r.renderInline(sliceVal(node["content"]))
+	if inner == "" {
+		return ""
+	}
+	id := SlugifyHeading(nodeText(node))
+	return fmt.Sprintf(`<h%d id="%s">%s</h%d>`, level, html.EscapeString(id), inner, level)
+}
+
+func (r *TiptapRenderer) renderCodeBlock(node map[string]any) string {
+	attrs := mapVal(node["attrs"])
+	lang := strVal(attrs["language"])
+	langAttr := ""
+	if lang != "" {
+		langAttr = ` class="language-` + html.EscapeString(lang) + `"`
+	}
+	code := html.EscapeString(nodeText(node))
+	return "<pre><code" + langAttr + ">" + code + "</code></pre>"
+}
+
+func (r *TiptapRenderer) renderImage(node map[string]any) string {
+	attrs := mapVal(node["attrs"])
+	src := strVal(attrs["src"])
+	if src == "" || unsafeSchemeRe.MatchString(src) {
+		return ""
+	}
+	alt := strVal(attrs["alt"])
+	align := strVal(attrs["align"])
+	if align != "left" && align != "center" && align != "right" {
+		align = "center"
+	}
+	width := intVal(attrs["width"], 0)
+	caption := strVal(attrs["caption"])
+
+	style := ""
+	if width > 0 {
+		style = fmt.Sprintf(` style="width:%dpx"`, width)
+	}
+
+	var b strings.Builder
+	b.WriteString(`<figure class="block block-image align-` + align + `">`)
+	b.WriteString(`<img src="` + html.EscapeString(src) + `" alt="` + html.EscapeString(alt) + `"` + style + ` loading="lazy" decoding="async">`)
+	if caption != "" {
+		b.WriteString(`<figcaption>` + html.EscapeString(caption) + `</figcaption>`)
+	}
+	b.WriteString(`</figure>`)
+	return b.String()
+}
+
+func (r *TiptapRenderer) renderBookmark(node map[string]any) string {
+	attrs := mapVal(node["attrs"])
+	rawURL := strVal(attrs["url"])
+	if rawURL == "" || unsafeSchemeRe.MatchString(rawURL) {
+		return ""
+	}
+	title := strVal(attrs["title"])
+	if title == "" {
+		title = rawURL
+	}
+	desc := strVal(attrs["description"])
+	thumb := strVal(attrs["thumbnail"])
+	if thumb == "" {
+		thumb = strVal(attrs["image"])
+	}
+	fav := strVal(attrs["favicon"])
+	host := rawURL
+	if u, err := url.Parse(rawURL); err == nil && u.Host != "" {
+		host = u.Host
+	}
+
+	var b strings.Builder
+	b.WriteString(`<a href="` + html.EscapeString(rawURL) + `" class="block block-bookmark bookmark-card" target="_blank" rel="noopener noreferrer">`)
+	if thumb != "" && !unsafeSchemeRe.MatchString(thumb) {
+		b.WriteString(`<img src="` + html.EscapeString(thumb) + `" class="bookmark-thumb" alt="" loading="lazy">`)
+	}
+	b.WriteString(`<div class="bookmark-info">`)
+	b.WriteString(`<strong class="bookmark-title">` + html.EscapeString(title) + `</strong>`)
+	if desc != "" {
+		b.WriteString(`<p class="bookmark-desc">` + html.EscapeString(desc) + `</p>`)
+	}
+	b.WriteString(`<span class="bookmark-url">`)
+	if fav != "" && !unsafeSchemeRe.MatchString(fav) {
+		b.WriteString(`<img src="` + html.EscapeString(fav) + `" class="bookmark-favicon" alt="">`)
+	}
+	b.WriteString(html.EscapeString(host) + `</span></div></a>`)
+	return b.String()
+}
+
+func (r *TiptapRenderer) renderEmbed(node map[string]any) string {
+	attrs := mapVal(node["attrs"])
+	rawURL := strVal(attrs["url"])
+	embedHTML := strVal(attrs["html"])
+	if embedHTML != "" {
+		// Only permit iframe embeds from allowlisted providers.
+		if sanitized := sanitizeEmbedHTML(embedHTML); sanitized != "" {
+			return `<div class="block block-embed"><div class="embed-wrapper">` + sanitized + `</div></div>`
+		}
+	}
+	if rawURL == "" || unsafeSchemeRe.MatchString(rawURL) {
+		return ""
+	}
+	return `<div class="block block-embed"><a href="` + html.EscapeString(rawURL) + `" target="_blank" rel="noopener noreferrer">` + html.EscapeString(rawURL) + `</a></div>`
+}
+
+var iframeSrcRe = regexp.MustCompile(`(?i)<iframe[^>]+src=["']([^"']+)["']`)
+
+var allowedEmbedHosts = map[string]bool{
+	"www.youtube.com":          true,
+	"youtube.com":              true,
+	"www.youtube-nocookie.com": true,
+	"player.vimeo.com":         true,
+	"speakerdeck.com":          true,
+	"codepen.io":               true,
+	"open.spotify.com":         true,
+}
+
+func sanitizeEmbedHTML(raw string) string {
+	m := iframeSrcRe.FindStringSubmatch(raw)
+	if len(m) < 2 {
+		return ""
+	}
+	u, err := url.Parse(m[1])
+	if err != nil || (u.Scheme != "https" && u.Scheme != "http") {
+		return ""
+	}
+	if !allowedEmbedHosts[strings.ToLower(u.Hostname())] {
+		return ""
+	}
+	return `<iframe src="` + html.EscapeString(u.String()) + `" loading="lazy" allowfullscreen frameborder="0" referrerpolicy="strict-origin-when-cross-origin"></iframe>`
+}
+
+func (r *TiptapRenderer) renderTableCell(tag string, node map[string]any) string {
+	attrs := mapVal(node["attrs"])
+	var extra strings.Builder
+	if cs := intVal(attrs["colspan"], 1); cs > 1 {
+		fmt.Fprintf(&extra, ` colspan="%d"`, cs)
+	}
+	if rs := intVal(attrs["rowspan"], 1); rs > 1 {
+		fmt.Fprintf(&extra, ` rowspan="%d"`, rs)
+	}
+	return "<" + tag + extra.String() + ">" + r.renderNodes(sliceVal(node["content"])) + "</" + tag + ">"
+}
+
+func (r *TiptapRenderer) renderComponentBlock(node map[string]any) string {
+	attrs := mapVal(node["attrs"])
+	compType := strVal(attrs["component"])
+	if compType == "" {
+		return ""
+	}
+	if r.RenderComponent == nil {
+		return `<!-- component "` + html.EscapeString(compType) + `" renderer not configured -->`
+	}
+	params := mapVal(attrs["params"])
+	inner, err := r.RenderComponent(compType, params)
+	if err != nil {
+		return `<!-- component "` + html.EscapeString(compType) + `" failed to render -->`
+	}
+	cssType := cssIdentRe.ReplaceAllString(compType, "")
+	return `<div class="td-component-block td-component-block--` + cssType + `">` + inner + `</div>`
+}
+
+func (r *TiptapRenderer) renderInline(nodes []any) string {
+	var b strings.Builder
+	for _, n := range nodes {
+		m, ok := n.(map[string]any)
+		if !ok {
+			continue
+		}
+		switch strVal(m["type"]) {
+		case "text":
+			text := html.EscapeString(strVal(m["text"]))
+			marks := sliceVal(m["marks"])
+			for i := len(marks) - 1; i >= 0; i-- {
+				if mark, ok := marks[i].(map[string]any); ok {
+					text = wrapMark(mark, text)
+				}
+			}
+			b.WriteString(text)
+		case "hardBreak":
+			b.WriteString("<br>")
+		default:
+			b.WriteString(html.EscapeString(nodeText(m)))
+		}
+	}
+	return b.String()
+}
+
+func wrapMark(mark map[string]any, text string) string {
+	attrs := mapVal(mark["attrs"])
+	switch strVal(mark["type"]) {
+	case "bold", "strong":
+		return "<strong>" + text + "</strong>"
+	case "italic", "em":
+		return "<em>" + text + "</em>"
+	case "strike":
+		return "<del>" + text + "</del>"
+	case "code":
+		return "<code>" + text + "</code>"
+	case "underline":
+		return "<u>" + text + "</u>"
+	case "subscript":
+		return "<sub>" + text + "</sub>"
+	case "superscript":
+		return "<sup>" + text + "</sup>"
+	case "link":
+		href := strVal(attrs["href"])
+		if href == "" || unsafeSchemeRe.MatchString(href) {
+			return text
+		}
+		target := strVal(attrs["target"])
+		extra := ""
+		if target != "" {
+			extra = ` target="` + html.EscapeString(target) + `" rel="noopener noreferrer"`
+		}
+		return `<a href="` + html.EscapeString(href) + `"` + extra + `>` + text + `</a>`
+	case "highlight":
+		color := strVal(attrs["color"])
+		switch color {
+		case "yellow", "red", "green", "blue":
+		default:
+			color = "yellow"
+		}
+		return `<mark class="highlight highlight--` + color + `">` + text + `</mark>`
+	default:
+		return text
+	}
+}
+
+func nodeText(node map[string]any) string {
+	if t, ok := node["text"].(string); ok {
+		return t
+	}
+	var b strings.Builder
+	for _, child := range sliceVal(node["content"]) {
+		if m, ok := child.(map[string]any); ok {
+			b.WriteString(nodeText(m))
+		}
+	}
+	return b.String()
+}
+
+func renderMarkdownFallback(md string) string {
+	gm := goldmark.New(goldmark.WithExtensions(extension.GFM))
+	var buf bytes.Buffer
+	if err := gm.Convert([]byte(md), &buf); err != nil {
+		return "<p>" + html.EscapeString(md) + "</p>"
+	}
+	return buf.String()
+}
+
+// UnsafeBlockFilter strips componentBlock nodes whose required capability the current user lacks.
+// capabilityForComponent returns the required capability (e.g. "content:unfiltered_html") or "" if safe.
+func FilterUnsafeBlocks(bodyJSON string, capabilityForComponent func(compType string) string, userCan func(cap string) bool) (string, []string) {
+	if strings.TrimSpace(bodyJSON) == "" {
+		return bodyJSON, nil
+	}
+	var doc map[string]any
+	if err := json.Unmarshal([]byte(bodyJSON), &doc); err != nil {
+		return bodyJSON, nil
+	}
+	var removed []string
+	seenRemoved := map[string]bool{}
+
+	var walk func(nodes []any) []any
+	walk = func(nodes []any) []any {
+		out := make([]any, 0, len(nodes))
+		for _, n := range nodes {
+			m, ok := n.(map[string]any)
+			if !ok {
+				continue
+			}
+			if strVal(m["type"]) == "componentBlock" {
+				compType := strVal(mapVal(m["attrs"])["component"])
+				if compType != "" && capabilityForComponent != nil {
+					if reqCap := capabilityForComponent(compType); reqCap != "" {
+						if userCan == nil || !userCan(reqCap) {
+							if !seenRemoved[compType] {
+								seenRemoved[compType] = true
+								removed = append(removed, compType)
+							}
+							continue
+						}
+					}
+				}
+			}
+			if children := sliceVal(m["content"]); len(children) > 0 {
+				m["content"] = walk(children)
+			}
+			out = append(out, m)
+		}
+		return out
+	}
+
+	if content := sliceVal(doc["content"]); content != nil {
+		doc["content"] = walk(content)
+	}
+	encoded, err := json.Marshal(doc)
+	if err != nil {
+		return bodyJSON, removed
+	}
+	return string(encoded), removed
+}
+
+func strVal(v any) string {
+	if s, ok := v.(string); ok {
+		return s
+	}
+	return ""
+}
+
+func mapVal(v any) map[string]any {
+	if m, ok := v.(map[string]any); ok {
+		return m
+	}
+	return map[string]any{}
+}
+
+func sliceVal(v any) []any {
+	if s, ok := v.([]any); ok {
+		return s
+	}
+	return nil
+}
+
+func intVal(v any, def int) int {
+	switch x := v.(type) {
+	case float64:
+		return int(x)
+	case int:
+		return x
+	case int64:
+		return int(x)
+	default:
+		return def
+	}
+}

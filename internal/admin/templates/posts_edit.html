@@ -1,0 +1,384 @@
+{% extends "base.html" %}
+{% block title %}{% if post.ID %}{% if post_type == 'page' %}{{ t('editor.edit_page') }}{% else %}{{ t('editor.edit_post') }}{% endif %}{% else %}{% if post_type == 'page' %}{{ t('editor.new_page') }}{% else %}{{ t('editor.new_post') }}{% endif %}{% endif %}{% endblock %}
+{% block page_title %}{% if post.ID %}{% if post_type == 'page' %}{{ t('editor.edit_page') }}{% else %}{{ t('editor.edit_post') }}{% endif %}{% else %}{% if post_type == 'page' %}{{ t('editor.new_page') }}{% else %}{{ t('editor.new_post') }}{% endif %}{% endif %}{% endblock %}
+{% block head %}
+<link rel="stylesheet" href="{{ url('/admin/dist/editor.bundle.css') }}">
+{% endblock %}
+{% block content %}
+<form method="post" action="{{ form_action }}" id="post-form" class="editor-form">
+    <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
+    <input type="hidden" name="post_type" value="{{ post_type }}">
+    <textarea name="body" id="body-field" hidden>{{ post.Body }}</textarea>
+
+    <div class="editor-publishbar">
+        <label class="pb-field">
+            <span>{{ t('editor.status') }}</span>
+            <select name="status" id="post-status">
+                <option value="draft" {% if post.Status == 'draft' or not post.Status %}selected{% endif %}>{{ t('list.draft') }}</option>
+                <option value="published" {% if post.Status == 'published' %}selected{% endif %}>{{ t('list.published') }}</option>
+                <option value="scheduled" {% if post.Status == 'scheduled' %}selected{% endif %}>{{ t('list.scheduled') }}</option>
+            </select>
+        </label>
+
+        <label class="pb-field">
+            <span>{{ t('editor.publish_date') }} ({{ site_timezone }})</span>
+            <input type="datetime-local" name="published_at" id="post-published-at" value="{{ published_at_input }}">
+        </label>
+
+        {% if post.ID and public_url %}
+            {% if post.Status == 'published' %}
+            <a class="pb-view btn btn-secondary btn-sm" href="{{ public_url }}" target="_blank" rel="noopener">
+                {{ t('editor.view_live') }} &rarr;
+            </a>
+            {% else %}
+            <a class="pb-view btn btn-secondary btn-sm" id="draft-preview-link" href="{{ preview_url }}" target="_blank" rel="noopener">
+                {{ t('editor.preview') }} &rarr;
+            </a>
+            {% endif %}
+        {% endif %}
+
+        <span id="autosave-status" style="font-size:.75rem;color:#64748b"></span>
+
+        <div class="pb-actions">
+            <button type="submit" class="btn btn-primary" id="save-btn">
+                <span id="save-btn-text">{{ t('editor.save') }}</span>
+            </button>
+        </div>
+    </div>
+
+    <div class="editor-column">
+        <input type="text" name="title" id="post-title" value="{{ post.Title }}" placeholder="{{ t('editor.title_placeholder') }}" class="title-input" required>
+
+        {% if route_warnings %}
+        <div style="display:flex;flex-direction:column;gap:6px;margin-bottom:.75rem">
+            {% for w in route_warnings %}
+            <div style="padding:.6rem .85rem;border-radius:8px;font-size:.83rem;border:1px solid {% if w.level == 'warn' %}#f59e0b;background:#fffbeb;color:#92400e{% else %}#38bdf8;background:#f0f9ff;color:#0369a1{% endif %}">
+                <strong>{% if w.level == 'warn' %}⚠ Warning:{% else %}ℹ Routing:{% endif %}</strong> {{ w.text }}
+            </div>
+            {% endfor %}
+        </div>
+        {% endif %}
+
+        {% if post_type == "page" %}
+        <div style="display:grid;grid-template-columns:1fr 1.6fr;gap:.75rem;align-items:end;margin-bottom:.5rem">
+            <div class="form-group" style="margin:0">
+                <label for="page-parent-id" style="font-size:.78rem;color:#64748b">{{ t('editor.parent_page') }}</label>
+                <select name="parent_id" id="page-parent-id">
+                    <option value="" data-slug="">{{ t('editor.parent_none') }}</option>
+                    {% for pg in parent_pages %}
+                    <option value="{{ pg.ID }}" data-slug="{{ pg.Slug }}" {% if pg.Selected %}selected{% endif %}>{{ pg.Title }} (/{{ pg.Slug }})</option>
+                    {% endfor %}
+                </select>
+            </div>
+            <div class="form-group" style="margin:0">
+                <label for="post-slug" style="font-size:.78rem;color:#64748b">{{ t('editor.slug') }}</label>
+                <div style="display:flex;align-items:center;gap:0;border:1px solid #cbd5e1;border-radius:6px;overflow:hidden;background:#fff">
+                    <span id="page-slug-prefix" style="padding:.45rem .6rem;background:#f8fafc;color:#64748b;font-family:monospace;font-size:.85rem;border-right:1px solid #e2e8f0;white-space:nowrap">/{% if parent_prefix %}{{ parent_prefix }}{% endif %}</span>
+                    <input type="text" name="slug" id="post-slug" value="{{ slug_input_value }}" placeholder="{% if parent_prefix %}child-slug{% else %}company/about{% endif %}" style="border:0;outline:none;flex:1;padding:.45rem .6rem;min-width:0">
+                </div>
+            </div>
+        </div>
+        <div id="page-slug-hint" data-child-hint="{{ t('editor.slug_child_hint') }}" data-root-hint="{{ t('editor.slug_page_hint') }}" style="font-size:.76rem;color:#64748b;margin-bottom:.75rem">
+            {% if parent_prefix %}{{ t('editor.slug_child_hint') }}{% else %}{{ t('editor.slug_page_hint') }}{% endif %}
+            {% if public_path %} &middot; {{ t('editor.public_url_preview') }}: <code>{{ public_path }}</code>{% endif %}
+        </div>
+        <script>
+        (function(){
+            var sel = document.getElementById('page-parent-id');
+            var pre = document.getElementById('page-slug-prefix');
+            var inp = document.getElementById('post-slug');
+            var hint = document.getElementById('page-slug-hint');
+            if (!sel || !pre || !inp) return;
+            var childHint = hint ? (hint.getAttribute('data-child-hint') || '') : '';
+            var rootHint = hint ? (hint.getAttribute('data-root-hint') || '') : '';
+            sel.addEventListener('change', function(){
+                var opt = sel.options[sel.selectedIndex];
+                var pslug = opt ? (opt.getAttribute('data-slug') || '') : '';
+                pre.textContent = pslug ? ('/' + pslug + '/') : '/';
+                inp.placeholder = pslug ? 'child-slug' : 'company/about';
+                if (pslug && inp.value.indexOf('/') !== -1) {
+                    var parts = inp.value.split('/').filter(Boolean);
+                    inp.value = parts.length ? parts[parts.length - 1] : '';
+                }
+                if (hint) hint.textContent = pslug ? childHint : rootHint;
+            });
+        })();
+        </script>
+        {% else %}
+        <div class="slug-row">
+            <label for="post-slug">{{ t('editor.slug') }}</label>
+            <input type="text" name="slug" id="post-slug" value="{{ post.Slug }}" placeholder="url-slug">
+        </div>
+        {% if public_path %}
+        <div style="font-size:.76rem;color:#64748b;margin:-.35rem 0 .65rem">
+            {{ t('editor.public_url_preview') }}: <code>{{ public_path }}</code>
+        </div>
+        {% endif %}
+        {% endif %}
+
+        <div class="editor-shell">
+            <div id="editor" class="editor-surface"></div>
+        </div>
+
+        {% if ai_writing_enabled %}
+        <details class="meta-section" id="ai-writing-panel">
+            <summary>{{ t('editor.ai_assistant') }}</summary>
+            <div class="meta-body">
+                <div style="display:flex;gap:.4rem;flex-wrap:wrap;margin-bottom:.65rem">
+                    <button type="button" class="btn btn-secondary btn-sm ai-preset-btn" data-preset="outline">{{ t('editor.ai_outline') }}</button>
+                    <button type="button" class="btn btn-secondary btn-sm ai-preset-btn" data-preset="summary">{{ t('editor.ai_summary') }}</button>
+                    <button type="button" class="btn btn-secondary btn-sm ai-preset-btn" data-preset="meta">{{ t('editor.ai_meta') }}</button>
+                    <button type="button" class="btn btn-secondary btn-sm ai-preset-btn" data-preset="polish">{{ t('editor.ai_polish') }}</button>
+                </div>
+                <div class="form-group">
+                    <label for="ai-editor-prompt">{{ t('editor.ai_prompt') }}</label>
+                    <textarea id="ai-editor-prompt" rows="3" placeholder="Ask the AI assistant to outline, summarize, or draft text..."></textarea>
+                </div>
+                <div style="display:flex;gap:.5rem;align-items:center;margin-bottom:.65rem">
+                    <button type="button" class="btn btn-primary btn-sm" id="ai-editor-run">{{ t('editor.ai_generate') }}</button>
+                    <span id="ai-editor-status" style="font-size:.8rem;color:#64748b"></span>
+                </div>
+                <pre id="ai-editor-out" style="display:none;background:#f8fafc;border:1px solid #e2e8f0;border-radius:6px;padding:.75rem;white-space:pre-wrap;font-size:.85rem;max-height:260px;overflow:auto;margin:0 0 .5rem"></pre>
+                <div id="ai-editor-actions" style="display:none;gap:.4rem;flex-wrap:wrap">
+                    <button type="button" class="btn btn-secondary btn-sm" id="ai-copy-btn">{{ t('editor.ai_copy') }}</button>
+                    <button type="button" class="btn btn-secondary btn-sm" id="ai-apply-excerpt-btn">{{ t('editor.ai_apply_excerpt') }}</button>
+                    <button type="button" class="btn btn-secondary btn-sm" id="ai-apply-meta-btn">{{ t('editor.ai_apply_meta') }}</button>
+                </div>
+            </div>
+        </details>
+        {% endif %}
+
+        {% if post_type == "post" %}
+        <details class="meta-section" open>
+            <summary>{{ t('editor.categories') }}</summary>
+            <div class="meta-body">
+                {% if categories %}
+                    <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(180px,1fr));gap:.5rem">
+                    {% for c in categories %}
+                        <label class="checkbox-label">
+                            <input type="checkbox" name="category_ids[]" value="{{ c.ID }}" {% if c.Selected %}checked{% endif %}>
+                            <span>{{ c.Name }}</span>
+                        </label>
+                    {% endfor %}
+                    </div>
+                {% else %}
+                    <p class="meta-hint">{{ t('editor.no_categories') }} <a href="{{ url('/admin/categories') }}">{{ t('editor.create_one') }}</a>.</p>
+                {% endif %}
+            </div>
+        </details>
+
+        <details class="meta-section" open>
+            <summary>{{ t('editor.tags') }}</summary>
+            <div class="meta-body">
+                {% if tags %}
+                    <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(160px,1fr));gap:.5rem">
+                    {% for t_item in tags %}
+                        <label class="checkbox-label">
+                            <input type="checkbox" name="tag_ids[]" value="{{ t_item.ID }}" {% if t_item.Selected %}checked{% endif %}>
+                            <span>#{{ t_item.Name }}</span>
+                        </label>
+                    {% endfor %}
+                    </div>
+                {% else %}
+                    <p class="meta-hint">{{ t('editor.no_tags') }} <a href="{{ url('/admin/tags') }}">{{ t('editor.create_one') }}</a>.</p>
+                {% endif %}
+            </div>
+        </details>
+        {% endif %}
+
+        <details class="meta-section">
+            <summary>{{ t('editor.excerpt_seo') }}</summary>
+            <div class="meta-body">
+                <div class="form-group">
+                    <label>{{ t('editor.excerpt') }}</label>
+                    <textarea name="excerpt" id="post-excerpt" rows="3" placeholder="{{ t('editor.excerpt_ph') }}">{{ post.Excerpt }}</textarea>
+                </div>
+                <div class="form-group">
+                    <label>{{ t('editor.seo_title') }}</label>
+                    <input type="text" name="seo_title" value="{{ post.SEOTitle }}" placeholder="{{ t('editor.seo_title_ph') }}">
+                </div>
+                <div class="form-group">
+                    <label>{{ t('editor.meta_description') }}</label>
+                    <textarea name="meta_description" id="post-meta-description" rows="2">{{ post.MetaDescription }}</textarea>
+                </div>
+                <div class="form-group">
+                    <label>{{ t('editor.canonical_url') }}</label>
+                    <input type="url" name="canonical_url" id="post-canonical-url" value="{{ post.CanonicalURL }}" placeholder="{{ t('editor.canonical_url_ph') }}">
+                </div>
+                <div class="form-group">
+                    <label class="checkbox-label" style="display:flex;align-items:center;gap:.5rem">
+                        <input type="checkbox" name="seo_noindex" id="post-seo-noindex" value="1" {% if seo_noindex %}checked{% endif %}>
+                        <span>{{ t('editor.noindex') }}</span>
+                    </label>
+                    <p class="meta-hint" style="margin:.25rem 0 0;font-size:.8rem;color:#64748b">{{ t('editor.noindex_hint') }}</p>
+                </div>
+                <div class="form-group" id="og-image-field">
+                    <label>{{ t('editor.og_image') }}</label>
+                    <div class="og-image-control">
+                        <input type="text" name="og_image_id" id="og-image-id" value="{{ post.OGImageID }}" placeholder="Pick an image from the library" readonly>
+                        <button type="button" class="btn btn-secondary btn-sm" id="og-image-pick">{{ t('editor.choose_image') }}</button>
+                        <button type="button" class="btn btn-ghost btn-sm" id="og-image-clear" {% if not post.OGImageID %}hidden{% endif %}>{{ t('editor.clear') }}</button>
+                    </div>
+                    <div id="og-image-preview" class="og-image-preview" {% if not post.OGImageURL %}hidden{% endif %}>
+                        {% if post.OGImageURL %}<img src="{{ post.OGImageURL }}" style="max-height:140px;margin-top:.5rem;border-radius:6px">{% endif %}
+                    </div>
+                </div>
+            </div>
+        </details>
+
+        {% if revisions %}
+        <details class="meta-section">
+            <summary>{{ t('editor.revisions') }} ({{ revisions|length }})</summary>
+            <div class="meta-body">
+                <ul style="font-size:.875rem;color:#475569;list-style:none;padding:0;margin:0">
+                {% for rev in revisions %}
+                    <li style="padding:.4rem 0;border-bottom:1px solid #f1f5f9;display:flex;justify-content:space-between;align-items:center;gap:.75rem">
+                        <span><strong>{{ format_time(rev.CreatedAt) }}</strong> — {{ rev.Title }}</span>
+                        <button type="button" class="btn btn-secondary btn-sm rev-restore-btn"
+                            data-action="{{ url('/admin/posts/' + post.ID + '/revisions/' + rev.ID + '/restore') }}"
+                            data-confirm="{{ t('editor.confirm_restore') }}">{{ t('editor.restore_revision') }}</button>
+                    </li>
+                {% endfor %}
+                </ul>
+            </div>
+        </details>
+        {% endif %}
+    </div>
+</form>
+
+{% if post.ID %}
+<form method="post" id="restore-rev-form" style="display:none">
+    <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
+</form>
+{% endif %}
+{% endblock %}
+
+{% block scripts %}
+<script src="{{ url('/admin/assets/js/media-picker.js') }}"></script>
+<script>
+  window.typedockComponentDefs = {{ component_defs_json|safe }};
+  window.typedockEditorConfig = { csrfToken: "{{ csrf_token }}" };
+</script>
+<script src="{{ url('/admin/dist/editor.bundle.js') }}" defer></script>
+<script src="{{ url('/admin/assets/js/seo-og-image.js') }}"></script>
+{% if ai_writing_enabled %}
+<script>
+(function() {
+  const promptEl = document.getElementById('ai-editor-prompt');
+  const runBtn = document.getElementById('ai-editor-run');
+  const statusEl = document.getElementById('ai-editor-status');
+  const outEl = document.getElementById('ai-editor-out');
+  const actionsEl = document.getElementById('ai-editor-actions');
+  if (!promptEl || !runBtn) return;
+
+  function extractPlainText() {
+    const editorEl = document.getElementById('editor');
+    return (editorEl && editorEl.innerText ? editorEl.innerText : '').trim().slice(0, 3000);
+  }
+
+  document.querySelectorAll('.ai-preset-btn').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const title = (document.getElementById('post-title')?.value || '').trim() || '(untitled)';
+      const body = extractPlainText();
+      const preset = btn.dataset.preset;
+      if (preset === 'outline') {
+        promptEl.value = `Write a clear article outline with H2/H3 headings for the title: "${title}"`;
+      } else if (preset === 'summary') {
+        promptEl.value = `Write a concise 2-sentence excerpt summarizing this article.\nTitle: ${title}\n\n${body}`;
+      } else if (preset === 'meta') {
+        promptEl.value = `Write a compelling SEO meta description (under 155 characters, plain text only) for this article.\nTitle: ${title}\n\n${body}`;
+      } else if (preset === 'polish') {
+        promptEl.value = `Draft an engaging opening paragraph for the title: "${title}"\n\nContext:\n${body.slice(0, 800)}`;
+      }
+      promptEl.focus();
+    });
+  });
+
+  runBtn.addEventListener('click', async () => {
+    const prompt = promptEl.value.trim();
+    if (!prompt) { statusEl.textContent = 'Enter a prompt first.'; return; }
+    runBtn.disabled = true;
+    statusEl.textContent = 'Generating...';
+    try {
+      const res = await fetch('{{ url("/admin/plugins/simple-ai-writing/_frame/generate") }}', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': '{{ csrf_token }}' },
+        body: JSON.stringify({ prompt }),
+        credentials: 'same-origin'
+      });
+      const data = await res.json();
+      if (data.ok) {
+        outEl.textContent = data.text || '';
+        outEl.style.display = 'block';
+        actionsEl.style.display = 'flex';
+        statusEl.textContent = 'Done.';
+      } else {
+        outEl.textContent = 'Error: ' + (data.error || 'generation failed');
+        outEl.style.display = 'block';
+        actionsEl.style.display = 'none';
+        statusEl.textContent = '';
+      }
+    } catch (e) {
+      statusEl.textContent = 'Request failed: ' + e;
+    } finally {
+      runBtn.disabled = false;
+    }
+  });
+
+  document.getElementById('ai-copy-btn')?.addEventListener('click', async () => {
+    try {
+      await navigator.clipboard.writeText(outEl.textContent || '');
+      statusEl.textContent = 'Copied to clipboard.';
+    } catch (_) {}
+  });
+  document.getElementById('ai-apply-excerpt-btn')?.addEventListener('click', () => {
+    const ex = document.getElementById('post-excerpt');
+    if (ex) { ex.value = (outEl.textContent || '').trim(); statusEl.textContent = 'Applied to Excerpt.'; }
+  });
+  document.getElementById('ai-apply-meta-btn')?.addEventListener('click', () => {
+    const md = document.getElementById('post-meta-description');
+    if (md) { md.value = (outEl.textContent || '').trim(); statusEl.textContent = 'Applied to Meta Description.'; }
+  });
+})();
+</script>
+{% endif %}
+{% if post.ID %}
+<script>
+(function() {
+  const restoreForm = document.getElementById('restore-rev-form');
+  document.querySelectorAll('.rev-restore-btn').forEach(btn => {
+    btn.addEventListener('click', () => {
+      if (!restoreForm) return;
+      const msg = btn.dataset.confirm || 'Restore this revision?';
+      if (!confirm(msg)) return;
+      restoreForm.action = btn.dataset.action;
+      restoreForm.submit();
+    });
+  });
+
+  const statusEl = document.getElementById('autosave-status');
+  let timer = null;
+  function scheduleAutosave() {
+    clearTimeout(timer);
+    timer = setTimeout(async () => {
+      try {
+        const body = document.getElementById('body-field')?.value || '';
+        const title = document.getElementById('post-title')?.value || '';
+        const excerpt = document.getElementById('post-excerpt')?.value || '';
+        const res = await fetch('{{ url("/admin/api/posts/" + post.ID + "/autosave") }}', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': '{{ csrf_token }}' },
+          body: JSON.stringify({ title, body, excerpt }),
+          credentials: 'same-origin'
+        });
+        if (res.ok && statusEl) {
+          statusEl.textContent = 'Autosaved ' + new Date().toLocaleTimeString();
+        }
+      } catch (_) {}
+    }, 30000);
+  }
+  document.getElementById('post-form')?.addEventListener('input', scheduleAutosave);
+})();
+</script>
+{% endif %}
+{% endblock %}

@@ -1,0 +1,166 @@
+{% extends "base.html" %}
+{% block title %}{{ t('slots.title') }}{% endblock %}
+{% block page_title %}{{ t('slots.title') }} — {{ theme_manifest.Name }}{% endblock %}
+{% block content %}
+{% include "_appearance_tabs.html" %}
+
+<div class="card mb-6" style="padding:1rem 1.25rem;background:#f8fafc;border-color:#e2e8f0">
+    <p style="margin:0;font-size:.875rem;color:#475569;line-height:1.6">{{ t('slots.intro') }}</p>
+</div>
+
+<div style="display:grid;grid-template-columns:1fr 2fr;gap:1.5rem;align-items:start" class="mb-6">
+    <div class="card" style="padding:1.25rem">
+        {% if edit_placement %}
+        <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:1rem">
+            <h2 style="font-size:1rem;font-weight:600;margin:0">{{ t('slots.edit_title') }}</h2>
+            <a href="{{ url('/admin/slots') }}" class="btn btn-ghost btn-sm">{{ t('slots.btn.cancel') }}</a>
+        </div>
+        <form method="post" action="{{ url('/admin/slots/' + edit_placement.ID) }}" id="slot-placement-form">
+        {% else %}
+        <h2 style="font-size:1rem;font-weight:600;margin-bottom:1rem">{{ t('slots.add_title') }}</h2>
+        <form method="post" action="{{ url('/admin/slots') }}" id="slot-placement-form">
+        {% endif %}
+            <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
+            <div class="form-group">
+                <label>{{ t('slots.field.slot') }}</label>
+                <select name="slot_name" required>
+                    {% for s in slot_names %}
+                        <option value="{{ s.Key }}" {% if edit_placement and edit_placement.SlotName == s.Key %}selected{% endif %}>{{ s.Label }} ({{ s.Key }})</option>
+                    {% endfor %}
+                </select>
+            </div>
+            <div class="form-group">
+                <label>{{ t('slots.field.component') }}</label>
+                <select name="component_type" id="slot-component-select" required>
+                    {% for c in components %}
+                        <option value="{{ c.Type }}" {% if edit_placement and edit_placement.ComponentType == c.Type %}selected{% endif %}>{{ c.Label }} ({{ c.Type }})</option>
+                    {% endfor %}
+                </select>
+                <div id="slot-component-desc" style="font-size:.75rem;color:#64748b;margin-top:.35rem"></div>
+            </div>
+            <div class="form-group">
+                <div style="display:flex;align-items:center;justify-content:space-between;gap:.5rem;margin-bottom:.25rem">
+                    <label style="margin:0">{{ t('slots.field.params') }}</label>
+                    <button type="button" id="slot-fill-defaults" class="btn btn-ghost btn-sm" style="font-size:.72rem;padding:2px 6px">{{ t('slots.fill_defaults') }}</button>
+                </div>
+                <textarea name="params" id="slot-params-input" rows="4" style="font-family:monospace">{% if edit_placement %}{{ edit_placement.ParamsJSON }}{% else %}{}{% endif %}</textarea>
+                <div id="slot-params-hint" style="font-size:.75rem;color:#64748b;margin-top:.3rem"></div>
+            </div>
+            <div class="form-group">
+                <label>{{ t('slots.field.order') }}</label>
+                <input type="number" name="sort_order" value="{% if edit_placement %}{{ edit_placement.SortOrder }}{% else %}0{% endif %}">
+            </div>
+            <button type="submit" class="btn btn-primary btn-sm">
+                {% if edit_placement %}{{ t('slots.btn.save') }}{% else %}{{ t('slots.btn.add') }}{% endif %}
+            </button>
+        </form>
+    </div>
+
+    <div class="card" style="padding:0;overflow:hidden">
+        <table class="data-table" style="width:100%">
+            <thead>
+                <tr>
+                    <th>{{ t('slots.field.slot') }}</th>
+                    <th>{{ t('slots.field.component') }}</th>
+                    <th>{{ t('slots.field.params') }}</th>
+                    <th>{{ t('slots.field.order') }}</th>
+                    <th></th>
+                </tr>
+            </thead>
+            <tbody>
+            {% for pl in placements %}
+                <tr{% if edit_placement and edit_placement.ID == pl.ID %} style="background:#f0f9ff"{% endif %}>
+                    <td>
+                        <div style="font-weight:500">{{ pl.SlotLabel }}</div>
+                        <code style="font-size:.72rem;color:#64748b">{{ pl.SlotName }}</code>
+                    </td>
+                    <td>
+                        <strong>{{ pl.ComponentLabel }}</strong>
+                        <div><code style="font-size:.72rem;color:#64748b">{{ pl.ComponentType }}</code></div>
+                    </td>
+                    <td><code style="font-size:.75rem;word-break:break-all">{{ pl.ParamsJSON }}</code></td>
+                    <td>{{ pl.SortOrder }}</td>
+                    <td style="text-align:right;white-space:nowrap">
+                        <a href="{{ url('/admin/slots') }}?edit={{ pl.ID }}" class="btn btn-secondary btn-sm">{{ t('slots.btn.edit') }}</a>
+                        <form method="post" action="{{ url('/admin/slots/' + pl.ID + '/delete') }}" style="display:inline">
+                            <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
+                            <button type="submit" class="btn btn-danger btn-sm">{{ t('slots.btn.remove') }}</button>
+                        </form>
+                    </td>
+                </tr>
+            {% empty %}
+                <tr><td colspan="5" style="text-align:center;color:#64748b;padding:1.5rem">{{ t('slots.empty') }}</td></tr>
+            {% endfor %}
+            </tbody>
+        </table>
+    </div>
+</div>
+
+{% if slot_names %}
+<div class="card" style="padding:0;overflow:hidden">
+    <div class="card-header">
+        <div>
+            <h2 class="text-base font-semibold">{{ t('slots.theme_slots_title') }} ({{ theme_manifest.Name }})</h2>
+            <p class="text-xs text-slate-500 mt-1">{{ t('slots.theme_slots_desc') }}</p>
+        </div>
+    </div>
+    <table class="data-table" style="width:100%">
+        <thead>
+            <tr>
+                <th>{{ t('slots.field.slot') }}</th>
+                <th>{{ t('slots.col.context') }}</th>
+                <th>{{ t('slots.col.state') }}</th>
+                <th>{{ t('slots.col.defaults') }}</th>
+            </tr>
+        </thead>
+        <tbody>
+        {% for s in slot_names %}
+            <tr>
+                <td>
+                    <strong>{{ s.Label }}</strong>
+                    <code style="font-size:.75rem;margin-left:6px">{{ s.Key }}</code>
+                </td>
+                <td class="text-sm text-slate-500">{{ s.ContextText|default:"all" }}</td>
+                <td>
+                    {% if s.CustomCount > 0 %}
+                    <span class="badge" style="background:#dbeafe;color:#1d4ed8">{{ t('slots.state.custom') }} ({{ s.CustomCount }})</span>
+                    {% else %}
+                    <span class="badge" style="background:#f1f5f9;color:#64748b">{{ t('slots.state.default') }}</span>
+                    {% endif %}
+                </td>
+                <td class="text-sm text-slate-500">{{ s.DefaultsSummary|default:"—" }}</td>
+            </tr>
+        {% endfor %}
+        </tbody>
+    </table>
+</div>
+{% endif %}
+
+<script type="application/json" id="slot-components-meta">{{ components_meta_json|safe }}</script>
+<script>
+(function(){
+  var metaEl = document.getElementById('slot-components-meta');
+  var sel = document.getElementById('slot-component-select');
+  var descEl = document.getElementById('slot-component-desc');
+  var hintEl = document.getElementById('slot-params-hint');
+  var paramsEl = document.getElementById('slot-params-input');
+  var fillBtn = document.getElementById('slot-fill-defaults');
+  if (!metaEl || !sel) return;
+  var meta = {};
+  try { meta = JSON.parse(metaEl.textContent || '{}'); } catch (e) {}
+  function sync() {
+    var info = meta[sel.value] || {};
+    if (descEl) descEl.textContent = info.description || '';
+    if (hintEl) hintEl.textContent = info.paramsHint ? ('Params: ' + info.paramsHint) : '';
+  }
+  sel.addEventListener('change', sync);
+  if (fillBtn && paramsEl) {
+    fillBtn.addEventListener('click', function() {
+      var info = meta[sel.value] || {};
+      paramsEl.value = info.defaultJSON || '{}';
+    });
+  }
+  sync();
+})();
+</script>
+{% endblock %}

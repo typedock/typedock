@@ -1,0 +1,10 @@
+{% if tags %}
+<div class="widget widget-tag-cloud">
+    {% if title %}<h3 class="widget-title">{{ title }}</h3>{% endif %}
+    <div class="tag-cloud">
+        {% for tag in tags %}
+        <a href="{{ tag.url }}" class="tag-cloud-item">#{{ tag.name }}</a>
+        {% endfor %}
+    </div>
+</div>
+{% endif %}

@@ -1,0 +1,16 @@
+{% if author %}
+<div class="author-profile">
+    {% if author.avatar_url %}
+        <img src="{{ author.avatar_url }}" alt="{{ author.name }}" class="author-avatar" loading="lazy">
+    {% endif %}
+    <div class="author-info">
+        <h3 class="author-name">
+            {% if author.url %}<a href="{{ author.url }}">{{ author.name }}</a>{% else %}{{ author.name }}{% endif %}
+        </h3>
+        {% if author.bio %}<p class="author-bio">{{ author.bio }}</p>{% endif %}
+        {% if author.website_url %}
+            <a href="{{ author.website_url }}" class="author-website" target="_blank" rel="noopener noreferrer">{{ author.website_url }}</a>
+        {% endif %}
+    </div>
+</div>
+{% endif %}

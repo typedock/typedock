@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<html lang="{{ site.locale|default:'ja' }}">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>{% block title %}{{ site.name }}{% endblock %}</title>
+    <meta name="description" content="{% block description %}{{ site.description }}{% endblock %}">
+    {% if site.favicon_url %}
+        <link rel="icon" href="{{ site.favicon_url }}">
+    {% endif %}
+    {% if theme.css_vars %}<style>{{ theme.css_vars|safe }}</style>{% endif %}
+    <link rel="stylesheet" href="{{ asset('css/style.css') }}">
+    {% if theme.custom_css %}<style>{{ theme.custom_css|safe }}</style>{% endif %}
+    {{ seo_head|safe }}
+    {% block head %}{% endblock %}
+</head>
+<body class="{{ body_class|default:'' }}">
+<header class="site-header">
+    {% include "../partials/header.html" %}
+</header>
+<main class="site-main">
+    {% block content %}{% endblock %}
+</main>
+<footer class="site-footer">
+    {% include "../partials/footer.html" %}
+</footer>
+</body>
+</html>

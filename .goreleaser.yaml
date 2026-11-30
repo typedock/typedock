@@ -1,0 +1,128 @@
+version: 2
+
+project_name: typedock
+
+before:
+  hooks:
+    - go mod tidy
+
+builds:
+  - id: standalone
+    main: .
+    binary: typedock
+    env:
+      - CGO_ENABLED=0
+    flags:
+      - -trimpath
+    ldflags:
+      - -s -w -X github.com/typedock/typedock/internal/core.Version={{ .Version }}
+    goos:
+      - linux
+      - darwin
+      - windows
+      - freebsd
+    goarch:
+      - amd64
+      - arm64
+    ignore:
+      - goos: freebsd
+        goarch: arm64
+      - goos: windows
+        goarch: arm64
+
+  - id: fcgi
+    main: .
+    binary: app.fcgi
+    env:
+      - CGO_ENABLED=0
+    flags:
+      - -trimpath
+    ldflags:
+      - -s -w -X github.com/typedock/typedock/internal/core.Version={{ .Version }}
+    goos:
+      - linux
+      - freebsd
+    goarch:
+      - amd64
+      - arm64
+    ignore:
+      - goos: freebsd
+        goarch: arm64
+
+archives:
+  - id: standalone
+    ids:
+      - standalone
+    name_template: "typedock_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    formats:
+      - tar.gz
+    format_overrides:
+      - goos: windows
+        formats:
+          - zip
+    files:
+      - LICENSE
+      - NOTICE
+      - README.md
+      - src: public/admin/**/*
+      - src: public/uploads/.gitkeep
+      - src: storage/.gitkeep
+      - src: storage/.htaccess
+      - src: themes/**/*
+      - src: plugins/**/*
+
+  - id: fcgi
+    ids:
+      - fcgi
+    name_template: "typedock-fcgi_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    formats:
+      - tar.gz
+      - zip
+    files:
+      - LICENSE
+      - NOTICE
+      - README.md
+      - src: public/.htaccess
+        dst: .
+        strip_parent: true
+      - src: public/admin/dist/*
+        dst: admin/dist
+        strip_parent: true
+      - src: public/admin/assets/css/*
+        dst: admin/assets/css
+        strip_parent: true
+      - src: public/admin/assets/img/*
+        dst: admin/assets/img
+        strip_parent: true
+      - src: public/admin/assets/js/*
+        dst: admin/assets/js
+        strip_parent: true
+      - src: public/uploads/.gitkeep
+        dst: uploads
+        strip_parent: true
+      - src: storage/.gitkeep
+        dst: storage
+        strip_parent: true
+      - src: storage/.htaccess
+        dst: storage
+        strip_parent: true
+      - src: themes/**/*
+      - src: plugins/**/*
+
+checksum:
+  name_template: "checksums.txt"
+
+changelog:
+  sort: asc
+  filters:
+    exclude:
+      - "^docs:"
+      - "^test:"
+      - "^chore:"
+
+release:
+  github:
+    owner: typedock
+    name: typedock
+  draft: false
+  prerelease: auto

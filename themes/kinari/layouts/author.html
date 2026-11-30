@@ -1,0 +1,31 @@
+{% extends "base.html" %}
+{% block title %}{{ author.name }} - {{ site.name }}{% endblock %}
+{% block content %}
+<div class="container post-layout">
+    <div class="archive">
+        <header class="author-archive-header">
+            {{ component("author_profile") }}
+        </header>
+        {% if not posts %}
+            <p class="no-posts">No posts to display.</p>
+        {% else %}
+            <div class="post-grid">
+                {% for post in posts %}
+                <article class="post-card">
+                    {% if post.thumbnail %}
+                        <a class="post-card-thumb" href="{{ post.url }}"><img src="{{ post.thumbnail }}" alt="{{ post.title }}" loading="lazy"></a>
+                    {% endif %}
+                    <h2 class="post-card-title"><a href="{{ post.url }}">{{ post.title }}</a></h2>
+                    {% if post.excerpt %}<p class="post-card-excerpt">{{ post.excerpt }}</p>{% endif %}
+                    <a href="{{ post.url }}" class="post-card-more">Read &rarr;</a>
+                </article>
+                {% endfor %}
+            </div>
+            {% include "../partials/pagination.html" %}
+        {% endif %}
+    </div>
+    <aside class="sidebar" aria-label="Sidebar">
+        {{ slot("sidebar") }}
+    </aside>
+</div>
+{% endblock %}

@@ -1,0 +1,28 @@
+{% extends "base.html" %}
+{% block title %}{{ plugin.Name }}{% endblock %}
+{% block page_title %}
+    {{ plugin.Name }}
+    <span class="text-xs text-slate-400">v{{ plugin.Version }}</span>
+    {% if plugin.Native %}
+    <span class="badge badge-info" style="margin-left:6px">{{ t('plugins.badge.builtin') }}</span>
+    {% else %}
+    <span class="badge badge-secondary" style="margin-left:6px">{{ t('plugins.badge.js') }}</span>
+    {% endif %}
+{% endblock %}
+
+{% block content %}
+<div class="mb-3 flex items-center justify-between">
+    <p class="text-sm text-slate-500">{{ plugin.Description }}</p>
+    <a href="{{ url('/admin/plugins') }}" class="btn btn-ghost btn-sm">{{ t('plugins.back_all') }}</a>
+</div>
+
+<div class="card" style="overflow:hidden">
+    <iframe
+        id="plugin-admin-frame"
+        src="{{ frame_url }}"
+        title="{{ plugin.Name }}"
+        sandbox="allow-forms allow-scripts allow-same-origin allow-downloads"
+        style="width:100%;min-height:72vh;border:0;display:block;background:#fff"
+    ></iframe>
+</div>
+{% endblock %}

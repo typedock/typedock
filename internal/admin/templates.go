@@ -1,0 +1,127 @@
+package admin
+
+import (
+	"embed"
+	"fmt"
+	"io/fs"
+	"net/http"
+	"strings"
+	"sync"
+
+	"github.com/flosch/pongo2/v6"
+
+	"github.com/typedock/typedock/internal/auth"
+	"github.com/typedock/typedock/internal/core"
+)
+
+//go:embed templates/*.html
+var embeddedTemplates embed.FS
+
+type templateEngine struct {
+	set   *pongo2.TemplateSet
+	mu    sync.RWMutex
+	cache map[string]*pongo2.Template
+}
+
+func newTemplateEngine() (*templateEngine, error) {
+	sub, err := fs.Sub(embeddedTemplates, "templates")
+	if err != nil {
+		return nil, err
+	}
+	set := pongo2.NewSet("admin", pongo2.NewFSLoader(sub))
+	return &templateEngine{
+		set:   set,
+		cache: make(map[string]*pongo2.Template),
+	}, nil
+}
+
+func (te *templateEngine) get(name string) (*pongo2.Template, error) {
+	te.mu.RLock()
+	tpl, ok := te.cache[name]
+	te.mu.RUnlock()
+	if ok {
+		return tpl, nil
+	}
+	tpl, err := te.set.FromFile(name)
+	if err != nil {
+		return nil, err
+	}
+	te.mu.Lock()
+	te.cache[name] = tpl
+	te.mu.Unlock()
+	return tpl, nil
+}
+
+func (h *Handler) render(w http.ResponseWriter, r *http.Request, tplName, activeNav string, data map[string]any) {
+	tpl, err := h.tpl.get(tplName)
+	if err != nil {
+		http.Error(w, fmt.Sprintf("admin template error: %v", err), http.StatusInternalServerError)
+		return
+	}
+
+	siteInfo := h.Site.Info()
+	adminLocale := resolveAdminLocale(r, siteInfo)
+	user := auth.CurrentUser(r.Context())
+	initial := "A"
+	if user != nil && user.Name != "" {
+		initial = strings.ToUpper(string([]rune(user.Name)[0:1]))
+	}
+	flashSuccess, flashError := popFlash(w, r)
+
+	var pluginAdminMenu any
+	if h.Plugins != nil {
+		pluginAdminMenu = h.Plugins.AdminMenu()
+	}
+
+	currentURI := core.URL(r.Context(), r.URL.Path)
+	if r.URL.RawQuery != "" {
+		currentURI += "?" + r.URL.RawQuery
+	}
+
+	ctx := pongo2.Context{
+		"site": map[string]any{
+			"name":                siteInfo.Name,
+			"description":         siteInfo.Description,
+			"locale":              siteInfo.Language,
+			"admin_locale":        siteInfo.AdminLocale,
+			"timezone":            siteInfo.Timezone,
+			"home_mode":           siteInfo.HomeMode,
+			"home_page_id":        siteInfo.HomePageID,
+			"posts_archive_slug":  siteInfo.PostsArchiveSlug,
+			"posts_archive_label": siteInfo.PostsArchiveLabel,
+			"post_permalink_mode": siteInfo.PostPermalinkMode,
+			"posts_per_page":      siteInfo.PostsPerPage,
+		},
+		"admin_locale":            adminLocale,
+		"supported_admin_locales": SupportedAdminLocales,
+		"current_uri":          currentURI,
+		"current_user":         user,
+		"current_user_initial": initial,
+		"csrf_token":           auth.CSRFToken(r.Context()),
+		"active_nav":           activeNav,
+		"flash_success":        flashSuccess,
+		"flash_error":          flashError,
+		"plugin_admin_menu":    pluginAdminMenu,
+		"url": func(p string) string {
+			return core.URL(r.Context(), p)
+		},
+		"t": func(key string) string {
+			return translateAdmin(adminLocale, key)
+		},
+		"format_time": func(utcStr string) string {
+			return core.FormatInZone(utcStr, siteInfo.Timezone)
+		},
+	}
+	for k, v := range data {
+		ctx[k] = v
+	}
+
+	out, err := tpl.Execute(ctx)
+	if err != nil {
+		http.Error(w, fmt.Sprintf("admin template execute error: %v", err), http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write([]byte(out))
+}

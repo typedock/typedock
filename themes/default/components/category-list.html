@@ -1,0 +1,13 @@
+{% if categories %}
+<div class="widget widget-categories">
+    {% if title %}<h3 class="widget-title">{{ title }}</h3>{% endif %}
+    <ul class="category-list">
+        {% for cat in categories %}
+        <li class="category-item">
+            <a href="{{ cat.url }}">{{ cat.name }}</a>
+            {% if show_count %}<span class="count">({{ cat.post_count }})</span>{% endif %}
+        </li>
+        {% endfor %}
+    </ul>
+</div>
+{% endif %}

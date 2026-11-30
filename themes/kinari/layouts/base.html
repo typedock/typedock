@@ -1,0 +1,43 @@
+<!DOCTYPE html>
+<html lang="{{ site.locale|default:'ja' }}">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>{% block title %}{{ site.name }}{% endblock %}</title>
+    <meta name="description" content="{% block description %}{{ site.description }}{% endblock %}">
+    {% if site.favicon_url %}
+        <link rel="icon" href="{{ site.favicon_url }}">
+    {% endif %}
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    {% if theme.font_family == "sans" %}
+        <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap">
+    {% elif theme.font_family == "mono" %}
+        <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&display=swap">
+    {% else %}
+        <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,400;9..144,600;9..144,700&family=Inter:wght@400;500;600&display=swap">
+    {% endif %}
+    {% if theme.css_vars %}<style>{{ theme.css_vars|safe }}</style>{% endif %}
+    <link rel="stylesheet" href="{{ asset('css/style.css') }}">
+    {% if theme.custom_css %}<style>{{ theme.custom_css|safe }}</style>{% endif %}
+    {{ seo_head|safe }}
+    {% block head %}{% endblock %}
+</head>
+<body class="{{ body_class|default:'' }} sidebar--{{ theme.sidebar|default:'right' }} width--{{ theme.width|default:'normal' }} font-style--{{ theme.font_family|default:'serif' }}">
+<a class="skip-link" href="#main">Skip to content</a>
+
+<header class="site-header header--{{ theme.header_layout|default:'left' }} {% if theme.header_sticky %}is-sticky{% endif %}">
+    {% include "../partials/header.html" %}
+</header>
+
+<main id="main" class="site-main">
+    {% block content %}{% endblock %}
+</main>
+
+<footer class="site-footer">
+    {% include "../partials/footer.html" %}
+</footer>
+
+<script src="{{ asset('js/main.js') }}" defer></script>
+</body>
+</html>

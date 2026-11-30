@@ -1,0 +1,525 @@
+package main
+
+import (
+	"context"
+	"flag"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"net/http/fcgi"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"sort"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"time"
+
+	"github.com/typedock/typedock/internal/admin"
+	"github.com/typedock/typedock/internal/api"
+	"github.com/typedock/typedock/internal/auth"
+	"github.com/typedock/typedock/internal/component"
+	"github.com/typedock/typedock/internal/content"
+	"github.com/typedock/typedock/internal/core"
+	"github.com/typedock/typedock/internal/db"
+	"github.com/typedock/typedock/internal/external"
+	"github.com/typedock/typedock/internal/frontend"
+	"github.com/typedock/typedock/internal/mail"
+	"github.com/typedock/typedock/internal/media"
+	"github.com/typedock/typedock/internal/plugin"
+	"github.com/typedock/typedock/internal/plugin/native"
+	"github.com/typedock/typedock/internal/queue"
+	"github.com/typedock/typedock/internal/seo"
+	"github.com/typedock/typedock/internal/theme"
+	"github.com/typedock/typedock/internal/update"
+)
+
+// reloadableApp wraps the live http.Handler and *db.DB so the installer can
+// reconfigure storage/database (writing config.json) and swap in-process without restart.
+type reloadableApp struct {
+	rootDir  string
+	dataDir  string
+	logger   *slog.Logger
+	isTicker bool
+
+	mu        sync.Mutex
+	currentDB *db.DB
+	currentQ  *queue.Queue
+	stopTick  context.CancelFunc
+	handler   atomic.Pointer[http.Handler]
+}
+
+func newReloadableApp(rootDir, dataDir string, logger *slog.Logger) (*reloadableApp, error) {
+	ra := &reloadableApp{
+		rootDir: rootDir,
+		dataDir: dataDir,
+		logger:  logger,
+	}
+	if _, err := ra.Reload(); err != nil {
+		return nil, err
+	}
+	return ra, nil
+}
+
+func (ra *reloadableApp) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if h := ra.handler.Load(); h != nil {
+		(*h).ServeHTTP(w, r)
+		return
+	}
+	http.Error(w, "Application not initialized", http.StatusServiceUnavailable)
+}
+
+func (ra *reloadableApp) Reload() (*auth.Service, error) {
+	ra.mu.Lock()
+	defer ra.mu.Unlock()
+
+	cfg, err := core.LoadConfig(ra.rootDir, ra.dataDir)
+	if err != nil {
+		return nil, fmt.Errorf("load config: %w", err)
+	}
+	if err := cfg.EnsureDirs(); err != nil {
+		return nil, fmt.Errorf("ensure dirs: %w", err)
+	}
+	database, err := db.Open(cfg)
+	if err != nil {
+		return nil, fmt.Errorf("open db: %w", err)
+	}
+	if _, err := database.Migrate(); err != nil {
+		_ = database.Close()
+		return nil, fmt.Errorf("migrate db: %w", err)
+	}
+	if _, err := bootstrapFromEnv(database, ra.logger); err != nil {
+		_ = database.Close()
+		return nil, fmt.Errorf("bootstrap from env: %w", err)
+	}
+
+	h, q, authSvc, err := buildAppWithReload(cfg, database, ra.logger, ra.Reload)
+	if err != nil {
+		_ = database.Close()
+		return nil, err
+	}
+
+	oldDB := ra.currentDB
+	if ra.stopTick != nil {
+		ra.stopTick()
+		ra.stopTick = nil
+	}
+
+	ra.currentDB = database
+	ra.currentQ = q
+	ra.handler.Store(&h)
+
+	if ra.isTicker && q != nil {
+		tickCtx, cancel := context.WithCancel(context.Background())
+		ra.stopTick = cancel
+		q.StartBackgroundTicker(tickCtx, 30*time.Second)
+	}
+
+	if oldDB != nil {
+		go func(d *db.DB) {
+			time.Sleep(500 * time.Millisecond)
+			_ = d.Close()
+		}(oldDB)
+	}
+
+	return authSvc, nil
+}
+
+func (ra *reloadableApp) StartTicker() {
+	ra.mu.Lock()
+	defer ra.mu.Unlock()
+	ra.isTicker = true
+	if ra.stopTick == nil && ra.currentQ != nil {
+		tickCtx, cancel := context.WithCancel(context.Background())
+		ra.stopTick = cancel
+		ra.currentQ.StartBackgroundTicker(tickCtx, 30*time.Second)
+	}
+}
+
+func (ra *reloadableApp) Close() {
+	ra.mu.Lock()
+	defer ra.mu.Unlock()
+	if ra.stopTick != nil {
+		ra.stopTick()
+		ra.stopTick = nil
+	}
+	if ra.currentDB != nil {
+		_ = ra.currentDB.Close()
+		ra.currentDB = nil
+	}
+}
+
+func main() {
+	var (
+		httpAddr  = flag.String("http", ":8080", "HTTP listen address (standalone mode)")
+		forceFCGI = flag.Bool("fcgi", false, "Force FastCGI mode")
+		rootDir   = flag.String("root", "", "Application root directory (defaults to executable or working dir)")
+		dataDir   = flag.String("data", "", "Override storage/data directory")
+		cliCmd    = flag.String("cli", "", "Run CLI command: migrate, seed, queue-work, check-update, update, rollback, version")
+		seedEmail = flag.String("email", "admin@example.com", "Admin email for -cli seed")
+		seedPass  = flag.String("password", "typedock-admin-123", "Admin password for -cli seed")
+		seedDemo  = flag.Bool("demo", true, "Include demo content for -cli seed")
+	)
+	flag.Parse()
+
+	httpFlagSet := false
+	flag.Visit(func(f *flag.Flag) {
+		if f.Name == "http" {
+			httpFlagSet = true
+		}
+	})
+	listenAddr := resolveHTTPAddr(*httpAddr, httpFlagSet)
+
+	if *cliCmd == "version" {
+		fmt.Printf("typedock %s\n", core.Version)
+		return
+	}
+
+	resolvedRoot := resolveRootDir(*rootDir)
+
+	if *cliCmd != "" {
+		cfg, err := core.LoadConfig(resolvedRoot, *dataDir)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "failed to load config: %v\n", err)
+			os.Exit(1)
+		}
+		if err := cfg.EnsureDirs(); err != nil {
+			fmt.Fprintf(os.Stderr, "failed to create runtime directories: %v\n", err)
+			os.Exit(1)
+		}
+		database, err := db.Open(cfg)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "failed to open database: %v\n", err)
+			os.Exit(1)
+		}
+		defer database.Close()
+
+		if err := runCLI(*cliCmd, cfg, database, *seedEmail, *seedPass, *seedDemo); err != nil {
+			fmt.Fprintf(os.Stderr, "cli error: %v\n", err)
+			os.Exit(1)
+		}
+		return
+	}
+
+	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{
+		Level: slog.LevelInfo,
+	}))
+
+	app, err := newReloadableApp(resolvedRoot, *dataDir, logger)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "failed to initialize application: %v\n", err)
+		os.Exit(1)
+	}
+	defer app.Close()
+
+	if *forceFCGI || core.IsFastCGI() {
+		if err := fcgi.Serve(nil, app); err != nil {
+			logger.Error("fcgi serve error", "err", err)
+			os.Exit(1)
+		}
+		return
+	}
+
+	app.StartTicker()
+
+	srv := &http.Server{
+		Addr:              listenAddr,
+		Handler:           app,
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      60 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	go func() {
+		logger.Info("TypeDock listening", "addr", listenAddr, "root", resolvedRoot)
+		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+			logger.Error("http server error", "err", err)
+			os.Exit(1)
+		}
+	}()
+
+	<-ctx.Done()
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_ = srv.Shutdown(shutdownCtx)
+}
+
+func buildAppHandler(cfg *core.Config, database *db.DB, logger *slog.Logger) (http.Handler, error) {
+	h, _, _, err := buildAppWithReload(cfg, database, logger, nil)
+	return h, err
+}
+
+func buildAppWithReload(
+	cfg *core.Config,
+	database *db.DB,
+	logger *slog.Logger,
+	onReload func() (*auth.Service, error),
+) (http.Handler, *queue.Queue, *auth.Service, error) {
+	siteSvc := content.NewSiteService(database)
+	postSvc := content.NewPostService(database)
+	catSvc := content.NewCategoryService(database)
+	tagSvc := content.NewTagService(database)
+	menuSvc := content.NewMenuService(database, siteSvc)
+	authSvc := auth.NewService(database, cfg.SessionSecret)
+	mediaSvc := media.NewService(database, cfg.UploadsDir(), cfg.UploadMaxBytes)
+	slotSvc := component.NewSlotService(database)
+
+	queueSvc := queue.New(database, logger)
+	queueSvc.RegisterDefaults(postSvc, authSvc)
+
+	themeLoader := theme.NewLoader(cfg.ThemesDir, siteSvc, slotSvc)
+	themeSettings := theme.NewSettingsService(siteSvc)
+	themeEngine := theme.NewEngine(themeLoader, themeSettings, menuSvc, siteSvc)
+
+	compRegistry := component.NewRegistry()
+	component.RegisterCoreComponents(compRegistry, component.ProviderDeps{
+		Posts:      postSvc,
+		Categories: catSvc,
+		Tags:       tagSvc,
+		Menus:      menuSvc,
+		Users:      authSvc,
+		Site:       siteSvc,
+	})
+	extSvc := external.NewService(database, cfg.AppKey)
+	extSvc.RegisterComponent(compRegistry)
+	compRenderer := component.NewRenderer(compRegistry, slotSvc, themeEngine)
+
+	mailSvc := mail.NewService(siteSvc, cfg.AppKey)
+	pluginMgr := plugin.NewManager(cfg, database, siteSvc, postSvc, catSvc, tagSvc, mediaSvc, compRegistry, logger)
+	pluginMgr.BindMailProvider(mailSvc)
+	pluginMgr.ListThemeSlots = func() []plugin.ThemeSlotOption {
+		m, err := themeLoader.Active()
+		if err != nil || m == nil {
+			return nil
+		}
+		keys := make([]string, 0, len(m.Slots))
+		for k := range m.Slots {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		out := make([]plugin.ThemeSlotOption, 0, len(keys))
+		for _, k := range keys {
+			out = append(out, plugin.ThemeSlotOption{Key: k, Label: m.Slots[k].Label})
+		}
+		return out
+	}
+	native.RegisterAll(pluginMgr)
+	pluginMgr.BootAll()
+
+	adminHandler, err := admin.NewHandler(admin.Handler{
+		Config:         cfg,
+		DB:             database,
+		Auth:           authSvc,
+		Site:           siteSvc,
+		Posts:          postSvc,
+		Categories:     catSvc,
+		Tags:           tagSvc,
+		Menus:          menuSvc,
+		Media:          mediaSvc,
+		ThemeLoader:    themeLoader,
+		ThemeSettings:  themeSettings,
+		Components:     compRegistry,
+		Slots:          slotSvc,
+		Plugins:        pluginMgr,
+		External:       extSvc,
+		Queue:          queueSvc,
+		Mail:           mailSvc,
+		OnConfigReload: onReload,
+	})
+	if err != nil {
+		return nil, nil, nil, err
+	}
+
+	seoSvc := seo.NewService(cfg, siteSvc, postSvc, catSvc, tagSvc)
+
+	frontendHandler := &frontend.Handler{
+		Config:     cfg,
+		DB:         database,
+		Site:       siteSvc,
+		Posts:      postSvc,
+		Categories: catSvc,
+		Tags:       tagSvc,
+		Users:      authSvc,
+		Engine:     themeEngine,
+		Components: compRenderer,
+		SEO:        seoSvc,
+		External:   extSvc,
+	}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{"status":"ok","version":%q,"base_path":%q}`, core.Version, core.BasePath(r.Context()))
+	})
+
+	// Plugin public routes (/plugins/{slug}/...)
+	for _, method := range []string{"GET", "POST", "PUT", "PATCH", "DELETE"} {
+		mux.HandleFunc(method+" /plugins/{slug}", pluginMgr.HandlePublicRoute)
+		mux.HandleFunc(method+" /plugins/{slug}/{sub...}", pluginMgr.HandlePublicRoute)
+	}
+
+	apiHandler := &api.Handler{
+		Auth:        authSvc,
+		Site:        siteSvc,
+		Posts:       postSvc,
+		Categories:  catSvc,
+		Tags:        tagSvc,
+		Media:       mediaSvc,
+		ThemeLoader: themeLoader,
+		Components:  compRegistry,
+	}
+	apiHandler.Register(mux)
+	adminHandler.Register(mux)
+	seoSvc.Register(mux)
+	frontendHandler.Register(mux)
+
+	var handler http.Handler = mux
+	handler = queueSvc.PiggybackMiddleware(60 * time.Second)(handler)
+	handler = pluginMgr.RedirectMiddleware()(handler)
+	handler = core.SecurityHeadersMiddleware()(handler)
+	handler = core.BasePathMiddleware(cfg.AppBasePath)(handler)
+	handler = core.RequestLoggerMiddleware(logger)(handler)
+	handler = core.RecoveryMiddleware(logger)(handler)
+	return handler, queueSvc, authSvc, nil
+}
+
+func runCLI(cmd string, cfg *core.Config, database *db.DB, email, pass string, demo bool) error {
+	switch cmd {
+	case "migrate":
+		res, err := database.Migrate()
+		if err != nil {
+			return err
+		}
+		fmt.Printf("Migrations complete: %d applied\n", len(res.Applied))
+		for _, m := range res.Applied {
+			fmt.Printf("  + %s\n", m)
+		}
+		return nil
+	case "seed":
+		if _, err := database.Migrate(); err != nil {
+			return err
+		}
+		hasUsers, err := database.HasUsers()
+		if err != nil {
+			return err
+		}
+		opts := db.SeedOptions{
+			SiteName:        "TypeDock",
+			SiteDescription: "Fast, declarative CMS powered by Go",
+			WithDemo:        demo,
+		}
+		if !hasUsers {
+			opts.AdminEmail = email
+			opts.AdminName = "Admin"
+			opts.AdminPassword = pass
+		}
+		id, err := database.SeedInitial(opts)
+		if err != nil {
+			return err
+		}
+		if id != "" {
+			fmt.Printf("Seeded initial site & admin user (%s)\n", email)
+		} else {
+			fmt.Println("Seeded site options & demo content (admin user already exists)")
+		}
+		return nil
+	case "queue-work":
+		if _, err := database.Migrate(); err != nil {
+			return err
+		}
+		postSvc := content.NewPostService(database)
+		authSvc := auth.NewService(database, cfg.SessionSecret)
+		q := queue.New(database, slog.Default())
+		q.RegisterDefaults(postSvc, authSvc)
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+		defer cancel()
+		res, err := q.Tick(ctx, 100)
+		if err != nil {
+			return err
+		}
+		_ = authSvc.PruneExpiredSessions()
+		fmt.Printf("Queue work complete: published_scheduled=%d processed=%d succeeded=%d failed=%d\n",
+			res.PublishedScheduled, res.Processed, res.Succeeded, res.Failed)
+		return nil
+	case "check-update":
+		if _, err := database.Migrate(); err != nil {
+			return err
+		}
+		siteSvc := content.NewSiteService(database)
+		manifestURL := siteSvc.GetString("update.manifest_url", cfg.UpdateManifestURL)
+		upd := update.NewUpdater(cfg)
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		chk, err := upd.CheckLatest(ctx, manifestURL)
+		if err != nil {
+			return err
+		}
+		fmt.Printf("current=%s latest=%s update_available=%v platform=%s\n",
+			chk.CurrentVersion, chk.LatestVersion, chk.UpdateAvailable, chk.Platform)
+		return nil
+	case "update":
+		if _, err := database.Migrate(); err != nil {
+			return err
+		}
+		siteSvc := content.NewSiteService(database)
+		manifestURL := siteSvc.GetString("update.manifest_url", cfg.UpdateManifestURL)
+		pubKey := siteSvc.GetString("update.public_key", cfg.UpdatePublicKey)
+		upd := update.NewUpdater(cfg)
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+		chk, err := upd.CheckLatest(ctx, manifestURL)
+		if err != nil {
+			return err
+		}
+		if !chk.UpdateAvailable {
+			fmt.Printf("Already up to date (%s)\n", chk.CurrentVersion)
+			return nil
+		}
+		res, err := upd.Apply(ctx, chk, pubKey, "")
+		if err != nil {
+			return err
+		}
+		fmt.Printf("Updated to %s (binary=%s db_backup=%s)\n", res.Version, res.TargetBinary, res.DBBackupPath)
+		return nil
+	case "rollback":
+		if err := update.Rollback(""); err != nil {
+			return err
+		}
+		fmt.Println("Rolled back binary from .prev backup")
+		return nil
+	default:
+		return fmt.Errorf("unknown cli command: %q (supported: migrate, seed, queue-work, check-update, update, rollback, version)", cmd)
+	}
+}
+
+func resolveRootDir(explicit string) string {
+	if explicit != "" {
+		abs, err := filepath.Abs(explicit)
+		if err == nil {
+			return abs
+		}
+		return explicit
+	}
+	if exe, err := os.Executable(); err == nil {
+		exeDir := filepath.Dir(exe)
+		if filepath.Base(exeDir) == "public" {
+			parent := filepath.Dir(exeDir)
+			if _, err := os.Stat(filepath.Join(parent, "themes")); err == nil {
+				return parent
+			}
+		}
+		if _, err := os.Stat(filepath.Join(exeDir, "themes")); err == nil {
+			return exeDir
+		}
+	}
+	if wd, err := os.Getwd(); err == nil {
+		return wd
+	}
+	return "."
+}

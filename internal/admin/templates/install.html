@@ -1,0 +1,400 @@
+{% extends "base.html" %}
+{% block title %}{{ t('install.page_title') }}{% endblock %}
+{% block head %}
+<style>
+.install-shell{max-width:720px;margin:3.5vh auto 5vh;padding:2rem;background:#fff;border-radius:14px;box-shadow:0 8px 32px rgba(15,23,42,.08);border:1px solid #e2e8f0}
+.install-topbar{display:flex;justify-content:flex-end;margin-bottom:.5rem}
+.install-lang-select{font-size:.78rem;padding:4px 8px;border:1px solid #cbd5e1;border-radius:6px;background:#f8fafc;color:#334155}
+.install-steps{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-bottom:1.5rem}
+.install-step-pill{display:flex;align-items:center;gap:8px;padding:10px 12px;border-radius:8px;border:1px solid #e2e8f0;background:#f8fafc;color:#64748b;font-size:.82rem;font-weight:600;cursor:pointer}
+.install-step-pill.is-active{background:#0f172a;color:#fff;border-color:#0f172a}
+.install-step-pill.is-done{background:#ecfdf5;color:#065f46;border-color:#a7f3d0}
+.install-step-num{display:inline-flex;align-items:center;justify-content:center;width:22px;height:22px;border-radius:999px;background:rgba(148,163,184,.22);font-size:.75rem}
+.install-step-pill.is-active .install-step-num{background:rgba(255,255,255,.22)}
+.env-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:8px;margin-bottom:1.25rem}
+.env-item{padding:8px 10px;border:1px solid #e2e8f0;border-radius:8px;background:#f8fafc;font-size:.78rem}
+.env-item .env-lbl{color:#64748b;display:flex;justify-content:space-between;align-items:center;margin-bottom:2px}
+.env-item .env-val{color:#0f172a;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;word-break:break-all}
+.badge-ok{color:#047857;font-weight:700}.badge-warn{color:#b45309;font-weight:700}.badge-err{color:#b91c1c;font-weight:700}
+.choice-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:10px;margin-bottom:1rem}
+.choice-card{display:block;padding:12px 14px;border:1.5px solid #cbd5e1;border-radius:10px;cursor:pointer;transition:border-color .15s,background .15s}
+.choice-card:has(input:checked){border-color:#0f172a;background:#f8fafc;box-shadow:0 0 0 1px #0f172a}
+.choice-card input{margin-right:6px}
+.choice-title{font-weight:600;font-size:.9rem;color:#0f172a}
+.choice-desc{font-size:.78rem;color:#475569;margin-top:4px;line-height:1.45}
+.choice-path{display:inline-block;margin-top:6px;padding:2px 6px;border-radius:4px;background:#e2e8f0;font-size:.74rem;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;word-break:break-all}
+.sub-panel{padding:12px 14px;border-radius:8px;background:#f8fafc;border:1px solid #e2e8f0;margin-bottom:1rem}
+.step-actions{display:flex;justify-content:space-between;align-items:center;gap:10px;margin-top:1.5rem;padding-top:1rem;border-top:1px solid #e2e8f0}
+.db-grid{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+@media (max-width:600px){.install-shell{padding:1.25rem;margin:1rem}.install-steps{grid-template-columns:1fr}.db-grid{grid-template-columns:1fr}}
+</style>
+{% endblock %}
+
+{% block content %}
+<div class="install-shell">
+    <div class="install-topbar">
+        <label for="install-lang-select" class="sr-only" style="position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0,0,0,0)">{{ t('install.language') }}</label>
+        <select id="install-lang-select" class="install-lang-select" aria-label="{{ t('install.language') }}">
+            {% for loc in supported_admin_locales %}
+            <option value="{{ loc.Code }}" {% if admin_locale == loc.Code %}selected{% endif %}>{{ loc.Label }}</option>
+            {% endfor %}
+        </select>
+    </div>
+
+    <div style="text-align:center;margin-bottom:1.5rem">
+        <img src="{{ url('/admin/assets/img/typedock_logo.svg') }}" alt="TypeDock" style="height:36px;margin:0 auto 0.75rem">
+        <h1 style="font-size:1.4rem;font-weight:700;color:#0f172a">{{ t('install.heading') }}</h1>
+        <p style="color:#64748b;font-size:.875rem;margin-top:4px">{{ t('install.subtitle') }}</p>
+    </div>
+
+    {% if error %}<div class="alert alert-error mb-4">{{ error }}</div>{% endif %}
+
+    <div class="install-steps" id="install-step-bar" role="tablist">
+        <button type="button" class="install-step-pill is-active" data-step="1"><span class="install-step-num">1</span>{{ t('install.step1') }}</button>
+        <button type="button" class="install-step-pill" data-step="2"><span class="install-step-num">2</span>{{ t('install.step2') }}</button>
+        <button type="button" class="install-step-pill" data-step="3"><span class="install-step-num">3</span>{{ t('install.step3') }}</button>
+    </div>
+
+    <form method="post" action="{{ url('/admin/install') }}" id="install-form">
+        <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
+
+        <!-- STEP 1: Environment, Storage & DB -->
+        <section class="install-step-pane" data-step-pane="1">
+            <h2 style="font-size:.95rem;font-weight:700;margin-bottom:.6rem;color:#0f172a">{{ t('install.env_check') }}</h2>
+            <div class="env-grid">
+                {% for c in checks %}
+                <div class="env-item">
+                    <div class="env-lbl">
+                        <span>{{ c.Label }}</span>
+                        {% if c.Status == 'ok' %}<span class="badge-ok">OK</span>
+                        {% elif c.Status == 'warn' %}<span class="badge-warn">INFO</span>
+                        {% else %}<span class="badge-err">NG</span>{% endif %}
+                    </div>
+                    <div class="env-val">{{ c.Value }}</div>
+                </div>
+                {% endfor %}
+            </div>
+
+            <h2 style="font-size:.95rem;font-weight:700;margin-bottom:.6rem;color:#0f172a">{{ t('install.storage_heading') }}</h2>
+            <div class="choice-grid">
+                <label class="choice-card">
+                    <div class="choice-title">
+                        <input type="radio" name="storage_mode" value="local" {% if storage_mode != 'external' %}checked{% endif %}>
+                        {{ t('install.storage_local_title') }}
+                    </div>
+                    <div class="choice-desc">
+                        {{ t('install.storage_local_desc') }}
+                    </div>
+                    <span class="choice-path">{{ local_data_dir }}</span>
+                </label>
+
+                <label class="choice-card">
+                    <div class="choice-title">
+                        <input type="radio" name="storage_mode" value="external" {% if storage_mode == 'external' %}checked{% endif %}>
+                        {{ t('install.storage_external_title') }}
+                        {% if ext_dir_writable %}<span class="badge-ok" style="font-size:.72rem;margin-left:4px">{{ t('install.storage_writable') }}</span>{% endif %}
+                    </div>
+                    <div class="choice-desc">
+                        {{ t('install.storage_external_desc') }}
+                    </div>
+                    <span class="choice-path">{{ suggested_ext_dir }}</span>
+                </label>
+            </div>
+
+            <div class="sub-panel" id="external-dir-panel" style="{% if storage_mode != 'external' %}display:none{% endif %}">
+                <div class="form-group" style="margin-bottom:0">
+                    <label for="external_data_dir">{{ t('install.storage_external_label') }}</label>
+                    <input type="text" id="external_data_dir" name="external_data_dir" value="{{ external_data_dir }}" placeholder="{{ suggested_ext_dir }}">
+                    <small style="color:#64748b;font-size:.76rem">{{ t('install.storage_external_hint') }}</small>
+                </div>
+            </div>
+
+            <h2 style="font-size:.95rem;font-weight:700;margin-bottom:.6rem;color:#0f172a">{{ t('install.db_heading') }}</h2>
+            <div class="form-group">
+                <label for="db_driver">{{ t('install.db_driver') }}</label>
+                <select id="db_driver" name="db_driver">
+                    <option value="sqlite" {% if db_driver == 'sqlite' or not db_driver %}selected{% endif %}>{{ t('install.db_sqlite') }}</option>
+                    <option value="mysql" {% if db_driver == 'mysql' %}selected{% endif %}>{{ t('install.db_mysql') }}</option>
+                    <option value="postgres" {% if db_driver == 'postgres' %}selected{% endif %}>{{ t('install.db_postgres') }}</option>
+                    <option value="libsql" {% if db_driver == 'libsql' %}selected{% endif %}>{{ t('install.db_libsql') }}</option>
+                </select>
+            </div>
+
+            <div class="sub-panel" id="db-network-panel" style="display:none">
+                <div class="db-grid" id="db-host-fields">
+                    <div class="form-group">
+                        <label for="db_host">{{ t('install.db_host') }}</label>
+                        <input type="text" id="db_host" name="db_host" value="{{ db_host|default:'127.0.0.1' }}">
+                    </div>
+                    <div class="form-group">
+                        <label for="db_port">{{ t('install.db_port') }}</label>
+                        <input type="number" id="db_port" name="db_port" value="{{ db_port|default:'3306' }}">
+                    </div>
+                    <div class="form-group">
+                        <label for="db_database">{{ t('install.db_database') }}</label>
+                        <input type="text" id="db_database" name="db_database" value="{{ db_database }}">
+                    </div>
+                    <div class="form-group">
+                        <label for="db_username">{{ t('install.db_username') }}</label>
+                        <input type="text" id="db_username" name="db_username" value="{{ db_username }}">
+                    </div>
+                    <div class="form-group" style="grid-column:1/-1">
+                        <label for="db_password">{{ t('install.db_password') }}</label>
+                        <input type="password" id="db_password" name="db_password" autocomplete="new-password">
+                    </div>
+                </div>
+                <div class="form-group" id="db-url-field">
+                    <label for="db_url">{{ t('install.db_url_label') }}</label>
+                    <input type="text" id="db_url" name="db_url" value="{{ db_url }}" placeholder="{{ t('install.db_url_placeholder') }}">
+                </div>
+                <div class="form-group" id="db-token-field" style="display:none;margin-bottom:0">
+                    <label for="db_auth_token">{{ t('install.db_auth_token') }}</label>
+                    <input type="password" id="db_auth_token" name="db_auth_token" autocomplete="new-password">
+                </div>
+            </div>
+
+            <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-test-db">{{ t('install.btn_test_db') }}</button>
+                <span id="test-db-result" style="font-size:.82rem"></span>
+            </div>
+
+            <div class="step-actions">
+                <span style="font-size:.78rem;color:#64748b">{{ t('install.step1_progress') }}</span>
+                <button type="button" class="btn btn-primary" data-next-step="2">{{ t('install.btn_next_site') }} &rarr;</button>
+            </div>
+        </section>
+
+        <!-- STEP 2: Site Info & Theme -->
+        <section class="install-step-pane" data-step-pane="2" style="display:none">
+            <h2 style="font-size:.95rem;font-weight:700;margin-bottom:.75rem;color:#0f172a">{{ t('install.site_heading') }}</h2>
+            <div class="form-group">
+                <label for="site_name">{{ t('install.site_name') }}</label>
+                <input type="text" id="site_name" name="site_name" value="{% if site_name %}{{ site_name }}{% else %}{{ t('install.site_name_default') }}{% endif %}" required>
+            </div>
+            <div class="form-group">
+                <label for="site_description">{{ t('install.site_desc') }}</label>
+                <input type="text" id="site_description" name="site_description" value="{% if site_description %}{{ site_description }}{% else %}{{ t('install.site_desc_default') }}{% endif %}">
+            </div>
+
+            <h2 style="font-size:.95rem;font-weight:700;margin:1rem 0 .6rem;color:#0f172a">{{ t('install.theme_heading') }}</h2>
+            <div class="choice-grid">
+                {% if themes %}
+                    {% for th in themes %}
+                    <label class="choice-card">
+                        <div class="choice-title">
+                            <input type="radio" name="theme" value="{{ th.Slug }}" {% if selected_theme == th.Slug %}checked{% endif %}>
+                            {{ th.Name }} <code style="font-size:.72rem;font-weight:400">{{ th.Slug }}</code>
+                        </div>
+                        <div class="choice-desc">{% if th.Description %}{{ th.Description }}{% else %}{{ t('install.theme_default_desc') }}{% endif %}</div>
+                    </label>
+                    {% endfor %}
+                {% else %}
+                    <label class="choice-card">
+                        <div class="choice-title"><input type="radio" name="theme" value="kinari" checked> Kinari</div>
+                        <div class="choice-desc">Magazine theme with customizable CSS variables</div>
+                    </label>
+                    <label class="choice-card">
+                        <div class="choice-title"><input type="radio" name="theme" value="default"> Default</div>
+                        <div class="choice-desc">Clean starter blog theme</div>
+                    </label>
+                {% endif %}
+            </div>
+
+            <div class="form-group" style="margin-top:.75rem">
+                <label class="checkbox-label">
+                    <input type="checkbox" name="with_demo" value="1" {% if with_demo %}checked{% endif %}>
+                    <span>{{ t('install.with_demo') }}</span>
+                </label>
+            </div>
+
+            <div class="step-actions">
+                <button type="button" class="btn btn-ghost" data-prev-step="1">&larr; {{ t('install.btn_back') }}</button>
+                <button type="button" class="btn btn-primary" data-next-step="3">{{ t('install.btn_next_admin') }} &rarr;</button>
+            </div>
+        </section>
+
+        <!-- STEP 3: Admin Account & Confirm -->
+        <section class="install-step-pane" data-step-pane="3" style="display:none">
+            <h2 style="font-size:.95rem;font-weight:700;margin-bottom:.75rem;color:#0f172a">{{ t('install.admin_heading') }}</h2>
+            <div class="form-group">
+                <label for="admin_name">{{ t('install.admin_name') }}</label>
+                <input type="text" id="admin_name" name="admin_name" value="{{ admin_name|default:'Admin' }}" required>
+            </div>
+            <div class="form-group">
+                <label for="admin_email">{{ t('install.admin_email') }}</label>
+                <input type="email" id="admin_email" name="admin_email" value="{{ admin_email }}" placeholder="admin@example.com" required>
+            </div>
+            <div class="db-grid">
+                <div class="form-group">
+                    <label for="admin_password">{{ t('install.admin_password') }}</label>
+                    <input type="password" id="admin_password" name="admin_password" minlength="8" required autocomplete="new-password">
+                </div>
+                <div class="form-group">
+                    <label for="admin_password_confirm">{{ t('install.admin_password_confirm') }}</label>
+                    <input type="password" id="admin_password_confirm" name="admin_password_confirm" minlength="8" autocomplete="new-password">
+                </div>
+            </div>
+            <div id="pw-strength" style="font-size:.78rem;color:#64748b;margin-top:-6px;margin-bottom:12px"></div>
+
+            <div class="sub-panel" id="install-summary" style="font-size:.82rem;line-height:1.7">
+                <strong>{{ t('install.summary_heading') }}</strong>
+                <div id="summary-body" style="color:#334155;margin-top:4px"></div>
+            </div>
+
+            <div class="step-actions">
+                <button type="button" class="btn btn-ghost" data-prev-step="2">&larr; {{ t('install.btn_back') }}</button>
+                <button type="submit" class="btn btn-primary" id="btn-submit-install">{{ t('install.btn_submit') }}</button>
+            </div>
+        </section>
+    </form>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+(function(){
+  const i18n = {
+    summarySite: "{{ t('install.summary_site') }}",
+    summaryTheme: "{{ t('install.summary_theme') }}",
+    summaryDB: "{{ t('install.summary_db') }}",
+    summaryStorage: "{{ t('install.summary_storage') }}",
+    pwPrefix: "{{ t('install.pw_strength_prefix') }}",
+    pwLabels: [
+      "{{ t('install.pw_weak') }}",
+      "{{ t('install.pw_fair') }}",
+      "{{ t('install.pw_good') }}",
+      "{{ t('install.pw_strong') }}",
+      "{{ t('install.pw_very_strong') }}"
+    ],
+    pwMismatch: "{{ t('install.pw_mismatch') }}",
+    testRunning: "{{ t('install.test_running') }}",
+    testOutside: "{{ t('install.test_outside_webroot') }}",
+    testFailed: "{{ t('install.test_failed') }}",
+    testRequestFailed: "{{ t('install.test_request_failed') }}"
+  };
+
+  const langSelect = document.getElementById('install-lang-select');
+  if (langSelect) {
+    langSelect.addEventListener('change', () => {
+      const u = new URL(window.location.href);
+      u.searchParams.set('lang', langSelect.value);
+      window.location.href = u.toString();
+    });
+  }
+
+  const form = document.getElementById('install-form');
+  const panes = Array.from(document.querySelectorAll('[data-step-pane]'));
+  const pills = Array.from(document.querySelectorAll('[data-step]'));
+  const extPanel = document.getElementById('external-dir-panel');
+  const dbDriver = document.getElementById('db_driver');
+  const dbNetPanel = document.getElementById('db-network-panel');
+  const dbHostFields = document.getElementById('db-host-fields');
+  const dbTokenField = document.getElementById('db-token-field');
+  const dbPort = document.getElementById('db_port');
+  let currentStep = 1;
+
+  function showStep(n) {
+    currentStep = n;
+    panes.forEach(p => { p.style.display = Number(p.dataset.stepPane) === n ? '' : 'none'; });
+    pills.forEach(p => {
+      const s = Number(p.dataset.step);
+      p.classList.toggle('is-active', s === n);
+      p.classList.toggle('is-done', s < n);
+    });
+    if (n === 3) updateSummary();
+  }
+
+  function syncStorageUI() {
+    const mode = form.querySelector('input[name="storage_mode"]:checked')?.value || 'local';
+    extPanel.style.display = mode === 'external' ? '' : 'none';
+  }
+
+  function syncDBUI() {
+    const d = dbDriver.value;
+    dbNetPanel.style.display = d === 'sqlite' ? 'none' : '';
+    dbHostFields.style.display = d === 'libsql' ? 'none' : '';
+    dbTokenField.style.display = d === 'libsql' ? '' : 'none';
+    if (d === 'postgres' && dbPort.value === '3306') dbPort.value = '5432';
+    if (d === 'mysql' && dbPort.value === '5432') dbPort.value = '3306';
+  }
+
+  function updateSummary() {
+    const mode = form.querySelector('input[name="storage_mode"]:checked')?.value || 'local';
+    const storagePath = mode === 'external'
+      ? (document.getElementById('external_data_dir').value || '(external)')
+      : '{{ local_data_dir }}';
+    const theme = form.querySelector('input[name="theme"]:checked')?.value || 'kinari';
+    const siteName = document.getElementById('site_name').value || '';
+    document.getElementById('summary-body').innerHTML =
+      escapeHTML(i18n.summarySite) + ': <strong>' + escapeHTML(siteName) + '</strong> / ' +
+      escapeHTML(i18n.summaryTheme) + ': <code>' + escapeHTML(theme) + '</code><br>' +
+      escapeHTML(i18n.summaryDB) + ': <code>' + escapeHTML(dbDriver.value) + '</code> / ' +
+      escapeHTML(i18n.summaryStorage) + ': <code>' + escapeHTML(storagePath) + '</code>';
+  }
+
+  function escapeHTML(s) {
+    return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+  }
+
+  pills.forEach(p => p.addEventListener('click', () => showStep(Number(p.dataset.step))));
+  document.querySelectorAll('[data-next-step]').forEach(b => b.addEventListener('click', () => showStep(Number(b.dataset.nextStep))));
+  document.querySelectorAll('[data-prev-step]').forEach(b => b.addEventListener('click', () => showStep(Number(b.dataset.prevStep))));
+  form.querySelectorAll('input[name="storage_mode"]').forEach(r => r.addEventListener('change', syncStorageUI));
+  dbDriver.addEventListener('change', syncDBUI);
+
+  // Password strength & match indicator
+  const pw = document.getElementById('admin_password');
+  const pw2 = document.getElementById('admin_password_confirm');
+  const pwHint = document.getElementById('pw-strength');
+  function checkPw() {
+    const v = pw.value;
+    if (!v) { pwHint.textContent = ''; return; }
+    let score = 0;
+    if (v.length >= 8) score++;
+    if (v.length >= 12) score++;
+    if (/[A-Z]/.test(v) && /[a-z]/.test(v)) score++;
+    if (/[0-9]/.test(v) && /[^A-Za-z0-9]/.test(v)) score++;
+    let msg = i18n.pwPrefix + i18n.pwLabels[Math.min(score, 4)];
+    if (pw2.value && pw2.value !== v) {
+      msg += ' — ' + i18n.pwMismatch;
+      pwHint.style.color = '#b91c1c';
+    } else {
+      pwHint.style.color = score >= 2 ? '#047857' : '#b45309';
+    }
+    pwHint.textContent = msg;
+  }
+  pw.addEventListener('input', checkPw);
+  pw2.addEventListener('input', checkPw);
+
+  // Live storage & DB test
+  document.getElementById('btn-test-db').addEventListener('click', async () => {
+    const out = document.getElementById('test-db-result');
+    out.style.color = '#64748b';
+    out.textContent = i18n.testRunning;
+    try {
+      const fd = new URLSearchParams(new FormData(form));
+      const resp = await fetch('{{ url("/admin/install/test-db") }}', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/x-www-form-urlencoded'},
+        body: fd.toString(),
+      });
+      const json = await resp.json();
+      if (json.ok) {
+        out.style.color = '#047857';
+        out.textContent = '✓ ' + json.message + (json.outside_webroot ? i18n.testOutside : '');
+      } else {
+        out.style.color = '#b91c1c';
+        out.textContent = '✕ ' + (json.error || i18n.testFailed);
+      }
+    } catch (e) {
+      out.style.color = '#b91c1c';
+      out.textContent = '✕ ' + i18n.testRequestFailed + e.message;
+    }
+  });
+
+  syncStorageUI();
+  syncDBUI();
+  showStep(1);
+})();
+</script>
+{% endblock %}

@@ -1,0 +1,13 @@
+{% if archives %}
+<div class="widget widget-archives">
+    {% if title %}<h3 class="widget-title">{{ title }}</h3>{% endif %}
+    <ul class="archive-list">
+        {% for a in archives %}
+        <li>
+            <a href="{{ a.url }}">{{ a.year_month }}</a>
+            <span class="count">({{ a.count }})</span>
+        </li>
+        {% endfor %}
+    </ul>
+</div>
+{% endif %}

@@ -1,0 +1,15 @@
+{% extends "base.html" %}
+{% block title %}{{ page.title }} - {{ site.name }}{% endblock %}
+{% block description %}{{ page.meta_description|default:page.excerpt }}{% endblock %}
+{% block content %}
+<div class="container page-grid">
+    <article class="page">
+        {% include "../partials/breadcrumb.html" %}
+        <header class="entry-header">
+            <h1 class="entry-title">{{ page.title }}</h1>
+        </header>
+        <div class="slot-before-content">{{ slot("before_content") }}</div>
+        <div class="entry-content">{{ page.rendered_body|safe }}</div>
+    </article>
+</div>
+{% endblock %}

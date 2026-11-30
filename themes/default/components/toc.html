@@ -1,0 +1,12 @@
+{% if headings %}
+<nav class="td-c-toc" aria-label="{{ title|default:'Table of Contents' }}">
+    {% if title %}<p class="td-c-toc-title">{{ title }}</p>{% endif %}
+    <ol class="td-c-toc-list">
+        {% for h in headings %}
+        <li class="td-c-toc-item td-c-toc-level-{{ h.level }}">
+            <a href="#{{ h.id }}">{{ h.text }}</a>
+        </li>
+        {% endfor %}
+    </ol>
+</nav>
+{% endif %}

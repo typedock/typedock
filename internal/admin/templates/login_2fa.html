@@ -1,0 +1,27 @@
+{% extends "base.html" %}
+{% block title %}Two-Factor Verification{% endblock %}
+{% block body_class %}admin-guest{% endblock %}
+
+{% block content %}
+<div class="auth-container" style="max-width:420px;margin:80px auto">
+    <div class="card p-6">
+        <h1 class="text-xl font-bold mb-2">Two-Factor Verification</h1>
+        <p class="text-sm text-slate-500 mb-4">Enter the 6-digit code from your authenticator app for <strong>{{ email }}</strong>.</p>
+        {% if error %}
+        <div class="alert alert-error mb-4">{{ error }}</div>
+        {% endif %}
+        <form method="post" action="{{ url('/admin/login/2fa') }}">
+            <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
+            <div class="form-group mb-4">
+                <label class="form-label" for="code">Authenticator Code</label>
+                <input id="code" name="code" type="text" inputmode="numeric" pattern="[0-9\s\-]{6,8}" autocomplete="one-time-code" required autofocus class="form-input" placeholder="123456">
+            </div>
+            <button type="submit" class="btn btn-primary w-full">Verify &amp; Continue</button>
+        </form>
+        <form method="post" action="{{ url('/admin/logout') }}" class="mt-4 text-center">
+            <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
+            <button type="submit" class="btn btn-ghost btn-sm">Sign out</button>
+        </form>
+    </div>
+</div>
+{% endblock %}

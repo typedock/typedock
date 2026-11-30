@@ -1,0 +1,7 @@
+<nav class="tabs" aria-label="{{ t('nav.settings') }}">
+    <a href="{{ url('/admin/settings/general') }}" class="tab {% if active_nav == 'settings' %}is-active{% endif %}">{{ t('settings.tab.general') }}</a>
+    <a href="{{ url('/admin/settings/mail') }}" class="tab {% if active_nav == 'mail' %}is-active{% endif %}">{{ t('nav.mail') }}</a>
+    <a href="{{ url('/admin/settings/seo') }}" class="tab {% if active_nav == 'seo' %}is-active{% endif %}">{{ t('nav.seo') }}</a>
+    <a href="{{ url('/admin/settings/api') }}" class="tab {% if active_nav == 'api' %}is-active{% endif %}">{{ t('nav.api') }}</a>
+    <a href="{{ url('/admin/settings/update') }}" class="tab {% if active_nav == 'update' %}is-active{% endif %}">{{ t('nav.update') }}</a>
+</nav>

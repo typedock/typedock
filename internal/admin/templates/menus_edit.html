@@ -1,0 +1,49 @@
+{% extends "base.html" %}
+{% block title %}Edit Menu{% endblock %}
+{% block page_title %}Edit Menu: {{ menu.Name }}{% endblock %}
+{% block content %}
+{% include "_appearance_tabs.html" %}
+<div class="mb-4">
+    <a href="{{ url('/admin/menus') }}" class="btn btn-ghost btn-sm">← {{ t('nav.menus') }}</a>
+</div>
+<div class="card" style="padding:1.25rem;max-width:760px">
+    <form method="post" action="{{ url('/admin/menus/' + menu.ID) }}">
+        <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:1rem">
+            <div class="form-group">
+                <label>Menu Name</label>
+                <input type="text" name="name" value="{{ menu.Name }}" required>
+            </div>
+            <div class="form-group">
+                <label>Location</label>
+                <input type="text" name="location" value="{{ menu.Location }}" required>
+            </div>
+        </div>
+
+        <h3 style="font-size:.95rem;font-weight:600;margin:1rem 0 .5rem">Menu Items</h3>
+        <div id="menu-items-list" style="display:flex;flex-direction:column;gap:.5rem;margin-bottom:1rem">
+            {% for it in menu.Items %}
+            <div class="menu-item-row" style="display:grid;grid-template-columns:1fr 1.5fr auto;gap:.5rem;align-items:center">
+                <input type="text" name="item_label[]" value="{{ it.Label }}" placeholder="Label" required>
+                <input type="text" name="item_url[]" value="{{ it.URL }}" placeholder="/about or https://...">
+                <button type="button" class="btn btn-ghost btn-sm" onclick="this.parentElement.remove()">Remove</button>
+            </div>
+            {% endfor %}
+        </div>
+
+        <div style="display:flex;gap:.5rem;justify-content:space-between">
+            <button type="button" class="btn btn-secondary btn-sm" onclick="addMenuRow()">+ Add Item</button>
+            <button type="submit" class="btn btn-primary btn-sm">Save Menu</button>
+        </div>
+    </form>
+</div>
+<script>
+function addMenuRow() {
+  const row = document.createElement('div');
+  row.className = 'menu-item-row';
+  row.style = 'display:grid;grid-template-columns:1fr 1.5fr auto;gap:.5rem;align-items:center';
+  row.innerHTML = '<input type="text" name="item_label[]" placeholder="Label" required><input type="text" name="item_url[]" placeholder="/path"><button type="button" class="btn btn-ghost btn-sm" onclick="this.parentElement.remove()">Remove</button>';
+  document.getElementById('menu-items-list').appendChild(row);
+}
+</script>
+{% endblock %}

@@ -1,0 +1,85 @@
+{% extends "base.html" %}
+{% block title %}{{ t('settings.general.title') }}{% endblock %}
+{% block page_title %}{{ t('settings.general.title') }}{% endblock %}
+{% block content %}
+{% include "_settings_tabs.html" %}
+<div class="card" style="padding:1.5rem;max-width:640px">
+    <form method="post" action="{{ url('/admin/settings/general') }}">
+        <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
+        <div class="form-group">
+            <label>{{ t('settings.general.site_name') }}</label>
+            <input type="text" name="site_name" value="{{ site.name }}" required>
+        </div>
+        <div class="form-group">
+            <label>{{ t('settings.general.site_desc') }}</label>
+            <textarea name="site_description" rows="2">{{ site.description }}</textarea>
+        </div>
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:1rem">
+            <div class="form-group">
+                <label>{{ t('settings.general.site_lang') }}</label>
+                <select name="site_language">
+                    {% for loc in supported_admin_locales %}
+                    <option value="{{ loc.Code }}" {% if site.locale == loc.Code %}selected{% endif %}>{{ loc.Label }}</option>
+                    {% endfor %}
+                </select>
+            </div>
+            <div class="form-group">
+                <label>{{ t('settings.general.admin_locale') }}</label>
+                <select name="admin_locale">
+                    <option value="auto" {% if site.admin_locale == '' or site.admin_locale == 'auto' %}selected{% endif %}>{{ t('settings.general.admin_locale_auto') }}</option>
+                    {% for loc in supported_admin_locales %}
+                    <option value="{{ loc.Code }}" {% if site.admin_locale == loc.Code %}selected{% endif %}>{{ loc.Label }}</option>
+                    {% endfor %}
+                </select>
+            </div>
+        </div>
+        <div class="form-group">
+            <label>{{ t('settings.general.timezone') }}</label>
+            <select name="site_timezone">
+                {% for tz in timezones %}
+                    <option value="{{ tz.ID }}" {% if site.timezone == tz.ID %}selected{% endif %}>{{ tz.Label }}</option>
+                {% endfor %}
+            </select>
+        </div>
+        <div class="form-group">
+            <label>{{ t('settings.general.home_mode') }}</label>
+            <select name="home_mode">
+                <option value="archive" {% if site.home_mode != 'page' %}selected{% endif %}>{{ t('settings.general.home_archive') }}</option>
+                <option value="page" {% if site.home_mode == 'page' %}selected{% endif %}>{{ t('settings.general.home_page') }}</option>
+            </select>
+        </div>
+        <div class="form-group">
+            <label>{{ t('settings.general.home_page_id') }}</label>
+            <select name="home_page_id">
+                <option value="">{{ t('settings.general.none') }}</option>
+                {% for pg in pages %}
+                    <option value="{{ pg.ID }}" {% if pg.ID == site.home_page_id %}selected{% endif %}>{{ pg.Title }} (/{{ pg.Slug }})</option>
+                {% endfor %}
+            </select>
+        </div>
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:1rem">
+            <div class="form-group">
+                <label>{{ t('settings.general.archive_slug') }}</label>
+                <input type="text" name="posts_archive_slug" value="{{ site.posts_archive_slug }}" required>
+            </div>
+            <div class="form-group">
+                <label>{{ t('settings.general.archive_label') }}</label>
+                <input type="text" name="posts_archive_label" value="{{ site.posts_archive_label }}" required>
+            </div>
+        </div>
+        <div class="form-group">
+            <label>{{ t('settings.general.permalink_mode') }}</label>
+            <select name="post_permalink_mode">
+                <option value="archive" {% if site.post_permalink_mode != 'category' %}selected{% endif %}>{{ t('settings.general.permalink_archive') }}</option>
+                <option value="category" {% if site.post_permalink_mode == 'category' %}selected{% endif %}>{{ t('settings.general.permalink_category') }}</option>
+            </select>
+            <div class="text-xs text-slate-500 mt-1">{{ t('settings.general.permalink_hint') }}</div>
+        </div>
+        <div class="form-group">
+            <label>{{ t('settings.general.per_page') }}</label>
+            <input type="number" name="posts_per_page" value="{{ site.posts_per_page }}" min="1" max="100">
+        </div>
+        <button type="submit" class="btn btn-primary">{{ t('settings.general.save') }}</button>
+    </form>
+</div>
+{% endblock %}

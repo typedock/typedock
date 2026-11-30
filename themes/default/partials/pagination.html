@@ -1,0 +1,17 @@
+{% if pagination and pagination.total_pages > 1 %}
+<nav class="pagination" aria-label="Pagination">
+    {% if pagination.prev_url %}
+        <a href="{{ pagination.prev_url }}" class="pagination-prev" rel="prev">&larr; Previous</a>
+    {% endif %}
+    {% for p in pagination.pages %}
+        {% if p.current %}
+            <span class="pagination-current" aria-current="page">{{ p.num }}</span>
+        {% else %}
+            <a href="{{ p.url }}" class="pagination-link">{{ p.num }}</a>
+        {% endif %}
+    {% endfor %}
+    {% if pagination.next_url %}
+        <a href="{{ pagination.next_url }}" class="pagination-next" rel="next">Next &rarr;</a>
+    {% endif %}
+</nav>
+{% endif %}

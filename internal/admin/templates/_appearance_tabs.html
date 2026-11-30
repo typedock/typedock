@@ -1,0 +1,7 @@
+<nav class="tabs" aria-label="{{ t('nav.section.appearance') }}">
+    {% if current_user.Role == "admin" %}
+    <a href="{{ url('/admin/theme-settings') }}" class="tab {% if active_nav == 'theme-settings' %}is-active{% endif %}">{{ t('nav.theme_settings') }}</a>
+    {% endif %}
+    <a href="{{ url('/admin/menus') }}" class="tab {% if active_nav == 'menus' %}is-active{% endif %}">{{ t('nav.menus') }}</a>
+    <a href="{{ url('/admin/slots') }}" class="tab {% if active_nav == 'slots' %}is-active{% endif %}">{{ t('nav.slots') }}</a>
+</nav>

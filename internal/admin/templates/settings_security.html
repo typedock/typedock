@@ -1,0 +1,54 @@
+{% extends "base.html" %}
+{% block title %}{{ t('nav.security') }}{% endblock %}
+{% block page_title %}{{ t('users.2fa_card_title') }}{% endblock %}
+
+{% block content %}
+<div class="card max-w-2xl">
+    <div class="card-header" style="display:flex;align-items:center;justify-content:space-between;gap:12px">
+        <div>
+            <h2 class="text-base font-semibold">TOTP Two-Factor Authentication (RFC 6238)</h2>
+            <p class="text-xs text-slate-500 mt-1">{{ t('users.2fa_card_desc') }}</p>
+        </div>
+        {% if totp_enabled %}
+        <span class="badge" style="background:#dcfce7;color:#166534">{{ t('users.2fa_enabled') }}</span>
+        {% else %}
+        <span class="badge" style="background:#fef3c7;color:#92400e">{{ t('users.2fa_off') }}</span>
+        {% endif %}
+    </div>
+    <div class="card-body">
+        {% if totp_enabled %}
+            <div class="alert alert-success mb-4">{{ t('users.2fa_enabled_msg') }}</div>
+            <form method="post" action="{{ url('/admin/settings/security/2fa/disable') }}">
+                <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
+                <button type="submit" class="btn btn-danger btn-sm">{{ t('users.2fa_disable_btn') }}</button>
+            </form>
+        {% else %}
+            <p class="text-sm text-slate-600 mb-4">{{ t('users.2fa_scan_hint') }}</p>
+            <div style="display:flex;flex-wrap:wrap;gap:20px;align-items:flex-start;margin-bottom:18px">
+                {% if qr_data_uri %}
+                <div style="flex-shrink:0;background:#fff;border:1px solid #e2e8f0;border-radius:10px;padding:10px;text-align:center">
+                    <img src="{{ qr_data_uri }}" width="180" height="180" alt="2FA QR Code" style="display:block">
+                </div>
+                {% endif %}
+                <div style="flex:1;min-width:240px">
+                    <div class="mb-4 p-3 rounded" style="background:#f8fafc;border:1px solid #e2e8f0">
+                        <div class="text-xs text-slate-500 mb-1">{{ t('users.2fa_manual_secret') }}</div>
+                        <code style="font-size:15px;letter-spacing:0.08em;word-break:break-all">{{ pending_secret }}</code>
+                        <div class="text-xs text-slate-500 mt-3 mb-1">otpauth:// URI</div>
+                        <code style="font-size:11px;word-break:break-all">{{ otpauth_uri }}</code>
+                    </div>
+                    <form method="post" action="{{ url('/admin/settings/security/2fa/enable') }}" class="flex flex-wrap items-end gap-3">
+                        <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
+                        <input type="hidden" name="secret" value="{{ pending_secret }}">
+                        <div>
+                            <label class="form-label" for="code">{{ t('users.2fa_code_label') }}</label>
+                            <input id="code" name="code" type="text" inputmode="numeric" autocomplete="one-time-code" required placeholder="123456" class="form-input" style="width:180px">
+                        </div>
+                        <button type="submit" class="btn btn-primary">{{ t('users.2fa_enable_btn') }}</button>
+                    </form>
+                </div>
+            </div>
+        {% endif %}
+    </div>
+</div>
+{% endblock %}

@@ -1,0 +1,142 @@
+{% extends "base.html" %}
+{% block title %}{{ t('mail.title') }}{% endblock %}
+{% block page_title %}{{ t('mail.title') }}{% endblock %}
+
+{% block content %}
+{% include "_settings_tabs.html" %}
+{% if has_mail_provider %}
+<div class="alert alert-success mb-6" style="max-width:760px;display:flex;align-items:flex-start;justify-content:space-between;gap:12px;flex-wrap:wrap">
+    <div style="flex:1;min-width:220px">
+        <div style="font-weight:600;margin-bottom:4px">
+            {{ t('mail.provider_active') }}: <code>{{ mail_provider_name }}</code>
+            <span class="badge" style="background:#dcfce7;color:#166534;margin-left:6px">provides: ["mail"]</span>
+        </div>
+        <div style="font-size:12px;opacity:.9">{{ t('mail.provider_desc') }}</div>
+    </div>
+    <a href="{{ url('/admin/plugins/' + mail_provider_slug) }}" class="btn btn-secondary btn-sm">{{ t('mail.provider_configure') }}</a>
+</div>
+{% endif %}
+
+<div class="card mb-6" style="max-width:760px">
+    <div class="card-header">
+        <div>
+            <h2 class="text-base font-semibold">{{ t('mail.transport_title') }}</h2>
+            <p class="text-xs text-slate-500 mt-1">{{ t('mail.transport_desc') }}</p>
+        </div>
+    </div>
+    <div class="card-body">
+        <form method="post" action="{{ url('/admin/settings/mail') }}" id="mail-settings-form">
+            <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
+
+            <div class="form-group">
+                <label>{{ t('mail.driver') }}</label>
+                <select name="driver" id="mail-driver-select">
+                    <option value="disabled" {% if mail.Driver == "disabled" or not mail.Driver %}selected{% endif %}>{{ t('mail.driver.disabled') }}</option>
+                    <option value="smtp" {% if mail.Driver == "smtp" %}selected{% endif %}>{{ t('mail.driver.smtp') }}</option>
+                    <option value="sendmail" {% if mail.Driver == "sendmail" %}selected{% endif %}>{{ t('mail.driver.sendmail') }}</option>
+                </select>
+            </div>
+
+            <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px">
+                <div class="form-group">
+                    <label>{{ t('mail.from_email') }}</label>
+                    <input type="email" name="from_email" value="{{ mail.FromEmail }}" placeholder="noreply@example.com">
+                </div>
+                <div class="form-group">
+                    <label>{{ t('mail.from_name') }}</label>
+                    <input type="text" name="from_name" value="{{ mail.FromName }}" placeholder="TypeDock">
+                </div>
+            </div>
+
+            <div class="form-group">
+                <label>{{ t('mail.notify_email') }}</label>
+                <input type="text" name="notify_email" value="{{ mail.NotifyEmail }}" placeholder="admin@example.com">
+                <div class="text-xs text-slate-500 mt-1">{{ t('mail.notify_email_hint') }}</div>
+            </div>
+
+            <div id="smtp-fields" style="margin-top:18px;padding-top:14px;border-top:1px solid #e2e8f0">
+                <h3 class="text-sm font-semibold mb-3">SMTP</h3>
+                <div style="display:grid;grid-template-columns:2fr 1fr 1fr;gap:12px">
+                    <div class="form-group">
+                        <label>{{ t('mail.smtp_host') }}</label>
+                        <input type="text" name="smtp_host" value="{{ mail.SMTPHost }}" placeholder="smtp.example.com">
+                    </div>
+                    <div class="form-group">
+                        <label>{{ t('mail.smtp_port') }}</label>
+                        <input type="number" name="smtp_port" value="{{ mail.SMTPPort|default:587 }}" min="1" max="65535">
+                    </div>
+                    <div class="form-group">
+                        <label>{{ t('mail.smtp_enc') }}</label>
+                        <select name="smtp_encryption">
+                            <option value="starttls" {% if mail.SMTPEncryption == "starttls" or not mail.SMTPEncryption %}selected{% endif %}>STARTTLS (587)</option>
+                            <option value="tls" {% if mail.SMTPEncryption == "tls" %}selected{% endif %}>SSL / TLS (465)</option>
+                            <option value="none" {% if mail.SMTPEncryption == "none" %}selected{% endif %}>None (25)</option>
+                        </select>
+                    </div>
+                </div>
+                <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px">
+                    <div class="form-group">
+                        <label>{{ t('mail.smtp_user') }}</label>
+                        <input type="text" name="smtp_username" value="{{ mail.SMTPUsername }}" autocomplete="off">
+                    </div>
+                    <div class="form-group">
+                        <label>{{ t('mail.smtp_pass') }}</label>
+                        <input type="password" name="smtp_password" value="" autocomplete="new-password" placeholder="{% if mail.HasPassword %}{{ t('mail.smtp_pass_saved') }}{% else %}{{ t('mail.smtp_pass_ph') }}{% endif %}">
+                        {% if mail.HasPassword %}
+                        <label style="display:inline-flex;align-items:center;gap:6px;margin-top:6px;font-weight:400;font-size:12px">
+                            <input type="checkbox" name="clear_password" value="1"> {{ t('mail.smtp_pass_clear') }}
+                        </label>
+                        {% endif %}
+                    </div>
+                </div>
+            </div>
+
+            <div id="sendmail-fields" style="margin-top:18px;padding-top:14px;border-top:1px solid #e2e8f0">
+                <h3 class="text-sm font-semibold mb-2">Local sendmail</h3>
+                <div class="form-group">
+                    <label>{{ t('mail.sendmail_path') }}</label>
+                    <input type="text" name="sendmail_path" value="{{ mail.SendmailPath|default:'/usr/sbin/sendmail' }}">
+                    <div class="text-xs text-slate-500 mt-1">{{ t('mail.sendmail_hint') }}</div>
+                </div>
+            </div>
+
+            <div class="mt-4">
+                <button type="submit" class="btn btn-primary">{{ t('mail.save') }}</button>
+            </div>
+        </form>
+        <div class="text-xs text-slate-500 mt-4 pt-3" style="border-top:1px solid #f1f5f9">
+            {{ t('mail.provider_tip') }}
+        </div>
+    </div>
+</div>
+
+<div class="card" style="max-width:760px">
+    <div class="card-header">
+        <div>
+            <h2 class="text-base font-semibold">{{ t('mail.test_title') }}</h2>
+            <p class="text-xs text-slate-500 mt-1">{{ t('mail.test_desc') }}</p>
+        </div>
+    </div>
+    <div class="card-body">
+        <form method="post" action="{{ url('/admin/settings/mail/test') }}" class="flex flex-wrap items-center gap-3">
+            <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
+            <input type="email" name="test_to" value="{{ mail.NotifyEmail }}" placeholder="recipient@example.com" class="form-input" style="max-width:320px">
+            <button type="submit" class="btn btn-sm" {% if not configured %}disabled{% endif %}>{{ t('mail.test_btn') }}</button>
+        </form>
+    </div>
+</div>
+
+<script>
+(function(){
+  var sel = document.getElementById('mail-driver-select');
+  var smtpBox = document.getElementById('smtp-fields');
+  var smBox = document.getElementById('sendmail-fields');
+  function sync() {
+    var v = sel ? sel.value : 'disabled';
+    if (smtpBox) smtpBox.style.display = (v === 'smtp') ? 'block' : 'none';
+    if (smBox) smBox.style.display = (v === 'sendmail') ? 'block' : 'none';
+  }
+  if (sel) { sel.addEventListener('change', sync); sync(); }
+})();
+</script>
+{% endblock %}

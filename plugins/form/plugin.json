@@ -1,0 +1,8 @@
+{
+  "slug": "form",
+  "name": "Form Block",
+  "version": "1.0.0",
+  "description": "Embeddable form blocks for pages and posts, with honeypot spam protection and a submissions inbox.",
+  "author": "TypeDock",
+  "entry": "plugin.js"
+}

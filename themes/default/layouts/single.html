@@ -1,0 +1,45 @@
+{% extends "base.html" %}
+{% block title %}{{ post.title }} - {{ site.name }}{% endblock %}
+{% block description %}{{ post.meta_description|default:post.excerpt }}{% endblock %}
+{% block content %}
+<div class="container">
+    <div class="content-area">
+        {% include "../partials/breadcrumb.html" %}
+        <article class="post">
+            <header class="post-header">
+                <h1 class="post-title">{{ post.title }}</h1>
+                <div class="post-meta">
+                    {% if post.author_name %}
+                        <span class="author">
+                            {% if post.author_url %}<a href="{{ post.author_url }}">{{ post.author_name }}</a>{% else %}{{ post.author_name }}{% endif %}
+                        </span>
+                    {% endif %}
+                    {% if post.date %}
+                        <time datetime="{{ post.published_at }}">{{ post.date }}</time>
+                    {% endif %}
+                </div>
+                {% if post.categories %}
+                <div class="post-categories">
+                    {% for c in post.categories %}<a href="{{ c.url }}" class="category-badge">{{ c.name }}</a> {% endfor %}
+                </div>
+                {% endif %}
+            </header>
+            <div class="post-body">
+                {{ post.rendered_body|safe }}
+            </div>
+            {% if post.tags %}
+            <div class="post-tags">
+                {% for t in post.tags %}<a href="{{ t.url }}" class="tag-badge">#{{ t.name }}</a> {% endfor %}
+            </div>
+            {% endif %}
+            <footer class="post-footer">
+                {{ slot("after_content") }}
+                {{ slot("after_post") }}
+            </footer>
+        </article>
+    </div>
+    <aside class="sidebar">
+        {{ slot("sidebar") }}
+    </aside>
+</div>
+{% endblock %}

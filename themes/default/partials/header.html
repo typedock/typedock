@@ -1,0 +1,25 @@
+<div class="site-header-inner container">
+    <div class="site-branding">
+        <a href="{{ url('/') }}" class="site-title">{{ site.name }}</a>
+        {% if site.description %}<p class="site-description">{{ site.description }}</p>{% endif %}
+    </div>
+    <nav class="site-nav" aria-label="Primary">
+        <ul class="menu-list">
+            {% for item in menu("header") %}
+                <li class="menu-item {% if item.children %}has-children{% endif %}">
+                    <a href="{{ item.url }}">{{ item.label }}</a>
+                    {% if item.children %}
+                        <ul class="sub-menu">
+                            {% for child in item.children %}
+                                <li class="menu-item"><a href="{{ child.url }}">{{ child.label }}</a></li>
+                            {% endfor %}
+                        </ul>
+                    {% endif %}
+                </li>
+            {% endfor %}
+        </ul>
+    </nav>
+    <div class="header-search">
+        {{ component("search_form") }}
+    </div>
+</div>

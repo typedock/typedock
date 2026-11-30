@@ -1,0 +1,9 @@
+TypeDock
+Copyright 2026 Yusuke Kawabata and TypeDock contributors
+
+Licensed under the Apache License, Version 2.0; see LICENSE for the
+full terms.
+
+Third-party Go dependencies listed in go.mod and bundled frontend assets
+retain their own licenses; see the respective package repositories for
+the applicable terms.

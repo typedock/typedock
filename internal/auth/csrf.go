@@ -1,0 +1,221 @@
+package auth
+
+import (
+	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/typedock/typedock/internal/core"
+)
+
+const (
+	CSRFCookieName = "typedock_csrf"
+	CSRFFormField  = "_csrf_token"
+	CSRFHeaderName = "X-CSRF-Token"
+)
+
+type authCtxKey int
+
+const (
+	ctxKeyUser authCtxKey = iota + 1
+	ctxKeyCSRF
+	ctxKeyTwoFAVerified
+)
+
+// CurrentUser returns the authenticated user from ctx, or nil if unauthenticated.
+func CurrentUser(ctx context.Context) *User {
+	if u, ok := ctx.Value(ctxKeyUser).(*User); ok {
+		return u
+	}
+	return nil
+}
+
+// TwoFactorVerified reports whether the current session has completed 2FA verification.
+func TwoFactorVerified(ctx context.Context) bool {
+	if v, ok := ctx.Value(ctxKeyTwoFAVerified).(bool); ok {
+		return v
+	}
+	return true
+}
+
+// CSRFToken returns the active CSRF token for the current request.
+func CSRFToken(ctx context.Context) string {
+	if tok, ok := ctx.Value(ctxKeyCSRF).(string); ok {
+		return tok
+	}
+	return ""
+}
+
+// WithUser attaches u to ctx (useful in tests and middleware).
+func WithUser(ctx context.Context, u *User) context.Context {
+	return context.WithValue(ctx, ctxKeyUser, u)
+}
+
+// SessionMiddleware resolves the session cookie and attaches the user and 2FA status to context.
+func SessionMiddleware(svc *Service) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			u, _, verified, err := svc.AuthenticateRequestFull(r)
+			if err == nil && u != nil {
+				ctx := context.WithValue(r.Context(), ctxKeyUser, u)
+				ctx = context.WithValue(ctx, ctxKeyTwoFAVerified, verified)
+				r = r.WithContext(ctx)
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
+}
+
+// CSRFMiddleware ensures a signed CSRF cookie exists, exposes the token via auth.CSRFToken(ctx),
+// and validates mutating requests (POST, PUT, PATCH, DELETE) against `_csrf_token` or `X-CSRF-Token`.
+func CSRFMiddleware(secret string) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			token := readValidCSRFCookie(r, secret)
+			if token == "" {
+				var err error
+				token, err = generateSignedCSRF(secret)
+				if err == nil {
+					setCSRFCookie(w, r, token)
+				}
+			}
+
+			switch r.Method {
+			case http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete:
+				if !verifyCSRFRequest(r, token) {
+					if strings.HasPrefix(r.URL.Path, "/admin/api/") || strings.Contains(r.Header.Get("Accept"), "application/json") {
+						w.Header().Set("Content-Type", "application/json")
+						w.WriteHeader(419)
+						_, _ = w.Write([]byte(`{"error":"CSRF token mismatch"}`))
+						return
+					}
+					http.Error(w, "CSRF token mismatch", 419)
+					return
+				}
+			}
+
+			r = r.WithContext(context.WithValue(r.Context(), ctxKeyCSRF, token))
+			next.ServeHTTP(w, r)
+		})
+	}
+}
+
+// RequireAuth redirects unauthenticated requests to /admin/login (or 401 JSON for API endpoints),
+// and redirects sessions awaiting 2FA verification to /admin/login/2fa.
+func RequireAuth(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		u := CurrentUser(r.Context())
+		if u == nil {
+			if strings.HasPrefix(r.URL.Path, "/admin/api/") || strings.Contains(r.Header.Get("Accept"), "application/json") {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusUnauthorized)
+				_, _ = w.Write([]byte(`{"error":"Unauthorized"}`))
+				return
+			}
+			http.Redirect(w, r, core.URL(r.Context(), "/admin/login"), http.StatusFound)
+			return
+		}
+		if u.TwoFactorEnabled && !TwoFactorVerified(r.Context()) {
+			if strings.HasPrefix(r.URL.Path, "/admin/api/") || strings.Contains(r.Header.Get("Accept"), "application/json") {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusUnauthorized)
+				_, _ = w.Write([]byte(`{"error":"Two-factor verification required"}`))
+				return
+			}
+			http.Redirect(w, r, core.URL(r.Context(), "/admin/login/2fa"), http.StatusFound)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// RequirePermission enforces a specific TypeDock RBAC permission.
+func RequirePermission(perm string) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			u := CurrentUser(r.Context())
+			if !Can(u, perm) {
+				if strings.HasPrefix(r.URL.Path, "/admin/api/") || strings.Contains(r.Header.Get("Accept"), "application/json") {
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusForbidden)
+					_, _ = w.Write([]byte(`{"error":"Forbidden"}`))
+					return
+				}
+				http.Error(w, "403 Forbidden", http.StatusForbidden)
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
+}
+
+func generateSignedCSRF(secret string) (string, error) {
+	nonce, err := randomHex(24)
+	if err != nil {
+		return "", err
+	}
+	sig := signCSRF(nonce, secret)
+	return nonce + "." + sig, nil
+}
+
+func signCSRF(nonce, secret string) string {
+	mac := hmac.New(sha256.New, []byte(secret))
+	mac.Write([]byte("csrf:" + nonce))
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+func readValidCSRFCookie(r *http.Request, secret string) string {
+	c, err := r.Cookie(CSRFCookieName)
+	if err != nil || c.Value == "" {
+		return ""
+	}
+	parts := strings.SplitN(c.Value, ".", 2)
+	if len(parts) != 2 || len(parts[0]) < 16 {
+		return ""
+	}
+	expected := signCSRF(parts[0], secret)
+	if !hmac.Equal([]byte(parts[1]), []byte(expected)) {
+		return ""
+	}
+	return c.Value
+}
+
+func setCSRFCookie(w http.ResponseWriter, r *http.Request, token string) {
+	cookiePath := core.BasePath(r.Context())
+	if cookiePath == "" {
+		cookiePath = "/"
+	}
+	http.SetCookie(w, &http.Cookie{
+		Name:     CSRFCookieName,
+		Value:    token,
+		Path:     cookiePath,
+		Expires:  time.Now().UTC().Add(24 * time.Hour),
+		HttpOnly: true,
+		Secure:   core.IsHTTPS(r),
+		SameSite: http.SameSiteLaxMode,
+	})
+}
+
+func verifyCSRFRequest(r *http.Request, cookieToken string) bool {
+	if cookieToken == "" {
+		return false
+	}
+	reqToken := r.Header.Get(CSRFHeaderName)
+	if reqToken == "" {
+		ct := r.Header.Get("Content-Type")
+		if strings.HasPrefix(ct, "multipart/form-data") {
+			_ = r.ParseMultipartForm(32 << 20)
+		} else if strings.HasPrefix(ct, "application/x-www-form-urlencoded") {
+			_ = r.ParseForm()
+		}
+		reqToken = r.FormValue(CSRFFormField)
+	}
+	if reqToken == "" {
+		return false
+	}
+	return hmac.Equal([]byte(cookieToken), []byte(reqToken))
+}

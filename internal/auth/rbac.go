@@ -1,0 +1,140 @@
+package auth
+
+import "slices"
+
+// Role hierarchy: admin > editor > author > contributor.
+var roleHierarchy = []string{"admin", "editor", "author", "contributor"}
+
+// ValidRoles returns the supported TypeDock RBAC roles.
+func ValidRoles() []string {
+	return []string{"admin", "editor", "author", "contributor"}
+}
+
+// IsValidRole checks whether role is a recognized TypeDock role.
+func IsValidRole(role string) bool {
+	return slices.Contains(roleHierarchy, role)
+}
+
+var permissions = map[string][]string{
+	// Site settings
+	"settings:manage": {"admin"},
+	"modules:manage":  {"admin"},
+	"users:manage":    {"admin"},
+	"themes:manage":   {"admin"},
+
+	// Posts
+	"posts:read":       {"admin", "editor", "author", "contributor"},
+	"posts:publish":    {"admin", "editor", "author"},
+	"posts:create":     {"admin", "editor", "author", "contributor"},
+	"posts:edit_any":   {"admin", "editor"},
+	"posts:delete_any": {"admin", "editor"},
+	"posts:edit_own":   {"admin", "editor", "author", "contributor"},
+	"posts:delete_own": {"admin", "editor", "author"},
+
+	// Pages
+	"pages:read":       {"admin", "editor", "author", "contributor"},
+	"pages:publish":    {"admin", "editor"},
+	"pages:create":     {"admin", "editor", "author", "contributor"},
+	"pages:edit_any":   {"admin", "editor"},
+	"pages:delete_any": {"admin", "editor"},
+	"pages:edit_own":   {"admin", "editor", "author", "contributor"},
+
+	// Media
+	"media:read":       {"admin", "editor", "author", "contributor"},
+	"media:upload":     {"admin", "editor", "author", "contributor"},
+	"media:manage_any": {"admin", "editor"},
+	"media:manage_own": {"admin", "editor", "author", "contributor"},
+	"media:delete_own": {"admin", "editor", "author", "contributor"},
+
+	// Menus, Categories, Tags, Redirects, Slots
+	"menus:manage":      {"admin", "editor"},
+	"categories:manage": {"admin", "editor"},
+	"tags:manage":       {"admin", "editor", "author"},
+	"redirects:manage":  {"admin", "editor"},
+	"slots:manage":      {"admin", "editor"},
+
+	// Content capabilities
+	"content:unfiltered_html": {"admin", "editor"},
+
+	// External Sources
+	"external_sources:manage": {"admin"},
+
+	// Role shortcuts
+	"role:admin":       {"admin"},
+	"role:editor":      {"admin", "editor"},
+	"role:author":      {"admin", "editor", "author"},
+	"role:contributor": {"admin", "editor", "author", "contributor"},
+}
+
+// Can checks if the user has the given permission.
+func Can(u *User, perm string) bool {
+	if u == nil {
+		return false
+	}
+	allowed, ok := permissions[perm]
+	if !ok {
+		return false
+	}
+	role := u.Role
+	if role == "" {
+		role = "contributor"
+	}
+	return slices.Contains(allowed, role)
+}
+
+// HasRole checks if the user's role is at or above minimumRole in hierarchy.
+func HasRole(u *User, minimumRole string) bool {
+	if u == nil {
+		return false
+	}
+	userIdx := slices.Index(roleHierarchy, u.Role)
+	targetIdx := slices.Index(roleHierarchy, minimumRole)
+	if userIdx < 0 || targetIdx < 0 {
+		return false
+	}
+	return userIdx <= targetIdx
+}
+
+// CanEditContent enforces ownership checks for posts and pages.
+func CanEditContent(u *User, postType, authorID string) bool {
+	if u == nil {
+		return false
+	}
+	prefix := "posts"
+	if postType == "page" {
+		prefix = "pages"
+	}
+	if Can(u, prefix+":edit_any") {
+		return true
+	}
+	return Can(u, prefix+":edit_own") && authorID != "" && authorID == u.ID
+}
+
+// CanDeleteContent enforces deletion ownership checks for posts and pages.
+func CanDeleteContent(u *User, postType, authorID string) bool {
+	if u == nil {
+		return false
+	}
+	prefix := "posts"
+	if postType == "page" {
+		prefix = "pages"
+	}
+	if Can(u, prefix+":delete_any") {
+		return true
+	}
+	if postType == "page" {
+		return false
+	}
+	return Can(u, "posts:delete_own") && authorID != "" && authorID == u.ID
+}
+
+// CanPublishContent checks whether the user can publish a post or page.
+func CanPublishContent(u *User, postType string) bool {
+	if u == nil {
+		return false
+	}
+	if postType == "page" {
+		return Can(u, "pages:publish")
+	}
+	return Can(u, "posts:publish")
+}

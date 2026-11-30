@@ -1,0 +1,119 @@
+{% extends "base.html" %}
+{% block title %}External Sources{% endblock %}
+{% block page_title %}External Content Sources{% endblock %}
+
+{% block content %}
+<div class="card mb-6">
+    <div class="card-header">
+        <h2 class="text-base font-semibold">Configured Sources</h2>
+    </div>
+    <div class="card-body">
+        {% if sources %}
+        <table class="data-table">
+            <thead>
+                <tr>
+                    <th>Name</th>
+                    <th>Provider</th>
+                    <th>Public Route</th>
+                    <th>Cache TTL</th>
+                    <th>Credentials</th>
+                    <th>Actions</th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for src in sources %}
+                <tr>
+                    <td>
+                        <strong>{{ src.Name }}</strong>
+                        {% if src.Description %}<div class="text-xs text-slate-500">{{ src.Description }}</div>{% endif %}
+                    </td>
+                    <td><code>{{ src.Provider }}</code></td>
+                    <td><a href="{{ url('/sources/' + src.Slug) }}" target="_blank" rel="noopener"><code>/sources/{{ src.Slug }}</code></a></td>
+                    <td>{{ src.CacheTTLSeconds }}s</td>
+                    <td>{% if src.HasCredentials %}Encrypted (AES-GCM){% else %}None{% endif %}</td>
+                    <td class="flex gap-2">
+                        <form method="post" action="{{ url('/admin/external-sources/' + src.ID + '/test') }}">
+                            <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
+                            <button type="submit" class="btn btn-sm btn-secondary">Test</button>
+                        </form>
+                        <form method="post" action="{{ url('/admin/external-sources/' + src.ID + '/clear-cache') }}">
+                            <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
+                            <button type="submit" class="btn btn-sm btn-ghost">Clear Cache</button>
+                        </form>
+                        <form method="post" action="{{ url('/admin/external-sources/' + src.ID + '/delete') }}" onsubmit="return confirm('Delete this external source?')">
+                            <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
+                            <button type="submit" class="btn btn-sm btn-danger">Delete</button>
+                        </form>
+                    </td>
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+        {% else %}
+        <p class="text-sm text-slate-500">No external sources configured yet. Add a JSON API, WordPress REST API, GitHub Issues/Docs, or Contentful source below.</p>
+        {% endif %}
+    </div>
+</div>
+
+<div class="card max-w-2xl">
+    <div class="card-header">
+        <h2 class="text-base font-semibold">Add External Source</h2>
+    </div>
+    <div class="card-body">
+        <form method="post" action="{{ url('/admin/external-sources') }}">
+            <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
+
+            <div class="form-group mb-4">
+                <label class="form-label" for="name">Name</label>
+                <input id="name" name="name" type="text" required class="form-input" placeholder="Release Notes">
+            </div>
+
+            <div class="form-group mb-4">
+                <label class="form-label" for="slug">Slug (optional)</label>
+                <input id="slug" name="slug" type="text" class="form-input" placeholder="releases">
+            </div>
+
+            <div class="form-group mb-4">
+                <label class="form-label" for="description">Description</label>
+                <input id="description" name="description" type="text" class="form-input" placeholder="Synced read-only content from external API">
+            </div>
+
+            <div class="form-group mb-4">
+                <label class="form-label" for="provider">Provider</label>
+                <select id="provider" name="provider" class="form-input">
+                    {% for p in providers %}
+                    <option value="{{ p }}">{{ p }}</option>
+                    {% endfor %}
+                </select>
+            </div>
+
+            <div class="form-group mb-4">
+                <label class="form-label" for="endpoint_url">Endpoint URL or Repo (e.g. <code>https://api.example.com/items</code> or <code>owner/repo</code>)</label>
+                <input id="endpoint_url" name="endpoint_url" type="text" class="form-input" placeholder="https://example.com/api/posts">
+            </div>
+
+            <div class="form-group mb-4">
+                <label class="form-label" for="config_json">Additional Config JSON (optional)</label>
+                <textarea id="config_json" name="config_json" rows="3" class="form-input" placeholder='{"items_path":"data.items","branch":"main","path":"docs"}'></textarea>
+            </div>
+
+            <div class="form-group mb-4">
+                <label class="form-label" for="mapping_json">Field Mapping JSON (optional, for generic_json)</label>
+                <textarea id="mapping_json" name="mapping_json" rows="2" class="form-input" placeholder='{"id":"id","slug":"slug","title":"title","body":"content"}'></textarea>
+            </div>
+
+            <div class="form-group mb-4">
+                <label class="form-label" for="credential_token">API Token / Bearer Credential (optional, stored AES-256-GCM encrypted)</label>
+                <input id="credential_token" name="credential_token" type="password" class="form-input" autocomplete="new-password">
+            </div>
+
+            <div class="form-group mb-4">
+                <label class="form-label" for="cache_ttl_seconds">Cache TTL (seconds)</label>
+                <input id="cache_ttl_seconds" name="cache_ttl_seconds" type="number" min="10" value="600" class="form-input">
+            </div>
+
+            <button type="submit" class="btn btn-primary">Create External Source</button>
+        </form>
+    </div>
+</div>
+{% endblock %}

@@ -1,0 +1,8 @@
+{
+  "slug": "redirect",
+  "name": "URL Redirects",
+  "version": "1.0.0",
+  "description": "Manage exact and regex 301/302 URL redirects with hit tracking.",
+  "author": "TypeDock",
+  "entry": "plugin.js"
+}

@@ -1,0 +1,37 @@
+{% extends "base.html" %}
+{% block title %}Media{% endblock %}
+{% block page_title %}Media Library{% endblock %}
+{% block content %}
+<div class="card" style="padding:1.25rem;margin-bottom:1.5rem">
+    <form method="post" action="{{ url('/admin/media/upload') }}" enctype="multipart/form-data" style="display:flex;gap:1rem;align-items:center;flex-wrap:wrap">
+        <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
+        <input type="file" name="file" required accept="image/*,.pdf,.mp4,.mp3,.txt">
+        <button type="submit" class="btn btn-primary btn-sm">Upload File</button>
+    </form>
+</div>
+
+<div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(190px,1fr));gap:1rem">
+    {% for item in items %}
+    <div class="card" style="padding:.75rem;display:flex;flex-direction:column;gap:.5rem">
+        <div style="height:130px;background:#f8fafc;border-radius:6px;display:flex;align-items:center;justify-content:center;overflow:hidden">
+            {% if item.MimeType|slice:":6" == "image/" %}
+                <img src="{{ item.URL }}" alt="{{ item.OriginalFilename }}" style="max-width:100%;max-height:100%;object-fit:cover">
+            {% else %}
+                <span style="font-size:.75rem;color:#64748b">{{ item.MimeType }}</span>
+            {% endif %}
+        </div>
+        <div style="font-size:.825rem;font-weight:600;word-break:break-all">{{ item.OriginalFilename }}</div>
+        <div style="font-size:.75rem;color:#64748b">{{ item.FileSize }} B{% if item.Width %} &middot; {{ item.Width }}x{{ item.Height }}{% endif %}</div>
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-top:auto">
+            <a href="{{ item.URL }}" target="_blank" class="btn btn-ghost btn-sm">Open</a>
+            <form method="post" action="{{ url('/admin/media/' + item.ID + '/delete') }}" onsubmit="return confirm('Delete file?')">
+                <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
+                <button type="submit" class="btn btn-danger btn-sm">Delete</button>
+            </form>
+        </div>
+    </div>
+    {% empty %}
+        <p style="color:#64748b">No media files uploaded yet.</p>
+    {% endfor %}
+</div>
+{% endblock %}

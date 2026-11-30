@@ -1,0 +1,7 @@
+{% if links %}
+<nav class="link-list link-list--{{ layout|default:'vertical' }}" aria-label="Link list">
+    {% for link in links %}
+        <a href="{{ link.url }}" class="link-list__item">{{ link.label }}</a>
+    {% endfor %}
+</nav>
+{% endif %}

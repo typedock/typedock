@@ -1,0 +1,8 @@
+{
+  "slug": "simple-ai-writing",
+  "name": "Simple AI Writing Assistant",
+  "version": "1.0.0",
+  "description": "Draft, rewrite, and summarize articles using any OpenAI-compatible chat completions API.",
+  "author": "TypeDock",
+  "entry": "plugin.js"
+}

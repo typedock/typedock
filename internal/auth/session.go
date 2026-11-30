@@ -1,0 +1,401 @@
+package auth
+
+import (
+	"crypto/rand"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"net/http"
+	"strings"
+	"time"
+
+	"golang.org/x/crypto/bcrypt"
+
+	"github.com/typedock/typedock/internal/core"
+	"github.com/typedock/typedock/internal/db"
+)
+
+const (
+	SessionCookieName = "typedock_session"
+	SessionLifetime   = 7 * 24 * time.Hour
+	MaxLoginAttempts  = 5
+	LockoutDuration   = 15 * time.Minute
+)
+
+var (
+	ErrInvalidCredentials = errors.New("invalid email or password")
+	ErrAccountLocked      = errors.New("account temporarily locked due to too many failed login attempts")
+	ErrUserNotFound       = errors.New("user not found")
+)
+
+// Service manages user accounts, password hashing, lockout, and DB-backed sessions.
+type Service struct {
+	db     *db.DB
+	secret string
+}
+
+// NewService creates a new auth.Service.
+func NewService(database *db.DB, sessionSecret string) *Service {
+	return &Service{db: database, secret: sessionSecret}
+}
+
+// HashPassword hashes a plaintext password with bcrypt.
+func HashPassword(password string) (string, error) {
+	b, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
+}
+
+// VerifyPassword compares a plaintext password against a bcrypt hash ($2a$, $2b$, $2y$).
+func VerifyPassword(password, hash string) bool {
+	if password == "" || hash == "" {
+		return false
+	}
+	return bcrypt.CompareHashAndPassword([]byte(hash), []byte(password)) == nil
+}
+
+// Authenticate validates email + password, applying brute-force lockout rules.
+func (s *Service) Authenticate(email, password string) (*User, error) {
+	email = strings.TrimSpace(strings.ToLower(email))
+	if email == "" || password == "" {
+		return nil, ErrInvalidCredentials
+	}
+
+	u, err := s.GetUserByEmail(email)
+	if err != nil {
+		if errors.Is(err, ErrUserNotFound) {
+			return nil, ErrInvalidCredentials
+		}
+		return nil, err
+	}
+
+	// Check lockout
+	if u.LockedUntil != "" {
+		if lockedAt, err := core.ParseTime(u.LockedUntil); err == nil && time.Now().UTC().Before(lockedAt) {
+			return nil, ErrAccountLocked
+		}
+	}
+
+	if !VerifyPassword(password, u.PasswordHash) {
+		attempts := u.LoginAttempts + 1
+		var lockedUntil any
+		if attempts >= MaxLoginAttempts {
+			lockedUntil = core.FormatTime(time.Now().UTC().Add(LockoutDuration))
+		}
+		_, _ = s.db.Exec(
+			`UPDATE users SET login_attempts = ?, locked_until = ?, updated_at = ? WHERE id = ?`,
+			attempts, lockedUntil, core.NowUTC(), u.ID,
+		)
+		if attempts >= MaxLoginAttempts {
+			return nil, ErrAccountLocked
+		}
+		return nil, ErrInvalidCredentials
+	}
+
+	now := core.NowUTC()
+	_, _ = s.db.Exec(
+		`UPDATE users SET login_attempts = 0, locked_until = NULL, last_login_at = ?, updated_at = ? WHERE id = ?`,
+		now, now, u.ID,
+	)
+	u.LoginAttempts = 0
+	u.LockedUntil = ""
+	u.LastLoginAt = now
+	return u, nil
+}
+
+// CreateSession inserts a new verified session row and writes the session cookie to w.
+func (s *Service) CreateSession(w http.ResponseWriter, r *http.Request, userID string) (string, error) {
+	return s.CreateSessionWith2FA(w, r, userID, true)
+}
+
+// CreateSessionWith2FA inserts a new session row with explicit two_factor_verified state.
+func (s *Service) CreateSessionWith2FA(w http.ResponseWriter, r *http.Request, userID string, twoFactorVerified bool) (string, error) {
+	rawToken, err := randomHex(32)
+	if err != nil {
+		return "", err
+	}
+	tokenHash := hashToken(rawToken)
+	now := time.Now().UTC()
+	expiresAt := now.Add(SessionLifetime)
+
+	ua := r.UserAgent()
+	if len(ua) > 500 {
+		ua = ua[:500]
+	}
+	verifiedInt := 0
+	if twoFactorVerified {
+		verifiedInt = 1
+	}
+
+	_, err = s.db.Exec(`
+		INSERT INTO sessions (id, user_id, token_hash, ip_address, user_agent, two_factor_verified, expires_at, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+	`, core.NewID(), userID, tokenHash, core.ClientIP(r), ua, verifiedInt, core.FormatTime(expiresAt), core.FormatTime(now))
+	if err != nil {
+		return "", fmt.Errorf("create session: %w", err)
+	}
+
+	s.setSessionCookie(w, r, rawToken, expiresAt)
+	return rawToken, nil
+}
+
+// MarkSession2FAVerified upgrades the current cookie session to two_factor_verified = 1.
+func (s *Service) MarkSession2FAVerified(r *http.Request) error {
+	cookie, err := r.Cookie(SessionCookieName)
+	if err != nil || cookie.Value == "" {
+		return errors.New("no active session")
+	}
+	_, err = s.db.Exec(`UPDATE sessions SET two_factor_verified = 1 WHERE token_hash = ?`, hashToken(cookie.Value))
+	return err
+}
+
+// AuthenticateRequest resolves the logged-in user from the session cookie, if valid.
+func (s *Service) AuthenticateRequest(r *http.Request) (*User, string, error) {
+	u, tok, _, err := s.AuthenticateRequestFull(r)
+	return u, tok, err
+}
+
+// AuthenticateRequestFull resolves the logged-in user, session token, and 2FA verification flag.
+func (s *Service) AuthenticateRequestFull(r *http.Request) (*User, string, bool, error) {
+	cookie, err := r.Cookie(SessionCookieName)
+	if err != nil || cookie.Value == "" {
+		return nil, "", false, nil
+	}
+
+	tokenHash := hashToken(cookie.Value)
+	var sessionID, userID, expiresStr string
+	var verifiedInt int
+	err = s.db.QueryRow(`
+		SELECT id, user_id, two_factor_verified, expires_at FROM sessions WHERE token_hash = ? LIMIT 1
+	`, tokenHash).Scan(&sessionID, &userID, &verifiedInt, &expiresStr)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, "", false, nil
+		}
+		return nil, "", false, err
+	}
+
+	exp, err := core.ParseTime(expiresStr)
+	if err != nil || time.Now().UTC().After(exp) {
+		_, _ = s.db.Exec(`DELETE FROM sessions WHERE id = ?`, sessionID)
+		return nil, "", false, nil
+	}
+
+	u, err := s.GetUserByID(userID)
+	if err != nil {
+		if errors.Is(err, ErrUserNotFound) {
+			return nil, "", false, nil
+		}
+		return nil, "", false, err
+	}
+	return u, cookie.Value, verifiedInt != 0, nil
+}
+
+// DestroySession deletes the session associated with the current request and clears the cookie.
+func (s *Service) DestroySession(w http.ResponseWriter, r *http.Request) {
+	if cookie, err := r.Cookie(SessionCookieName); err == nil && cookie.Value != "" {
+		_, _ = s.db.Exec(`DELETE FROM sessions WHERE token_hash = ?`, hashToken(cookie.Value))
+	}
+	s.clearSessionCookie(w, r)
+}
+
+// PruneExpiredSessions removes expired sessions from the database.
+func (s *Service) PruneExpiredSessions() error {
+	_, err := s.db.Exec(`DELETE FROM sessions WHERE expires_at < ?`, core.NowUTC())
+	return err
+}
+
+func (s *Service) setSessionCookie(w http.ResponseWriter, r *http.Request, value string, expires time.Time) {
+	cookiePath := core.BasePath(r.Context())
+	if cookiePath == "" {
+		cookiePath = "/"
+	}
+	http.SetCookie(w, &http.Cookie{
+		Name:     SessionCookieName,
+		Value:    value,
+		Path:     cookiePath,
+		Expires:  expires,
+		MaxAge:   int(SessionLifetime.Seconds()),
+		HttpOnly: true,
+		Secure:   core.IsHTTPS(r),
+		SameSite: http.SameSiteLaxMode,
+	})
+}
+
+func (s *Service) clearSessionCookie(w http.ResponseWriter, r *http.Request) {
+	cookiePath := core.BasePath(r.Context())
+	if cookiePath == "" {
+		cookiePath = "/"
+	}
+	http.SetCookie(w, &http.Cookie{
+		Name:     SessionCookieName,
+		Value:    "",
+		Path:     cookiePath,
+		MaxAge:   -1,
+		Expires:  time.Unix(0, 0),
+		HttpOnly: true,
+		Secure:   core.IsHTTPS(r),
+		SameSite: http.SameSiteLaxMode,
+	})
+}
+
+// GetUserByID retrieves a user by ID.
+func (s *Service) GetUserByID(id string) (*User, error) {
+	row := s.db.QueryRow(`SELECT `+userSelectColumns+` FROM users WHERE id = ? LIMIT 1`, id)
+	u, err := scanUser(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrUserNotFound
+	}
+	return u, err
+}
+
+// GetUserByEmail retrieves a user by case-insensitive email.
+func (s *Service) GetUserByEmail(email string) (*User, error) {
+	row := s.db.QueryRow(`SELECT `+userSelectColumns+` FROM users WHERE LOWER(email) = LOWER(?) LIMIT 1`, strings.TrimSpace(email))
+	u, err := scanUser(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrUserNotFound
+	}
+	return u, err
+}
+
+// GetUserBySlug retrieves a user by author slug.
+func (s *Service) GetUserBySlug(slug string) (*User, error) {
+	row := s.db.QueryRow(`SELECT `+userSelectColumns+` FROM users WHERE slug = ? LIMIT 1`, slug)
+	u, err := scanUser(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrUserNotFound
+	}
+	return u, err
+}
+
+// ListUsers returns all users ordered by creation date.
+func (s *Service) ListUsers() ([]*User, error) {
+	rows, err := s.db.Query(`SELECT ` + userSelectColumns + ` FROM users ORDER BY created_at ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []*User
+	for rows.Next() {
+		u, err := scanUser(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, u)
+	}
+	return out, rows.Err()
+}
+
+// CreateUser creates a new user account.
+func (s *Service) CreateUser(email, name, password, role, slug string) (*User, error) {
+	email = strings.TrimSpace(strings.ToLower(email))
+	if email == "" || !strings.Contains(email, "@") {
+		return nil, errors.New("valid email is required")
+	}
+	if len(password) < 8 {
+		return nil, errors.New("password must be at least 8 characters")
+	}
+	if !IsValidRole(role) {
+		role = "contributor"
+	}
+	if name == "" {
+		name = strings.Split(email, "@")[0]
+	}
+	if slug == "" {
+		slug = slugifyBasic(name)
+	}
+
+	hash, err := HashPassword(password)
+	if err != nil {
+		return nil, err
+	}
+
+	id := core.NewID()
+	now := core.NowUTC()
+	_, err = s.db.Exec(`
+		INSERT INTO users (id, email, password_hash, name, display_name, slug, role, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`, id, email, hash, name, name, slug, role, now, now)
+	if err != nil {
+		return nil, err
+	}
+	return s.GetUserByID(id)
+}
+
+// UpdateUser updates profile, role, and optionally password.
+func (s *Service) UpdateUser(id string, name, displayName, email, slug, role, bio, websiteURL, newPassword string) error {
+	now := core.NowUTC()
+	if !IsValidRole(role) {
+		role = "contributor"
+	}
+	if newPassword != "" {
+		if len(newPassword) < 8 {
+			return errors.New("password must be at least 8 characters")
+		}
+		hash, err := HashPassword(newPassword)
+		if err != nil {
+			return err
+		}
+		_, err = s.db.Exec(`
+			UPDATE users SET name = ?, display_name = ?, email = ?, slug = ?, role = ?, bio = ?, website_url = ?, password_hash = ?, updated_at = ?
+			WHERE id = ?
+		`, name, nullIfEmpty(displayName), strings.ToLower(strings.TrimSpace(email)), nullIfEmpty(slug), role, nullIfEmpty(bio), nullIfEmpty(websiteURL), hash, now, id)
+		return err
+	}
+	_, err := s.db.Exec(`
+		UPDATE users SET name = ?, display_name = ?, email = ?, slug = ?, role = ?, bio = ?, website_url = ?, updated_at = ?
+		WHERE id = ?
+	`, name, nullIfEmpty(displayName), strings.ToLower(strings.TrimSpace(email)), nullIfEmpty(slug), role, nullIfEmpty(bio), nullIfEmpty(websiteURL), now, id)
+	return err
+}
+
+// DeleteUser removes a user by ID.
+func (s *Service) DeleteUser(id string) error {
+	_, err := s.db.Exec(`DELETE FROM users WHERE id = ?`, id)
+	return err
+}
+
+func hashToken(raw string) string {
+	sum := sha256.Sum256([]byte(raw))
+	return hex.EncodeToString(sum[:])
+}
+
+func randomHex(nBytes int) (string, error) {
+	b := make([]byte, nBytes)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b), nil
+}
+
+func nullIfEmpty(s string) any {
+	if strings.TrimSpace(s) == "" {
+		return nil
+	}
+	return s
+}
+
+func slugifyBasic(s string) string {
+	s = strings.ToLower(strings.TrimSpace(s))
+	var b strings.Builder
+	lastDash := false
+	for _, r := range s {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
+			b.WriteRune(r)
+			lastDash = false
+		} else if !lastDash && b.Len() > 0 {
+			b.WriteByte('-')
+			lastDash = true
+		}
+	}
+	out := strings.Trim(b.String(), "-")
+	if out == "" {
+		out = "user-" + core.NewID()[:8]
+	}
+	return out
+}

@@ -1,0 +1,289 @@
+package native
+
+import (
+	"bytes"
+	"fmt"
+	"html"
+	"image"
+	"image/color"
+	"image/jpeg"
+	"image/png"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+
+	"github.com/typedock/typedock/internal/auth"
+	"github.com/typedock/typedock/internal/core"
+	"github.com/typedock/typedock/internal/plugin"
+)
+
+// OptimizeStats reports the outcome of a batch image optimization run.
+type OptimizeStats struct {
+	Scanned    int
+	Optimized  int
+	BytesSaved int64
+}
+
+// ImageOptimizerPlugin provides pure-Go JPEG/PNG downscaling & recompression.
+type ImageOptimizerPlugin struct {
+	ctx *plugin.NativeContext
+}
+
+func NewImageOptimizerPlugin() *ImageOptimizerPlugin { return &ImageOptimizerPlugin{} }
+
+func (p *ImageOptimizerPlugin) Manifest() *plugin.Manifest {
+	return &plugin.Manifest{
+		Slug:        "image-optimizer",
+		Name:        "Image Optimizer",
+		Version:     "1.0.0",
+		Description: "Pure-Go JPEG and PNG downscaler and lossless/lossy re-encoder for uploaded media.",
+		Author:      "TypeDock",
+		Native:      true,
+	}
+}
+
+func (p *ImageOptimizerPlugin) Init(ctx *plugin.NativeContext) error {
+	p.ctx = ctx
+	ctx.RegisterAdminMenu("Image Optimizer")
+	ctx.RegisterAdminRoute("GET", "/", p.handleIndex)
+	ctx.RegisterAdminRoute("POST", "/save", p.handleSave)
+	ctx.RegisterAdminRoute("POST", "/optimize-all", p.handleOptimizeAll)
+	if ctx.Media != nil {
+		ctx.Media.SetOptimizerHook(func(filePath, mimeType string) (int, int, int64, bool, error) {
+			maxWidth, quality := p.settings()
+			w, h, _, modified, err := OptimizeFile(filePath, maxWidth, quality)
+			if err != nil || !modified {
+				return w, h, 0, false, err
+			}
+			var size int64
+			if fi, statErr := os.Stat(filePath); statErr == nil {
+				size = fi.Size()
+			}
+			return w, h, size, true, nil
+		})
+	}
+	return nil
+}
+
+func (p *ImageOptimizerPlugin) Shutdown() error {
+	if p.ctx != nil && p.ctx.Media != nil {
+		p.ctx.Media.SetOptimizerHook(nil)
+	}
+	return nil
+}
+
+func (p *ImageOptimizerPlugin) settings() (maxWidth, quality int) {
+	maxWidth = 1920
+	quality = 82
+	if p.ctx != nil && p.ctx.Site != nil {
+		if v := p.ctx.Site.GetInt("plugin.image-optimizer.max_width", 1920); v >= 200 && v <= 8000 {
+			maxWidth = v
+		}
+		if v := p.ctx.Site.GetInt("plugin.image-optimizer.jpeg_quality", 82); v >= 30 && v <= 100 {
+			quality = v
+		}
+	}
+	return maxWidth, quality
+}
+
+// OptimizeFile optimizes a single JPEG or PNG file on disk in place, returning (newWidth, newHeight, bytesSaved, modified, err).
+func OptimizeFile(filePath string, maxWidth, jpegQuality int) (int, int, int64, bool, error) {
+	raw, err := os.ReadFile(filePath)
+	if err != nil {
+		return 0, 0, 0, false, err
+	}
+	origSize := int64(len(raw))
+	img, format, err := image.Decode(bytes.NewReader(raw))
+	if err != nil {
+		return 0, 0, 0, false, err
+	}
+	if format != "jpeg" && format != "png" {
+		return img.Bounds().Dx(), img.Bounds().Dy(), 0, false, nil
+	}
+
+	bounds := img.Bounds()
+	w, h := bounds.Dx(), bounds.Dy()
+	resized := false
+	if maxWidth > 0 && w > maxWidth {
+		newH := int(float64(h) * (float64(maxWidth) / float64(w)))
+		if newH < 1 {
+			newH = 1
+		}
+		img = resizeBilinear(img, maxWidth, newH)
+		w, h = maxWidth, newH
+		resized = true
+	}
+
+	var buf bytes.Buffer
+	switch format {
+	case "jpeg":
+		if jpegQuality < 30 || jpegQuality > 100 {
+			jpegQuality = 82
+		}
+		if err := jpeg.Encode(&buf, img, &jpeg.Options{Quality: jpegQuality}); err != nil {
+			return w, h, 0, false, err
+		}
+	case "png":
+		enc := &png.Encoder{CompressionLevel: png.BestCompression}
+		if err := enc.Encode(&buf, img); err != nil {
+			return w, h, 0, false, err
+		}
+	}
+
+	newBytes := buf.Bytes()
+	if !resized && int64(len(newBytes)) >= origSize {
+		return w, h, 0, false, nil
+	}
+	if err := os.WriteFile(filePath, newBytes, 0o644); err != nil {
+		return w, h, 0, false, err
+	}
+	saved := origSize - int64(len(newBytes))
+	if saved < 0 {
+		saved = 0
+	}
+	return w, h, saved, true, nil
+}
+
+// OptimizeAll iterates all locally uploaded JPEG/PNG records in the media table and optimizes them.
+func (p *ImageOptimizerPlugin) OptimizeAll() (*OptimizeStats, error) {
+	if p.ctx == nil || p.ctx.DB == nil || p.ctx.Config == nil {
+		return nil, fmt.Errorf("image-optimizer not initialized")
+	}
+	maxWidth, quality := p.settings()
+	rows, err := p.ctx.DB.Query(`SELECT id, path, mime_type FROM media WHERE mime_type IN ('image/jpeg', 'image/png')`)
+	if err != nil {
+		return nil, err
+	}
+	type item struct {
+		id       string
+		filePath string
+	}
+	var items []item
+	for rows.Next() {
+		var it item
+		var mime string
+		if err := rows.Scan(&it.id, &it.filePath, &mime); err == nil {
+			items = append(items, it)
+		}
+	}
+	rows.Close()
+
+	stats := &OptimizeStats{}
+	uploadsDir := p.ctx.Config.UploadsDir()
+	for _, it := range items {
+		if strings.HasPrefix(it.filePath, "http://") || strings.HasPrefix(it.filePath, "https://") {
+			continue
+		}
+		stats.Scanned++
+		rel := strings.TrimPrefix(it.filePath, "/uploads/")
+		fullPath := filepath.Join(uploadsDir, filepath.FromSlash(rel))
+		w, h, saved, modified, err := OptimizeFile(fullPath, maxWidth, quality)
+		if err != nil || !modified {
+			continue
+		}
+		stats.Optimized++
+		stats.BytesSaved += saved
+		if fi, err := os.Stat(fullPath); err == nil {
+			_, _ = p.ctx.DB.Exec(`UPDATE media SET width = ?, height = ?, file_size = ? WHERE id = ?`, w, h, fi.Size(), it.id)
+		}
+	}
+	return stats, nil
+}
+
+// resizeBilinear performs pure-Go bilinear image resizing.
+func resizeBilinear(src image.Image, dstW, dstH int) *image.NRGBA {
+	sb := src.Bounds()
+	srcW, srcH := sb.Dx(), sb.Dy()
+	dst := image.NewNRGBA(image.Rect(0, 0, dstW, dstH))
+	xRatio := float64(srcW-1) / float64(max(dstW-1, 1))
+	yRatio := float64(srcH-1) / float64(max(dstH-1, 1))
+
+	for y := 0; y < dstH; y++ {
+		gy := float64(y) * yRatio
+		y0 := int(gy)
+		y1 := min(y0+1, srcH-1)
+		wy := gy - float64(y0)
+
+		for x := 0; x < dstW; x++ {
+			gx := float64(x) * xRatio
+			x0 := int(gx)
+			x1 := min(x0+1, srcW-1)
+			wx := gx - float64(x0)
+
+			c00 := color.NRGBAModel.Convert(src.At(sb.Min.X+x0, sb.Min.Y+y0)).(color.NRGBA)
+			c10 := color.NRGBAModel.Convert(src.At(sb.Min.X+x1, sb.Min.Y+y0)).(color.NRGBA)
+			c01 := color.NRGBAModel.Convert(src.At(sb.Min.X+x0, sb.Min.Y+y1)).(color.NRGBA)
+			c11 := color.NRGBAModel.Convert(src.At(sb.Min.X+x1, sb.Min.Y+y1)).(color.NRGBA)
+
+			interp := func(v00, v10, v01, v11 uint8) uint8 {
+				top := float64(v00)*(1-wx) + float64(v10)*wx
+				bot := float64(v01)*(1-wx) + float64(v11)*wx
+				return uint8(top*(1-wy) + bot*wy + 0.5)
+			}
+
+			dst.SetNRGBA(x, y, color.NRGBA{
+				R: interp(c00.R, c10.R, c01.R, c11.R),
+				G: interp(c00.G, c10.G, c01.G, c11.G),
+				B: interp(c00.B, c10.B, c01.B, c11.B),
+				A: interp(c00.A, c10.A, c01.A, c11.A),
+			})
+		}
+	}
+	return dst
+}
+
+func (p *ImageOptimizerPlugin) handleIndex(w http.ResponseWriter, r *http.Request) {
+	maxW, qual := p.settings()
+	base := core.URL(r.Context(), "/admin/plugins/image-optimizer/_frame")
+	csrf := html.EscapeString(auth.CSRFToken(r.Context()))
+	msg := html.EscapeString(r.URL.Query().Get("msg"))
+	banner := ""
+	if msg != "" {
+		banner = `<div class="ok">` + msg + `</div>`
+	}
+
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	_, _ = fmt.Fprintf(w, `<!doctype html><html><head><meta charset="utf-8"><style>
+body{font-family:system-ui,-apple-system,sans-serif;margin:0;padding:24px;color:#0f172a;background:#fff}
+h2{margin:0 0 14px;font-size:18px}label{display:block;font-size:13px;font-weight:600;margin:10px 0 4px}
+input{padding:8px 10px;border:1px solid #cbd5e1;border-radius:6px;font-size:14px;width:180px}
+button{margin-top:14px;background:#0f172a;color:#fff;border:0;padding:9px 16px;border-radius:6px;cursor:pointer;font-size:13px}
+.ok{background:#dcfce7;color:#166534;padding:10px 12px;border-radius:6px;margin-bottom:14px;font-size:13px}
+.sec{border-top:1px solid #e2e8f0;margin-top:24px;padding-top:18px}
+.note{font-size:12px;color:#475569;margin:0 0 14px}
+</style></head><body><h2>Image Optimizer Settings</h2><p class="note">Active: newly uploaded JPEG/PNG images are automatically resized and compressed on upload.</p>%s
+<form method="post" action="%s/save">
+<input type="hidden" name="_csrf_token" value="%s">
+<label>Max Image Width (px)</label><input type="number" name="max_width" value="%d" min="200" max="8000">
+<label>JPEG Quality (30-100)</label><input type="number" name="jpeg_quality" value="%d" min="30" max="100">
+<div><button type="submit">Save Settings</button></div></form>
+<div class="sec"><h2>Batch Optimize Media Library</h2>
+<form method="post" action="%s/optimize-all">
+<input type="hidden" name="_csrf_token" value="%s">
+<button type="submit">Optimize All Uploaded Images</button></form></div></body></html>`,
+		banner, html.EscapeString(base), csrf, maxW, qual, html.EscapeString(base), csrf)
+}
+
+func (p *ImageOptimizerPlugin) handleSave(w http.ResponseWriter, r *http.Request) {
+	base := core.URL(r.Context(), "/admin/plugins/image-optimizer/_frame/")
+	if mw, err := strconv.Atoi(r.FormValue("max_width")); err == nil && mw >= 200 && mw <= 8000 {
+		_ = p.ctx.Site.Set("plugin.image-optimizer.max_width", mw, "plugin:image-optimizer")
+	}
+	if q, err := strconv.Atoi(r.FormValue("jpeg_quality")); err == nil && q >= 30 && q <= 100 {
+		_ = p.ctx.Site.Set("plugin.image-optimizer.jpeg_quality", q, "plugin:image-optimizer")
+	}
+	http.Redirect(w, r, base+"?msg=Settings+saved", http.StatusFound)
+}
+
+func (p *ImageOptimizerPlugin) handleOptimizeAll(w http.ResponseWriter, r *http.Request) {
+	base := core.URL(r.Context(), "/admin/plugins/image-optimizer/_frame/")
+	stats, err := p.OptimizeAll()
+	if err != nil {
+		http.Redirect(w, r, base+"?msg=Error:+"+err.Error(), http.StatusFound)
+		return
+	}
+	msg := fmt.Sprintf("Optimized+%d/%d+images+(saved+%.1f+KB)", stats.Optimized, stats.Scanned, float64(stats.BytesSaved)/1024.0)
+	http.Redirect(w, r, base+"?msg="+msg, http.StatusFound)
+}

@@ -1,0 +1,32 @@
+{% extends "base.html" %}
+{% block title %}Themes{% endblock %}
+{% block page_title %}Themes{% endblock %}
+{% block content %}
+<div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(300px,1fr));gap:1.5rem">
+    {% for t in themes %}
+    <div class="card" style="padding:1.25rem;display:flex;flex-direction:column;gap:.75rem;{% if t.Slug == active_theme %}border:2px solid #2563eb{% endif %}">
+        {% if t.HasPreview %}
+            <img src="{{ url('/themes/' + t.Slug + '/' + t.PreviewFile) }}" alt="{{ t.Name }}" style="width:100%;height:160px;object-fit:cover;border-radius:6px;background:#f8fafc">
+        {% else %}
+            <div style="width:100%;height:160px;border-radius:6px;background:linear-gradient(135deg,#f1f5f9,#e2e8f0);display:flex;align-items:center;justify-content:center;color:#475569;font-weight:600">{{ t.Name }}</div>
+        {% endif %}
+        <div style="display:flex;justify-content:space-between;align-items:center">
+            <h2 style="font-size:1.1rem;font-weight:700;margin:0">{{ t.Name }}</h2>
+            <span class="badge">v{{ t.Version }}</span>
+        </div>
+        <p style="font-size:.875rem;color:#64748b;margin:0;flex:1">{{ t.Description }}</p>
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-top:.5rem">
+            {% if t.Slug == active_theme %}
+                <span class="badge" style="background:#dbeafe;color:#1d4ed8">Active</span>
+                <a href="{{ url('/admin/theme-settings') }}" class="btn btn-secondary btn-sm">Customize</a>
+            {% else %}
+                <form method="post" action="{{ url('/admin/themes/' + t.Slug + '/activate') }}">
+                    <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
+                    <button type="submit" class="btn btn-primary btn-sm">Activate</button>
+                </form>
+            {% endif %}
+        </div>
+    </div>
+    {% endfor %}
+</div>
+{% endblock %}

@@ -1,0 +1,82 @@
+{% extends "base.html" %}
+{% block title %}System &amp; Updates{% endblock %}
+{% block page_title %}System Info &amp; Signed Self-Update{% endblock %}
+
+{% block content %}
+{% include "_settings_tabs.html" %}
+<div class="card max-w-2xl mb-6">
+    <div class="card-header">
+        <h2 class="text-base font-semibold">Runtime Information</h2>
+    </div>
+    <div class="card-body text-sm" style="line-height:1.9">
+        <div><strong>Version:</strong> <code>{{ current_version }}</code></div>
+        <div><strong>Platform:</strong> <code>{{ platform }}</code></div>
+        <div><strong>Database Driver:</strong> <code>{{ db_driver }}</code></div>
+        <div class="text-xs text-slate-500 mt-2">
+            CLI equivalents: <code>./app.fcgi -cli check-update</code> &nbsp;|&nbsp; <code>./app.fcgi -cli update</code> &nbsp;|&nbsp; <code>./app.fcgi -cli rollback</code>
+        </div>
+    </div>
+</div>
+
+{% if check_result %}
+<div class="card max-w-2xl mb-6">
+    <div class="card-header">
+        <h2 class="text-base font-semibold">Release Check Result</h2>
+    </div>
+    <div class="card-body text-sm">
+        <p><strong>Latest Version:</strong> <code>{{ check_result.LatestVersion }}</code> (Platform: <code>{{ check_result.Platform }}</code>)</p>
+        {% if check_result.Notes %}<p class="mt-2">{{ check_result.Notes }}</p>{% endif %}
+        {% if check_result.UpdateAvailable %}
+        <form method="post" action="{{ url('/admin/settings/update/apply') }}" class="mt-4" onsubmit="return confirm('Download, verify minisign signature, backup DB/binary, and apply update?')">
+            <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
+            <button type="submit" class="btn btn-primary">Download, Verify &amp; Apply Update</button>
+        </form>
+        {% else %}
+        <p class="mt-2 text-slate-500">You are already running the latest version.</p>
+        {% endif %}
+    </div>
+</div>
+{% endif %}
+
+<div class="card max-w-2xl mb-6">
+    <div class="card-header flex items-center justify-between">
+        <h2 class="text-base font-semibold">Update Source &amp; Minisign Public Key</h2>
+        <form method="post" action="{{ url('/admin/settings/update/check') }}">
+            <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
+            <button type="submit" class="btn btn-sm btn-secondary">Check for Updates</button>
+        </form>
+    </div>
+    <div class="card-body">
+        <form method="post" action="{{ url('/admin/settings/update/config') }}">
+            <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
+
+            <div class="form-group mb-4">
+                <label class="form-label" for="manifest_url">Release Manifest URL</label>
+                <input id="manifest_url" name="manifest_url" type="url" value="{{ manifest_url }}" class="form-input" placeholder="https://releases.example.com/typedock/manifest.json">
+            </div>
+
+            <div class="form-group mb-4">
+                <label class="form-label" for="public_key">Minisign Public Key (<code>RW...</code>)</label>
+                <textarea id="public_key" name="public_key" rows="3" class="form-input" placeholder="RW...">{{ public_key }}</textarea>
+            </div>
+
+            <button type="submit" class="btn btn-primary">Save Update Configuration</button>
+        </form>
+    </div>
+</div>
+
+{% if has_prev_binary %}
+<div class="card max-w-2xl">
+    <div class="card-header">
+        <h2 class="text-base font-semibold">Rollback</h2>
+    </div>
+    <div class="card-body text-sm">
+        <p class="mb-3">A previous binary backup (<code>.prev</code>) is available.</p>
+        <form method="post" action="{{ url('/admin/settings/update/rollback') }}" onsubmit="return confirm('Restore the previous binary?')">
+            <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
+            <button type="submit" class="btn btn-danger">Rollback to Previous Binary</button>
+        </form>
+    </div>
+</div>
+{% endif %}
+{% endblock %}

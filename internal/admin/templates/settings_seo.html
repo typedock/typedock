@@ -1,0 +1,59 @@
+{% extends "base.html" %}
+{% block title %}SEO &amp; Feeds{% endblock %}
+{% block page_title %}SEO, Sitemaps &amp; Feeds{% endblock %}
+
+{% block content %}
+{% include "_settings_tabs.html" %}
+<div class="card max-w-2xl mb-6">
+    <div class="card-header">
+        <h2 class="text-base font-semibold">Auto-Generated Endpoints</h2>
+    </div>
+    <div class="card-body text-sm">
+        <ul style="list-style:disc;padding-left:20px;line-height:1.9">
+            <li>Sitemap Index: <a href="{{ url('/sitemap.xml') }}" target="_blank" rel="noopener"><code>{{ url('/sitemap.xml') }}</code></a></li>
+            <li>RSS 2.0 Feed: <a href="{{ url('/feed') }}" target="_blank" rel="noopener"><code>{{ url('/feed') }}</code></a></li>
+            <li>robots.txt: <a href="{{ url('/robots.txt') }}" target="_blank" rel="noopener"><code>{{ url('/robots.txt') }}</code></a></li>
+        </ul>
+    </div>
+</div>
+
+<div class="card max-w-2xl">
+    <div class="card-header">
+        <h2 class="text-base font-semibold">SEO Defaults</h2>
+    </div>
+    <div class="card-body">
+        <form method="post" action="{{ url('/admin/settings/seo') }}">
+            <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
+
+            <div class="form-group mb-4">
+                <label class="form-label" for="default_robots">Default Meta Robots</label>
+                <input id="default_robots" name="default_robots" type="text" value="{{ seo_default_robots }}" class="form-input" placeholder="index, follow">
+            </div>
+
+            <div class="form-group mb-4">
+                <label class="form-label" for="default_og_image">Default OGP Image URL</label>
+                <input id="default_og_image" name="default_og_image" type="text" value="{{ seo_default_og }}" class="form-input" placeholder="/uploads/... or https://...">
+            </div>
+
+            <div class="form-group mb-4">
+                <label class="form-label" for="twitter_handle">Twitter / X Handle</label>
+                <input id="twitter_handle" name="twitter_handle" type="text" value="{{ seo_twitter_handle }}" class="form-input" placeholder="@yourhandle">
+            </div>
+
+            <div class="form-group mb-4">
+                <label class="flex items-center gap-2 text-sm">
+                    <input type="checkbox" name="robots_disallow_all" value="1" {% if seo_disallow_all %}checked{% endif %}>
+                    <span>Discourage search engines from indexing this site (<code>Disallow: /</code> + <code>noindex</code>)</span>
+                </label>
+            </div>
+
+            <div class="form-group mb-4">
+                <label class="form-label" for="robots_txt">Custom robots.txt (optional, overrides default)</label>
+                <textarea id="robots_txt" name="robots_txt" rows="5" class="form-input" placeholder="User-agent: *&#10;Allow: /">{{ seo_robots_txt }}</textarea>
+            </div>
+
+            <button type="submit" class="btn btn-primary">Save SEO Settings</button>
+        </form>
+    </div>
+</div>
+{% endblock %}
