@@ -1,0 +1,11 @@
+{
+  "name": "TypeDock",
+  "install": "[ ! -d '/agent/repos/typedock' ] || cd '/agent/repos/typedock' || exit $?; bash .cursor/install.sh",
+  "start": "[ ! -d '/agent/repos/typedock' ] || cd '/agent/repos/typedock' || exit $?; bash .cursor/start.sh",
+  "ports": [
+    {
+      "name": "typedock",
+      "port": 8080
+    }
+  ]
+}
