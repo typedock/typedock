@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/typedock/typedock/internal/auth"
+	"github.com/typedock/typedock/internal/cache"
 	"github.com/typedock/typedock/internal/content"
 	"github.com/typedock/typedock/internal/core"
 )
@@ -110,21 +111,37 @@ func (h *Handler) handleAPIOGP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	client := core.NewSafeHTTPClient(6 * time.Second)
-	req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, parsed.String(), nil)
-	if err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
-		return
+	var bodyBytes []byte
+	if h.HTTPFetcher != nil {
+		res, fetchErr := h.HTTPFetcher.Get(r.Context(), cache.FetchOptions{
+			Namespace: "ogp",
+			URL:       parsed.String(),
+			Accept:    "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8",
+			UserAgent: "TypeDock-OGP/1.0",
+			TTL:       1 * time.Hour,
+			MaxBytes:  512 << 10,
+		})
+		if fetchErr != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]any{"error": "failed to fetch URL"})
+			return
+		}
+		bodyBytes = res.Body
+	} else {
+		client := core.NewSafeHTTPClient(6 * time.Second)
+		req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, parsed.String(), nil)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		req.Header.Set("User-Agent", "TypeDock-OGP/1.0")
+		resp, err := client.Do(req)
+		if err != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]any{"error": "failed to fetch URL"})
+			return
+		}
+		defer resp.Body.Close()
+		bodyBytes, _ = io.ReadAll(io.LimitReader(resp.Body, 512<<10))
 	}
-	req.Header.Set("User-Agent", "TypeDock-OGP/1.0")
-	resp, err := client.Do(req)
-	if err != nil {
-		writeJSON(w, http.StatusBadGateway, map[string]any{"error": "failed to fetch URL"})
-		return
-	}
-	defer resp.Body.Close()
-
-	bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 512<<10))
 	doc := string(bodyBytes)
 
 	title := firstNonEmpty(extractMeta(doc, "property", "og:title"), extractMeta(doc, "name", "twitter:title"), extractHTMLTitle(doc), parsed.Host)

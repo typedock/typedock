@@ -19,6 +19,7 @@ import (
 	"github.com/typedock/typedock/internal/admin"
 	"github.com/typedock/typedock/internal/api"
 	"github.com/typedock/typedock/internal/auth"
+	"github.com/typedock/typedock/internal/cache"
 	"github.com/typedock/typedock/internal/component"
 	"github.com/typedock/typedock/internal/content"
 	"github.com/typedock/typedock/internal/core"
@@ -285,7 +286,9 @@ func buildAppWithReload(
 		Users:      authSvc,
 		Site:       siteSvc,
 	})
-	extSvc := external.NewService(database, cfg.AppKey)
+	cacheStore := cache.NewStore(filepath.Join(cfg.DataDir, "cache"))
+	httpFetcher := cache.NewHTTPFetcher(cacheStore, core.NewSafeHTTPClient(10*time.Second), logger)
+	extSvc := external.NewServiceWithFetcher(database, cfg.AppKey, httpFetcher)
 	extSvc.RegisterComponent(compRegistry)
 	compRenderer := component.NewRenderer(compRegistry, slotSvc, themeEngine)
 
@@ -327,6 +330,7 @@ func buildAppWithReload(
 		Slots:          slotSvc,
 		Plugins:        pluginMgr,
 		External:       extSvc,
+		HTTPFetcher:    httpFetcher,
 		Queue:          queueSvc,
 		Mail:           mailSvc,
 		OnConfigReload: onReload,

@@ -14,12 +14,18 @@ func (h *Handler) handleExternalSourceList(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	slug := r.PathValue("slug")
+	srcMeta, err := h.External.GetBySlug(slug)
+	if err != nil || srcMeta == nil || srcMeta.Status != "active" || !srcMeta.ExposePages {
+		h.render404(w, r)
+		return
+	}
+
 	src, items, err := h.External.FetchList(slug, 50)
 	if err != nil {
 		http.Error(w, fmt.Sprintf("External source error: %v", err), http.StatusBadGateway)
 		return
 	}
-	if src == nil || src.Status != "active" {
+	if src == nil || src.Status != "active" || !src.ExposePages {
 		h.render404(w, r)
 		return
 	}
@@ -71,13 +77,19 @@ func (h *Handler) handleExternalSourceDetail(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	slug := r.PathValue("slug")
+	srcMeta, err := h.External.GetBySlug(slug)
+	if err != nil || srcMeta == nil || srcMeta.Status != "active" || !srcMeta.ExposePages {
+		h.render404(w, r)
+		return
+	}
+
 	itemSlug := r.PathValue("item")
 	src, item, err := h.External.FetchDetail(slug, itemSlug)
 	if err != nil {
 		http.Error(w, fmt.Sprintf("External source error: %v", err), http.StatusBadGateway)
 		return
 	}
-	if src == nil || src.Status != "active" || item == nil {
+	if src == nil || src.Status != "active" || !src.ExposePages || item == nil {
 		h.render404(w, r)
 		return
 	}

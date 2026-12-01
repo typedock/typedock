@@ -224,6 +224,10 @@ func RegisterCoreComponents(reg *Registry, deps ProviderDeps) {
 			if author.Slug != "" {
 				authorURL = ctx.URL("/author/" + content.EncodeSlugPath(author.Slug))
 			}
+			avatarURL := author.AvatarPath
+			if avatarURL != "" && strings.HasPrefix(avatarURL, "/") {
+				avatarURL = ctx.URL(avatarURL)
+			}
 			return map[string]any{
 				"author": map[string]any{
 					"id":          author.ID,
@@ -231,7 +235,7 @@ func RegisterCoreComponents(reg *Registry, deps ProviderDeps) {
 					"slug":        author.Slug,
 					"bio":         author.Bio,
 					"website_url": author.WebsiteURL,
-					"avatar_url":  author.AvatarPath,
+					"avatar_url":  avatarURL,
 					"url":         authorURL,
 				},
 			}, nil
@@ -327,7 +331,7 @@ func RegisterCoreComponents(reg *Registry, deps ProviderDeps) {
 		},
 	})
 
-	// 10. link_list (used in kinari footer defaults)
+	// 10. link_list (used in kinari footer defaults and custom slots)
 	reg.Register(&Definition{
 		Type:        "link_list",
 		Label:       "Link List",
@@ -335,6 +339,28 @@ func RegisterCoreComponents(reg *Registry, deps ProviderDeps) {
 		Description: "Static list of labeled links.",
 		Placeable:   []string{"slot"},
 		Template:    "link-list.html",
+		Params: []ParamSpec{
+			{Name: "title", Label: "Heading (optional)", Type: "text", Default: ""},
+			{
+				Name:    "layout",
+				Label:   "Layout",
+				Type:    "select",
+				Default: "vertical",
+				Options: []ParamOption{
+					{Value: "vertical", Label: "Vertical"},
+					{Value: "horizontal", Label: "Horizontal"},
+				},
+			},
+			{Name: "links", Label: "Links array ([{\"label\",\"url\"}])", Type: "json", Hint: "JSON array of {label, url} objects."},
+		},
+		DefaultParams: map[string]any{
+			"title":  "",
+			"layout": "vertical",
+			"links": []map[string]any{
+				{"label": "About", "url": "/about"},
+				{"label": "Contact", "url": "/contact"},
+			},
+		},
 		Provider: func(ctx *RenderContext, params map[string]any) (map[string]any, error) {
 			var links []map[string]any
 			if raw, ok := params["links"].([]any); ok {

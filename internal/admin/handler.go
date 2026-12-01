@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/typedock/typedock/internal/auth"
+	"github.com/typedock/typedock/internal/cache"
 	"github.com/typedock/typedock/internal/component"
 	"github.com/typedock/typedock/internal/content"
 	"github.com/typedock/typedock/internal/core"
@@ -40,6 +41,7 @@ type Handler struct {
 	Slots          *component.SlotService
 	Plugins        *plugin.Manager
 	External       *external.Service
+	HTTPFetcher    *cache.HTTPFetcher
 	Queue          *queue.Queue
 	Mail           *mail.Service
 	OnConfigReload func() (*auth.Service, error)
@@ -1052,7 +1054,9 @@ func (h *Handler) handleThemeSettingsPost(w http.ResponseWriter, r *http.Request
 func (h *Handler) handleSlotsIndex(w http.ResponseWriter, r *http.Request) {
 	m, _ := h.ThemeLoader.Active()
 	placements, _ := h.Slots.ListAll()
-	comps := h.Components.List()
+	curUser := auth.CurrentUser(r.Context())
+	allComps := h.Components.List()
+	comps := make([]*component.Definition, 0, len(allComps))
 
 	var editPlacement *component.SlotPlacement
 	if editID := strings.TrimSpace(r.URL.Query().Get("edit")); editID != "" {
@@ -1061,8 +1065,12 @@ func (h *Handler) handleSlotsIndex(w http.ResponseWriter, r *http.Request) {
 
 	compLabelByType := map[string]string{}
 	compMeta := map[string]map[string]any{}
-	for _, c := range comps {
+	for _, c := range allComps {
 		compLabelByType[c.Type] = c.Label
+		if c.RequiresCapability != "" && !auth.Can(curUser, c.RequiresCapability) {
+			continue
+		}
+		comps = append(comps, c)
 		defaults := map[string]any{}
 		var paramHints []string
 		for _, ps := range c.Params {
@@ -1074,6 +1082,9 @@ func (h *Handler) handleSlotsIndex(w http.ResponseWriter, r *http.Request) {
 				hint = ps.Name + ": " + ps.Label
 			}
 			paramHints = append(paramHints, hint)
+		}
+		for k, v := range c.DefaultParams {
+			defaults[k] = v
 		}
 		defJSON := "{}"
 		if len(defaults) > 0 {
@@ -1178,6 +1189,12 @@ func (h *Handler) handleSlotAdd(w http.ResponseWriter, r *http.Request) {
 	compType := strings.TrimSpace(r.FormValue("component_type"))
 	order, _ := strconv.Atoi(r.FormValue("sort_order"))
 
+	if reqCap := h.Components.RequiredCapability(compType); reqCap != "" && !auth.Can(auth.CurrentUser(r.Context()), reqCap) {
+		setFlash(w, r, "error", "You do not have permission to place this component.")
+		http.Redirect(w, r, core.URL(r.Context(), "/admin/slots"), http.StatusFound)
+		return
+	}
+
 	params, err := parseSlotParamsJSON(r.FormValue("params"))
 	if err != nil {
 		setFlash(w, r, "error", err.Error())
@@ -1197,6 +1214,12 @@ func (h *Handler) handleSlotUpdate(w http.ResponseWriter, r *http.Request) {
 	slotName := strings.TrimSpace(r.FormValue("slot_name"))
 	compType := strings.TrimSpace(r.FormValue("component_type"))
 	order, _ := strconv.Atoi(r.FormValue("sort_order"))
+
+	if reqCap := h.Components.RequiredCapability(compType); reqCap != "" && !auth.Can(auth.CurrentUser(r.Context()), reqCap) {
+		setFlash(w, r, "error", "You do not have permission to place this component.")
+		http.Redirect(w, r, core.URL(r.Context(), "/admin/slots?edit="+id), http.StatusFound)
+		return
+	}
 
 	params, err := parseSlotParamsJSON(r.FormValue("params"))
 	if err != nil {

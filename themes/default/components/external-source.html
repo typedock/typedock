@@ -1,0 +1,54 @@
+{% if items %}
+<section class="widget td-external-source td-external-source--{{ layout }}">
+    {% if title %}<h3 class="widget-title td-external-source-title">{{ title }}</h3>{% endif %}
+    {% if layout == "list" %}
+    <ul class="td-external-source-list">
+        {% for item in items %}
+        <li class="td-external-source-list-item">
+            {% if item.url %}
+                <a href="{{ item.url }}"{% if item.is_external %} target="_blank" rel="noopener noreferrer"{% endif %}>{{ item.title }}</a>
+            {% else %}
+                <span>{{ item.title }}</span>
+            {% endif %}
+            {% if show_date and item.date %}
+                <time class="td-external-source-date" datetime="{{ item.published_at }}">{{ item.date }}</time>
+            {% endif %}
+        </li>
+        {% endfor %}
+    </ul>
+    {% else %}
+    <div class="td-external-source-grid">
+        {% for item in items %}
+        <article class="td-external-card{% if not item.has_image %} td-external-card--text-only{% endif %}">
+            {% if item.has_image %}
+                {% if item.url %}
+                <a class="td-external-card-media" href="{{ item.url }}"{% if item.is_external %} target="_blank" rel="noopener noreferrer"{% endif %} aria-label="{{ item.title }}">
+                    <img src="{{ item.image_url }}" alt="{{ item.title }}" loading="lazy">
+                </a>
+                {% else %}
+                <div class="td-external-card-media">
+                    <img src="{{ item.image_url }}" alt="{{ item.title }}" loading="lazy">
+                </div>
+                {% endif %}
+            {% endif %}
+            <div class="td-external-card-body">
+                <h4 class="td-external-card-title">
+                    {% if item.url %}
+                    <a href="{{ item.url }}"{% if item.is_external %} target="_blank" rel="noopener noreferrer"{% endif %}>{{ item.title }}</a>
+                    {% else %}
+                    {{ item.title }}
+                    {% endif %}
+                </h4>
+                {% if show_date and item.date %}
+                    <time class="td-external-card-date" datetime="{{ item.published_at }}">{{ item.date }}</time>
+                {% endif %}
+                {% if show_excerpt and item.excerpt %}
+                    <p class="td-external-card-excerpt">{{ item.excerpt }}</p>
+                {% endif %}
+            </div>
+        </article>
+        {% endfor %}
+    </div>
+    {% endif %}
+</section>
+{% endif %}

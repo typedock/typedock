@@ -6,7 +6,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
-## [0.1.0] - TBD
+## [0.2.0] - 2026-12-01
+
+### Added
+- Shared 2-tier HTTP cache (`internal/cache`): L1 in-memory + L2 atomic file-backed cache (`storage/cache/`), cross-process `.generation` invalidation, `singleflight` request coalescing, `ETag`/`Last-Modified` (`304 Not Modified`) revalidation, and `Stale-If-Error` with retry cooldown. Wired into External Sources and OGP link-preview fetches.
+- Built-in `rss` External Source provider supporting RSS 2.0, Atom 1.0, YouTube channel/playlist feeds (`yt:videoId`, `media:group/media:thumbnail`, `media:description`), and Media RSS using Go's standard library (`CGO_ENABLED=0`).
+- Source-level `expose_pages` toggle (`20240001000022_AddExternalSourceExposePages`) allowing External Sources to run as component-only (returning 404 on `/sources/{slug}*` and linking externally by default, as default for `rss`) or generate public CMS pages.
+- Declarative theme template (`themes/default/components/external-source.html`) and fallback renderer for the `external_source` component with `cards` (including clean text-only cards when an item has no image) and `list` layouts, full `Params` schema, and `link_mode` (`internal` / `external`) override.
+
+### Changed
+- Added `Params` / `DefaultParams` to `link_list` and optional heading rendering in `themes/default/components/link-list.html`; merged `DefaultParams` into the Slot admin defaults helper.
+- Enforced component `RequiresCapability` checks in Slot admin add/update/list handlers.
+
+### Fixed
+- Fixed duplicate `author_profile` (and `related_posts`) rendering below single posts in `kinari` and `default` themes caused by legacy `after_post` slot seeding alongside `after_content`, and added migration `20240001000023_MigrateLegacyAfterPostSlot` to deduplicate existing databases.
+- Applied base-path-aware URL resolution to `author_profile` relative avatar paths.
+
+## [0.1.0] - 2026-11-30
 
 Initial Go single-binary release of TypeDock.
 

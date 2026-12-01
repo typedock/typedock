@@ -6,8 +6,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"html"
-	"io"
-	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
@@ -31,13 +29,17 @@ type Item struct {
 	Raw         map[string]any `json:"raw,omitempty"`
 }
 
-// Provider fetches normalized lists and single detail items from an external API.
+// fetchFunc retrieves raw response bytes for a URL using the service's cached HTTP fetcher.
+type fetchFunc func(rawURL string, headers map[string]string) ([]byte, error)
+
+// Provider fetches normalized lists and single detail items from an external API or feed.
 type Provider interface {
-	FetchList(client *http.Client, cfg, creds, mapping map[string]string, limit int) ([]Item, error)
-	FetchDetail(client *http.Client, cfg, creds, mapping map[string]string, itemSlug string) (*Item, error)
+	FetchList(get fetchFunc, cfg, creds, mapping map[string]string, limit int) ([]Item, error)
+	FetchDetail(get fetchFunc, cfg, creds, mapping map[string]string, itemSlug string) (*Item, error)
 }
 
 var builtinProviders = map[string]Provider{
+	"rss":            rssProvider{},
 	"generic_json":   genericJSONProvider{},
 	"wordpress_rest": wordpressRESTProvider{},
 	"github_issues":  githubIssuesProvider{},
@@ -47,34 +49,13 @@ var builtinProviders = map[string]Provider{
 
 // SupportedProviders returns the list of built-in external source provider keys.
 func SupportedProviders() []string {
-	return []string{"generic_json", "wordpress_rest", "github_issues", "github_docs", "contentful"}
+	return []string{"rss", "generic_json", "wordpress_rest", "github_issues", "github_docs", "contentful"}
 }
 
-func doJSONGet(client *http.Client, rawURL string, headers map[string]string) ([]byte, error) {
-	req, err := http.NewRequest(http.MethodGet, rawURL, nil)
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Accept", "application/json")
-	req.Header.Set("User-Agent", "TypeDock-ExternalSource/1.0")
-	for k, v := range headers {
-		if v != "" {
-			req.Header.Set(k, v)
-		}
-	}
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
-	if err != nil {
-		return nil, err
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("upstream status %d: %s", resp.StatusCode, strings.TrimSpace(string(body[:min(len(body), 200)])))
-	}
-	return body, nil
+// DefaultExposePages returns whether a provider generates public CMS pages (/sources/{slug}) by default.
+// RSS/Atom/YouTube feeds default to component-only (external links); API/CMS sources default to generating pages.
+func DefaultExposePages(provider string) bool {
+	return strings.TrimSpace(provider) != "rss"
 }
 
 func renderMarkdownHTML(md string) string {
@@ -132,12 +113,15 @@ func (p genericJSONProvider) authHeaders(cfg, creds map[string]string) map[strin
 	return h
 }
 
-func (p genericJSONProvider) FetchList(client *http.Client, cfg, creds, mapping map[string]string, limit int) ([]Item, error) {
+func (p genericJSONProvider) FetchList(get fetchFunc, cfg, creds, mapping map[string]string, limit int) ([]Item, error) {
 	endpoint := strings.TrimSpace(cfg["endpoint"])
+	if endpoint == "" {
+		endpoint = strings.TrimSpace(cfg["url"])
+	}
 	if endpoint == "" {
 		return nil, fmt.Errorf("generic_json requires config.endpoint")
 	}
-	raw, err := doJSONGet(client, endpoint, p.authHeaders(cfg, creds))
+	raw, err := get(endpoint, p.authHeaders(cfg, creds))
 	if err != nil {
 		return nil, err
 	}
@@ -188,8 +172,8 @@ func (p genericJSONProvider) FetchList(client *http.Client, cfg, creds, mapping 
 	return items, nil
 }
 
-func (p genericJSONProvider) FetchDetail(client *http.Client, cfg, creds, mapping map[string]string, itemSlug string) (*Item, error) {
-	items, err := p.FetchList(client, cfg, creds, mapping, 100)
+func (p genericJSONProvider) FetchDetail(get fetchFunc, cfg, creds, mapping map[string]string, itemSlug string) (*Item, error) {
+	items, err := p.FetchList(get, cfg, creds, mapping, 100)
 	if err != nil {
 		return nil, err
 	}
@@ -219,7 +203,7 @@ type wpPostDTO struct {
 	Content wpRendered `json:"content"`
 }
 
-func (p wordpressRESTProvider) FetchList(client *http.Client, cfg, creds, mapping map[string]string, limit int) ([]Item, error) {
+func (p wordpressRESTProvider) FetchList(get fetchFunc, cfg, creds, mapping map[string]string, limit int) ([]Item, error) {
 	base := strings.TrimRight(strings.TrimSpace(cfg["base_url"]), "/")
 	if base == "" {
 		return nil, fmt.Errorf("wordpress_rest requires config.base_url")
@@ -228,7 +212,7 @@ func (p wordpressRESTProvider) FetchList(client *http.Client, cfg, creds, mappin
 		limit = 20
 	}
 	u := fmt.Sprintf("%s/wp-json/wp/v2/posts?per_page=%d", base, limit)
-	raw, err := doJSONGet(client, u, map[string]string{"Authorization": bearerIfSet(creds["bearer_token"])})
+	raw, err := get(u, map[string]string{"Authorization": bearerIfSet(creds["bearer_token"])})
 	if err != nil {
 		return nil, err
 	}
@@ -251,13 +235,13 @@ func (p wordpressRESTProvider) FetchList(client *http.Client, cfg, creds, mappin
 	return out, nil
 }
 
-func (p wordpressRESTProvider) FetchDetail(client *http.Client, cfg, creds, mapping map[string]string, itemSlug string) (*Item, error) {
+func (p wordpressRESTProvider) FetchDetail(get fetchFunc, cfg, creds, mapping map[string]string, itemSlug string) (*Item, error) {
 	base := strings.TrimRight(strings.TrimSpace(cfg["base_url"]), "/")
 	if base == "" {
 		return nil, fmt.Errorf("wordpress_rest requires config.base_url")
 	}
 	u := fmt.Sprintf("%s/wp-json/wp/v2/posts?slug=%s", base, url.QueryEscape(itemSlug))
-	raw, err := doJSONGet(client, u, map[string]string{"Authorization": bearerIfSet(creds["bearer_token"])})
+	raw, err := get(u, map[string]string{"Authorization": bearerIfSet(creds["bearer_token"])})
 	if err != nil {
 		return nil, err
 	}
@@ -288,7 +272,7 @@ func (p githubIssuesProvider) apiBase(cfg map[string]string) string {
 	return "https://api.github.com"
 }
 
-func (p githubIssuesProvider) FetchList(client *http.Client, cfg, creds, mapping map[string]string, limit int) ([]Item, error) {
+func (p githubIssuesProvider) FetchList(get fetchFunc, cfg, creds, mapping map[string]string, limit int) ([]Item, error) {
 	repo := strings.Trim(strings.TrimSpace(cfg["repo"]), "/")
 	if repo == "" {
 		return nil, fmt.Errorf("github_issues requires config.repo (owner/repo)")
@@ -305,7 +289,7 @@ func (p githubIssuesProvider) FetchList(client *http.Client, cfg, creds, mapping
 		q.Set("labels", lbl)
 	}
 	u := fmt.Sprintf("%s/repos/%s/issues?%s", p.apiBase(cfg), repo, q.Encode())
-	raw, err := doJSONGet(client, u, map[string]string{"Authorization": bearerIfSet(creds["token"])})
+	raw, err := get(u, map[string]string{"Authorization": bearerIfSet(creds["token"])})
 	if err != nil {
 		return nil, err
 	}
@@ -342,8 +326,8 @@ func (p githubIssuesProvider) FetchList(client *http.Client, cfg, creds, mapping
 	return out, nil
 }
 
-func (p githubIssuesProvider) FetchDetail(client *http.Client, cfg, creds, mapping map[string]string, itemSlug string) (*Item, error) {
-	items, err := p.FetchList(client, cfg, creds, mapping, 50)
+func (p githubIssuesProvider) FetchDetail(get fetchFunc, cfg, creds, mapping map[string]string, itemSlug string) (*Item, error) {
+	items, err := p.FetchList(get, cfg, creds, mapping, 50)
 	if err != nil {
 		return nil, err
 	}
@@ -366,7 +350,7 @@ func (p githubDocsProvider) apiBase(cfg map[string]string) string {
 	return "https://api.github.com"
 }
 
-func (p githubDocsProvider) FetchList(client *http.Client, cfg, creds, mapping map[string]string, limit int) ([]Item, error) {
+func (p githubDocsProvider) FetchList(get fetchFunc, cfg, creds, mapping map[string]string, limit int) ([]Item, error) {
 	repo := strings.Trim(strings.TrimSpace(cfg["repo"]), "/")
 	if repo == "" {
 		return nil, fmt.Errorf("github_docs requires config.repo (owner/repo)")
@@ -376,7 +360,7 @@ func (p githubDocsProvider) FetchList(client *http.Client, cfg, creds, mapping m
 		dirPath = "docs"
 	}
 	u := fmt.Sprintf("%s/repos/%s/contents/%s", p.apiBase(cfg), repo, dirPath)
-	raw, err := doJSONGet(client, u, map[string]string{"Authorization": bearerIfSet(creds["token"])})
+	raw, err := get(u, map[string]string{"Authorization": bearerIfSet(creds["token"])})
 	if err != nil {
 		return nil, err
 	}
@@ -409,7 +393,7 @@ func (p githubDocsProvider) FetchList(client *http.Client, cfg, creds, mapping m
 	return out, nil
 }
 
-func (p githubDocsProvider) FetchDetail(client *http.Client, cfg, creds, mapping map[string]string, itemSlug string) (*Item, error) {
+func (p githubDocsProvider) FetchDetail(get fetchFunc, cfg, creds, mapping map[string]string, itemSlug string) (*Item, error) {
 	repo := strings.Trim(strings.TrimSpace(cfg["repo"]), "/")
 	dirPath := strings.Trim(strings.TrimSpace(cfg["path"]), "/")
 	if dirPath == "" {
@@ -417,7 +401,7 @@ func (p githubDocsProvider) FetchDetail(client *http.Client, cfg, creds, mapping
 	}
 	filePath := dirPath + "/" + strings.TrimSuffix(itemSlug, ".md") + ".md"
 	u := fmt.Sprintf("%s/repos/%s/contents/%s", p.apiBase(cfg), repo, filePath)
-	raw, err := doJSONGet(client, u, map[string]string{"Authorization": bearerIfSet(creds["token"])})
+	raw, err := get(u, map[string]string{"Authorization": bearerIfSet(creds["token"])})
 	if err != nil {
 		return nil, err
 	}
@@ -451,7 +435,7 @@ func (p githubDocsProvider) FetchDetail(client *http.Client, cfg, creds, mapping
 
 type contentfulProvider struct{}
 
-func (p contentfulProvider) FetchList(client *http.Client, cfg, creds, mapping map[string]string, limit int) ([]Item, error) {
+func (p contentfulProvider) FetchList(get fetchFunc, cfg, creds, mapping map[string]string, limit int) ([]Item, error) {
 	spaceID := strings.TrimSpace(cfg["space_id"])
 	if spaceID == "" {
 		return nil, fmt.Errorf("contentful requires config.space_id")
@@ -472,7 +456,7 @@ func (p contentfulProvider) FetchList(client *http.Client, cfg, creds, mapping m
 		q.Set("limit", strconv.Itoa(limit))
 	}
 	u := fmt.Sprintf("%s/spaces/%s/environments/%s/entries?%s", base, url.PathEscape(spaceID), url.PathEscape(env), q.Encode())
-	raw, err := doJSONGet(client, u, map[string]string{"Authorization": bearerIfSet(creds["access_token"])})
+	raw, err := get(u, map[string]string{"Authorization": bearerIfSet(creds["access_token"])})
 	if err != nil {
 		return nil, err
 	}
@@ -512,8 +496,8 @@ func (p contentfulProvider) FetchList(client *http.Client, cfg, creds, mapping m
 	return out, nil
 }
 
-func (p contentfulProvider) FetchDetail(client *http.Client, cfg, creds, mapping map[string]string, itemSlug string) (*Item, error) {
-	items, err := p.FetchList(client, cfg, creds, mapping, 100)
+func (p contentfulProvider) FetchDetail(get fetchFunc, cfg, creds, mapping map[string]string, itemSlug string) (*Item, error) {
+	items, err := p.FetchList(get, cfg, creds, mapping, 100)
 	if err != nil {
 		return nil, err
 	}

@@ -520,7 +520,60 @@ func allMigrations() []Migration {
 			Name:    "DecodeTermSlugs",
 			Fn:      decodeTermSlugs,
 		},
+		{
+			Version: "20240001000022",
+			Name:    "AddExternalSourceExposePages",
+			SQL: []string{
+				`ALTER TABLE external_sources ADD COLUMN expose_pages INTEGER NOT NULL DEFAULT 1`,
+			},
+		},
+		{
+			Version: "20240001000023",
+			Name:    "MigrateLegacyAfterPostSlot",
+			Fn:      migrateLegacyAfterPostSlot,
+		},
 	}
+}
+
+func migrateLegacyAfterPostSlot(d *DB) error {
+	rows, err := d.Query(`SELECT id, component_type FROM slot_placements WHERE slot_name = 'after_post'`)
+	if err != nil {
+		return nil
+	}
+	type legacyRow struct{ id, comp string }
+	var legacy []legacyRow
+	for rows.Next() {
+		var r legacyRow
+		if err := rows.Scan(&r.id, &r.comp); err == nil {
+			legacy = append(legacy, r)
+		}
+	}
+	_ = rows.Close()
+	if len(legacy) == 0 {
+		return nil
+	}
+
+	existing := map[string]bool{}
+	erows, err := d.Query(`SELECT component_type FROM slot_placements WHERE slot_name = 'after_content'`)
+	if err == nil {
+		for erows.Next() {
+			var comp string
+			if err := erows.Scan(&comp); err == nil {
+				existing[comp] = true
+			}
+		}
+		_ = erows.Close()
+	}
+
+	for _, it := range legacy {
+		if existing[it.comp] {
+			_, _ = d.Exec(`DELETE FROM slot_placements WHERE id = ?`, it.id)
+		} else {
+			_, _ = d.Exec(`UPDATE slot_placements SET slot_name = 'after_content' WHERE id = ?`, it.id)
+			existing[it.comp] = true
+		}
+	}
+	return nil
 }
 
 func decodeTermSlugs(d *DB) error {

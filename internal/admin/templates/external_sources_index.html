@@ -14,7 +14,7 @@
                 <tr>
                     <th>Name</th>
                     <th>Provider</th>
-                    <th>Public Route</th>
+                    <th>Pages / Component Slug</th>
                     <th>Cache TTL</th>
                     <th>Credentials</th>
                     <th>Actions</th>
@@ -28,13 +28,25 @@
                         {% if src.Description %}<div class="text-xs text-slate-500">{{ src.Description }}</div>{% endif %}
                     </td>
                     <td><code>{{ src.Provider }}</code></td>
-                    <td><a href="{{ url('/sources/' + src.Slug) }}" target="_blank" rel="noopener"><code>/sources/{{ src.Slug }}</code></a></td>
+                    <td>
+                        {% if src.ExposePages %}
+                            <a href="{{ url('/sources/' + src.Slug) }}" target="_blank" rel="noopener"><code>/sources/{{ src.Slug }}</code></a>
+                            <div class="text-xs text-slate-500">Default link: internal</div>
+                        {% else %}
+                            <span class="badge" style="background:#f1f5f9;color:#475569">Component only</span>
+                            <div class="text-xs text-slate-500 mt-1">slug: <code>{{ src.Slug }}</code> · Default link: external</div>
+                        {% endif %}
+                    </td>
                     <td>{{ src.CacheTTLSeconds }}s</td>
                     <td>{% if src.HasCredentials %}Encrypted (AES-GCM){% else %}None{% endif %}</td>
-                    <td class="flex gap-2">
+                    <td class="flex gap-2" style="flex-wrap:wrap">
                         <form method="post" action="{{ url('/admin/external-sources/' + src.ID + '/test') }}">
                             <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
                             <button type="submit" class="btn btn-sm btn-secondary">Test</button>
+                        </form>
+                        <form method="post" action="{{ url('/admin/external-sources/' + src.ID + '/toggle-pages') }}">
+                            <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
+                            <button type="submit" class="btn btn-sm btn-ghost">{% if src.ExposePages %}Disable Pages{% else %}Enable Pages{% endif %}</button>
                         </form>
                         <form method="post" action="{{ url('/admin/external-sources/' + src.ID + '/clear-cache') }}">
                             <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
@@ -50,7 +62,7 @@
             </tbody>
         </table>
         {% else %}
-        <p class="text-sm text-slate-500">No external sources configured yet. Add a JSON API, WordPress REST API, GitHub Issues/Docs, or Contentful source below.</p>
+        <p class="text-sm text-slate-500">No external sources configured yet. Add an RSS/Atom/YouTube feed, JSON API, WordPress REST API, GitHub Issues/Docs, or Contentful source below.</p>
         {% endif %}
     </div>
 </div>
@@ -65,17 +77,17 @@
 
             <div class="form-group mb-4">
                 <label class="form-label" for="name">Name</label>
-                <input id="name" name="name" type="text" required class="form-input" placeholder="Release Notes">
+                <input id="name" name="name" type="text" required class="form-input" placeholder="YouTube Videos">
             </div>
 
             <div class="form-group mb-4">
-                <label class="form-label" for="slug">Slug (optional)</label>
-                <input id="slug" name="slug" type="text" class="form-input" placeholder="releases">
+                <label class="form-label" for="slug">Slug (optional — used in <code>external_source</code> component &amp; routes)</label>
+                <input id="slug" name="slug" type="text" class="form-input" placeholder="youtube">
             </div>
 
             <div class="form-group mb-4">
                 <label class="form-label" for="description">Description</label>
-                <input id="description" name="description" type="text" class="form-input" placeholder="Synced read-only content from external API">
+                <input id="description" name="description" type="text" class="form-input" placeholder="Latest videos or posts from external feed">
             </div>
 
             <div class="form-group mb-4">
@@ -88,8 +100,17 @@
             </div>
 
             <div class="form-group mb-4">
-                <label class="form-label" for="endpoint_url">Endpoint URL or Repo (e.g. <code>https://api.example.com/items</code> or <code>owner/repo</code>)</label>
-                <input id="endpoint_url" name="endpoint_url" type="text" class="form-input" placeholder="https://example.com/api/posts">
+                <label class="form-label" for="expose_pages">Public Pages &amp; Default Component Link</label>
+                <select id="expose_pages" name="expose_pages" class="form-input">
+                    <option value="0">Component only (no /sources/{slug} pages — default link: external)</option>
+                    <option value="1">Generate CMS pages (/sources/{slug} — default link: internal)</option>
+                </select>
+                <p class="text-xs text-slate-500 mt-1">RSS/Atom/YouTube feeds default to component-only (external links). You can still override <code>link_mode</code> per component placement.</p>
+            </div>
+
+            <div class="form-group mb-4">
+                <label class="form-label" for="endpoint_url">Feed / Endpoint URL or Repo (e.g. YouTube/RSS feed URL, <code>https://api.example.com/items</code>, or <code>owner/repo</code>)</label>
+                <input id="endpoint_url" name="endpoint_url" type="text" class="form-input" placeholder="https://www.youtube.com/feeds/videos.xml?channel_id=UC...">
             </div>
 
             <div class="form-group mb-4">
@@ -116,4 +137,34 @@
         </form>
     </div>
 </div>
+
+<script>
+(function(){
+  var provEl = document.getElementById('provider');
+  var exposeEl = document.getElementById('expose_pages');
+  var urlEl = document.getElementById('endpoint_url');
+  if (!provEl || !exposeEl) return;
+  var userTouchedExpose = false;
+  exposeEl.addEventListener('change', function() { userTouchedExpose = true; });
+  var placeholders = {
+    rss: 'https://www.youtube.com/feeds/videos.xml?channel_id=UC... or https://example.com/feed.xml',
+    generic_json: 'https://api.example.com/items',
+    wordpress_rest: 'https://blog.example.com',
+    github_issues: 'owner/repo',
+    github_docs: 'owner/repo',
+    contentful: ''
+  };
+  function syncProvider() {
+    var p = provEl.value;
+    if (!userTouchedExpose) {
+      exposeEl.value = (p === 'rss') ? '0' : '1';
+    }
+    if (urlEl && placeholders[p] !== undefined) {
+      urlEl.placeholder = placeholders[p];
+    }
+  }
+  provEl.addEventListener('change', syncProvider);
+  syncProvider();
+})();
+</script>
 {% endblock %}

@@ -117,7 +117,7 @@ func (d *DB) SeedInitial(opts SeedOptions) (string, error) {
 		}
 	}
 
-	// Seed default sidebar slot placements if none exist
+	// Seed default sidebar and after_content slot placements if none exist
 	var slotCount int
 	_ = d.QueryRow(`SELECT COUNT(*) FROM slot_placements`).Scan(&slotCount)
 	if slotCount == 0 {
@@ -130,8 +130,8 @@ func (d *DB) SeedInitial(opts SeedOptions) (string, error) {
 			{"sidebar", "latest_posts", `{"limit":5,"title":"Recent Posts"}`, 1},
 			{"sidebar", "category_list", `{"title":"Categories","show_count":true}`, 2},
 			{"sidebar", "tag_cloud", `{"title":"Tags"}`, 3},
-			{"after_post", "author_profile", `{}`, 0},
-			{"after_post", "related_posts", `{"limit":4,"title":"Related Posts"}`, 1},
+			{"after_content", "author_profile", `{}`, 0},
+			{"after_content", "related_posts", `{"limit":4,"title":"Related Posts"}`, 1},
 		}
 		for _, p := range placements {
 			_, _ = d.Exec(`

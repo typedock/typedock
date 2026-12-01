@@ -148,10 +148,24 @@ func TestPhase3EndToEndWorkflow(t *testing.T) {
 		t.Fatalf("expected GET /admin/queue to return 404 after removal, got %d", resp.StatusCode)
 	}
 
-	// 3c. Verify Slot placement create & edit workflow
+	// 3c. Verify Slot placement create & edit workflow and component metadata defaults
 	resp, _ = client.Get(base + "/admin/slots")
 	slotsHTMLBytes, _ := io.ReadAll(resp.Body)
 	resp.Body.Close()
+	if !strings.Contains(string(slotsHTMLBytes), `\"links\"`) || !strings.Contains(string(slotsHTMLBytes), `\"slug\"`) {
+		t.Fatalf("expected link_list and external_source default params in /admin/slots metadata")
+	}
+
+	// 3d. Verify author_profile is rendered only once on single post page (no legacy after_post duplicate)
+	resp, err = client.Get(base + "/posts/welcome-to-typedock")
+	if err != nil || resp.StatusCode != 200 {
+		t.Fatalf("GET /posts/welcome-to-typedock: err=%v status=%d", err, resp.StatusCode)
+	}
+	welcomeHTML, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if got := strings.Count(string(welcomeHTML), `class="author-profile"`); got != 1 {
+		t.Fatalf("expected author-profile once on post page, got %d", got)
+	}
 	csrf = extractCSRF(t, string(slotsHTMLBytes))
 	resp, err = client.PostForm(base+"/admin/slots", url.Values{
 		"_csrf_token":    {csrf},
@@ -196,7 +210,8 @@ func TestPhase3EndToEndWorkflow(t *testing.T) {
 		t.Fatalf("expected updated slot placement (order=25, count=7), got %+v err=%v", updatedSlot, err)
 	}
 
-	// 4. Create an External Source via Admin UI (with AES-GCM encrypted credential)
+	// 4. Create External Sources via Admin UI:
+	// 4a. generic_json with AES-GCM encrypted credential (expose_pages=1 by default)
 	resp, _ = client.Get(base + "/admin/external-sources")
 	extHTML, _ := io.ReadAll(resp.Body)
 	resp.Body.Close()
@@ -218,6 +233,34 @@ func TestPhase3EndToEndWorkflow(t *testing.T) {
 	resp.Body.Close()
 	if !strings.Contains(string(extListHTML), "Partner Feed") || !strings.Contains(string(extListHTML), "Encrypted (AES-GCM)") {
 		t.Fatalf("expected created external source with encrypted credentials in admin UI")
+	}
+
+	// 4b. rss source defaults to component-only (expose_pages=0) and returns 404 on /sources/{slug} and /sources/{slug}/{item}
+	resp, err = client.PostForm(base+"/admin/external-sources", url.Values{
+		"_csrf_token":       {csrf},
+		"name":              {"YouTube Channel"},
+		"slug":              {"yt-channel"},
+		"provider":          {"rss"},
+		"endpoint_url":      {"https://www.youtube.com/feeds/videos.xml?channel_id=UC123"},
+		"cache_ttl_seconds": {"600"},
+	})
+	if err != nil || resp.StatusCode != 200 {
+		t.Fatalf("POST /admin/external-sources (rss): %v %d", err, resp.StatusCode)
+	}
+	rssListHTML, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if !strings.Contains(string(rssListHTML), "YouTube Channel") || !strings.Contains(string(rssListHTML), "Component only") {
+		t.Fatalf("expected created RSS source to show Component only badge in admin UI")
+	}
+	for _, route := range []string{"/sources/yt-channel", "/sources/yt-channel/some-video"} {
+		resp, err := client.Get(base + route)
+		if err != nil {
+			t.Fatalf("GET %s: %v", route, err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != 404 {
+			t.Fatalf("expected 404 for component-only source route %s, got %d", route, resp.StatusCode)
+		}
 	}
 
 	// 5. Scheduled post publishing via POST /sub/admin/api/queue/tick

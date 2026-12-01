@@ -125,6 +125,7 @@ type Definition struct {
 	RequiresCapability string // e.g. "content:unfiltered_html"
 	Provider           Provider
 	RenderDirect       func(ctx *RenderContext, params map[string]any) (string, error) // optional override for JS plugins
+	FallbackRender     func(ctx *RenderContext, data map[string]any) (string, error)   // optional built-in HTML renderer used when Template is absent or Exec is nil
 }
 
 // EditorSchema returns the metadata object expected by window.typedockComponentDefs[type] in editor.bundle.js.
@@ -253,6 +254,19 @@ func (r *Renderer) Render(compType string, params map[string]any, ctx *RenderCon
 		for k, v := range provided {
 			data[k] = v
 		}
+	}
+	if def.Template != "" && r.Exec != nil {
+		out, err := r.Exec.RenderComponent(def.Template, data)
+		if err == nil {
+			return out, nil
+		}
+		if def.FallbackRender != nil {
+			return def.FallbackRender(ctx, data)
+		}
+		return "", err
+	}
+	if def.FallbackRender != nil {
+		return def.FallbackRender(ctx, data)
 	}
 	if r.Exec == nil {
 		return "", fmt.Errorf("template executor not configured")
