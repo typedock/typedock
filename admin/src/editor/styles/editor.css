@@ -129,18 +129,29 @@
 }
 .typedock-editor figure.editor-image .image-resize-handle {
   position: absolute;
-  right: -6px;
-  bottom: -6px;
-  width: 14px;
-  height: 14px;
+  right: -7px;
+  bottom: -7px;
+  width: 16px;
+  height: 16px;
   background: #1be0bb;
   border: 2px solid #fff;
   border-radius: 50%;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.25);
   cursor: nwse-resize;
+  touch-action: none;
+  user-select: none;
+  z-index: 6;
   opacity: 0;
   transition: opacity 0.15s;
 }
-.typedock-editor figure.editor-image:hover .image-resize-handle { opacity: 1; }
+.typedock-editor figure.editor-image:hover .image-resize-handle,
+.typedock-editor figure.editor-image.ProseMirror-selectednode .image-resize-handle,
+.typedock-editor figure.editor-image.is-resizing .image-resize-handle {
+  opacity: 1;
+}
+.typedock-editor figure.editor-image.is-resizing {
+  user-select: none;
+}
 
 .typedock-editor figure.editor-image .image-align-bar {
   position: absolute;
@@ -154,7 +165,13 @@
   padding: 4px;
   z-index: 5;
 }
-.typedock-editor figure.editor-image:hover .image-align-bar { display: flex; }
+.typedock-editor figure.editor-image:hover .image-align-bar,
+.typedock-editor figure.editor-image.ProseMirror-selectednode .image-align-bar {
+  display: flex;
+}
+.typedock-editor figure.editor-image.is-resizing .image-align-bar {
+  display: none;
+}
 .typedock-editor figure.editor-image .image-align-bar button {
   background: transparent; color: #fff; border: 0; padding: 4px 8px;
   font-size: 12px; cursor: pointer; border-radius: 3px;
@@ -162,16 +179,31 @@
 .typedock-editor figure.editor-image .image-align-bar button.is-active { background: #11c7a5; color: #050706; }
 
 .typedock-editor figcaption.image-caption {
+  margin-top: 0.5em;
   text-align: center;
+}
+.typedock-editor .image-caption-input {
+  display: block;
+  width: 100%;
+  min-width: 12em;
+  border: 0;
+  border-bottom: 1px solid transparent;
+  background: transparent;
+  text-align: center;
+  font: inherit;
   font-size: 0.875em;
   color: #6b7280;
-  margin-top: 0.5em;
+  padding: 2px 4px;
   outline: none;
-  min-height: 1em;
+  box-sizing: border-box;
+  cursor: text;
 }
-.typedock-editor figcaption.image-caption:empty::before {
-  content: attr(data-placeholder);
-  color: #d1d5db;
+.typedock-editor .image-caption-input::placeholder {
+  color: #9ca3af;
+}
+.typedock-editor .image-caption-input:hover,
+.typedock-editor .image-caption-input:focus {
+  border-bottom-color: #1be0bb;
 }
 
 /* Bookmark */

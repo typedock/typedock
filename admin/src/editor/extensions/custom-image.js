@@ -41,9 +41,37 @@ export const CustomImage = Image.extend({
 
   addNodeView() {
     return ({ node, editor, getPos }) => {
+      let currentNode = node
+
+      const updateSelf = (attrs) => {
+        if (typeof getPos !== 'function') return
+        const pos = getPos()
+        if (typeof pos !== 'number') return
+        const live = editor.state.doc.nodeAt(pos)
+        if (!live || live.type.name !== 'image') return
+        const tr = editor.state.tr.setNodeMarkup(pos, undefined, {
+          ...live.attrs,
+          ...attrs,
+        })
+        editor.view.dispatch(tr)
+      }
+
       const figure = document.createElement('figure')
-      figure.className = `editor-image editor-image--${node.attrs.align || 'center'}`
+      figure.className = `editor-image editor-image--${currentNode.attrs.align || 'center'}`
       figure.contentEditable = 'false'
+
+      // Prevent HTML5 drag on the figure from hijacking resize handle drags or
+      // text selection inside the caption input.
+      figure.addEventListener('dragstart', (e) => {
+        const target = e.target
+        if (
+          target instanceof Element &&
+          target.closest('.image-resize-handle, .image-align-bar, .image-caption')
+        ) {
+          e.preventDefault()
+          e.stopPropagation()
+        }
+      })
 
       const alignBar = document.createElement('div')
       alignBar.className = 'image-align-bar'
@@ -55,12 +83,15 @@ export const CustomImage = Image.extend({
         btn.dataset.align = a
         btn.textContent = labels[a]
         btn.title = titles[a]
-        if (a === node.attrs.align) btn.classList.add('is-active')
+        if (a === currentNode.attrs.align) btn.classList.add('is-active')
+        btn.addEventListener('mousedown', (e) => {
+          e.preventDefault()
+          e.stopPropagation()
+        })
         btn.addEventListener('click', (e) => {
           e.preventDefault()
-          if (typeof getPos === 'function') {
-            editor.chain().focus().updateAttributes('image', { align: a }).run()
-          }
+          e.stopPropagation()
+          updateSelf({ align: a })
         })
         alignBar.appendChild(btn)
       })
@@ -69,102 +100,241 @@ export const CustomImage = Image.extend({
       wrapper.className = 'image-wrapper'
 
       const img = document.createElement('img')
-      img.src = node.attrs.src
-      img.alt = node.attrs.alt || ''
-      if (node.attrs.width) img.style.width = `${node.attrs.width}px`
+      img.src = currentNode.attrs.src
+      img.alt = currentNode.attrs.alt || ''
+      if (currentNode.attrs.width) img.style.width = `${currentNode.attrs.width}px`
       img.draggable = false
       wrapper.appendChild(img)
 
       const handle = document.createElement('div')
       handle.className = 'image-resize-handle'
       handle.title = 'Drag to resize'
+      handle.draggable = false
       wrapper.appendChild(handle)
 
-      attachResize(handle, img, (newWidth) => {
-        if (typeof getPos === 'function') {
-          editor.chain().focus().updateAttributes('image', { width: newWidth }).run()
-        }
+      const detachResize = attachResize({
+        handle,
+        figure,
+        img,
+        getAlign: () => currentNode.attrs.align || 'center',
+        getMaxWidth: () => {
+          const domWidth = editor.view?.dom?.clientWidth
+          return domWidth && domWidth > 100 ? Math.min(1600, Math.round(domWidth)) : 1600
+        },
+        onCommit: (newWidth) => {
+          updateSelf({ width: newWidth })
+        },
       })
 
       const caption = document.createElement('figcaption')
       caption.className = 'image-caption'
-      caption.contentEditable = 'true'
-      caption.dataset.placeholder = 'Add caption…'
-      caption.textContent = node.attrs.caption || ''
-      caption.addEventListener('blur', () => {
-        if (typeof getPos === 'function') {
-          editor.chain().updateAttributes('image', { caption: caption.textContent.trim() }).run()
+
+      const captionInput = document.createElement('input')
+      captionInput.type = 'text'
+      captionInput.className = 'image-caption-input'
+      captionInput.placeholder = 'Add caption…'
+      captionInput.setAttribute('aria-label', 'Image caption')
+      captionInput.value = currentNode.attrs.caption || ''
+      captionInput.draggable = false
+
+      const disableFigureDrag = () => figure.setAttribute('draggable', 'false')
+      const restoreFigureDrag = () => figure.setAttribute('draggable', 'true')
+
+      captionInput.addEventListener('mousedown', (e) => {
+        disableFigureDrag()
+        e.stopPropagation()
+      })
+      captionInput.addEventListener('click', (e) => {
+        e.stopPropagation()
+      })
+      captionInput.addEventListener('focus', () => {
+        disableFigureDrag()
+      })
+      captionInput.addEventListener('input', () => {
+        updateSelf({ caption: captionInput.value })
+      })
+      captionInput.addEventListener('blur', () => {
+        restoreFigureDrag()
+        const trimmed = captionInput.value.trim()
+        if (captionInput.value !== trimmed) captionInput.value = trimmed
+        if (trimmed !== (currentNode.attrs.caption || '')) {
+          updateSelf({ caption: trimmed })
         }
       })
-      caption.addEventListener('keydown', (e) => {
-        if (e.key === 'Enter') {
+      captionInput.addEventListener('keydown', (e) => {
+        e.stopPropagation()
+        if (e.isComposing || e.keyCode === 229) return
+        if (e.key === 'Enter' || e.key === 'Escape') {
           e.preventDefault()
-          caption.blur()
+          captionInput.blur()
           editor.commands.focus()
         }
       })
 
+      caption.appendChild(captionInput)
       figure.append(alignBar, wrapper, caption)
 
       return {
         dom: figure,
         update: (updatedNode) => {
           if (updatedNode.type.name !== 'image') return false
+          currentNode = updatedNode
           if (img.getAttribute('src') !== updatedNode.attrs.src) {
             img.src = updatedNode.attrs.src
           }
           const nextAlt = updatedNode.attrs.alt || ''
           if (img.alt !== nextAlt) img.alt = nextAlt
           const nextWidth = updatedNode.attrs.width ? `${updatedNode.attrs.width}px` : ''
-          if (img.style.width !== nextWidth) img.style.width = nextWidth
-          figure.className = `editor-image editor-image--${updatedNode.attrs.align || 'center'}`
+          if (!figure.classList.contains('is-resizing') && img.style.width !== nextWidth) {
+            img.style.width = nextWidth
+          }
+          const resizing = figure.classList.contains('is-resizing')
+          figure.className = `editor-image editor-image--${updatedNode.attrs.align || 'center'}${resizing ? ' is-resizing' : ''}`
           alignBar.querySelectorAll('button').forEach((btn) => {
             btn.classList.toggle('is-active', btn.dataset.align === updatedNode.attrs.align)
           })
-          if (caption.textContent !== (updatedNode.attrs.caption || '')) {
-            caption.textContent = updatedNode.attrs.caption || ''
+          const nextCaption = updatedNode.attrs.caption || ''
+          if (document.activeElement !== captionInput && captionInput.value !== nextCaption) {
+            captionInput.value = nextCaption
           }
           return true
         },
+        stopEvent: (event) => {
+          const target = event.target
+          if (!(target instanceof Node)) return false
+          return (
+            target === handle ||
+            handle.contains(target) ||
+            target === alignBar ||
+            alignBar.contains(target) ||
+            target === caption ||
+            caption.contains(target)
+          )
+        },
         ignoreMutation: (mutation) => {
-          // Allow contenteditable caption to mutate without reinit.
           if (mutation.type === 'selection') return true
-          if (mutation.target === caption || caption.contains(mutation.target)) return true
+          if (
+            mutation.target === figure ||
+            mutation.target === img ||
+            mutation.target === caption ||
+            caption.contains(mutation.target)
+          ) {
+            return true
+          }
           return false
+        },
+        destroy: () => {
+          detachResize()
         },
       }
     }
   },
 })
 
-function attachResize(handle, img, onCommit) {
+function attachResize({ handle, figure, img, getAlign, getMaxWidth, onCommit }) {
+  let resizing = false
   let startX = 0
   let startW = 0
   let activeW = 0
-  const MIN = 100
-  const MAX = 1600
+  let activePointerId = null
+  const MIN = 80
+
+  const calcWidth = (clientX) => {
+    const dx = clientX - startX
+    const factor = getAlign() === 'center' ? 2 : 1
+    const maxW = Math.max(MIN, getMaxWidth())
+    return Math.round(Math.min(maxW, Math.max(MIN, startW + dx * factor)))
+  }
 
   const onMove = (ev) => {
-    const dx = ev.clientX - startX
-    activeW = Math.min(MAX, Math.max(MIN, startW + dx))
+    if (!resizing) return
+    ev.preventDefault()
+    activeW = calcWidth(ev.clientX)
     img.style.width = `${activeW}px`
   }
 
-  const onUp = () => {
-    document.removeEventListener('mousemove', onMove)
-    document.removeEventListener('mouseup', onUp)
-    if (activeW && activeW !== startW) onCommit(Math.round(activeW))
+  const finish = () => {
+    if (!resizing) return
+    resizing = false
+    window.removeEventListener('pointermove', onMove)
+    window.removeEventListener('pointerup', finish)
+    window.removeEventListener('pointercancel', finish)
+    window.removeEventListener('mousemove', onMove)
+    window.removeEventListener('mouseup', finish)
+    if (activePointerId !== null && typeof handle.releasePointerCapture === 'function') {
+      try {
+        handle.releasePointerCapture(activePointerId)
+      } catch (_) {
+        // ignore if pointer already released
+      }
+    }
+    activePointerId = null
+    figure.classList.remove('is-resizing')
+    figure.setAttribute('draggable', 'true')
+    if (activeW && activeW !== Math.round(startW)) {
+      onCommit(activeW)
+    }
   }
 
-  handle.addEventListener('mousedown', (ev) => {
+  const start = (ev) => {
+    if (resizing) return
+    if (ev.button !== undefined && ev.button !== 0) return
     ev.preventDefault()
     ev.stopPropagation()
+
+    resizing = true
     startX = ev.clientX
-    startW = img.getBoundingClientRect().width
-    activeW = startW
-    document.addEventListener('mousemove', onMove)
-    document.addEventListener('mouseup', onUp)
-  })
+    const rectW = img.getBoundingClientRect().width
+    const styleW = parseFloat(img.style.width)
+    startW = rectW > 0 ? rectW : Number.isFinite(styleW) && styleW > 0 ? styleW : img.naturalWidth || 300
+    activeW = Math.round(startW)
+
+    figure.setAttribute('draggable', 'false')
+    figure.classList.add('is-resizing')
+
+    if (typeof ev.pointerId === 'number' && typeof handle.setPointerCapture === 'function') {
+      activePointerId = ev.pointerId
+      try {
+        handle.setPointerCapture(ev.pointerId)
+      } catch (_) {
+        // jsdom / synthetic events may not support capture
+      }
+    }
+
+    if (ev.type === 'pointerdown') {
+      window.addEventListener('pointermove', onMove)
+      window.addEventListener('pointerup', finish)
+      window.addEventListener('pointercancel', finish)
+    } else {
+      window.addEventListener('mousemove', onMove)
+      window.addEventListener('mouseup', finish)
+    }
+  }
+
+  const onDragStart = (ev) => {
+    ev.preventDefault()
+    ev.stopPropagation()
+  }
+
+  const onMouseDown = (ev) => {
+    if (resizing) {
+      ev.preventDefault()
+      ev.stopPropagation()
+      return
+    }
+    start(ev)
+  }
+
+  handle.addEventListener('pointerdown', start)
+  handle.addEventListener('mousedown', onMouseDown)
+  handle.addEventListener('dragstart', onDragStart)
+
+  return () => {
+    finish()
+    handle.removeEventListener('pointerdown', start)
+    handle.removeEventListener('mousedown', onMouseDown)
+    handle.removeEventListener('dragstart', onDragStart)
+  }
 }
 
 export { uploadImage }
