@@ -2,7 +2,7 @@
 
 **Simple as WordPress. Built for the agent era — with a minimal attack surface.**
 
-TypeDock is an open-source, single-binary CMS written in pure Go (`CGO_ENABLED=0`). It is designed for agencies, teams, and site builders who want a fast, low-maintenance CMS that clients can still run anywhere — from `$5` shared hosting (FastCGI / CGI) to zero-touch Docker containers.
+TypeDock is an open-source, single-binary CMS written in pure Go (`CGO_ENABLED=0`). It is designed for agencies, teams, and site builders who want a fast, low-maintenance CMS that clients can still run anywhere — from `$5` shared hosting (FastCGI) to zero-touch Docker containers.
 
 ## Why TypeDock
 
@@ -14,7 +14,7 @@ TypeDock narrows the attack surface by design:
 - **Declarative themes with zero code execution** — Themes are Pongo2 templates, CSS, and a typed `theme.json` manifest (`settings`, `menus`, `slots`, declarative `fetch`). Coding agents can scaffold custom client themes safely against an explicit contract.
 - **Sandboxed drop-in JavaScript plugins** — Third-party and custom plugins run inside a [`goja`](https://github.com/dop251/goja) ES sandbox with strict execution timeouts, exception isolation, manifest-declared capabilities (`provides`), and iframe-isolated admin UIs.
 - **Structured content & Markdown output** — Posts and pages are stored as Tiptap 3 JSON ASTs, rendered safely on the server to HTML and clean Markdown (`/{postsSlug}/{slug}.md`).
-- **Deploy anywhere** — Runs as a standalone HTTP server, an Apache `mod_fcgid` FastCGI or standard CGI binary on shared hosting (Linux & FreeBSD), or a zero-touch Docker container.
+- **Deploy anywhere** — Runs as a standalone HTTP server, an Apache `mod_fcgid` FastCGI binary on shared hosting (Linux & FreeBSD, with a standard CGI fallback), or a zero-touch Docker container.
 - **Bring your own database** — Starts zero-config with embedded SQLite (WAL mode) and scales to MySQL, PostgreSQL, or libSQL/Turso.
 
 ## Core Capabilities
@@ -65,13 +65,14 @@ Download a release archive from [GitHub Releases](https://github.com/typedock/ty
 
 Open `http://localhost:8080/admin/install` to complete the 3-step setup wizard (or pass `TYPEDOCK_ADMIN_EMAIL` and `TYPEDOCK_ADMIN_PASSWORD` for headless initialization).
 
-### 3. Shared Hosting (Apache FastCGI / CGI)
+### 3. Shared Hosting (Apache FastCGI)
 
 1. Download the `typedock-fcgi_*` release archive for your host OS (`linux_amd64`, `linux_arm64`, or `freebsd_amd64`).
 2. Extract it into your domain root or any subdirectory (e.g., `public_html/` or `public_html/blog/`).
 3. Ensure `app.fcgi` has executable permissions (`chmod 755 app.fcgi`).
-   - **CGI-only hosts** (where `mod_fcgid` is unavailable): rename `app.fcgi` to `app.cgi` and `.htaccess.cgi` to `.htaccess`, then `chmod 755 app.cgi`. See [Getting Started & Deployment](docs/getting-started/deployment.md#4-shared-hosting-standard-cgi-fallback) for cron and `skip_startup_init` tuning.
-4. Visit your site URL in a browser — TypeDock auto-detects FastCGI/CGI mode and your subdirectory base path, then guides you through the web installer.
+4. Visit your site URL in a browser — TypeDock auto-detects FastCGI mode and your subdirectory base path, then guides you through the web installer.
+
+> On CGI-only shared hosts where `mod_fcgid` is unavailable, TypeDock also supports standard CGI as a fallback workaround (MySQL recommended). See [Standard CGI Fallback](docs/getting-started/deployment.md#4-shared-hosting-standard-cgi-fallback).
 
 ## Building from Source
 
@@ -84,7 +85,7 @@ go run . -http :8080
 # Run full test suite
 go test ./...
 
-# Build static Linux amd64 FastCGI/CGI binary
+# Build static Linux amd64 FastCGI binary
 ./build.sh
 ```
 

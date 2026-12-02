@@ -9,7 +9,7 @@
 #   SSH_KEY=~/.ssh/id_ed25519 \
 #   ./deploy.sh
 #
-# Or build a standalone upload archive (no SSH needed, includes .htaccess.cgi for CGI fallback):
+# Or build a standalone upload archive (no SSH needed):
 #   GOOS=linux GOARCH=amd64 ./deploy.sh --bundle
 set -euo pipefail
 
@@ -18,7 +18,7 @@ GOOS="${GOOS:-linux}"
 GOARCH="${GOARCH:-amd64}"
 BUILD_BIN="${SCRIPT_DIR}/public/app.fcgi"
 
-echo "==> 1. Building static ${GOOS}/${GOARCH} FastCGI/CGI binary..."
+echo "==> 1. Building static ${GOOS}/${GOARCH} FastCGI binary..."
 GOOS="${GOOS}" GOARCH="${GOARCH}" "${SCRIPT_DIR}/build.sh" "${BUILD_BIN}"
 
 if [[ "${1:-}" == "--bundle" ]]; then
@@ -27,7 +27,6 @@ if [[ "${1:-}" == "--bundle" ]]; then
   rm -rf "${STAGE}"
   mkdir -p "${STAGE}" "${SCRIPT_DIR}/dist"
   cp -a "${SCRIPT_DIR}/public/.htaccess" "${STAGE}/"
-  cp -a "${SCRIPT_DIR}/public/.htaccess.cgi" "${STAGE}/"
   cp -a "${BUILD_BIN}" "${STAGE}/app.fcgi"
   cp -a "${SCRIPT_DIR}/public/admin" "${STAGE}/admin"
   cp -a "${SCRIPT_DIR}/themes" "${STAGE}/themes"
