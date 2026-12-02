@@ -6,6 +6,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-02
+
+### Added
+- Tiptap 3 table editing support in the block editor (`@tiptap/extension-table` with row/column insertion and deletion, header row/column toggles, cell merge/split, slash command `/table`, context toolbar, and HTML/Markdown/TSV paste support for WordPress/Excel/Google Sheets).
+- Server-side table rendering (`internal/content/renderer.go`), WordPress WXR table import (`internal/plugin/native/wpimport`), and responsive table styles for the `default` and `kinari` themes.
+- Automatic mtime/size-based cache-busting query strings (`?v=<mtime>-<size>`) for admin and theme static assets via `core.AssetVersion` / `core.SafeAssetVersion` / `core.AppendVersionQuery` and the `asset()` template helper.
+
+### Fixed
+- Fixed Tiptap image resize handle dragging and alignment controls by using direct `tr.setNodeMarkup(getPos(), ...)` updates, Pointer Events with capture, and NodeView `stopEvent` isolation.
+- Fixed image caption placeholder click/focus and IME handling by replacing nested `contenteditable` with a dedicated `<input>` inside `<figcaption>`, and made `Enter` in captions move the cursor to the next paragraph (inserting a new paragraph after the image when none exists).
+
 ## [0.2.1] - 2026-12-02
 
 ### Added
