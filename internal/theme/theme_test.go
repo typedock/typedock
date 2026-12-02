@@ -91,7 +91,7 @@ func TestRenderDefaultAndKinariThemes(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RenderLayout(default archive): %v", err)
 	}
-	if !strings.Contains(htmlDefault, "TypeDock Demo") || !strings.Contains(htmlDefault, "/blog/themes/default/assets/css/style.css") {
+	if !strings.Contains(htmlDefault, "TypeDock Demo") || !strings.Contains(htmlDefault, "/blog/themes/default/assets/css/style.css?v=") {
 		t.Errorf("default theme render unexpected:\n%s", htmlDefault)
 	}
 	if !strings.Contains(htmlDefault, "widget-latest-posts") || !strings.Contains(htmlDefault, "widget-categories") {
@@ -157,5 +157,50 @@ func TestEngineMtimeAutoReload(t *testing.T) {
 	out2, err := engine.RenderLayout("page.html", nil, nil, nil)
 	if err != nil || out2 != "<h1>V2</h1>" {
 		t.Fatalf("reloaded render = %q, err=%v (want <h1>V2</h1>)", out2, err)
+	}
+}
+
+func TestThemeAssetCacheBusting(t *testing.T) {
+	tmp := t.TempDir()
+	layoutsDir := filepath.Join(tmp, "default", "layouts")
+	assetsDir := filepath.Join(tmp, "default", "assets", "css")
+	if err := os.MkdirAll(layoutsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(assetsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(tmp, "default", "theme.json"), []byte(`{"name":"Test"}`), 0o644)
+	_ = os.WriteFile(filepath.Join(layoutsDir, "page.html"), []byte(`<link href="{{ asset('css/style.css') }}">`), 0o644)
+
+	cssPath := filepath.Join(assetsDir, "style.css")
+	_ = os.WriteFile(cssPath, []byte(`body{color:#111}`), 0o644)
+	v1 := core.AssetVersion(cssPath)
+
+	loader := NewLoader(tmp, nil, nil)
+	engine := NewEngine(loader, NewSettingsService(nil), nil, nil)
+
+	out1, err := engine.RenderLayout("page.html", nil, nil, &component.RenderContext{BasePath: "/blog"})
+	if err != nil {
+		t.Fatalf("first render: %v", err)
+	}
+	if want := `/blog/themes/default/assets/css/style.css?v=` + v1; !strings.Contains(out1, want) {
+		t.Fatalf("first render = %q, want substring %q", out1, want)
+	}
+
+	_ = os.WriteFile(cssPath, []byte(`body{color:#222;background:#fff}`), 0o644)
+	future := time.Now().Add(5 * time.Second)
+	_ = os.Chtimes(cssPath, future, future)
+	v2 := core.AssetVersion(cssPath)
+	if v2 == v1 {
+		t.Fatalf("expected updated asset version token to differ: %q", v2)
+	}
+
+	out2, err := engine.RenderLayout("page.html", nil, nil, &component.RenderContext{BasePath: "/blog"})
+	if err != nil {
+		t.Fatalf("second render: %v", err)
+	}
+	if want := `/blog/themes/default/assets/css/style.css?v=` + v2; !strings.Contains(out2, want) {
+		t.Fatalf("second render = %q, want substring %q", out2, want)
 	}
 }

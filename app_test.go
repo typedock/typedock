@@ -145,6 +145,9 @@ func TestPhase1EndToEndWorkflow(t *testing.T) {
 	newPostHTML, _ := io.ReadAll(resp.Body)
 	resp.Body.Close()
 	csrf = extractCSRF(t, string(newPostHTML))
+	if !strings.Contains(string(newPostHTML), "/sub/admin/dist/editor.bundle.js?v=") || !strings.Contains(string(newPostHTML), "/sub/admin/assets/css/admin.css?v=") {
+		t.Errorf("expected versioned admin assets in new post page")
+	}
 
 	tiptapDoc := `{"type":"doc","content":[{"type":"heading","attrs":{"level":2},"content":[{"type":"text","text":"Go CMS"}]},{"type":"paragraph","content":[{"type":"text","text":"Written via Tiptap 3!"}]}]}`
 	resp, err = client.PostForm(base+"/admin/posts", url.Values{
@@ -214,7 +217,7 @@ func TestPhase1EndToEndWorkflow(t *testing.T) {
 	resp, _ = client.Get(base + "/")
 	defaultHome, _ := io.ReadAll(resp.Body)
 	resp.Body.Close()
-	if !strings.Contains(string(defaultHome), "/sub/themes/default/assets/css/style.css") {
+	if !strings.Contains(string(defaultHome), "/sub/themes/default/assets/css/style.css?v=") {
 		t.Errorf("expected default theme CSS after activation")
 	}
 

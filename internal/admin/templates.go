@@ -78,6 +78,11 @@ func (h *Handler) render(w http.ResponseWriter, r *http.Request, tplName, active
 		currentURI += "?" + r.URL.RawQuery
 	}
 
+	publicDir := ""
+	if h.Config != nil {
+		publicDir = h.Config.PublicDir
+	}
+
 	ctx := pongo2.Context{
 		"site": map[string]any{
 			"name":                siteInfo.Name,
@@ -94,16 +99,23 @@ func (h *Handler) render(w http.ResponseWriter, r *http.Request, tplName, active
 		},
 		"admin_locale":            adminLocale,
 		"supported_admin_locales": SupportedAdminLocales,
-		"current_uri":          currentURI,
-		"current_user":         user,
-		"current_user_initial": initial,
-		"csrf_token":           auth.CSRFToken(r.Context()),
-		"active_nav":           activeNav,
-		"flash_success":        flashSuccess,
-		"flash_error":          flashError,
-		"plugin_admin_menu":    pluginAdminMenu,
+		"current_uri":             currentURI,
+		"current_user":            user,
+		"current_user_initial":    initial,
+		"csrf_token":              auth.CSRFToken(r.Context()),
+		"active_nav":              activeNav,
+		"flash_success":           flashSuccess,
+		"flash_error":             flashError,
+		"plugin_admin_menu":       pluginAdminMenu,
 		"url": func(p string) string {
 			return core.URL(r.Context(), p)
+		},
+		"asset": func(p string) string {
+			u := core.URL(r.Context(), p)
+			if strings.HasPrefix(p, "http://") || strings.HasPrefix(p, "https://") || strings.HasPrefix(p, "//") {
+				return u
+			}
+			return core.AppendVersionQuery(u, core.SafeAssetVersion(publicDir, p))
 		},
 		"t": func(key string) string {
 			return translateAdmin(adminLocale, key)

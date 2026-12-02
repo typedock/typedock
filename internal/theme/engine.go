@@ -15,6 +15,7 @@ import (
 
 	"github.com/typedock/typedock/internal/component"
 	"github.com/typedock/typedock/internal/content"
+	"github.com/typedock/typedock/internal/core"
 )
 
 func init() {
@@ -226,7 +227,13 @@ func (e *Engine) RenderLayout(layoutName string, data map[string]any, compRender
 			return rc.URL(p)
 		},
 		"asset": func(p string) string {
-			return rc.URL("/themes/" + m.Slug + "/assets/" + strings.TrimPrefix(p, "/"))
+			rel := strings.TrimPrefix(p, "/")
+			u := rc.URL("/themes/" + m.Slug + "/assets/" + rel)
+			assetsRoot := ""
+			if m.Dir != "" {
+				assetsRoot = filepath.Join(m.Dir, "assets")
+			}
+			return core.AppendVersionQuery(u, core.SafeAssetVersion(assetsRoot, rel))
 		},
 		"theme_setting": func(args ...*pongo2.Value) *pongo2.Value {
 			if len(args) == 0 {
