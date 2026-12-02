@@ -161,10 +161,43 @@ export const CustomImage = Image.extend({
           updateSelf({ caption: trimmed })
         }
       })
+      const moveAfterImage = () => {
+        if (typeof getPos !== 'function') {
+          editor.commands.focus()
+          return
+        }
+        const pos = getPos()
+        if (typeof pos !== 'number') {
+          editor.commands.focus()
+          return
+        }
+        const live = editor.state.doc.nodeAt(pos)
+        if (!live) {
+          editor.commands.focus()
+          return
+        }
+        const afterPos = pos + live.nodeSize
+        const nextNode = editor.state.doc.nodeAt(afterPos)
+        if (nextNode && nextNode.isTextblock) {
+          editor.chain().setTextSelection(afterPos + 1).focus().run()
+        } else {
+          editor
+            .chain()
+            .insertContentAt(afterPos, { type: 'paragraph' })
+            .setTextSelection(afterPos + 1)
+            .focus()
+            .run()
+        }
+      }
+
       captionInput.addEventListener('keydown', (e) => {
         e.stopPropagation()
         if (e.isComposing || e.keyCode === 229) return
-        if (e.key === 'Enter' || e.key === 'Escape') {
+        if (e.key === 'Enter') {
+          e.preventDefault()
+          captionInput.blur()
+          moveAfterImage()
+        } else if (e.key === 'Escape') {
           e.preventDefault()
           captionInput.blur()
           editor.commands.focus()

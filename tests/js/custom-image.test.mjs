@@ -88,7 +88,7 @@ describe('CustomImage NodeView', () => {
     expect(host.querySelector('figure.editor-image').className).toContain('editor-image--right')
   })
 
-  it('allows focusing and editing the caption input and commits changes to the image node', () => {
+  it('allows focusing and editing the caption input and inserts a trailing paragraph on Enter', () => {
     const figure = host.querySelector('figure.editor-image')
     const input = figure.querySelector('.image-caption-input')
     expect(input).not.toBeNull()
@@ -115,7 +115,8 @@ describe('CustomImage NodeView', () => {
     expect(composingEnter.defaultPrevented).toBe(false)
     expect(document.activeElement).toBe(input)
 
-    // Non-composing Enter commits and trims on blur.
+    // Non-composing Enter commits, trims, inserts a new paragraph after the image,
+    // and places the cursor inside that new paragraph.
     const enter = new KeyboardEvent('keydown', {
       key: 'Enter',
       bubbles: true,
@@ -126,5 +127,39 @@ describe('CustomImage NodeView', () => {
     expect(enter.defaultPrevented).toBe(true)
     expect(getImageNode().attrs.caption).toBe('Sunset over Tokyo')
     expect(figure.getAttribute('draggable')).toBe('true')
+
+    const content = editor.getJSON().content
+    expect(content).toHaveLength(3)
+    expect(content[2].type).toBe('paragraph')
+    // Intro paragraph (17) + image (1) = 18; inside new paragraph = 19
+    expect(editor.state.selection.from).toBe(19)
+  })
+
+  it('moves cursor to an existing paragraph after the image on caption Enter without duplicating', () => {
+    editor.commands.setContent({
+      type: 'doc',
+      content: [
+        { type: 'paragraph', content: [{ type: 'text', text: 'Before' }] },
+        {
+          type: 'image',
+          attrs: { src: '/uploads/sample.jpg', alt: 'Sample', align: 'center', caption: '' },
+        },
+        { type: 'paragraph', content: [{ type: 'text', text: 'After' }] },
+      ],
+    })
+    // Cursor starts BEFORE the image.
+    editor.commands.setTextSelection(2)
+
+    const input = host.querySelector('.image-caption-input')
+    input.focus()
+    input.value = 'Cap'
+    input.dispatchEvent(new Event('input', { bubbles: true }))
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }))
+
+    const content = editor.getJSON().content
+    expect(content).toHaveLength(3)
+    // "Before" paragraph (8) + image (1) = 9; start of "After" paragraph = 10
+    expect(editor.state.selection.from).toBe(10)
+    expect(editor.state.selection.$from.parent.textContent).toBe('After')
   })
 })
