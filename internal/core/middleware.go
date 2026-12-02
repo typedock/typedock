@@ -30,8 +30,21 @@ func BasePathMiddleware(configuredBasePath string) func(http.Handler) http.Handl
 				}
 			}
 
-			if r2.URL.Path == "/app.fcgi" {
-				r2.URL.Path = "/"
+			for _, scriptPath := range []string{"/app.fcgi", "/app.cgi"} {
+				if r2.URL.Path == scriptPath {
+					r2.URL.Path = "/"
+					if r2.URL.RawPath != "" {
+						r2.URL.RawPath = "/"
+					}
+					break
+				}
+				if strings.HasPrefix(r2.URL.Path, scriptPath+"/") {
+					r2.URL.Path = strings.TrimPrefix(r2.URL.Path, scriptPath)
+					if r2.URL.RawPath != "" && strings.HasPrefix(r2.URL.RawPath, scriptPath+"/") {
+						r2.URL.RawPath = strings.TrimPrefix(r2.URL.RawPath, scriptPath)
+					}
+					break
+				}
 			}
 
 			next.ServeHTTP(w, r2)
@@ -96,7 +109,7 @@ func SecurityHeadersMiddleware() func(http.Handler) http.Handler {
 	}
 }
 
-// RecoveryMiddleware prevents panics from terminating the HTTP or FastCGI process.
+// RecoveryMiddleware prevents panics from terminating the HTTP, FastCGI, or CGI process.
 func RecoveryMiddleware(logger *slog.Logger) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

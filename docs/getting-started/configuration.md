@@ -11,8 +11,9 @@ TypeDock loads configuration from `<root>/config.json` (when present) and applie
 | `APP_ENV` | `production` | Runtime environment (`production` or `development`). |
 | `APP_DEBUG` | `false` | Enable verbose debug details (`true` / `1`). |
 | `APP_URL` | `""` | Canonical public site URL (e.g. `https://example.com`). |
-| `APP_BASE_PATH` | auto-detected | Subdirectory mount path (e.g. `/blog`). Auto-detected under FastCGI. |
+| `APP_BASE_PATH` | auto-detected | Subdirectory mount path (e.g. `/blog`). Auto-detected under FastCGI and CGI. |
 | `TYPEDOCK_HTTP_ADDR` | `:8080` | Standalone HTTP listen address (`-http` flag takes precedence). Also falls back to `PORT`. |
+| `TYPEDOCK_SKIP_STARTUP_INIT` | `false` | Skip `EnsureDirs()`, `Migrate()`, and env-bootstrap checks on boot (`skip_startup_init` in `config.json`). Useful for CGI mode after initial setup; run `-cli migrate` manually on upgrades. |
 | `APP_KEY` | auto-generated | 256-bit app key (`base64:...`). Auto-persisted to `storage/.secrets.json` if omitted. |
 | `SESSION_SECRET` | auto-generated | 256-bit session signing key. Auto-persisted to `storage/.secrets.json` if omitted. |
 
@@ -21,7 +22,7 @@ TypeDock loads configuration from `<root>/config.json` (when present) and applie
 | Variable | Default | Description |
 |---|---|---|
 | `TYPEDOCK_DATA_DIR` | `<root>/storage` | Runtime data directory (SQLite DB, sessions, cache, logs, backups). |
-| `TYPEDOCK_PUBLIC_DIR` | `<root>/public` (or `<root>` in flat FastCGI) | Public assets and uploads directory. |
+| `TYPEDOCK_PUBLIC_DIR` | `<root>/public` (or `<root>` in flat FastCGI/CGI) | Public assets and uploads directory. |
 | `TYPEDOCK_THEMES_DIR` | `<root>/themes` | Themes directory. |
 | `TYPEDOCK_PLUGINS_DIR` | `<root>/plugins` | Drop-in JS plugins directory. |
 

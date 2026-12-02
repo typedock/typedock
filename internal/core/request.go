@@ -28,6 +28,30 @@ func IsFastCGI() bool {
 	return (fi.Mode() & os.ModeSocket) != 0
 }
 
+// IsCGI returns true when launched as a standard CGI script (RFC 3875),
+// e.g. GATEWAY_INTERFACE="CGI/1.1" and stdin is not a FastCGI socket.
+func IsCGI() bool {
+	if IsFastCGI() {
+		return false
+	}
+	gw := strings.ToUpper(strings.TrimSpace(os.Getenv("GATEWAY_INTERFACE")))
+	return strings.HasPrefix(gw, "CGI/")
+}
+
+func requestEnv(r *http.Request, key string) string {
+	if r != nil {
+		if env := fcgi.ProcessEnv(r); len(env) > 0 {
+			if v := env[key]; v != "" {
+				return v
+			}
+		}
+	}
+	if IsCGI() {
+		return os.Getenv(key)
+	}
+	return ""
+}
+
 // NormalizeBasePath cleans a base path so root is "" and subdirectories are "/sub" (no trailing slash).
 func NormalizeBasePath(bp string) string {
 	bp = strings.TrimSpace(bp)
@@ -44,19 +68,15 @@ func NormalizeBasePath(bp string) string {
 // DetectBasePath determines the URL base path for the request.
 // Priority:
 //  1. Explicitly configured base path (APP_BASE_PATH)
-//  2. FastCGI DOCUMENT_ROOT + SCRIPT_FILENAME diff (e.g., shared hosting subdirectory deployment)
-//  3. FastCGI SCRIPT_NAME directory when script ends with .fcgi
+//  2. FastCGI/CGI DOCUMENT_ROOT + SCRIPT_FILENAME diff (e.g., shared hosting subdirectory deployment)
+//  3. FastCGI/CGI SCRIPT_NAME directory when script ends with .fcgi or .cgi
 func DetectBasePath(r *http.Request, configured string) string {
 	if configured != "" {
 		return NormalizeBasePath(configured)
 	}
-	env := fcgi.ProcessEnv(r)
-	if len(env) == 0 {
-		return ""
-	}
 
-	docRoot := strings.TrimRight(filepath.ToSlash(env["DOCUMENT_ROOT"]), "/")
-	scriptFile := filepath.ToSlash(env["SCRIPT_FILENAME"])
+	docRoot := strings.TrimRight(filepath.ToSlash(requestEnv(r, "DOCUMENT_ROOT")), "/")
+	scriptFile := filepath.ToSlash(requestEnv(r, "SCRIPT_FILENAME"))
 	if docRoot != "" && scriptFile != "" && strings.HasPrefix(scriptFile, docRoot+"/") {
 		rel := strings.TrimPrefix(scriptFile, docRoot)
 		dir := path.Dir(rel)
@@ -66,8 +86,8 @@ func DetectBasePath(r *http.Request, configured string) string {
 		return ""
 	}
 
-	scriptName := env["SCRIPT_NAME"]
-	if strings.HasSuffix(scriptName, ".fcgi") {
+	scriptName := requestEnv(r, "SCRIPT_NAME")
+	if strings.HasSuffix(scriptName, ".fcgi") || strings.HasSuffix(scriptName, ".cgi") {
 		dir := path.Dir(scriptName)
 		if dir != "/" && dir != "." {
 			return NormalizeBasePath(dir)
@@ -113,7 +133,7 @@ func URL(ctx context.Context, p string) string {
 	return bp + p
 }
 
-// IsHTTPS accurately detects HTTPS behind TLS, Cloudflare, reverse proxies, and FastCGI.
+// IsHTTPS accurately detects HTTPS behind TLS, Cloudflare, reverse proxies, FastCGI, and CGI.
 func IsHTTPS(r *http.Request) bool {
 	if r.TLS != nil {
 		return true
@@ -132,30 +152,26 @@ func IsHTTPS(r *http.Request) bool {
 			return true
 		}
 	}
-	if env := fcgi.ProcessEnv(r); len(env) > 0 {
-		if v := env["HTTPS"]; strings.EqualFold(v, "on") || v == "1" {
-			return true
-		}
-		if strings.EqualFold(env["REQUEST_SCHEME"], "https") {
-			return true
-		}
+	if v := requestEnv(r, "HTTPS"); strings.EqualFold(v, "on") || v == "1" {
+		return true
+	}
+	if strings.EqualFold(requestEnv(r, "REQUEST_SCHEME"), "https") {
+		return true
 	}
 	return false
 }
 
-// AuthorizationHeader retrieves the Authorization header, falling back to Apache/FastCGI
+// AuthorizationHeader retrieves the Authorization header, falling back to Apache FastCGI/CGI
 // environment variables HTTP_AUTHORIZATION and REDIRECT_HTTP_AUTHORIZATION.
 func AuthorizationHeader(r *http.Request) string {
 	if h := r.Header.Get("Authorization"); h != "" {
 		return h
 	}
-	if env := fcgi.ProcessEnv(r); len(env) > 0 {
-		if h := env["HTTP_AUTHORIZATION"]; h != "" {
-			return h
-		}
-		if h := env["REDIRECT_HTTP_AUTHORIZATION"]; h != "" {
-			return h
-		}
+	if h := requestEnv(r, "HTTP_AUTHORIZATION"); h != "" {
+		return h
+	}
+	if h := requestEnv(r, "REDIRECT_HTTP_AUTHORIZATION"); h != "" {
+		return h
 	}
 	return ""
 }

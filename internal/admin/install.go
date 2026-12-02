@@ -34,6 +34,8 @@ func (h *Handler) buildInstallViewData(r *http.Request, overrides map[string]any
 	runtimeMode := "Standalone HTTP"
 	if core.IsFastCGI() {
 		runtimeMode = "FastCGI (mod_fcgid)"
+	} else if core.IsCGI() {
+		runtimeMode = "CGI"
 	}
 	httpsStatus := "warn"
 	httpsVal := "HTTP (local / behind proxy)"
@@ -70,28 +72,28 @@ func (h *Handler) buildInstallViewData(r *http.Request, overrides map[string]any
 	themes, _ := h.ThemeLoader.List()
 
 	data := map[string]any{
-		"hide_sidebar":          true,
-		"checks":                checks,
-		"themes":                themes,
-		"local_data_dir":        localDataDir,
-		"local_under_public":    underPublic,
-		"suggested_ext_dir":     suggestedExt,
-		"ext_dir_writable":      extWritable,
-		"root_writable":         rootWritable,
-		"storage_mode":          "local",
-		"external_data_dir":     suggestedExt,
-		"db_driver":             h.Config.DBDriver,
-		"db_host":               h.Config.DBHost,
-		"db_port":               h.Config.DBPort,
-		"db_database":           h.Config.DBDatabase,
-		"db_username":           h.Config.DBUsername,
-		"db_url":                h.Config.DBURL,
-		"site_name":             "My TypeDock Site",
-		"site_description":      "Fast, declarative CMS powered by Go",
-		"selected_theme":        "kinari",
-		"admin_name":            "Admin",
-		"admin_email":           "",
-		"with_demo":             true,
+		"hide_sidebar":       true,
+		"checks":             checks,
+		"themes":             themes,
+		"local_data_dir":     localDataDir,
+		"local_under_public": underPublic,
+		"suggested_ext_dir":  suggestedExt,
+		"ext_dir_writable":   extWritable,
+		"root_writable":      rootWritable,
+		"storage_mode":       "local",
+		"external_data_dir":  suggestedExt,
+		"db_driver":          h.Config.DBDriver,
+		"db_host":            h.Config.DBHost,
+		"db_port":            h.Config.DBPort,
+		"db_database":        h.Config.DBDatabase,
+		"db_username":        h.Config.DBUsername,
+		"db_url":             h.Config.DBURL,
+		"site_name":          "My TypeDock Site",
+		"site_description":   "Fast, declarative CMS powered by Go",
+		"selected_theme":     "kinari",
+		"admin_name":         "Admin",
+		"admin_email":        "",
+		"with_demo":          true,
 	}
 	for k, v := range overrides {
 		data[k] = v
@@ -364,7 +366,7 @@ func (h *Handler) handleInstallPost(w http.ResponseWriter, r *http.Request) {
 		_, _ = newThemeLoader.Activate(themeSlug, true)
 	}
 
-	// Persist config.json so all future FastCGI workers & restarts use the new storage/DB
+	// Persist config.json so all future FastCGI/CGI workers & restarts use the new storage/DB
 	cfgPath := filepath.Join(h.Config.RootDir, "config.json")
 	if err := core.WriteConfig(cfgPath, newCfg); err != nil {
 		_ = newDB.Close()

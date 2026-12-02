@@ -29,5 +29,5 @@ TypeDock is built for a world where automated scanners and AI agents continuousl
 - **RBAC**: Four built-in roles with granular permission checks across admin routes and REST API endpoints.
 - **TOTP 2FA**: Built-in authenticator app enrollment (with QR code) and verification.
 - **Brute-force protection**: Login lockout policies and CSRF token verification on all state-changing admin forms.
-- **HTTPS awareness**: Automatic `Secure` cookie flags behind TLS, Cloudflare (`Cf-Visitor`), reverse proxies (`X-Forwarded-Proto`), and FastCGI (`HTTPS=on`).
-- **Storage isolation**: In FastCGI mode, `.htaccess` returns `403 Forbidden` for `storage/`, `config.json`, `.secrets.json`, `.git`, and database/backup files, and the installer recommends storing data outside `public_html/` whenever writable.
+- **HTTPS awareness**: Automatic `Secure` cookie flags behind TLS, Cloudflare (`Cf-Visitor`), reverse proxies (`X-Forwarded-Proto`), FastCGI, and CGI (`HTTPS=on` / `REQUEST_SCHEME=https`).
+- **Storage isolation**: In FastCGI and CGI modes, `.htaccess` returns `403 Forbidden` for `storage/`, `config.json`, `.secrets.json`, `.git`, and database/backup files, and the installer recommends storing data outside `public_html/` whenever writable.

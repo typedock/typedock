@@ -15,29 +15,30 @@ var Version = "0.1.0-dev"
 // Config holds runtime configuration loaded from config.json and environment variables.
 // Environment variables always override values from config.json.
 type Config struct {
-	AppEnv         string `json:"app_env"`
-	AppDebug       bool   `json:"app_debug"`
-	AppURL         string `json:"app_url"`
-	AppBasePath    string `json:"app_base_path"`
-	AppKey         string `json:"app_key"`
-	SessionSecret  string `json:"session_secret"`
-	DBDriver       string `json:"db_driver"`
-	DBSQLitePath   string `json:"db_sqlite_path"`
-	DBHost         string `json:"db_host"`
-	DBPort         int    `json:"db_port"`
-	DBDatabase     string `json:"db_database"`
-	DBUsername     string `json:"db_username"`
+	AppEnv            string `json:"app_env"`
+	AppDebug          bool   `json:"app_debug"`
+	AppURL            string `json:"app_url"`
+	AppBasePath       string `json:"app_base_path"`
+	AppKey            string `json:"app_key"`
+	SessionSecret     string `json:"session_secret"`
+	DBDriver          string `json:"db_driver"`
+	DBSQLitePath      string `json:"db_sqlite_path"`
+	DBHost            string `json:"db_host"`
+	DBPort            int    `json:"db_port"`
+	DBDatabase        string `json:"db_database"`
+	DBUsername        string `json:"db_username"`
 	DBPassword        string `json:"db_password"`
 	DBURL             string `json:"db_url"`
 	DBAuthToken       string `json:"db_auth_token"`
 	UpdateManifestURL string `json:"update_manifest_url"`
 	UpdatePublicKey   string `json:"update_public_key"`
-	RootDir        string `json:"-"`
-	DataDir        string `json:"data_dir"`
-	PublicDir      string `json:"public_dir"`
-	ThemesDir      string `json:"themes_dir"`
-	PluginsDir     string `json:"plugins_dir"`
-	UploadMaxBytes int64  `json:"upload_max_bytes"`
+	RootDir           string `json:"-"`
+	DataDir           string `json:"data_dir"`
+	PublicDir         string `json:"public_dir"`
+	ThemesDir         string `json:"themes_dir"`
+	PluginsDir        string `json:"plugins_dir"`
+	UploadMaxBytes    int64  `json:"upload_max_bytes"`
+	SkipStartupInit   bool   `json:"skip_startup_init"`
 }
 
 // DefaultConfig returns sensible defaults rooted at rootDir.
@@ -52,6 +53,8 @@ func DefaultConfig(rootDir string) *Config {
 		if _, errFlat := os.Stat(filepath.Join(absRoot, "admin")); errFlat == nil {
 			publicDir = absRoot
 		} else if _, errFcgi := os.Stat(filepath.Join(absRoot, "app.fcgi")); errFcgi == nil {
+			publicDir = absRoot
+		} else if _, errCgi := os.Stat(filepath.Join(absRoot, "app.cgi")); errCgi == nil {
 			publicDir = absRoot
 		}
 	}
@@ -167,6 +170,9 @@ func LoadConfig(rootDir, dataDirOverride string) (*Config, error) {
 	}
 	if v := os.Getenv("TYPEDOCK_PLUGINS_DIR"); v != "" {
 		cfg.PluginsDir = v
+	}
+	if v := strings.TrimSpace(os.Getenv("TYPEDOCK_SKIP_STARTUP_INIT")); v != "" {
+		cfg.SkipStartupInit = v == "1" || strings.EqualFold(v, "true") || strings.EqualFold(v, "yes")
 	}
 
 	// Ensure relative paths are resolved against RootDir

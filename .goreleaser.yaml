@@ -85,6 +85,9 @@ archives:
       - src: public/.htaccess
         dst: .
         strip_parent: true
+      - src: public/.htaccess.cgi
+        dst: .
+        strip_parent: true
       - src: public/admin/dist/*
         dst: admin/dist
         strip_parent: true

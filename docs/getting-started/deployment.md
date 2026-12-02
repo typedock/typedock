@@ -1,10 +1,11 @@
 # Getting Started & Deployment
 
-TypeDock ships as a single static Go binary (`CGO_ENABLED=0`) alongside drop-in `public/`, `themes/`, and `plugins/` directories. The same binary runs in three modes:
+TypeDock ships as a single static Go binary (`CGO_ENABLED=0`) alongside drop-in `public/`, `themes/`, and `plugins/` directories. The same binary runs in four modes:
 
 1. **Docker (Zero-Touch Container)** — Environment-driven bootstrap, ready immediately on first boot.
 2. **Standalone HTTP** — Direct HTTP server for local development, VPS, or reverse-proxy setups.
-3. **Apache FastCGI (`mod_fcgid`)** — Drop-in upload for shared hosting (Linux `amd64`/`arm64` and FreeBSD `amd64`).
+3. **Apache FastCGI (`mod_fcgid`)** — Persistent worker upload for shared hosting (Linux `amd64`/`arm64` and FreeBSD `amd64`).
+4. **Standard CGI (`mod_cgi` / `mod_cgid`)** — Compatibility fallback for shared hosting that does not support FastCGI.
 
 ---
 
@@ -86,3 +87,45 @@ Use exact process matching so SSH sessions are never terminated:
 ```bash
 pkill -x app.fcgi || true
 ```
+
+---
+
+## 4. Shared Hosting (Standard CGI Fallback)
+
+If your shared host does not support `mod_fcgid` (FastCGI) and only allows standard `.cgi` execution (`mod_cgi` / `mod_cgid`), TypeDock works in CGI mode using the same binary.
+
+> [!NOTE]
+> FastCGI (`app.fcgi`), Standalone HTTP, and Docker are recommended whenever available because they keep DB connections, template caches, and plugin runtimes warm in memory. Use CGI mode for compatibility on CGI-only shared hosts with low-to-moderate traffic.
+
+1. Download and extract the shared-hosting bundle (`typedock-fcgi_<version>_<os>_<arch>.zip` or `.tar.gz`) into your webroot (e.g., `public_html/` or `public_html/blog/`).
+2. Switch from the FastCGI files to the bundled CGI `.htaccess` and binary name:
+   ```bash
+   mv app.fcgi app.cgi
+   mv .htaccess.cgi .htaccess
+   chmod 755 app.cgi
+   chmod 700 storage
+   ```
+3. Visit your site URL in a browser and complete the 3-step installer. TypeDock detects `GATEWAY_INTERFACE=CGI/...` automatically (or you can invoke with `-cgi`), detects subdirectory base paths, and respects `HTTPS` / `HTTP_AUTHORIZATION`.
+   - If your host only allows CGI binaries inside `/cgi-bin/`, keep `app.cgi` there and use a thin shell wrapper or pass `-root /path/to/site` so TypeDock locates `themes/`, `plugins/`, and `config.json`.
+
+### Scheduled Jobs (Cron) in CGI Mode (Required)
+
+Because CGI processes exit immediately after sending each HTTP response, the in-process piggyback queue middleware is automatically disabled in CGI mode. Configure a cron job for scheduled publishing, session pruning, and webhooks:
+
+```bash
+*/5 * * * * /path/to/webroot/app.cgi -root /path/to/webroot -cli queue-work >/dev/null 2>&1
+```
+
+### Performance & Shared-Host Tuning for CGI
+
+- **Skip per-request startup init (`skip_startup_init`)**: By default, TypeDock runs `EnsureDirs()`, `Migrate()`, and env-bootstrap checks on startup. Once your site is installed, you can set `"skip_startup_init": true` in `config.json` (or `SetEnv TYPEDOCK_SKIP_STARTUP_INIT 1` in `.htaccess`) so every CGI request skips directory creation and schema migration checks:
+  ```json
+  {
+    "skip_startup_init": true
+  }
+  ```
+  > [!IMPORTANT]
+  > When `skip_startup_init` is `true`, always run `./app.cgi -cli migrate` manually (or via your deploy script) after upgrading the TypeDock binary or before first launch on an empty database.
+- **Thread limits**: In CGI mode, TypeDock automatically forces `GOMAXPROCS=1` so the Go runtime does not spawn excessive OS threads against shared-hosting `RLimitNPROC` / CloudLinux LVE limits.
+- **Static assets**: `.htaccess` serves `admin/dist/`, `admin/assets/`, `uploads/`, and `themes/*/assets/` directly from Apache without spawning `app.cgi`.
+- **SQLite vs MySQL on NFS**: If your shared host mounts home directories over NFS, prefer MySQL/MariaDB over SQLite (WAL mode requires local POSIX file locking).
