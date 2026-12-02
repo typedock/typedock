@@ -185,7 +185,7 @@ func (r *TiptapRenderer) renderNode(node map[string]any) string {
 	case "embed", "oembed":
 		return r.renderEmbed(node)
 	case "table":
-		return `<div class="table-wrapper"><table>` + r.renderNodes(sliceVal(node["content"])) + `</table></div>`
+		return r.renderTable(node)
 	case "tableRow":
 		return "<tr>" + r.renderNodes(sliceVal(node["content"])) + "</tr>"
 	case "tableHeader":
@@ -333,6 +333,60 @@ func sanitizeEmbedHTML(raw string) string {
 		return ""
 	}
 	return `<iframe src="` + html.EscapeString(u.String()) + `" loading="lazy" allowfullscreen frameborder="0" referrerpolicy="strict-origin-when-cross-origin"></iframe>`
+}
+
+func isHeaderOnlyRow(row map[string]any) bool {
+	if strVal(row["type"]) != "tableRow" {
+		return false
+	}
+	cells := sliceVal(row["content"])
+	if len(cells) == 0 {
+		return false
+	}
+	for _, c := range cells {
+		cm, ok := c.(map[string]any)
+		if !ok || strVal(cm["type"]) != "tableHeader" {
+			return false
+		}
+	}
+	return true
+}
+
+func (r *TiptapRenderer) renderTable(node map[string]any) string {
+	rows := sliceVal(node["content"])
+	if len(rows) == 0 {
+		return ""
+	}
+
+	var headRows, bodyRows []any
+	inHead := true
+	for _, item := range rows {
+		rm, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		if inHead && isHeaderOnlyRow(rm) {
+			headRows = append(headRows, rm)
+		} else {
+			inHead = false
+			bodyRows = append(bodyRows, rm)
+		}
+	}
+
+	var b strings.Builder
+	b.WriteString(`<div class="table-wrapper"><table>`)
+	if len(headRows) > 0 {
+		b.WriteString(`<thead>`)
+		b.WriteString(r.renderNodes(headRows))
+		b.WriteString(`</thead>`)
+	}
+	if len(bodyRows) > 0 {
+		b.WriteString(`<tbody>`)
+		b.WriteString(r.renderNodes(bodyRows))
+		b.WriteString(`</tbody>`)
+	}
+	b.WriteString(`</table></div>`)
+	return b.String()
 }
 
 func (r *TiptapRenderer) renderTableCell(tag string, node map[string]any) string {

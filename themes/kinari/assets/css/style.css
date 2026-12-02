@@ -1151,3 +1151,36 @@ mark.highlight { padding: 0.1em 0.2em; border-radius: 2px; background: #fef9c3; 
 .site-footer .td-external-source-list-item {
     border-bottom-color: rgba(255, 255, 255, 0.1);
 }
+
+/* ------------------------------------------------------------- Tables */
+.table-wrapper {
+    overflow-x: auto;
+    margin: 1.75rem 0;
+}
+.table-wrapper table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 0.9375rem;
+    line-height: 1.55;
+    background: var(--color-surface);
+}
+.table-wrapper th,
+.table-wrapper td {
+    border: 1px solid var(--color-border);
+    padding: 0.65rem 0.9rem;
+    text-align: left;
+    vertical-align: top;
+}
+.table-wrapper th {
+    background: var(--color-muted-bg);
+    color: var(--color-ink);
+    font-weight: 600;
+}
+.table-wrapper th p,
+.table-wrapper td p {
+    margin: 0;
+}
+.table-wrapper th p + p,
+.table-wrapper td p + p {
+    margin-top: 0.4rem;
+}

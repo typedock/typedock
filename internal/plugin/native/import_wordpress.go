@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"regexp"
+	"strconv"
 	"strings"
 
 	xhtml "golang.org/x/net/html"
@@ -332,7 +333,7 @@ func convertBlockChildren(parent *xhtml.Node) []any {
 		}
 		tag := strings.ToLower(c.Data)
 		switch tag {
-		case "p":
+		case "p", "figcaption":
 			flushInline()
 			inlines := convertInline(c, nil)
 			if len(inlines) > 0 {
@@ -381,6 +382,11 @@ func convertBlockChildren(parent *xhtml.Node) []any {
 				"type":    "codeBlock",
 				"content": []any{map[string]any{"type": "text", "text": strings.TrimRight(codeText, "\n")}},
 			})
+		case "table":
+			flushInline()
+			if tbl := convertTable(c); tbl != nil {
+				blocks = append(blocks, tbl)
+			}
 		case "hr":
 			flushInline()
 			blocks = append(blocks, map[string]any{"type": "horizontalRule"})
@@ -397,59 +403,147 @@ func convertBlockChildren(parent *xhtml.Node) []any {
 			flushInline()
 			blocks = append(blocks, convertBlockChildren(c)...)
 		default:
-			pendingInline = append(pendingInline, convertInline(c, nil)...)
+			pendingInline = append(pendingInline, convertInlineNode(c, nil)...)
 		}
 	}
 	flushInline()
 	return blocks
 }
 
-func convertInline(n *xhtml.Node, marks []map[string]any) []any {
-	var out []any
-	for c := n.FirstChild; c != nil; c = c.NextSibling {
-		switch c.Type {
-		case xhtml.TextNode:
-			if c.Data == "" {
+func convertTable(tableNode *xhtml.Node) map[string]any {
+	var rows []any
+	var collectRows func(parent *xhtml.Node)
+	collectRows = func(parent *xhtml.Node) {
+		for c := parent.FirstChild; c != nil; c = c.NextSibling {
+			if c.Type != xhtml.ElementNode {
 				continue
 			}
-			node := map[string]any{"type": "text", "text": c.Data}
-			if len(marks) > 0 {
-				cp := make([]map[string]any, len(marks))
-				copy(cp, marks)
-				node["marks"] = cp
-			}
-			out = append(out, node)
-		case xhtml.ElementNode:
 			tag := strings.ToLower(c.Data)
 			switch tag {
-			case "br":
-				out = append(out, map[string]any{"type": "hardBreak"})
-			case "strong", "b":
-				out = append(out, convertInline(c, appendMark(marks, map[string]any{"type": "bold"}))...)
-			case "em", "i":
-				out = append(out, convertInline(c, appendMark(marks, map[string]any{"type": "italic"}))...)
-			case "s", "del", "strike":
-				out = append(out, convertInline(c, appendMark(marks, map[string]any{"type": "strike"}))...)
-			case "u":
-				out = append(out, convertInline(c, appendMark(marks, map[string]any{"type": "underline"}))...)
-			case "code":
-				out = append(out, convertInline(c, appendMark(marks, map[string]any{"type": "code"}))...)
-			case "a":
-				href := attrVal(c, "href")
-				if href != "" {
-					out = append(out, convertInline(c, appendMark(marks, map[string]any{
-						"type":  "link",
-						"attrs": map[string]any{"href": href},
-					}))...)
-				} else {
-					out = append(out, convertInline(c, marks)...)
+			case "thead", "tbody", "tfoot":
+				collectRows(c)
+			case "tr":
+				if row := convertTableRow(c); row != nil {
+					rows = append(rows, row)
 				}
-			default:
-				out = append(out, convertInline(c, marks)...)
 			}
 		}
 	}
+	collectRows(tableNode)
+	if len(rows) == 0 {
+		return nil
+	}
+	return map[string]any{
+		"type":    "table",
+		"content": rows,
+	}
+}
+
+func convertTableRow(tr *xhtml.Node) map[string]any {
+	var cells []any
+	for c := tr.FirstChild; c != nil; c = c.NextSibling {
+		if c.Type != xhtml.ElementNode {
+			continue
+		}
+		tag := strings.ToLower(c.Data)
+		if tag != "th" && tag != "td" {
+			continue
+		}
+		cellType := "tableCell"
+		if tag == "th" {
+			cellType = "tableHeader"
+		}
+		inner := convertBlockChildren(c)
+		if len(inner) == 0 {
+			inner = []any{map[string]any{"type": "paragraph"}}
+		}
+		cell := map[string]any{
+			"type":    cellType,
+			"content": inner,
+		}
+		attrs := map[string]any{}
+		if cs := parseSpanAttr(c, "colspan"); cs > 1 {
+			attrs["colspan"] = cs
+		}
+		if rs := parseSpanAttr(c, "rowspan"); rs > 1 {
+			attrs["rowspan"] = rs
+		}
+		if len(attrs) > 0 {
+			cell["attrs"] = attrs
+		}
+		cells = append(cells, cell)
+	}
+	if len(cells) == 0 {
+		return nil
+	}
+	return map[string]any{
+		"type":    "tableRow",
+		"content": cells,
+	}
+}
+
+func parseSpanAttr(n *xhtml.Node, key string) int {
+	raw := strings.TrimSpace(attrVal(n, key))
+	if raw == "" {
+		return 1
+	}
+	v, err := strconv.Atoi(raw)
+	if err != nil || v < 1 {
+		return 1
+	}
+	return v
+}
+
+func convertInline(n *xhtml.Node, marks []map[string]any) []any {
+	var out []any
+	for c := n.FirstChild; c != nil; c = c.NextSibling {
+		out = append(out, convertInlineNode(c, marks)...)
+	}
 	return out
+}
+
+func convertInlineNode(c *xhtml.Node, marks []map[string]any) []any {
+	switch c.Type {
+	case xhtml.TextNode:
+		if c.Data == "" {
+			return nil
+		}
+		node := map[string]any{"type": "text", "text": c.Data}
+		if len(marks) > 0 {
+			cp := make([]map[string]any, len(marks))
+			copy(cp, marks)
+			node["marks"] = cp
+		}
+		return []any{node}
+	case xhtml.ElementNode:
+		tag := strings.ToLower(c.Data)
+		switch tag {
+		case "br":
+			return []any{map[string]any{"type": "hardBreak"}}
+		case "strong", "b":
+			return convertInline(c, appendMark(marks, map[string]any{"type": "bold"}))
+		case "em", "i":
+			return convertInline(c, appendMark(marks, map[string]any{"type": "italic"}))
+		case "s", "del", "strike":
+			return convertInline(c, appendMark(marks, map[string]any{"type": "strike"}))
+		case "u":
+			return convertInline(c, appendMark(marks, map[string]any{"type": "underline"}))
+		case "code":
+			return convertInline(c, appendMark(marks, map[string]any{"type": "code"}))
+		case "a":
+			href := attrVal(c, "href")
+			if href != "" {
+				return convertInline(c, appendMark(marks, map[string]any{
+					"type":  "link",
+					"attrs": map[string]any{"href": href},
+				}))
+			}
+			return convertInline(c, marks)
+		default:
+			return convertInline(c, marks)
+		}
+	}
+	return nil
 }
 
 func appendMark(marks []map[string]any, m map[string]any) []map[string]any {
