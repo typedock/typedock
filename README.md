@@ -14,7 +14,7 @@ TypeDock narrows the attack surface by design:
 - **Declarative themes with zero code execution** — Themes are Pongo2 templates, CSS, and a typed `theme.json` manifest (`settings`, `menus`, `slots`, declarative `fetch`). Coding agents can scaffold custom client themes safely against an explicit contract.
 - **Sandboxed drop-in JavaScript plugins** — Third-party and custom plugins run inside a [`goja`](https://github.com/dop251/goja) ES sandbox with strict execution timeouts, exception isolation, manifest-declared capabilities (`provides`), and iframe-isolated admin UIs.
 - **Structured content & Markdown output** — Posts and pages are stored as Tiptap 3 JSON ASTs, rendered safely on the server to HTML and clean Markdown (`/{postsSlug}/{slug}.md`).
-- **Deploy anywhere** — Runs as a standalone HTTP server, an Apache `mod_fcgid` FastCGI binary on shared hosting (Linux & FreeBSD), or a zero-touch Docker container.
+- **Deploy anywhere** — Runs as a standalone HTTP server, an Apache `mod_fcgid` FastCGI binary on shared hosting (Linux & FreeBSD, with a standard CGI fallback), or a zero-touch Docker container.
 - **Bring your own database** — Starts zero-config with embedded SQLite (WAL mode) and scales to MySQL, PostgreSQL, or libSQL/Turso.
 
 ## Core Capabilities
@@ -71,6 +71,8 @@ Open `http://localhost:8080/admin/install` to complete the 3-step setup wizard (
 2. Extract it into your domain root or any subdirectory (e.g., `public_html/` or `public_html/blog/`).
 3. Ensure `app.fcgi` has executable permissions (`chmod 755 app.fcgi`).
 4. Visit your site URL in a browser — TypeDock auto-detects FastCGI mode and your subdirectory base path, then guides you through the web installer.
+
+> On CGI-only shared hosts where `mod_fcgid` is unavailable, TypeDock also supports standard CGI as a fallback workaround (MySQL recommended). See [Standard CGI Fallback](docs/getting-started/deployment.md#4-shared-hosting-standard-cgi-fallback).
 
 ## Building from Source
 

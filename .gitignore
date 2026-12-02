@@ -2,6 +2,8 @@
 /typedock
 /public/app.fcgi
 /public/app.fcgi.sha256
+/public/app.cgi
+/public/app.cgi.sha256
 /dist/
 *.exe
 *.out

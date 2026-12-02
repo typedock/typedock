@@ -49,12 +49,58 @@ func TestBasePathMiddleware(t *testing.T) {
 		t.Errorf("URL() = %q, want /blog/admin/posts", gotURL)
 	}
 
-	// Direct /blog/app.fcgi invocation should normalize to "/"
-	req2 := httptest.NewRequest(http.MethodGet, "/blog/app.fcgi", nil)
-	rec2 := httptest.NewRecorder()
-	handler.ServeHTTP(rec2, req2)
-	if gotPath != "/" {
-		t.Errorf("stripped /blog/app.fcgi path = %q, want /", gotPath)
+	// Direct /blog/app.fcgi and /blog/app.cgi invocations should normalize to "/"
+	for _, script := range []string{"/blog/app.fcgi", "/blog/app.cgi"} {
+		reqScript := httptest.NewRequest(http.MethodGet, script, nil)
+		recScript := httptest.NewRecorder()
+		handler.ServeHTTP(recScript, reqScript)
+		if gotPath != "/" {
+			t.Errorf("stripped %s path = %q, want /", script, gotPath)
+		}
+	}
+
+	// Direct /blog/app.cgi/admin/posts invocation should strip script prefix
+	reqSub := httptest.NewRequest(http.MethodGet, "/blog/app.cgi/admin/posts", nil)
+	recSub := httptest.NewRecorder()
+	handler.ServeHTTP(recSub, reqSub)
+	if gotPath != "/admin/posts" {
+		t.Errorf("stripped /blog/app.cgi/admin/posts path = %q, want /admin/posts", gotPath)
+	}
+}
+
+func TestIsCGIAndEnvFallback(t *testing.T) {
+	t.Setenv("GATEWAY_INTERFACE", "")
+	if IsCGI() {
+		t.Fatal("expected IsCGI() == false when GATEWAY_INTERFACE is empty")
+	}
+
+	t.Setenv("GATEWAY_INTERFACE", "CGI/1.1")
+	if !IsCGI() {
+		t.Fatal("expected IsCGI() == true for GATEWAY_INTERFACE=CGI/1.1")
+	}
+
+	t.Setenv("DOCUMENT_ROOT", "/home/user/public_html")
+	t.Setenv("SCRIPT_FILENAME", "/home/user/public_html/blog/app.cgi")
+	t.Setenv("SCRIPT_NAME", "/blog/app.cgi")
+	t.Setenv("HTTPS", "on")
+	t.Setenv("REDIRECT_HTTP_AUTHORIZATION", "Bearer cgi-secret-token")
+
+	req := httptest.NewRequest(http.MethodGet, "http://example.com/blog/posts", nil)
+	if got := DetectBasePath(req, ""); got != "/blog" {
+		t.Fatalf("DetectBasePath CGI = %q, want /blog", got)
+	}
+	if !IsHTTPS(req) {
+		t.Fatal("expected IsHTTPS(req) == true under CGI HTTPS=on")
+	}
+	if got := AuthorizationHeader(req); got != "Bearer cgi-secret-token" {
+		t.Fatalf("AuthorizationHeader CGI = %q, want Bearer cgi-secret-token", got)
+	}
+
+	// Fallback to SCRIPT_NAME when DOCUMENT_ROOT is absent
+	t.Setenv("DOCUMENT_ROOT", "")
+	t.Setenv("SCRIPT_FILENAME", "")
+	if got := DetectBasePath(req, ""); got != "/blog" {
+		t.Fatalf("DetectBasePath CGI SCRIPT_NAME fallback = %q, want /blog", got)
 	}
 }
 
@@ -83,6 +129,41 @@ func TestFlatLayoutAndPersistedSecrets(t *testing.T) {
 	}
 	if cfg2.AppKey != cfg1.AppKey || cfg2.SessionSecret != cfg1.SessionSecret {
 		t.Fatalf("secrets did not persist across reloads")
+	}
+}
+
+func TestFlatLayoutAppCGI(t *testing.T) {
+	tmp := t.TempDir()
+	_ = os.WriteFile(filepath.Join(tmp, "app.cgi"), []byte("bin"), 0o755)
+
+	cfg, err := LoadConfig(tmp, "")
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	if cfg.PublicDir != tmp {
+		t.Fatalf("expected flat PublicDir=%q when app.cgi is present, got %q", tmp, cfg.PublicDir)
+	}
+}
+
+func TestLoadConfigSkipStartupInit(t *testing.T) {
+	tmp := t.TempDir()
+	_ = os.WriteFile(filepath.Join(tmp, "config.json"), []byte(`{"skip_startup_init": true}`), 0o600)
+
+	cfg, err := LoadConfig(tmp, "")
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	if !cfg.SkipStartupInit {
+		t.Fatal("expected SkipStartupInit=true from config.json")
+	}
+
+	t.Setenv("TYPEDOCK_SKIP_STARTUP_INIT", "false")
+	cfg2, err := LoadConfig(tmp, "")
+	if err != nil {
+		t.Fatalf("LoadConfig with env override: %v", err)
+	}
+	if cfg2.SkipStartupInit {
+		t.Fatal("expected TYPEDOCK_SKIP_STARTUP_INIT=false to override config.json")
 	}
 }
 

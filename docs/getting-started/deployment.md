@@ -1,6 +1,6 @@
 # Getting Started & Deployment
 
-TypeDock ships as a single static Go binary (`CGO_ENABLED=0`) alongside drop-in `public/`, `themes/`, and `plugins/` directories. The same binary runs in three modes:
+TypeDock ships as a single static Go binary (`CGO_ENABLED=0`) alongside drop-in `public/`, `themes/`, and `plugins/` directories. The same binary runs in three primary modes (plus a standard CGI compatibility fallback):
 
 1. **Docker (Zero-Touch Container)** — Environment-driven bootstrap, ready immediately on first boot.
 2. **Standalone HTTP** — Direct HTTP server for local development, VPS, or reverse-proxy setups.
@@ -86,3 +86,88 @@ Use exact process matching so SSH sessions are never terminated:
 ```bash
 pkill -x app.fcgi || true
 ```
+
+---
+
+## 4. Shared Hosting (Standard CGI Fallback)
+
+If your shared host does not support `mod_fcgid` (FastCGI) and only allows standard `.cgi` execution (`mod_cgi` / `mod_cgid`), TypeDock can still run in CGI mode as a fallback workaround using the same binary.
+
+> [!WARNING]
+> **CGI is a compatibility workaround, not a primary deployment target.** Because CGI spawns a fresh process on every dynamic request, Docker, Standalone HTTP, and FastCGI (`app.fcgi`) are strongly recommended whenever available. Use CGI only for low-traffic sites on CGI-only shared hosts.
+
+### Setup Steps
+
+1. Download and extract the `typedock-fcgi_<version>_<os>_<arch>.zip` (or `.tar.gz`) bundle into your webroot (e.g., `public_html/` or `public_html/blog/`).
+2. Rename the binary to `app.cgi` and set permissions:
+   ```bash
+   mv app.fcgi app.cgi
+   chmod 755 app.cgi
+   chmod 700 storage
+   ```
+   - If your host only allows CGI binaries inside `/cgi-bin/`, keep `app.cgi` there and invoke it via a wrapper passing `-root /path/to/site` so TypeDock locates `themes/`, `plugins/`, and `config.json`.
+3. Replace `.htaccess` in your webroot with the following CGI configuration:
+   ```apache
+   # TypeDock .htaccess - Standard CGI fallback (Apache + mod_cgi / mod_cgid)
+   Options +ExecCGI -Indexes
+   AddHandler cgi-script .cgi
+
+   <IfModule mod_rewrite.c>
+       RewriteEngine On
+
+       # Preserve Authorization header across CGI rewrites (needed for REST API Bearer keys)
+       RewriteCond %{HTTP:Authorization} ^(.*)
+       RewriteRule .* - [E=HTTP_AUTHORIZATION:%1]
+
+       # Block direct web access to runtime data, backups, config, and hidden dotfiles
+       RewriteRule ^(storage|config\.json|\.secrets\.json|\.git)(/|$) - [F,L]
+
+       # Never rewrite app.cgi onto itself
+       RewriteRule ^app\.cgi(/.*)?$ - [L]
+
+       # Serve public static assets directly from Apache without invoking CGI
+       RewriteCond %{REQUEST_URI} /(admin/(dist|assets)|uploads|themes/[^/]+/assets)/
+       RewriteCond %{REQUEST_FILENAME} -f
+       RewriteRule ^ - [L]
+
+       # Route everything else to app.cgi
+       RewriteRule ^(.*)$ app.cgi/$1 [QSA,L]
+   </IfModule>
+
+   <FilesMatch "^(\.env.*|\..*|config\.json|.*\.(sql|db|db-wal|db-shm|sqlite|sh|log|ini|bak|swp|prev))$">
+       <IfModule mod_authz_core.c>
+           Require all denied
+       </IfModule>
+       <IfModule !mod_authz_core.c>
+           Order allow,deny
+           Deny from all
+       </IfModule>
+   </FilesMatch>
+   ```
+4. Open your site URL in a browser and complete the 3-step installer. TypeDock detects `GATEWAY_INTERFACE=CGI/...` automatically (or you can force it with `-cgi`), detects subdirectory base paths, and respects `HTTPS` / `HTTP_AUTHORIZATION`.
+
+### Database Recommendation: Use MySQL / MariaDB instead of SQLite
+
+> [!IMPORTANT]
+> **In CGI mode, use MySQL / MariaDB rather than SQLite whenever available.**
+> In CGI mode, every dynamic request opens and closes the database from a separate short-lived process. Many low-cost shared hosts also mount user home directories over NFS, where SQLite's WAL mode and file locking can fail or degrade severely. Select **MySQL** during the installer (`DB_DRIVER=mysql`) using the database provided by your shared host.
+
+### Scheduled Jobs (Cron) in CGI Mode (Required)
+
+Because CGI processes exit immediately after sending each HTTP response, the in-process piggyback queue middleware is automatically disabled in CGI mode. Configure a cron job for scheduled publishing, session pruning, and webhooks:
+
+```bash
+*/5 * * * * /path/to/webroot/app.cgi -root /path/to/webroot -cli queue-work >/dev/null 2>&1
+```
+
+### Startup & Resource Tuning for CGI
+
+- **Skip per-request startup init (`skip_startup_init`)**: By default, TypeDock runs `EnsureDirs()`, `Migrate()`, and env-bootstrap checks on every boot. Once your site is installed, set `"skip_startup_init": true` in `config.json` (or `SetEnv TYPEDOCK_SKIP_STARTUP_INIT 1` in `.htaccess`) so CGI requests skip directory checks and schema migration queries:
+  ```json
+  {
+    "skip_startup_init": true
+  }
+  ```
+  When `skip_startup_init` is `true`, always run `./app.cgi -cli migrate` manually after upgrading the TypeDock binary or before first launch on an empty database.
+- **Thread limits**: In CGI mode, TypeDock automatically forces `GOMAXPROCS=1` so the Go runtime does not spawn excessive OS threads against shared-hosting `RLimitNPROC` / CloudLinux LVE limits.
+- **Memory limits**: Be aware that the static binary embeds database drivers and the JS plugin runtime; hosts with very tight `RLimitMEM` caps (e.g. 64 MB) may reject CGI execution.

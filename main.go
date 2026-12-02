@@ -6,10 +6,12 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/http/cgi"
 	"net/http/fcgi"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -39,10 +41,11 @@ import (
 // reloadableApp wraps the live http.Handler and *db.DB so the installer can
 // reconfigure storage/database (writing config.json) and swap in-process without restart.
 type reloadableApp struct {
-	rootDir  string
-	dataDir  string
-	logger   *slog.Logger
-	isTicker bool
+	rootDir          string
+	dataDir          string
+	logger           *slog.Logger
+	isTicker         bool
+	disablePiggyback bool
 
 	mu        sync.Mutex
 	currentDB *db.DB
@@ -52,10 +55,15 @@ type reloadableApp struct {
 }
 
 func newReloadableApp(rootDir, dataDir string, logger *slog.Logger) (*reloadableApp, error) {
+	return newReloadableAppWithOptions(rootDir, dataDir, logger, false)
+}
+
+func newReloadableAppWithOptions(rootDir, dataDir string, logger *slog.Logger, disablePiggyback bool) (*reloadableApp, error) {
 	ra := &reloadableApp{
-		rootDir: rootDir,
-		dataDir: dataDir,
-		logger:  logger,
+		rootDir:          rootDir,
+		dataDir:          dataDir,
+		logger:           logger,
+		disablePiggyback: disablePiggyback,
 	}
 	if _, err := ra.Reload(); err != nil {
 		return nil, err
@@ -79,23 +87,27 @@ func (ra *reloadableApp) Reload() (*auth.Service, error) {
 	if err != nil {
 		return nil, fmt.Errorf("load config: %w", err)
 	}
-	if err := cfg.EnsureDirs(); err != nil {
-		return nil, fmt.Errorf("ensure dirs: %w", err)
+	if !cfg.SkipStartupInit {
+		if err := cfg.EnsureDirs(); err != nil {
+			return nil, fmt.Errorf("ensure dirs: %w", err)
+		}
 	}
 	database, err := db.Open(cfg)
 	if err != nil {
 		return nil, fmt.Errorf("open db: %w", err)
 	}
-	if _, err := database.Migrate(); err != nil {
-		_ = database.Close()
-		return nil, fmt.Errorf("migrate db: %w", err)
-	}
-	if _, err := bootstrapFromEnv(database, ra.logger); err != nil {
-		_ = database.Close()
-		return nil, fmt.Errorf("bootstrap from env: %w", err)
+	if !cfg.SkipStartupInit {
+		if _, err := database.Migrate(); err != nil {
+			_ = database.Close()
+			return nil, fmt.Errorf("migrate db: %w", err)
+		}
+		if _, err := bootstrapFromEnv(database, ra.logger); err != nil {
+			_ = database.Close()
+			return nil, fmt.Errorf("bootstrap from env: %w", err)
+		}
 	}
 
-	h, q, authSvc, err := buildAppWithReload(cfg, database, ra.logger, ra.Reload)
+	h, q, authSvc, err := buildApp(cfg, database, ra.logger, ra.Reload, ra.disablePiggyback)
 	if err != nil {
 		_ = database.Close()
 		return nil, err
@@ -155,6 +167,7 @@ func main() {
 	var (
 		httpAddr  = flag.String("http", ":8080", "HTTP listen address (standalone mode)")
 		forceFCGI = flag.Bool("fcgi", false, "Force FastCGI mode")
+		forceCGI  = flag.Bool("cgi", false, "Force CGI mode")
 		rootDir   = flag.String("root", "", "Application root directory (defaults to executable or working dir)")
 		dataDir   = flag.String("data", "", "Override storage/data directory")
 		cliCmd    = flag.String("cli", "", "Run CLI command: migrate, seed, queue-work, check-update, update, rollback, version")
@@ -207,16 +220,30 @@ func main() {
 		Level: slog.LevelInfo,
 	}))
 
-	app, err := newReloadableApp(resolvedRoot, *dataDir, logger)
+	isFCGI := *forceFCGI || (!*forceCGI && core.IsFastCGI())
+	isCGI := !isFCGI && (*forceCGI || core.IsCGI())
+	if isCGI {
+		// Limit OS threads per CGI process to respect shared hosting RLimitNPROC / LVE limits.
+		runtime.GOMAXPROCS(1)
+	}
+
+	app, err := newReloadableAppWithOptions(resolvedRoot, *dataDir, logger, isCGI)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "failed to initialize application: %v\n", err)
 		os.Exit(1)
 	}
 	defer app.Close()
 
-	if *forceFCGI || core.IsFastCGI() {
+	if isFCGI {
 		if err := fcgi.Serve(nil, app); err != nil {
 			logger.Error("fcgi serve error", "err", err)
+			os.Exit(1)
+		}
+		return
+	}
+	if isCGI {
+		if err := cgi.Serve(app); err != nil {
+			logger.Error("cgi serve error", "err", err)
 			os.Exit(1)
 		}
 		return
@@ -251,7 +278,7 @@ func main() {
 }
 
 func buildAppHandler(cfg *core.Config, database *db.DB, logger *slog.Logger) (http.Handler, error) {
-	h, _, _, err := buildAppWithReload(cfg, database, logger, nil)
+	h, _, _, err := buildApp(cfg, database, logger, nil, false)
 	return h, err
 }
 
@@ -260,6 +287,16 @@ func buildAppWithReload(
 	database *db.DB,
 	logger *slog.Logger,
 	onReload func() (*auth.Service, error),
+) (http.Handler, *queue.Queue, *auth.Service, error) {
+	return buildApp(cfg, database, logger, onReload, false)
+}
+
+func buildApp(
+	cfg *core.Config,
+	database *db.DB,
+	logger *slog.Logger,
+	onReload func() (*auth.Service, error),
+	disablePiggyback bool,
 ) (http.Handler, *queue.Queue, *auth.Service, error) {
 	siteSvc := content.NewSiteService(database)
 	postSvc := content.NewPostService(database)
@@ -383,7 +420,9 @@ func buildAppWithReload(
 	frontendHandler.Register(mux)
 
 	var handler http.Handler = mux
-	handler = queueSvc.PiggybackMiddleware(60 * time.Second)(handler)
+	if !disablePiggyback {
+		handler = queueSvc.PiggybackMiddleware(60 * time.Second)(handler)
+	}
 	handler = pluginMgr.RedirectMiddleware()(handler)
 	handler = core.SecurityHeadersMiddleware()(handler)
 	handler = core.BasePathMiddleware(cfg.AppBasePath)(handler)
