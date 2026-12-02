@@ -6,6 +6,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-02
+
+### Added
+- Standard CGI (`net/http/cgi`) fallback runtime mode via `-cgi` flag and automatic `GATEWAY_INTERFACE=CGI/...` detection, with `runtime.GOMAXPROCS(1)` throttling, `PiggybackMiddleware` bypass, `/app.cgi` path/layout handling, and CGI environment fallbacks (`DOCUMENT_ROOT`, `SCRIPT_FILENAME`, `SCRIPT_NAME`, `HTTPS`, `REQUEST_SCHEME`, `HTTP_AUTHORIZATION`, `REDIRECT_HTTP_AUTHORIZATION`).
+- `skip_startup_init` (`config.json`) / `TYPEDOCK_SKIP_STARTUP_INIT` option to skip per-boot `EnsureDirs()`, `Migrate()`, and `bootstrapFromEnv()` checks after initial setup.
+- Deployment, configuration, and security documentation updates covering CGI fallback setup, inline `.htaccess`, MySQL/MariaDB recommendation over SQLite, required cron (`-cli queue-work`), and `skip_startup_init` tuning.
+
 ## [0.2.0] - 2026-12-01
 
 ### Added
