@@ -578,3 +578,34 @@ mark { background: var(--color-mark-bg); padding: 0.1em 0.2em; border-radius: 2p
     color: var(--color-muted);
     flex-shrink: 0;
 }
+
+/* Tables */
+.table-wrapper {
+    overflow-x: auto;
+    margin: 1.5rem 0;
+}
+.table-wrapper table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 0.95rem;
+    line-height: 1.5;
+}
+.table-wrapper th,
+.table-wrapper td {
+    border: 1px solid var(--color-border);
+    padding: 0.625rem 0.875rem;
+    text-align: left;
+    vertical-align: top;
+}
+.table-wrapper th {
+    background: var(--color-surface-muted);
+    font-weight: 600;
+}
+.table-wrapper th p,
+.table-wrapper td p {
+    margin: 0;
+}
+.table-wrapper th p + p,
+.table-wrapper td p + p {
+    margin-top: 0.4rem;
+}

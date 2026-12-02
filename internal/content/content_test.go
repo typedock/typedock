@@ -73,6 +73,68 @@ func TestTiptapRendererAndMarkdown(t *testing.T) {
 	}
 }
 
+func TestTiptapRendererTableAndMarkdown(t *testing.T) {
+	doc := `{
+		"type":"doc",
+		"content":[
+			{
+				"type":"table",
+				"content":[
+					{
+						"type":"tableRow",
+						"content":[
+							{"type":"tableHeader","content":[{"type":"paragraph","content":[{"type":"text","text":"Plan"}]}]},
+							{"type":"tableHeader","content":[{"type":"paragraph","content":[{"type":"text","text":"Notes"}]}]}
+						]
+					},
+					{
+						"type":"tableRow",
+						"content":[
+							{"type":"tableCell","attrs":{"rowspan":2},"content":[{"type":"paragraph","content":[{"type":"text","text":"Pro"}]}]},
+							{"type":"tableCell","content":[
+								{"type":"paragraph","content":[{"type":"text","text":"A | B"}]},
+								{"type":"paragraph","content":[{"type":"text","text":"Line 2"}]}
+							]}
+						]
+					},
+					{
+						"type":"tableRow",
+						"content":[
+							{"type":"tableCell","attrs":{"colspan":1},"content":[{"type":"paragraph"}]}
+						]
+					}
+				]
+			}
+		]
+	}`
+
+	r := NewTiptapRenderer(nil)
+	htmlOut := r.Render(doc)
+
+	wantHTML := `<div class="table-wrapper"><table><thead><tr><th><p>Plan</p></th><th><p>Notes</p></th></tr></thead><tbody><tr><td rowspan="2"><p>Pro</p></td><td><p>A | B</p><p>Line 2</p></td></tr><tr><td></td></tr></tbody></table></div>`
+	if htmlOut != wantHTML {
+		t.Errorf("table HTML mismatch:\ngot:  %s\nwant: %s", htmlOut, wantHTML)
+	}
+
+	// Table without leading all-header row (header column only) should use <tbody> without <thead>.
+	colHeaderDoc := `{"type":"doc","content":[{"type":"table","content":[{"type":"tableRow","content":[{"type":"tableHeader","content":[{"type":"paragraph","content":[{"type":"text","text":"Key"}]}]},{"type":"tableCell","content":[{"type":"paragraph","content":[{"type":"text","text":"Val"}]}]}]}]}]}`
+	colHTML := r.Render(colHeaderDoc)
+	if strings.Contains(colHTML, "<thead>") || !strings.Contains(colHTML, "<tbody><tr><th><p>Key</p></th><td><p>Val</p></td></tr></tbody>") {
+		t.Errorf("header-column table HTML unexpected: %s", colHTML)
+	}
+
+	md := TiptapToMarkdown(doc)
+	for _, want := range []string{
+		"| Plan | Notes |",
+		"| --- | --- |",
+		`| Pro | A \| B<br>Line 2 |`,
+	} {
+		if !strings.Contains(md, want) {
+			t.Errorf("table Markdown missing %q:\n%s", want, md)
+		}
+	}
+}
+
 func TestFilterUnsafeBlocks(t *testing.T) {
 	doc := `{"type":"doc","content":[
 		{"type":"paragraph","content":[{"type":"text","text":"ok"}]},

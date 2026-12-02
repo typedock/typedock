@@ -190,6 +190,52 @@ func TestWordPressImportPluginWXR(t *testing.T) {
 	}
 }
 
+func TestWordPressHTMLToTiptapTable(t *testing.T) {
+	wpHTML := `
+	<!-- wp:table -->
+	<figure class="wp-block-table">
+		<table>
+			<thead>
+				<tr><th>Plan</th><th>Price</th></tr>
+			</thead>
+			<tbody>
+				<tr><td><strong>Pro</strong></td><td>$10</td></tr>
+				<tr><td colspan="2">All features included</td></tr>
+				<tr><td></td><td>Custom</td></tr>
+			</tbody>
+		</table>
+		<figcaption>Pricing comparison</figcaption>
+	</figure>
+	<!-- /wp:table -->`
+
+	bodyJSON := HTMLToTiptapJSON(wpHTML)
+	for _, want := range []string{
+		`"type":"table"`,
+		`"type":"tableRow"`,
+		`"type":"tableHeader"`,
+		`"type":"tableCell"`,
+		`"colspan":2`,
+		`"Pricing comparison"`,
+	} {
+		if !strings.Contains(bodyJSON, want) {
+			t.Errorf("HTMLToTiptapJSON missing %s:\n%s", want, bodyJSON)
+		}
+	}
+
+	rendered := content.NewTiptapRenderer(nil).Render(bodyJSON)
+	for _, want := range []string{
+		`<div class="table-wrapper"><table><thead><tr><th><p>Plan</p></th><th><p>Price</p></th></tr></thead><tbody>`,
+		`<tr><td><p><strong>Pro</strong></p></td><td><p>$10</p></td></tr>`,
+		`<tr><td colspan="2"><p>All features included</p></td></tr>`,
+		`<tr><td></td><td><p>Custom</p></td></tr>`,
+		`</tbody></table></div><p>Pricing comparison</p>`,
+	} {
+		if !strings.Contains(rendered, want) {
+			t.Errorf("rendered HTML missing %q:\n%s", want, rendered)
+		}
+	}
+}
+
 func TestImageOptimizerPluginResizeAndAutoHook(t *testing.T) {
 	mgr, _, _, _, med := setupNativeTestEnv(t)
 	opt := NewImageOptimizerPlugin()

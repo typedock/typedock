@@ -151,7 +151,8 @@ func renderMDTable(node map[string]any) string {
 		return ""
 	}
 	var lines []string
-	for rIdx, r := range rows {
+	emittedHeader := false
+	for _, r := range rows {
 		rm, ok := r.(map[string]any)
 		if !ok {
 			continue
@@ -159,17 +160,24 @@ func renderMDTable(node map[string]any) string {
 		var cells []string
 		for _, c := range sliceVal(rm["content"]) {
 			if cm, ok := c.(map[string]any); ok {
-				txt := strings.ReplaceAll(strings.TrimSpace(renderMDNodes(sliceVal(cm["content"]), "")), "\n", " ")
+				txt := strings.TrimSpace(renderMDNodes(sliceVal(cm["content"]), ""))
+				txt = strings.ReplaceAll(txt, "\n\n", "<br>")
+				txt = strings.ReplaceAll(txt, "  \n", "<br>")
+				txt = strings.ReplaceAll(txt, "\n", " ")
 				cells = append(cells, strings.ReplaceAll(txt, "|", `\|`))
 			}
 		}
+		if len(cells) == 0 {
+			continue
+		}
 		lines = append(lines, "| "+strings.Join(cells, " | ")+" |")
-		if rIdx == 0 {
+		if !emittedHeader {
 			seps := make([]string, len(cells))
 			for i := range seps {
 				seps[i] = "---"
 			}
 			lines = append(lines, "| "+strings.Join(seps, " | ")+" |")
+			emittedHeader = true
 		}
 	}
 	return strings.Join(lines, "\n")

@@ -8,6 +8,9 @@
 *.exe
 *.out
 
+# Node dependencies (compiled editor bundles live in public/admin/dist/)
+/node_modules/
+
 # Runtime data & local config
 /config.json
 /.env
