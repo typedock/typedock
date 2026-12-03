@@ -6,6 +6,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.2.3] - 2026-12-03
+
+### Added
+- Zero-config GitHub Releases self-update from the Admin UI (`/admin/settings/update`) and CLI (`-cli check-update`, `-cli update`, `-cli rollback`): defaults to `https://api.github.com/repos/typedock/typedock/releases/latest`, verifies downloaded `.tar.gz`/`.zip` archives against `checksums.txt` / GitHub `digest` (SHA-256) with optional minisign verification, atomically swaps both the binary and `admin/(dist|assets)/*` while preserving user themes/plugins/config/storage, restores both binary and admin assets on rollback, and auto-restarts FastCGI workers after apply/rollback.
+- `body_text` post view field and Pongo2 `|excerpt` filter (`content.PlainTextFromPost`, `content.TruncatePlainText`, `content.StripHTMLToPlainText`) so themes control automatic excerpt previews cleanly.
+
+### Changed
+- Moved automatic excerpt fallback out of `PostService.Create` into theme templates (`default` and `kinari`), SEO meta descriptions, and RSS feeds so author-written excerpts are distinguishable from auto-generated previews (preventing duplicate lede + opening paragraph on single post pages).
+- Updated SemVer 2.0.0 version comparison in the self-updater to properly compare numeric/alphanumeric prerelease identifiers and ignore build metadata.
+
+### Fixed
+- Fixed LiteSpeed `lscgid` CGI execution (`Premature end of response header.` / `accept4: invalid argument`) by prioritizing `GATEWAY_INTERFACE=CGI/...` detection in `core.IsCGI()` and verifying `getpeername(0) == ENOTCONN` (FastCGI Spec §2.2) in `core.IsFastCGI()` so connected Unix domain sockets (`cgid.sock`) are not misdetected as listening FastCGI sockets.
+- Preserved literal `<` / `>` characters (e.g. `x < 10`) in plain-text excerpt truncation by separating plain-text truncation from HTML tag stripping.
+
 ## [0.2.2] - 2026-12-02
 
 ### Added
