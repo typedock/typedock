@@ -1,7 +1,10 @@
 package update
 
 import (
+	"archive/tar"
+	"archive/zip"
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -129,6 +132,9 @@ func TestUpdaterCheckApplyAndRollback(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Apply: %v", err)
 	}
+	if applied.Verification != "minisign+sha256" {
+		t.Fatalf("expected minisign+sha256 verification, got %q", applied.Verification)
+	}
 	if applied.DBBackupPath == "" {
 		t.Fatalf("expected DB backup to be created")
 	}
@@ -152,5 +158,272 @@ func TestUpdaterCheckApplyAndRollback(t *testing.T) {
 	restoredBin, _ := os.ReadFile(binPath)
 	if !bytes.Equal(restoredBin, oldBinary) {
 		t.Fatalf("rollback did not restore original binary")
+	}
+}
+
+func makeTestTarGz(t *testing.T, files map[string][]byte) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	gzw := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(gzw)
+	for name, content := range files {
+		hdr := &tar.Header{
+			Name: name,
+			Mode: 0o644,
+			Size: int64(len(content)),
+		}
+		if err := tw.WriteHeader(hdr); err != nil {
+			t.Fatalf("tar header %s: %v", name, err)
+		}
+		if _, err := tw.Write(content); err != nil {
+			t.Fatalf("tar write %s: %v", name, err)
+		}
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatalf("tar close: %v", err)
+	}
+	if err := gzw.Close(); err != nil {
+		t.Fatalf("gzip close: %v", err)
+	}
+	return buf.Bytes()
+}
+
+func makeTestZip(t *testing.T, files map[string][]byte) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	for name, content := range files {
+		w, err := zw.Create(name)
+		if err != nil {
+			t.Fatalf("zip create %s: %v", name, err)
+		}
+		if _, err := w.Write(content); err != nil {
+			t.Fatalf("zip write %s: %v", name, err)
+		}
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatalf("zip close: %v", err)
+	}
+	return buf.Bytes()
+}
+
+func TestUpdaterGitHubReleaseTarGzWithoutMinisign(t *testing.T) {
+	newBinary := []byte("ELF-FAKE-TYPEDOCK-v0.3.0")
+	archiveBytes := makeTestTarGz(t, map[string][]byte{
+		"typedock":                           newBinary,
+		"public/admin/dist/editor.bundle.js": []byte("console.log('v0.3.0');"),
+		"public/admin/assets/css/admin.css":  []byte("body{color:#111}"),
+		"themes/default/templates/home.html": []byte("SHOULD-NOT-OVERWRITE"),
+		"config.json":                        []byte(`{"app_env":"evil"}`),
+		"public/admin/assets/js/.gitkeep":    []byte(""),
+	})
+	sum := sha256.Sum256(archiveBytes)
+	sumHex := hex.EncodeToString(sum[:])
+
+	archiveName := "typedock_0.3.0_linux_amd64.tar.gz"
+	checksumsBody := "0000000000000000000000000000000000000000000000000000000000000000  other.tar.gz\n" +
+		sumHex + "  " + archiveName + "\n"
+
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/typedock/typedock/releases/latest":
+			_ = json.NewEncoder(w).Encode(githubRelease{
+				TagName:     "v0.3.0",
+				PublishedAt: "2026-12-03T00:00:00Z",
+				Body:        "LiteSpeed CGI fix & excerpt improvements",
+				HTMLURL:     "https://github.com/typedock/typedock/releases/tag/v0.3.0",
+				Assets: []githubAsset{
+					{Name: "checksums.txt", BrowserDownloadURL: srv.URL + "/dl/checksums.txt"},
+					{Name: archiveName, BrowserDownloadURL: srv.URL + "/dl/" + archiveName},
+				},
+			})
+		case "/dl/checksums.txt":
+			_, _ = w.Write([]byte(checksumsBody))
+		case "/dl/" + archiveName:
+			_, _ = w.Write(archiveBytes)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	tmp := t.TempDir()
+	publicDir := filepath.Join(tmp, "public")
+	_ = os.MkdirAll(filepath.Join(publicDir, "admin", "dist"), 0o755)
+	_ = os.MkdirAll(filepath.Join(tmp, "themes", "default", "templates"), 0o755)
+	_ = os.MkdirAll(filepath.Join(tmp, "storage"), 0o755)
+
+	userTheme := filepath.Join(tmp, "themes", "default", "templates", "home.html")
+	_ = os.WriteFile(userTheme, []byte("USER-CUSTOM-THEME"), 0o644)
+	userCfg := filepath.Join(tmp, "config.json")
+	_ = os.WriteFile(userCfg, []byte(`{"app_env":"production"}`), 0o644)
+	dbPath := filepath.Join(tmp, "storage", "cms.db")
+	_ = os.WriteFile(dbPath, []byte("SQLITE-DB"), 0o644)
+
+	binPath := filepath.Join(tmp, "app.cgi")
+	oldBinary := []byte("ELF-FAKE-TYPEDOCK-v0.2.2")
+	_ = os.WriteFile(binPath, oldBinary, 0o755)
+
+	cfg := &core.Config{
+		RootDir:           tmp,
+		DataDir:           filepath.Join(tmp, "storage"),
+		PublicDir:         publicDir,
+		DBDriver:          "sqlite",
+		DBSQLitePath:      dbPath,
+		UpdateManifestURL: srv.URL + "/repos/typedock/typedock/releases/latest",
+	}
+
+	upd := NewUpdater(cfg)
+	upd.HTTPClient = srv.Client()
+	upd.Platform = "linux/amd64"
+
+	check, err := upd.CheckLatest(context.Background(), "")
+	if err != nil {
+		t.Fatalf("CheckLatest: %v", err)
+	}
+	if !check.UpdateAvailable || check.LatestVersion != "v0.3.0" {
+		t.Fatalf("unexpected check result: %+v", check)
+	}
+	if check.Asset.Filename != archiveName {
+		t.Fatalf("expected asset %q, got %q", archiveName, check.Asset.Filename)
+	}
+
+	res, err := upd.Apply(context.Background(), check, "", binPath)
+	if err != nil {
+		t.Fatalf("Apply without minisign failed: %v", err)
+	}
+	if res.Verification != "sha256" {
+		t.Fatalf("expected verification=sha256, got %q", res.Verification)
+	}
+	if res.AssetsUpdated != 2 {
+		t.Fatalf("expected 2 admin assets updated, got %d", res.AssetsUpdated)
+	}
+
+	gotBin, _ := os.ReadFile(binPath)
+	if !bytes.Equal(gotBin, newBinary) {
+		t.Fatalf("binary mismatch: got %q", string(gotBin))
+	}
+	gotJS, _ := os.ReadFile(filepath.Join(publicDir, "admin", "dist", "editor.bundle.js"))
+	if string(gotJS) != "console.log('v0.3.0');" {
+		t.Fatalf("admin bundle not updated: got %q", string(gotJS))
+	}
+	gotCSS, _ := os.ReadFile(filepath.Join(publicDir, "admin", "assets", "css", "admin.css"))
+	if string(gotCSS) != "body{color:#111}" {
+		t.Fatalf("admin css not updated: got %q", string(gotCSS))
+	}
+	// User theme & config must remain untouched
+	if got, _ := os.ReadFile(userTheme); string(got) != "USER-CUSTOM-THEME" {
+		t.Fatalf("user theme was overwritten: %q", string(got))
+	}
+	if got, _ := os.ReadFile(userCfg); string(got) != `{"app_env":"production"}` {
+		t.Fatalf("config.json was overwritten: %q", string(got))
+	}
+}
+
+func TestUpdaterGitHubReleaseFCGIZipAndChecksumMismatch(t *testing.T) {
+	newBinary := []byte("ELF-FCGI-NEW-BINARY")
+	zipBytes := makeTestZip(t, map[string][]byte{
+		"app.fcgi":             newBinary,
+		"admin/assets/js/a.js": []byte("window.ok=true;"),
+		"../evil.txt":          []byte("traversal"),
+	})
+	sum := sha256.Sum256(zipBytes)
+	sumHex := hex.EncodeToString(sum[:])
+
+	archiveName := "typedock-fcgi_0.3.0_linux_amd64.zip"
+	serveTampered := false
+
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/releases/latest":
+			_ = json.NewEncoder(w).Encode(githubRelease{
+				TagName: "v0.3.0",
+				Assets: []githubAsset{
+					{
+						Name:               archiveName,
+						BrowserDownloadURL: srv.URL + "/dl/" + archiveName,
+						Digest:             "sha256:" + sumHex,
+					},
+				},
+			})
+		case "/dl/" + archiveName:
+			if serveTampered {
+				_, _ = w.Write(append(append([]byte(nil), zipBytes...), 'X'))
+				return
+			}
+			_, _ = w.Write(zipBytes)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	tmp := t.TempDir()
+	binPath := filepath.Join(tmp, "app.fcgi")
+	oldBinary := []byte("ELF-FCGI-OLD-BINARY")
+	_ = os.WriteFile(binPath, oldBinary, 0o755)
+
+	cfg := &core.Config{
+		RootDir:           tmp,
+		DataDir:           filepath.Join(tmp, "storage"),
+		PublicDir:         tmp, // flat shared-hosting layout: admin/ directly under webroot
+		UpdateManifestURL: srv.URL + "/releases/latest",
+	}
+	upd := NewUpdater(cfg)
+	upd.HTTPClient = srv.Client()
+	upd.Platform = "linux/amd64"
+
+	check, err := upd.CheckLatest(context.Background(), "")
+	if err != nil {
+		t.Fatalf("CheckLatest: %v", err)
+	}
+
+	// 1. Tampered archive must be rejected before modifying binary.
+	serveTampered = true
+	if _, err := upd.Apply(context.Background(), check, "", binPath); err == nil || !strings.Contains(err.Error(), "sha256 mismatch") {
+		t.Fatalf("expected sha256 mismatch error, got: %v", err)
+	}
+	if got, _ := os.ReadFile(binPath); !bytes.Equal(got, oldBinary) {
+		t.Fatalf("live binary was modified despite checksum mismatch")
+	}
+
+	// 2. Valid archive succeeds and updates flat webroot admin/assets/js/a.js.
+	serveTampered = false
+	res, err := upd.Apply(context.Background(), check, "", binPath)
+	if err != nil {
+		t.Fatalf("Apply zip failed: %v", err)
+	}
+	if res.AssetsUpdated != 1 {
+		t.Fatalf("expected 1 admin asset updated, got %d", res.AssetsUpdated)
+	}
+	if got, _ := os.ReadFile(binPath); !bytes.Equal(got, newBinary) {
+		t.Fatalf("fcgi binary not replaced")
+	}
+	if got, _ := os.ReadFile(filepath.Join(tmp, "admin", "assets", "js", "a.js")); string(got) != "window.ok=true;" {
+		t.Fatalf("flat webroot admin asset not updated: %q", string(got))
+	}
+}
+
+func TestIsNewerVersion(t *testing.T) {
+	cases := []struct {
+		cur, latest string
+		want        bool
+	}{
+		{"0.1.0-dev", "v0.2.2", true},
+		{"0.2.2", "v0.2.2", false},
+		{"v0.2.2", "0.2.2", false},
+		{"0.2.3", "v0.2.2", false},
+		{"0.2.2-dev", "0.2.2", true},
+		{"0.2.2", "0.2.2-rc1", false},
+		{"0.2.2", "v0.2.3", true},
+		{"0.2.2", "v0.10.0", true},
+		{"1.0.0", "v0.9.9", false},
+	}
+	for _, tc := range cases {
+		if got := isNewerVersion(tc.cur, tc.latest); got != tc.want {
+			t.Errorf("isNewerVersion(%q, %q) = %v, want %v", tc.cur, tc.latest, got, tc.want)
+		}
 	}
 }
