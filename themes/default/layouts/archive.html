@@ -19,7 +19,7 @@
                         </a>
                     {% endif %}
                     <h2 class="post-card-title"><a href="{{ post.url }}">{{ post.title }}</a></h2>
-                    {% if post.excerpt %}<p class="post-card-excerpt">{{ post.excerpt }}</p>{% endif %}
+                    {% if post.excerpt %}<p class="post-card-excerpt">{{ post.excerpt }}</p>{% elif post.body_text %}<p class="post-card-excerpt">{{ post.body_text|excerpt:140 }}</p>{% endif %}
                     {% if post.date %}<time class="post-card-date" datetime="{{ post.published_at }}">{{ post.date }}</time>{% endif %}
                 </article>
                 {% endfor %}

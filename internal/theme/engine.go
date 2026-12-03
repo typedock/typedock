@@ -30,6 +30,15 @@ func init() {
 	_ = pongo2.RegisterFilter("slug_path", func(in *pongo2.Value, param *pongo2.Value) (*pongo2.Value, *pongo2.Error) {
 		return pongo2.AsValue(content.EncodeSlugPath(in.String())), nil
 	})
+	_ = pongo2.RegisterFilter("excerpt", func(in *pongo2.Value, param *pongo2.Value) (*pongo2.Value, *pongo2.Error) {
+		maxRunes := 160
+		if param != nil && !param.IsNil() {
+			if n := param.Integer(); n > 0 {
+				maxRunes = n
+			}
+		}
+		return pongo2.AsValue(content.TruncatePlainText(in.String(), maxRunes)), nil
+	})
 }
 
 // fallbackLoader resolves templates in the active theme directory first, then falls back to themes/default.

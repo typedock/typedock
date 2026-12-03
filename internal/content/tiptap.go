@@ -61,7 +61,7 @@ func (r *TiptapRenderer) Render(raw string, fallbackMarkdown ...string) string {
 	return r.renderNodes(sliceVal(doc["content"]))
 }
 
-// ToPlainText extracts plain text from a Tiptap JSON document.
+// ToPlainText extracts plain text from a Tiptap JSON document (or strips HTML from legacy non-JSON bodies).
 func ToPlainText(raw string) string {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
@@ -69,7 +69,7 @@ func ToPlainText(raw string) string {
 	}
 	var doc map[string]any
 	if err := json.Unmarshal([]byte(raw), &doc); err != nil {
-		return raw
+		return StripHTMLToPlainText(raw)
 	}
 	if strVal(doc["type"]) != "doc" {
 		return ""
@@ -77,6 +77,83 @@ func ToPlainText(raw string) string {
 	var parts []string
 	collectPlainText(sliceVal(doc["content"]), &parts)
 	return strings.TrimSpace(multiSpaceRe.ReplaceAllString(strings.Join(parts, " "), " "))
+}
+
+// PlainTextFromPost extracts normalized plain text from a post's Tiptap JSON body,
+// falling back to its Markdown body when the JSON body is empty.
+func PlainTextFromPost(body, bodyMarkdown string) string {
+	if s := strings.TrimSpace(ToPlainText(body)); s != "" {
+		return s
+	}
+	md := strings.TrimSpace(bodyMarkdown)
+	if md == "" {
+		return ""
+	}
+	return StripHTMLToPlainText(renderMarkdownFallback(md))
+}
+
+// StripHTMLToPlainText removes HTML tags, unescapes HTML entities, and collapses whitespace.
+// Block-level tags insert a space boundary while inline tags (e.g. <strong>, <a>) do not split words.
+// Bare '<' characters that do not start a valid closed HTML tag (e.g. "x < 10") are preserved literally.
+func StripHTMLToPlainText(s string) string {
+	if strings.TrimSpace(s) == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); {
+		if s[i] == '<' && i+1 < len(s) && isHTMLTagStart(s[i+1]) {
+			end := strings.IndexByte(s[i+1:], '>')
+			if end >= 0 {
+				tag := strings.TrimSpace(s[i+1 : i+1+end])
+				if isBlockHTMLTag(tag) {
+					b.WriteByte(' ')
+				}
+				i += end + 2
+				continue
+			}
+		}
+		b.WriteByte(s[i])
+		i++
+	}
+	unescaped := html.UnescapeString(b.String())
+	return strings.TrimSpace(multiSpaceRe.ReplaceAllString(unescaped, " "))
+}
+
+func isHTMLTagStart(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '/' || c == '!' || c == '?'
+}
+
+func isBlockHTMLTag(tag string) bool {
+	tag = strings.TrimLeft(tag, "/")
+	if idx := strings.IndexAny(tag, " \t\r\n/"); idx >= 0 {
+		tag = tag[:idx]
+	}
+	switch strings.ToLower(tag) {
+	case "p", "div", "br", "hr", "li", "ul", "ol", "blockquote", "pre",
+		"h1", "h2", "h3", "h4", "h5", "h6", "tr", "td", "th", "table",
+		"section", "article", "header", "footer", "figure", "figcaption":
+		return true
+	default:
+		return false
+	}
+}
+
+// TruncatePlainText collapses whitespace in plain text and truncates to maxRunes (default 160).
+// Unlike StripHTMLToPlainText, it does not treat '<' or '>' as HTML markup.
+func TruncatePlainText(s string, maxRunes int) string {
+	if maxRunes <= 0 {
+		maxRunes = 160
+	}
+	plain := strings.TrimSpace(multiSpaceRe.ReplaceAllString(s, " "))
+	if plain == "" {
+		return ""
+	}
+	runes := []rune(plain)
+	if len(runes) <= maxRunes {
+		return plain
+	}
+	return strings.TrimSpace(string(runes[:maxRunes])) + "..."
 }
 
 // ExtractHeadings returns all h2-h4 headings with matching anchor IDs for TOC rendering.

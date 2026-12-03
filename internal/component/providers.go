@@ -425,6 +425,7 @@ func wrapPostSummaries(posts []*content.Post, ctx *RenderContext) []map[string]a
 			"title":        p.Title,
 			"slug":         p.Slug,
 			"excerpt":      p.Excerpt,
+			"body_text":    content.PlainTextFromPost(p.Body, p.BodyMarkdown),
 			"published_at": pubDate,
 			"date":         shortDate,
 			"author_name":  p.AuthorName,

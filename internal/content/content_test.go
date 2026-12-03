@@ -235,3 +235,58 @@ func TestPostTaxonomyAndMenuServices(t *testing.T) {
 		t.Errorf("resolved post URL = %q", resolved.Items[0].URL)
 	}
 }
+
+func TestPostCreateKeepsEmptyExcerptAndPlainTextHelpers(t *testing.T) {
+	database := setupContentDB(t)
+	postSvc := NewPostService(database)
+
+	body := `{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"本文の冒頭テキストです。これは抜粋が未入力のときに自動でDBに書き込まれてはいけません。"}]}]}`
+	p, err := postSvc.Create(PostInput{
+		Title:    "No Excerpt Post",
+		Body:     body,
+		PostType: "post",
+		Status:   "published",
+	})
+	if err != nil {
+		t.Fatalf("Create post: %v", err)
+	}
+	if p.Excerpt != "" {
+		t.Fatalf("expected empty Excerpt when omitted on Create, got %q", p.Excerpt)
+	}
+
+	if got := PlainTextFromPost(p.Body, p.BodyMarkdown); !strings.HasPrefix(got, "本文の冒頭テキストです。") {
+		t.Fatalf("PlainTextFromPost = %q", got)
+	}
+	if got := PlainTextFromPost("", "# Heading\n\nMarkdown **fallback** text."); got != "Heading Markdown fallback text." {
+		t.Fatalf("PlainTextFromPost markdown fallback = %q", got)
+	}
+	if got := StripHTMLToPlainText("<p>あいうえお<strong>かきくけこ</strong></p>"); got != "あいうえおかきくけこ" {
+		t.Fatalf("StripHTMLToPlainText = %q, want %q", got, "あいうえおかきくけこ")
+	}
+	if got := TruncatePlainText(StripHTMLToPlainText("<p>あいうえお<strong>かきくけこ</strong></p>"), 6); got != "あいうえおか..." {
+		t.Fatalf("TruncatePlainText = %q, want %q", got, "あいうえおか...")
+	}
+	// Literal '<' and '>' in plain text must not be stripped as HTML.
+	mathBody := `{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"条件は x < 10 です。また a < b and c > d も保持されます。"}]}]}`
+	mathPlain := PlainTextFromPost(mathBody, "")
+	if got := TruncatePlainText(mathPlain, 160); got != "条件は x < 10 です。また a < b and c > d も保持されます。" {
+		t.Fatalf("TruncatePlainText dropped '<' text: got %q", got)
+	}
+	if got := StripHTMLToPlainText("<p>条件は x &lt; 10 です</p>"); got != "条件は x < 10 です" {
+		t.Fatalf("StripHTMLToPlainText entity unescape = %q", got)
+	}
+	if got := StripHTMLToPlainText("条件は x < 10 です"); got != "条件は x < 10 です" {
+		t.Fatalf("StripHTMLToPlainText bare '<' = %q", got)
+	}
+
+	mdNoDesc := RenderPostMarkdown(p)
+	if strings.Contains(mdNoDesc, "description:") {
+		t.Fatalf("expected RenderPostMarkdown to omit description when both MetaDescription and Excerpt are empty:\n%s", mdNoDesc)
+	}
+	p.MetaDescription = "SEO summary"
+	p.Excerpt = "Author summary"
+	mdWithMeta := RenderPostMarkdown(p)
+	if !strings.Contains(mdWithMeta, `description: "SEO summary"`) {
+		t.Fatalf("expected RenderPostMarkdown to prefer MetaDescription:\n%s", mdWithMeta)
+	}
+}

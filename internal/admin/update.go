@@ -36,8 +36,20 @@ func (h *Handler) resolveUpdateSettings() (manifestURL, pubKey string) {
 	return manifestURL, pubKey
 }
 
-func (h *Handler) handleSettingsUpdateGet(w http.ResponseWriter, r *http.Request) {
-	manifestURL, pubKey := h.resolveUpdateSettings()
+func detectRuntimeMode() (mode string, isDocker bool) {
+	if _, err := os.Stat("/.dockerenv"); err == nil {
+		return "Docker", true
+	}
+	if core.IsFastCGI() {
+		return "FastCGI", false
+	}
+	if core.IsCGI() {
+		return "CGI", false
+	}
+	return "Standalone HTTP", false
+}
+
+func (h *Handler) updateTemplateData(manifestURL, pubKey string, checkResult *update.CheckResult) map[string]any {
 	exe, _ := os.Executable()
 	hasPrev := false
 	if exe != "" {
@@ -45,14 +57,33 @@ func (h *Handler) handleSettingsUpdateGet(w http.ResponseWriter, r *http.Request
 			hasPrev = true
 		}
 	}
-	h.render(w, r, "settings_update.html", "update", map[string]any{
-		"current_version": core.Version,
-		"platform":        runtime.GOOS + "/" + runtime.GOARCH,
-		"db_driver":       h.DB.Driver,
-		"manifest_url":    manifestURL,
-		"public_key":      pubKey,
-		"has_prev_binary": hasPrev,
-	})
+	runtimeMode, isDocker := detectRuntimeMode()
+	effectiveSource := manifestURL
+	if effectiveSource == "" {
+		effectiveSource = update.DefaultManifestURL
+	}
+	data := map[string]any{
+		"current_version":  core.Version,
+		"platform":         runtime.GOOS + "/" + runtime.GOARCH,
+		"runtime_mode":     runtimeMode,
+		"is_docker":        isDocker,
+		"db_driver":        h.DB.Driver,
+		"manifest_url":     manifestURL,
+		"effective_source": effectiveSource,
+		"default_source":   update.DefaultManifestURL,
+		"public_key":       pubKey,
+		"has_custom_cfg":   manifestURL != "" || pubKey != "",
+		"has_prev_binary":  hasPrev,
+	}
+	if checkResult != nil {
+		data["check_result"] = checkResult
+	}
+	return data
+}
+
+func (h *Handler) handleSettingsUpdateGet(w http.ResponseWriter, r *http.Request) {
+	manifestURL, pubKey := h.resolveUpdateSettings()
+	h.render(w, r, "settings_update.html", "update", h.updateTemplateData(manifestURL, pubKey, nil))
 }
 
 func (h *Handler) handleSettingsUpdateConfig(w http.ResponseWriter, r *http.Request) {
@@ -65,7 +96,7 @@ func (h *Handler) handleSettingsUpdateConfig(w http.ResponseWriter, r *http.Requ
 func (h *Handler) handleSettingsUpdateCheck(w http.ResponseWriter, r *http.Request) {
 	manifestURL, pubKey := h.resolveUpdateSettings()
 	upd := update.NewUpdater(h.Config)
-	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
 	defer cancel()
 	check, err := upd.CheckLatest(ctx, manifestURL)
 	if err != nil {
@@ -73,27 +104,13 @@ func (h *Handler) handleSettingsUpdateCheck(w http.ResponseWriter, r *http.Reque
 		http.Redirect(w, r, core.URL(r.Context(), "/admin/settings/update"), http.StatusFound)
 		return
 	}
-	exe, _ := os.Executable()
-	hasPrev := false
-	if exe != "" {
-		_, errPrev := os.Stat(exe + ".prev")
-		hasPrev = errPrev == nil
-	}
-	h.render(w, r, "settings_update.html", "update", map[string]any{
-		"current_version": core.Version,
-		"platform":        runtime.GOOS + "/" + runtime.GOARCH,
-		"db_driver":       h.DB.Driver,
-		"manifest_url":    manifestURL,
-		"public_key":      pubKey,
-		"has_prev_binary": hasPrev,
-		"check_result":    check,
-	})
+	h.render(w, r, "settings_update.html", "update", h.updateTemplateData(manifestURL, pubKey, check))
 }
 
 func (h *Handler) handleSettingsUpdateApply(w http.ResponseWriter, r *http.Request) {
 	manifestURL, pubKey := h.resolveUpdateSettings()
 	upd := update.NewUpdater(h.Config)
-	ctx, cancel := context.WithTimeout(r.Context(), 90*time.Second)
+	ctx, cancel := context.WithTimeout(r.Context(), 120*time.Second)
 	defer cancel()
 	check, err := upd.CheckLatest(ctx, manifestURL)
 	if err != nil {
@@ -107,15 +124,51 @@ func (h *Handler) handleSettingsUpdateApply(w http.ResponseWriter, r *http.Reque
 		http.Redirect(w, r, core.URL(r.Context(), "/admin/settings/update"), http.StatusFound)
 		return
 	}
-	setFlash(w, r, "success", fmt.Sprintf("Updated binary to %s (verified minisign: %s). Restart the process (e.g. pkill -x app.fcgi) to activate.", res.Version, res.TrustedComment))
+
+	details := fmt.Sprintf("verified: %s", res.Verification)
+	if res.AssetsUpdated > 0 {
+		details += fmt.Sprintf(", %d admin assets updated", res.AssetsUpdated)
+	}
+	restartHint := "Restart the server process to activate the new version."
+	if core.IsCGI() {
+		restartHint = "CGI mode activates the new binary automatically on the next request."
+	} else if core.IsFastCGI() {
+		restartHint = "FastCGI worker is restarting automatically; reload this page in a moment."
+	}
+
+	setFlash(w, r, "success", fmt.Sprintf("Updated to %s (%s). %s", res.Version, details, restartHint))
 	http.Redirect(w, r, core.URL(r.Context(), "/admin/settings/update"), http.StatusFound)
+
+	if core.IsFastCGI() {
+		scheduleFastCGIRestart()
+	}
 }
 
 func (h *Handler) handleSettingsUpdateRollback(w http.ResponseWriter, r *http.Request) {
-	if err := update.Rollback(""); err != nil {
+	if err := update.NewUpdater(h.Config).Rollback(""); err != nil {
 		setFlash(w, r, "error", fmt.Sprintf("Rollback failed: %v", err))
-	} else {
-		setFlash(w, r, "success", "Rolled back binary from .prev backup. Restart the process to activate.")
+		http.Redirect(w, r, core.URL(r.Context(), "/admin/settings/update"), http.StatusFound)
+		return
 	}
+	restartHint := "Restart the server process to activate."
+	if core.IsCGI() {
+		restartHint = "CGI mode activates the restored binary automatically on the next request."
+	} else if core.IsFastCGI() {
+		restartHint = "FastCGI worker is restarting automatically; reload this page in a moment."
+	}
+	setFlash(w, r, "success", "Rolled back binary and admin assets from previous backup. "+restartHint)
 	http.Redirect(w, r, core.URL(r.Context(), "/admin/settings/update"), http.StatusFound)
+
+	if core.IsFastCGI() {
+		scheduleFastCGIRestart()
+	}
+}
+
+// scheduleFastCGIRestart exits the current FastCGI worker shortly after flushing
+// the HTTP response so mod_fcgid spawns the newly swapped binary automatically.
+func scheduleFastCGIRestart() {
+	go func() {
+		time.Sleep(1500 * time.Millisecond)
+		os.Exit(0)
+	}()
 }

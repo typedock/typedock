@@ -1,6 +1,9 @@
 package update
 
 import (
+	"archive/tar"
+	"archive/zip"
+	"compress/gzip"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -8,35 +11,74 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
+	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/typedock/typedock/internal/core"
 )
 
-// Asset describes a platform-specific release binary in the update manifest.
+// DefaultManifestURL points to the official TypeDock GitHub Releases API endpoint.
+// When no custom manifest URL is configured, CheckLatest uses this endpoint automatically.
+const DefaultManifestURL = "https://api.github.com/repos/typedock/typedock/releases/latest"
+
+const (
+	maxManifestBytes  = 2 << 20   // 2 MiB
+	maxChecksumBytes  = 1 << 20   // 1 MiB
+	maxSignatureBytes = 64 << 10  // 64 KiB
+	maxDownloadBytes  = 128 << 20 // 128 MiB
+	maxBinaryBytes    = 128 << 20 // 128 MiB
+	maxAssetFileBytes = 20 << 20  // 20 MiB
+)
+
+var managedAdminSubtrees = []string{"dist", "assets"}
+
+// Asset describes a platform-specific release artifact (archive or raw binary) in the update manifest.
 type Asset struct {
-	URL        string `json:"url"`
-	MinisigURL string `json:"minisig_url,omitempty"`
-	Minisig    string `json:"minisig,omitempty"`
-	SHA256     string `json:"sha256,omitempty"`
+	URL         string `json:"url"`
+	Filename    string `json:"filename,omitempty"`
+	MinisigURL  string `json:"minisig_url,omitempty"`
+	Minisig     string `json:"minisig,omitempty"`
+	SHA256      string `json:"sha256,omitempty"`
+	ChecksumURL string `json:"checksum_url,omitempty"`
 }
 
-// Manifest is the JSON update manifest served by a release endpoint.
+// Manifest is the JSON update manifest served by a custom release endpoint.
 type Manifest struct {
 	Version     string           `json:"version"`
 	PublishedAt string           `json:"published_at,omitempty"`
 	Notes       string           `json:"notes,omitempty"`
+	ReleaseURL  string           `json:"release_url,omitempty"`
 	Assets      map[string]Asset `json:"assets,omitempty"`
 	// Optional flat single-asset fields for simple deployments
-	URL        string `json:"url,omitempty"`
-	MinisigURL string `json:"minisig_url,omitempty"`
-	Minisig    string `json:"minisig,omitempty"`
-	SHA256     string `json:"sha256,omitempty"`
+	URL         string `json:"url,omitempty"`
+	Filename    string `json:"filename,omitempty"`
+	MinisigURL  string `json:"minisig_url,omitempty"`
+	Minisig     string `json:"minisig,omitempty"`
+	SHA256      string `json:"sha256,omitempty"`
+	ChecksumURL string `json:"checksum_url,omitempty"`
+}
+
+type githubRelease struct {
+	TagName     string        `json:"tag_name"`
+	Name        string        `json:"name"`
+	PublishedAt string        `json:"published_at"`
+	Body        string        `json:"body"`
+	HTMLURL     string        `json:"html_url"`
+	Assets      []githubAsset `json:"assets"`
+}
+
+type githubAsset struct {
+	Name               string `json:"name"`
+	BrowserDownloadURL string `json:"browser_download_url"`
+	Digest             string `json:"digest"`
 }
 
 // CheckResult reports current vs latest available release metadata.
@@ -46,6 +88,8 @@ type CheckResult struct {
 	UpdateAvailable bool   `json:"update_available"`
 	PublishedAt     string `json:"published_at,omitempty"`
 	Notes           string `json:"notes,omitempty"`
+	ReleaseURL      string `json:"release_url,omitempty"`
+	Source          string `json:"source,omitempty"`
 	Platform        string `json:"platform"`
 	Asset           Asset  `json:"asset"`
 }
@@ -56,11 +100,18 @@ type ApplyResult struct {
 	TargetBinary   string `json:"target_binary"`
 	PreviousBinary string `json:"previous_binary"`
 	DBBackupPath   string `json:"db_backup_path,omitempty"`
-	TrustedComment string `json:"trusted_comment"`
+	TrustedComment string `json:"trusted_comment,omitempty"`
+	Verification   string `json:"verification"`
 	SHA256         string `json:"sha256"`
+	AssetsUpdated  int    `json:"assets_updated,omitempty"`
 }
 
-// Updater handles signed single-binary self-updates with automatic backup and rollback.
+type adminBackupManifest struct {
+	Subtrees map[string]bool `json:"subtrees"`
+}
+
+// Updater handles single-binary self-updates (GitHub Releases or custom manifest)
+// with SHA-256 verification, optional minisign verification, automatic backups, and rollback.
 type Updater struct {
 	Config     *core.Config
 	HTTPClient *http.Client
@@ -70,7 +121,7 @@ type Updater struct {
 func NewUpdater(cfg *core.Config) *Updater {
 	return &Updater{
 		Config:     cfg,
-		HTTPClient: core.NewSafeHTTPClient(60 * time.Second),
+		HTTPClient: core.NewSafeHTTPClient(120 * time.Second),
 		Platform:   runtime.GOOS + "/" + runtime.GOARCH,
 	}
 }
@@ -79,7 +130,7 @@ func (u *Updater) client() *http.Client {
 	if u.HTTPClient != nil {
 		return u.HTTPClient
 	}
-	return core.NewSafeHTTPClient(60 * time.Second)
+	return core.NewSafeHTTPClient(120 * time.Second)
 }
 
 func (u *Updater) platformKey() string {
@@ -89,20 +140,37 @@ func (u *Updater) platformKey() string {
 	return runtime.GOOS + "/" + runtime.GOARCH
 }
 
-// CheckLatest fetches and parses the release manifest and resolves the matching platform asset.
-func (u *Updater) CheckLatest(ctx context.Context, manifestURL string) (*CheckResult, error) {
+// ResolveManifestURL returns the effective update source URL, falling back to DefaultManifestURL.
+func (u *Updater) ResolveManifestURL(manifestURL string) string {
 	manifestURL = strings.TrimSpace(manifestURL)
 	if manifestURL == "" && u.Config != nil {
 		manifestURL = strings.TrimSpace(u.Config.UpdateManifestURL)
 	}
 	if manifestURL == "" {
-		return nil, errors.New("update manifest URL is not configured")
+		return DefaultManifestURL
 	}
+	return manifestURL
+}
 
-	raw, err := u.fetchBytes(ctx, manifestURL, 2<<20)
+// CheckLatest fetches and parses either the GitHub Releases API JSON or a custom manifest.json
+// and resolves the matching platform release asset.
+func (u *Updater) CheckLatest(ctx context.Context, manifestURL string) (*CheckResult, error) {
+	resolvedURL := u.ResolveManifestURL(manifestURL)
+
+	raw, err := u.fetchBytes(ctx, resolvedURL, maxManifestBytes)
 	if err != nil {
 		return nil, fmt.Errorf("fetch update manifest: %w", err)
 	}
+
+	plat := u.platformKey()
+
+	// Detect GitHub Releases API response (contains "tag_name").
+	var gh githubRelease
+	if err := json.Unmarshal(raw, &gh); err == nil && strings.TrimSpace(gh.TagName) != "" {
+		return u.parseGitHubRelease(&gh, plat, resolvedURL)
+	}
+
+	// Fall back to custom TypeDock manifest.json format.
 	var m Manifest
 	if err := json.Unmarshal(raw, &m); err != nil {
 		return nil, fmt.Errorf("parse update manifest: %w", err)
@@ -111,34 +179,110 @@ func (u *Updater) CheckLatest(ctx context.Context, manifestURL string) (*CheckRe
 		return nil, errors.New("update manifest missing version")
 	}
 
-	plat := u.platformKey()
 	asset, ok := m.Assets[plat]
 	if !ok {
 		if m.URL != "" {
 			asset = Asset{
-				URL:        m.URL,
-				MinisigURL: m.MinisigURL,
-				Minisig:    m.Minisig,
-				SHA256:     m.SHA256,
+				URL:         m.URL,
+				Filename:    m.Filename,
+				MinisigURL:  m.MinisigURL,
+				Minisig:     m.Minisig,
+				SHA256:      m.SHA256,
+				ChecksumURL: m.ChecksumURL,
 			}
 		} else {
 			return nil, fmt.Errorf("no release asset for platform %s", plat)
 		}
 	}
+	if asset.Filename == "" {
+		asset.Filename = filenameFromURL(asset.URL)
+	}
 
 	return &CheckResult{
 		CurrentVersion:  core.Version,
 		LatestVersion:   m.Version,
-		UpdateAvailable: strings.TrimPrefix(m.Version, "v") != strings.TrimPrefix(core.Version, "v"),
+		UpdateAvailable: isNewerVersion(core.Version, m.Version),
 		PublishedAt:     m.PublishedAt,
 		Notes:           m.Notes,
+		ReleaseURL:      m.ReleaseURL,
+		Source:          resolvedURL,
 		Platform:        plat,
 		Asset:           asset,
 	}, nil
 }
 
-// Apply downloads the release binary, strictly verifies its minisign signature, backs up the DB
-// and current binary to `.prev`, and atomically swaps the binary into place.
+func (u *Updater) parseGitHubRelease(gh *githubRelease, plat, sourceURL string) (*CheckResult, error) {
+	parts := strings.SplitN(plat, "/", 2)
+	if len(parts) != 2 {
+		return nil, fmt.Errorf("invalid platform %q", plat)
+	}
+	goos, goarch := parts[0], parts[1]
+	ver := strings.TrimPrefix(strings.TrimSpace(gh.TagName), "v")
+
+	assetByName := make(map[string]githubAsset, len(gh.Assets))
+	for _, a := range gh.Assets {
+		assetByName[a.Name] = a
+	}
+
+	// Candidate GoReleaser archive filenames in priority order.
+	var candidates []string
+	if goos == "windows" {
+		candidates = []string{
+			fmt.Sprintf("typedock_%s_%s_%s.zip", ver, goos, goarch),
+		}
+	} else {
+		candidates = []string{
+			fmt.Sprintf("typedock_%s_%s_%s.tar.gz", ver, goos, goarch),
+			fmt.Sprintf("typedock-fcgi_%s_%s_%s.tar.gz", ver, goos, goarch),
+			fmt.Sprintf("typedock-fcgi_%s_%s_%s.zip", ver, goos, goarch),
+		}
+	}
+
+	var matched *githubAsset
+	for _, name := range candidates {
+		if a, ok := assetByName[name]; ok && a.BrowserDownloadURL != "" {
+			copyA := a
+			matched = &copyA
+			break
+		}
+	}
+	if matched == nil {
+		return nil, fmt.Errorf("no release archive for platform %s in release %s", plat, gh.TagName)
+	}
+
+	asset := Asset{
+		URL:      matched.BrowserDownloadURL,
+		Filename: matched.Name,
+	}
+	// GitHub Releases API v2025+ provides "sha256:<hex>" directly in asset.digest.
+	if d := strings.TrimSpace(matched.Digest); strings.HasPrefix(strings.ToLower(d), "sha256:") {
+		asset.SHA256 = strings.ToLower(strings.TrimSpace(d[len("sha256:"):]))
+	}
+	if cs, ok := assetByName["checksums.txt"]; ok && cs.BrowserDownloadURL != "" {
+		asset.ChecksumURL = cs.BrowserDownloadURL
+	}
+	if sig, ok := assetByName[matched.Name+".minisig"]; ok && sig.BrowserDownloadURL != "" {
+		asset.MinisigURL = sig.BrowserDownloadURL
+	}
+
+	return &CheckResult{
+		CurrentVersion:  core.Version,
+		LatestVersion:   gh.TagName,
+		UpdateAvailable: isNewerVersion(core.Version, gh.TagName),
+		PublishedAt:     gh.PublishedAt,
+		Notes:           gh.Body,
+		ReleaseURL:      gh.HTMLURL,
+		Source:          sourceURL,
+		Platform:        plat,
+		Asset:           asset,
+	}, nil
+}
+
+// Apply downloads the release artifact (archive or raw binary), verifies its SHA-256 checksum
+// (and minisign signature if a public key is configured), stages both binary and admin assets
+// before mutating live files, backs up the DB, current binary (`.prev`), and current admin
+// assets, and atomically swaps them into place. On any failure, live files and previous `.prev`
+// backups remain intact.
 func (u *Updater) Apply(ctx context.Context, check *CheckResult, pubKey, targetBinary string) (*ApplyResult, error) {
 	if check == nil {
 		return nil, errors.New("check result is required")
@@ -146,9 +290,6 @@ func (u *Updater) Apply(ctx context.Context, check *CheckResult, pubKey, targetB
 	pubKey = strings.TrimSpace(pubKey)
 	if pubKey == "" && u.Config != nil {
 		pubKey = strings.TrimSpace(u.Config.UpdatePublicKey)
-	}
-	if pubKey == "" {
-		return nil, errors.New("minisign public key is required for self-update")
 	}
 	if check.Asset.URL == "" {
 		return nil, errors.New("release asset URL is empty")
@@ -161,42 +302,157 @@ func (u *Updater) Apply(ctx context.Context, check *CheckResult, pubKey, targetB
 		targetBinary = exe
 	}
 
-	// 1. Download binary (up to 128 MiB)
-	binBytes, err := u.fetchBytes(ctx, check.Asset.URL, 128<<20)
-	if err != nil {
-		return nil, fmt.Errorf("download release binary: %w", err)
-	}
-	if len(binBytes) == 0 {
-		return nil, errors.New("downloaded binary is empty")
-	}
-
-	// 2. Fetch or read minisign signature
-	sigText := strings.TrimSpace(check.Asset.Minisig)
-	if sigText == "" {
-		if check.Asset.MinisigURL == "" {
-			return nil, errors.New("release asset missing minisign signature")
-		}
-		sigBytes, err := u.fetchBytes(ctx, check.Asset.MinisigURL, 64<<10)
+	// 1. Resolve expected SHA-256 (from manifest/digest or checksums.txt).
+	wantSHA := strings.ToLower(strings.TrimSpace(check.Asset.SHA256))
+	if wantSHA == "" && strings.TrimSpace(check.Asset.ChecksumURL) != "" {
+		csBytes, err := u.fetchBytes(ctx, check.Asset.ChecksumURL, maxChecksumBytes)
 		if err != nil {
-			return nil, fmt.Errorf("download minisign signature: %w", err)
+			return nil, fmt.Errorf("download checksums.txt: %w", err)
 		}
-		sigText = string(sigBytes)
+		fname := check.Asset.Filename
+		if fname == "" {
+			fname = filenameFromURL(check.Asset.URL)
+		}
+		parsed, ok := lookupChecksum(string(csBytes), fname)
+		if !ok {
+			return nil, fmt.Errorf("checksum entry for %q not found in checksums.txt", fname)
+		}
+		wantSHA = parsed
 	}
 
-	// 3. Strict minisign Ed25519 signature verification
-	trustedComment, err := VerifyMinisign(pubKey, sigText, binBytes)
+	// 2. Stream download to a temp file next to targetBinary while computing SHA-256.
+	dlPath := targetBinary + ".download"
+	_ = os.Remove(dlPath)
+	sumHex, dlSize, err := u.downloadToFile(ctx, check.Asset.URL, dlPath, maxDownloadBytes)
 	if err != nil {
-		return nil, fmt.Errorf("signature verification failed: %w", err)
+		_ = os.Remove(dlPath)
+		return nil, fmt.Errorf("download release artifact: %w", err)
+	}
+	defer os.Remove(dlPath)
+	if dlSize == 0 {
+		return nil, errors.New("downloaded artifact is empty")
 	}
 
-	// 4. Verify SHA256 if declared in manifest
-	sum := sha256.Sum256(binBytes)
-	sumHex := hex.EncodeToString(sum[:])
-	if want := strings.ToLower(strings.TrimSpace(check.Asset.SHA256)); want != "" && want != sumHex {
-		return nil, fmt.Errorf("sha256 mismatch: got %s, want %s", sumHex, want)
+	// 3. Verify SHA-256 when declared or resolved from checksums.txt.
+	verifiedSHA := false
+	if wantSHA != "" {
+		if wantSHA != sumHex {
+			return nil, fmt.Errorf("sha256 mismatch: got %s, want %s", sumHex, wantSHA)
+		}
+		verifiedSHA = true
 	}
 
-	// 5. Back up SQLite database before replacing the binary
+	// 4. Optional strict minisign Ed25519 verification when a public key is configured.
+	var trustedComment string
+	verifiedMinisig := false
+	if pubKey != "" {
+		sigText := strings.TrimSpace(check.Asset.Minisig)
+		if sigText == "" {
+			if check.Asset.MinisigURL == "" {
+				return nil, errors.New("release asset missing minisign signature (public key is configured)")
+			}
+			sigBytes, err := u.fetchBytes(ctx, check.Asset.MinisigURL, maxSignatureBytes)
+			if err != nil {
+				return nil, fmt.Errorf("download minisign signature: %w", err)
+			}
+			sigText = string(sigBytes)
+		}
+		dlBytes, err := os.ReadFile(dlPath)
+		if err != nil {
+			return nil, fmt.Errorf("read downloaded artifact for minisign verification: %w", err)
+		}
+		trustedComment, err = VerifyMinisign(pubKey, sigText, dlBytes)
+		if err != nil {
+			return nil, fmt.Errorf("signature verification failed: %w", err)
+		}
+		verifiedMinisig = true
+	}
+
+	verification := "unverified"
+	switch {
+	case verifiedMinisig && verifiedSHA:
+		verification = "minisign+sha256"
+	case verifiedMinisig:
+		verification = "minisign"
+	case verifiedSHA:
+		verification = "sha256"
+	}
+
+	// 5. Stage binary (extracting from .tar.gz / .zip if needed) before touching live files.
+	stagedPath := targetBinary + ".new"
+	_ = os.Remove(stagedPath)
+	defer os.Remove(stagedPath)
+
+	var adminAssets map[string][]byte
+	kind := detectArtifactKind(check.Asset.Filename, check.Asset.URL, dlPath)
+	switch kind {
+	case artifactTarGz:
+		adminAssets, err = extractTarGz(dlPath, stagedPath)
+		if err != nil {
+			return nil, fmt.Errorf("extract tar.gz release archive: %w", err)
+		}
+	case artifactZip:
+		adminAssets, err = extractZip(dlPath, stagedPath)
+		if err != nil {
+			return nil, fmt.Errorf("extract zip release archive: %w", err)
+		}
+	default:
+		if err := os.Chmod(dlPath, 0o755); err != nil {
+			return nil, fmt.Errorf("chmod downloaded binary: %w", err)
+		}
+		if err := os.Rename(dlPath, stagedPath); err != nil {
+			if cpErr := copyFile(dlPath, stagedPath, 0o755); cpErr != nil {
+				return nil, fmt.Errorf("stage downloaded binary: %w", cpErr)
+			}
+		}
+	}
+
+	// 6. Stage admin static assets on the same filesystem BEFORE mutating live binary or `.prev`.
+	wantAdminSync := false
+	var adminDir, adminStageDir, adminOldDir, adminBackupDir, adminBackupTmp string
+	var touchedSubtrees []string
+	if len(adminAssets) > 0 && u.Config != nil && u.Config.PublicDir != "" {
+		if info, statErr := os.Stat(u.Config.PublicDir); statErr == nil && info.IsDir() {
+			wantAdminSync = true
+			adminDir = filepath.Join(u.Config.PublicDir, "admin")
+			adminBackupDir = u.adminBackupDir(targetBinary)
+
+			if err := os.MkdirAll(adminDir, 0o755); err != nil {
+				return nil, fmt.Errorf("prepare admin assets directory: %w", err)
+			}
+			// Verify adminDir is writable before mutating anything.
+			if err := verifyDirWritable(adminDir); err != nil {
+				return nil, fmt.Errorf("admin assets directory not writable: %w", err)
+			}
+
+			adminStageDir, err = os.MkdirTemp(u.Config.PublicDir, ".admin-stage-*")
+			if err != nil {
+				return nil, fmt.Errorf("create admin assets staging directory: %w", err)
+			}
+			defer os.RemoveAll(adminStageDir)
+
+			touchedSubtrees, err = stageAdminAssets(adminStageDir, adminAssets)
+			if err != nil {
+				return nil, fmt.Errorf("stage admin assets: %w", err)
+			}
+
+			adminOldDir, err = os.MkdirTemp(u.Config.PublicDir, ".admin-old-*")
+			if err != nil {
+				return nil, fmt.Errorf("create admin assets swap directory: %w", err)
+			}
+			defer os.RemoveAll(adminOldDir)
+
+			// Snapshot existing managed subtrees to a temporary backup directory.
+			adminBackupTmp = adminBackupDir + ".tmp"
+			_ = os.RemoveAll(adminBackupTmp)
+			defer os.RemoveAll(adminBackupTmp)
+			if err := snapshotAdminSubtrees(adminDir, adminBackupTmp, touchedSubtrees); err != nil {
+				return nil, fmt.Errorf("backup current admin assets: %w", err)
+			}
+		}
+	}
+
+	// 7. Back up SQLite database before replacing live files.
 	var dbBackupPath string
 	if u.Config != nil && u.Config.DBDriver == "sqlite" && u.Config.DBSQLitePath != "" && u.Config.DBSQLitePath != ":memory:" {
 		if _, err := os.Stat(u.Config.DBSQLitePath); err == nil {
@@ -210,23 +466,57 @@ func (u *Updater) Apply(ctx context.Context, check *CheckResult, pubKey, targetB
 		}
 	}
 
-	// 6. Back up current binary to <target>.prev
+	// 8. Stage current binary backup to `<target>.prev.tmp` so an existing `.prev` is not clobbered on failure.
 	prevPath := targetBinary + ".prev"
+	prevTmpPath := prevPath + ".tmp"
+	_ = os.Remove(prevTmpPath)
+	defer os.Remove(prevTmpPath)
+	hasExistingBinary := false
 	if _, err := os.Stat(targetBinary); err == nil {
-		if err := copyFile(targetBinary, prevPath, 0o755); err != nil {
+		hasExistingBinary = true
+		if err := copyFile(targetBinary, prevTmpPath, 0o755); err != nil {
 			return nil, fmt.Errorf("backup current binary: %w", err)
 		}
 	}
 
-	// 7. Write staged binary and atomically rename over target
-	stagedPath := targetBinary + ".new"
-	if err := os.WriteFile(stagedPath, binBytes, 0o755); err != nil {
-		return nil, fmt.Errorf("write staged binary: %w", err)
+	// 9. Swap staged admin subtrees into place (reversible via adminOldDir if anything fails).
+	var swappedSubtrees []string
+	if wantAdminSync {
+		swappedSubtrees, err = swapAdminSubtrees(adminStageDir, adminDir, adminOldDir, touchedSubtrees)
+		if err != nil {
+			revertSwappedSubtrees(adminDir, adminOldDir, swappedSubtrees)
+			return nil, fmt.Errorf("swap admin assets failed (reverted): %w", err)
+		}
 	}
+
+	// 10. Atomically swap staged binary into place; revert admin assets if binary swap fails.
 	if err := os.Rename(stagedPath, targetBinary); err != nil {
-		_ = os.Remove(stagedPath)
-		_ = Rollback(targetBinary)
-		return nil, fmt.Errorf("atomic binary swap failed (rolled back): %w", err)
+		if wantAdminSync {
+			revertSwappedSubtrees(adminDir, adminOldDir, swappedSubtrees)
+		}
+		return nil, fmt.Errorf("atomic binary swap failed (reverted): %w", err)
+	}
+
+	// 11. Commit `.prev` backups now that both binary and admin assets are live.
+	if hasExistingBinary {
+		if err := os.Rename(prevTmpPath, prevPath); err != nil {
+			// Live update succeeded; best-effort copy fallback for .prev.
+			_ = copyFile(prevTmpPath, prevPath, 0o755)
+		}
+	}
+	if wantAdminSync {
+		_ = os.RemoveAll(adminBackupDir)
+		if err := os.Rename(adminBackupTmp, adminBackupDir); err != nil {
+			_ = copyDir(adminBackupTmp, adminBackupDir)
+		}
+	} else if u.Config != nil {
+		// Remove any stale admin asset backup from an earlier archive-based update.
+		_ = os.RemoveAll(u.adminBackupDir(targetBinary))
+	}
+
+	assetsUpdated := 0
+	if wantAdminSync {
+		assetsUpdated = len(adminAssets)
 	}
 
 	return &ApplyResult{
@@ -235,12 +525,15 @@ func (u *Updater) Apply(ctx context.Context, check *CheckResult, pubKey, targetB
 		PreviousBinary: prevPath,
 		DBBackupPath:   dbBackupPath,
 		TrustedComment: trustedComment,
+		Verification:   verification,
 		SHA256:         sumHex,
+		AssetsUpdated:  assetsUpdated,
 	}, nil
 }
 
-// Rollback restores `<targetBinary>.prev` back over `targetBinary`.
-func Rollback(targetBinary string) error {
+// Rollback restores `<targetBinary>.prev` back over `targetBinary` and, when a matching
+// admin assets backup exists and Config.PublicDir is set, restores the previous admin JS/CSS.
+func (u *Updater) Rollback(targetBinary string) error {
 	if targetBinary == "" {
 		exe, err := os.Executable()
 		if err != nil {
@@ -252,15 +545,71 @@ func Rollback(targetBinary string) error {
 	if _, err := os.Stat(prevPath); err != nil {
 		return fmt.Errorf("no previous binary backup found at %s", prevPath)
 	}
-	return os.Rename(prevPath, targetBinary)
+
+	var adminBackupDir, adminDir string
+	restoreAdmin := false
+	if u != nil && u.Config != nil && u.Config.PublicDir != "" {
+		adminBackupDir = u.adminBackupDir(targetBinary)
+		if _, err := os.Stat(filepath.Join(adminBackupDir, "manifest.json")); err == nil {
+			adminDir = filepath.Join(u.Config.PublicDir, "admin")
+			restoreAdmin = true
+		}
+	}
+
+	// Restore admin assets first so if it fails, the binary and `.prev` remain untouched.
+	var rollbackOldDir string
+	var restoredSubtrees []string
+	if restoreAdmin {
+		var err error
+		rollbackOldDir, restoredSubtrees, err = restoreAdminBackup(adminBackupDir, adminDir, u.Config.PublicDir)
+		if err != nil {
+			return fmt.Errorf("restore previous admin assets: %w", err)
+		}
+		defer os.RemoveAll(rollbackOldDir)
+	}
+
+	if err := os.Rename(prevPath, targetBinary); err != nil {
+		if restoreAdmin {
+			revertSwappedSubtrees(adminDir, rollbackOldDir, restoredSubtrees)
+		}
+		return err
+	}
+
+	if restoreAdmin {
+		_ = os.RemoveAll(adminBackupDir)
+	}
+	return nil
 }
 
-func (u *Updater) fetchBytes(ctx context.Context, rawURL string, maxBytes int64) ([]byte, error) {
+// Rollback restores `<targetBinary>.prev` back over `targetBinary` (binary-only convenience wrapper).
+func Rollback(targetBinary string) error {
+	return (&Updater{}).Rollback(targetBinary)
+}
+
+func (u *Updater) adminBackupDir(targetBinary string) string {
+	if u != nil && u.Config != nil && u.Config.DataDir != "" {
+		return filepath.Join(u.Config.BackupsDir(), "admin-prev")
+	}
+	return filepath.Join(filepath.Dir(targetBinary), ".typedock-admin.prev")
+}
+
+func (u *Updater) newRequest(ctx context.Context, rawURL string) (*http.Request, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("User-Agent", "TypeDock-Updater/"+core.Version)
+	if parsed, err := url.Parse(rawURL); err == nil && strings.EqualFold(parsed.Hostname(), "api.github.com") {
+		req.Header.Set("Accept", "application/vnd.github+json")
+	}
+	return req, nil
+}
+
+func (u *Updater) fetchBytes(ctx context.Context, rawURL string, maxBytes int64) ([]byte, error) {
+	req, err := u.newRequest(ctx, rawURL)
+	if err != nil {
+		return nil, err
+	}
 	resp, err := u.client().Do(req)
 	if err != nil {
 		return nil, err
@@ -270,6 +619,638 @@ func (u *Updater) fetchBytes(ctx context.Context, rawURL string, maxBytes int64)
 		return nil, fmt.Errorf("HTTP %d fetching %s", resp.StatusCode, rawURL)
 	}
 	return io.ReadAll(io.LimitReader(resp.Body, maxBytes))
+}
+
+func (u *Updater) downloadToFile(ctx context.Context, rawURL, dstPath string, maxBytes int64) (string, int64, error) {
+	req, err := u.newRequest(ctx, rawURL)
+	if err != nil {
+		return "", 0, err
+	}
+	resp, err := u.client().Do(req)
+	if err != nil {
+		return "", 0, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return "", 0, fmt.Errorf("HTTP %d fetching %s", resp.StatusCode, rawURL)
+	}
+
+	out, err := os.OpenFile(dstPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return "", 0, err
+	}
+	hasher := sha256.New()
+	n, copyErr := io.Copy(io.MultiWriter(out, hasher), io.LimitReader(resp.Body, maxBytes+1))
+	closeErr := out.Close()
+	if copyErr != nil {
+		return "", 0, copyErr
+	}
+	if closeErr != nil {
+		return "", 0, closeErr
+	}
+	if n > maxBytes {
+		return "", 0, fmt.Errorf("artifact exceeds maximum allowed size (%d bytes)", maxBytes)
+	}
+	return hex.EncodeToString(hasher.Sum(nil)), n, nil
+}
+
+type artifactKind int
+
+const (
+	artifactRaw artifactKind = iota
+	artifactTarGz
+	artifactZip
+)
+
+func detectArtifactKind(filename, rawURL, localPath string) artifactKind {
+	name := strings.ToLower(strings.TrimSpace(filename))
+	if name == "" {
+		name = strings.ToLower(filenameFromURL(rawURL))
+	}
+	if strings.HasSuffix(name, ".tar.gz") || strings.HasSuffix(name, ".tgz") {
+		return artifactTarGz
+	}
+	if strings.HasSuffix(name, ".zip") {
+		return artifactZip
+	}
+	// Fallback: inspect magic bytes.
+	f, err := os.Open(localPath)
+	if err != nil {
+		return artifactRaw
+	}
+	defer f.Close()
+	var hdr [4]byte
+	n, _ := io.ReadFull(f, hdr[:])
+	if n >= 2 && hdr[0] == 0x1f && hdr[1] == 0x8b {
+		return artifactTarGz
+	}
+	if n >= 4 && hdr[0] == 'P' && hdr[1] == 'K' && hdr[2] == 0x03 && hdr[3] == 0x04 {
+		return artifactZip
+	}
+	return artifactRaw
+}
+
+func cleanArchivePath(name string) (string, bool) {
+	p := strings.ReplaceAll(strings.TrimSpace(name), "\\", "/")
+	p = strings.TrimLeft(p, "/")
+	p = path.Clean(p)
+	if p == "" || p == "." || p == ".." || strings.HasPrefix(p, "../") {
+		return "", false
+	}
+	return p, true
+}
+
+func isReleaseBinaryPath(cleanPath string) bool {
+	if strings.Contains(cleanPath, "/") {
+		return false
+	}
+	switch cleanPath {
+	case "typedock", "typedock.exe", "app.fcgi", "app.cgi":
+		return true
+	default:
+		return false
+	}
+}
+
+func extractAdminAssetRelPath(cleanPath string) (string, bool) {
+	var rel string
+	switch {
+	case strings.HasPrefix(cleanPath, "public/admin/"):
+		rel = strings.TrimPrefix(cleanPath, "public/admin/")
+	case strings.HasPrefix(cleanPath, "admin/"):
+		rel = strings.TrimPrefix(cleanPath, "admin/")
+	default:
+		return "", false
+	}
+	if !strings.HasPrefix(rel, "dist/") && !strings.HasPrefix(rel, "assets/") {
+		return "", false
+	}
+	if path.Base(rel) == ".gitkeep" {
+		return "", false
+	}
+	return rel, true
+}
+
+func extractTarGz(archivePath, binaryDst string) (map[string][]byte, error) {
+	f, err := os.Open(archivePath)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+
+	gzr, err := gzip.NewReader(f)
+	if err != nil {
+		return nil, err
+	}
+	defer gzr.Close()
+
+	tr := tar.NewReader(gzr)
+	foundBin := false
+	adminAssets := make(map[string][]byte)
+
+	for {
+		hdr, err := tr.Next()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return nil, err
+		}
+		if hdr.Typeflag != tar.TypeReg && hdr.Typeflag != tar.TypeRegA {
+			continue
+		}
+		cleanPath, ok := cleanArchivePath(hdr.Name)
+		if !ok {
+			continue
+		}
+
+		if !foundBin && isReleaseBinaryPath(cleanPath) {
+			if err := writeLimitedFile(binaryDst, tr, maxBinaryBytes, 0o755); err != nil {
+				return nil, fmt.Errorf("extract binary %s: %w", cleanPath, err)
+			}
+			foundBin = true
+			continue
+		}
+
+		if rel, ok := extractAdminAssetRelPath(cleanPath); ok {
+			data, err := readLimitedBytes(tr, maxAssetFileBytes)
+			if err != nil {
+				return nil, fmt.Errorf("extract admin asset %s: %w", cleanPath, err)
+			}
+			adminAssets[rel] = data
+		}
+	}
+
+	if !foundBin {
+		return nil, errors.New("release binary not found in tar.gz archive")
+	}
+	return adminAssets, nil
+}
+
+func extractZip(archivePath, binaryDst string) (map[string][]byte, error) {
+	zr, err := zip.OpenReader(archivePath)
+	if err != nil {
+		return nil, err
+	}
+	defer zr.Close()
+
+	foundBin := false
+	adminAssets := make(map[string][]byte)
+
+	for _, zf := range zr.File {
+		if zf.FileInfo().IsDir() || (zf.Mode()&os.ModeSymlink) != 0 {
+			continue
+		}
+		cleanPath, ok := cleanArchivePath(zf.Name)
+		if !ok {
+			continue
+		}
+
+		if !foundBin && isReleaseBinaryPath(cleanPath) {
+			rc, err := zf.Open()
+			if err != nil {
+				return nil, err
+			}
+			wErr := writeLimitedFile(binaryDst, rc, maxBinaryBytes, 0o755)
+			_ = rc.Close()
+			if wErr != nil {
+				return nil, fmt.Errorf("extract binary %s: %w", cleanPath, wErr)
+			}
+			foundBin = true
+			continue
+		}
+
+		if rel, ok := extractAdminAssetRelPath(cleanPath); ok {
+			rc, err := zf.Open()
+			if err != nil {
+				return nil, err
+			}
+			data, rErr := readLimitedBytes(rc, maxAssetFileBytes)
+			_ = rc.Close()
+			if rErr != nil {
+				return nil, fmt.Errorf("extract admin asset %s: %w", cleanPath, rErr)
+			}
+			adminAssets[rel] = data
+		}
+	}
+
+	if !foundBin {
+		return nil, errors.New("release binary not found in zip archive")
+	}
+	return adminAssets, nil
+}
+
+func writeLimitedFile(dst string, r io.Reader, maxBytes int64, mode os.FileMode) error {
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode)
+	if err != nil {
+		return err
+	}
+	n, copyErr := io.Copy(out, io.LimitReader(r, maxBytes+1))
+	closeErr := out.Close()
+	if copyErr != nil {
+		return copyErr
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	if n == 0 {
+		return errors.New("extracted binary is empty")
+	}
+	if n > maxBytes {
+		return fmt.Errorf("extracted file exceeds maximum size (%d bytes)", maxBytes)
+	}
+	return nil
+}
+
+func readLimitedBytes(r io.Reader, maxBytes int64) ([]byte, error) {
+	data, err := io.ReadAll(io.LimitReader(r, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("asset exceeds maximum size (%d bytes)", maxBytes)
+	}
+	return data, nil
+}
+
+func verifyDirWritable(dir string) error {
+	probe, err := os.CreateTemp(dir, ".write-probe-*")
+	if err != nil {
+		return err
+	}
+	name := probe.Name()
+	_ = probe.Close()
+	return os.Remove(name)
+}
+
+func stageAdminAssets(stageDir string, assets map[string][]byte) ([]string, error) {
+	touchedMap := make(map[string]bool)
+	for rel, data := range assets {
+		dst := filepath.Join(stageDir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+			return nil, err
+		}
+		if err := os.WriteFile(dst, data, 0o644); err != nil {
+			return nil, err
+		}
+		for _, sub := range managedAdminSubtrees {
+			if strings.HasPrefix(rel, sub+"/") {
+				touchedMap[sub] = true
+			}
+		}
+	}
+	var touched []string
+	for _, sub := range managedAdminSubtrees {
+		if touchedMap[sub] {
+			touched = append(touched, sub)
+		}
+	}
+	return touched, nil
+}
+
+func snapshotAdminSubtrees(adminDir, backupDir string, subtrees []string) error {
+	if err := os.MkdirAll(backupDir, 0o755); err != nil {
+		return err
+	}
+	manifest := adminBackupManifest{Subtrees: make(map[string]bool, len(subtrees))}
+	for _, sub := range subtrees {
+		src := filepath.Join(adminDir, sub)
+		info, err := os.Stat(src)
+		if errors.Is(err, os.ErrNotExist) {
+			manifest.Subtrees[sub] = false
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if !info.IsDir() {
+			return fmt.Errorf("expected directory at %s", src)
+		}
+		manifest.Subtrees[sub] = true
+		if err := copyDir(src, filepath.Join(backupDir, sub)); err != nil {
+			return err
+		}
+	}
+	raw, err := json.Marshal(manifest)
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(filepath.Join(backupDir, "manifest.json"), raw, 0o644)
+}
+
+func swapAdminSubtrees(stageDir, adminDir, oldDir string, subtrees []string) ([]string, error) {
+	var swapped []string
+	for _, sub := range subtrees {
+		live := filepath.Join(adminDir, sub)
+		staged := filepath.Join(stageDir, sub)
+		old := filepath.Join(oldDir, sub)
+
+		hadLive := false
+		if _, err := os.Stat(live); err == nil {
+			if err := os.Rename(live, old); err != nil {
+				return swapped, err
+			}
+			hadLive = true
+		}
+		if err := os.Rename(staged, live); err != nil {
+			if hadLive {
+				_ = os.Rename(old, live)
+			}
+			return swapped, err
+		}
+		swapped = append(swapped, sub)
+	}
+	return swapped, nil
+}
+
+func revertSwappedSubtrees(adminDir, oldDir string, swapped []string) {
+	for _, sub := range swapped {
+		live := filepath.Join(adminDir, sub)
+		old := filepath.Join(oldDir, sub)
+		_ = os.RemoveAll(live)
+		if _, err := os.Stat(old); err == nil {
+			_ = os.Rename(old, live)
+		}
+	}
+}
+
+func restoreAdminBackup(backupDir, adminDir, publicDir string) (string, []string, error) {
+	raw, err := os.ReadFile(filepath.Join(backupDir, "manifest.json"))
+	if err != nil {
+		return "", nil, err
+	}
+	var manifest adminBackupManifest
+	if err := json.Unmarshal(raw, &manifest); err != nil {
+		return "", nil, err
+	}
+	if err := os.MkdirAll(adminDir, 0o755); err != nil {
+		return "", nil, err
+	}
+	if err := verifyDirWritable(adminDir); err != nil {
+		return "", nil, err
+	}
+
+	stageDir, err := os.MkdirTemp(publicDir, ".admin-rollback-stage-*")
+	if err != nil {
+		return "", nil, err
+	}
+	defer os.RemoveAll(stageDir)
+
+	oldDir, err := os.MkdirTemp(publicDir, ".admin-rollback-old-*")
+	if err != nil {
+		return "", nil, err
+	}
+
+	// Copy backed-up subtrees into stageDir on the same filesystem as adminDir first.
+	for _, sub := range managedAdminSubtrees {
+		existed, tracked := manifest.Subtrees[sub]
+		if !tracked || !existed {
+			continue
+		}
+		if err := copyDir(filepath.Join(backupDir, sub), filepath.Join(stageDir, sub)); err != nil {
+			_ = os.RemoveAll(oldDir)
+			return "", nil, err
+		}
+	}
+
+	var restored []string
+	for _, sub := range managedAdminSubtrees {
+		existed, tracked := manifest.Subtrees[sub]
+		if !tracked {
+			continue
+		}
+		live := filepath.Join(adminDir, sub)
+		old := filepath.Join(oldDir, sub)
+		hadLive := false
+		if _, err := os.Stat(live); err == nil {
+			if err := os.Rename(live, old); err != nil {
+				revertSwappedSubtrees(adminDir, oldDir, restored)
+				_ = os.RemoveAll(oldDir)
+				return "", nil, err
+			}
+			hadLive = true
+		}
+		if existed {
+			if err := os.Rename(filepath.Join(stageDir, sub), live); err != nil {
+				if hadLive {
+					_ = os.Rename(old, live)
+				}
+				revertSwappedSubtrees(adminDir, oldDir, restored)
+				_ = os.RemoveAll(oldDir)
+				return "", nil, err
+			}
+		}
+		restored = append(restored, sub)
+	}
+	return oldDir, restored, nil
+}
+
+func copyDir(src, dst string) error {
+	return filepath.WalkDir(src, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(src, p)
+		if err != nil {
+			return err
+		}
+		target := filepath.Join(dst, rel)
+		if d.IsDir() {
+			return os.MkdirAll(target, 0o755)
+		}
+		if !d.Type().IsRegular() {
+			return nil
+		}
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		return copyFile(p, target, info.Mode().Perm())
+	})
+}
+
+func lookupChecksum(checksumsText, filename string) (string, bool) {
+	target := strings.TrimSpace(filename)
+	if target == "" {
+		return "", false
+	}
+	for _, line := range strings.Split(checksumsText, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			continue
+		}
+		hash := strings.ToLower(strings.TrimSpace(fields[0]))
+		name := strings.TrimPrefix(strings.TrimSpace(fields[1]), "*")
+		if len(hash) != 64 {
+			continue
+		}
+		if _, err := hex.DecodeString(hash); err != nil {
+			continue
+		}
+		if name == target || path.Base(name) == target {
+			return hash, true
+		}
+	}
+	return "", false
+}
+
+func filenameFromURL(rawURL string) string {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return ""
+	}
+	base := path.Base(u.Path)
+	if base == "." || base == "/" {
+		return ""
+	}
+	return base
+}
+
+type semver struct {
+	major int
+	minor int
+	patch int
+	pre   string
+}
+
+func parseSemver(v string) (semver, bool) {
+	s := strings.TrimPrefix(strings.TrimSpace(v), "v")
+	if s == "" {
+		return semver{}, false
+	}
+	// SemVer 2.0.0 §10: build metadata (+...) MUST be ignored for version precedence.
+	if idx := strings.IndexByte(s, '+'); idx >= 0 {
+		s = s[:idx]
+	}
+	var pre string
+	if idx := strings.IndexByte(s, '-'); idx >= 0 {
+		pre = s[idx+1:]
+		s = s[:idx]
+		if pre == "" {
+			return semver{}, false
+		}
+	}
+	parts := strings.Split(s, ".")
+	if len(parts) < 2 || len(parts) > 3 {
+		return semver{}, false
+	}
+	maj, err := strconv.Atoi(parts[0])
+	if err != nil || maj < 0 {
+		return semver{}, false
+	}
+	min, err := strconv.Atoi(parts[1])
+	if err != nil || min < 0 {
+		return semver{}, false
+	}
+	pat := 0
+	if len(parts) == 3 {
+		pat, err = strconv.Atoi(parts[2])
+		if err != nil || pat < 0 {
+			return semver{}, false
+		}
+	}
+	return semver{major: maj, minor: min, patch: pat, pre: pre}, true
+}
+
+func isASCIIUint(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func compareASCIIUint(a, b string) int {
+	a = strings.TrimLeft(a, "0")
+	b = strings.TrimLeft(b, "0")
+	if len(a) != len(b) {
+		if len(a) < len(b) {
+			return -1
+		}
+		return 1
+	}
+	return strings.Compare(a, b)
+}
+
+// comparePrerelease compares two SemVer 2.0.0 prerelease strings per §11.4.
+// Returns >0 if a > b, <0 if a < b, 0 if equal.
+func comparePrerelease(a, b string) int {
+	pa := strings.Split(a, ".")
+	pb := strings.Split(b, ".")
+	n := len(pa)
+	if len(pb) < n {
+		n = len(pb)
+	}
+	for i := 0; i < n; i++ {
+		if pa[i] == pb[i] {
+			continue
+		}
+		aNum := isASCIIUint(pa[i])
+		bNum := isASCIIUint(pb[i])
+		switch {
+		case aNum && bNum:
+			if c := compareASCIIUint(pa[i], pb[i]); c != 0 {
+				return c
+			}
+		case aNum && !bNum:
+			// Numeric identifiers always have lower precedence than non-numeric identifiers.
+			return -1
+		case !aNum && bNum:
+			return 1
+		default:
+			if c := strings.Compare(pa[i], pb[i]); c != 0 {
+				return c
+			}
+		}
+	}
+	if len(pa) != len(pb) {
+		if len(pa) < len(pb) {
+			return -1
+		}
+		return 1
+	}
+	return 0
+}
+
+func isNewerVersion(current, latest string) bool {
+	curStr := strings.TrimPrefix(strings.TrimSpace(current), "v")
+	latStr := strings.TrimPrefix(strings.TrimSpace(latest), "v")
+	if curStr == "" || latStr == "" || curStr == latStr {
+		return false
+	}
+	cur, okCur := parseSemver(curStr)
+	lat, okLat := parseSemver(latStr)
+	if !okCur || !okLat {
+		return curStr != latStr
+	}
+	if lat.major != cur.major {
+		return lat.major > cur.major
+	}
+	if lat.minor != cur.minor {
+		return lat.minor > cur.minor
+	}
+	if lat.patch != cur.patch {
+		return lat.patch > cur.patch
+	}
+	// Same major.minor.patch: stable release (empty pre) is newer than a prerelease/dev build.
+	if cur.pre == "" && lat.pre == "" {
+		return false
+	}
+	if cur.pre != "" && lat.pre == "" {
+		return true
+	}
+	if cur.pre == "" && lat.pre != "" {
+		return false
+	}
+	return comparePrerelease(lat.pre, cur.pre) > 0
 }
 
 func copyFile(src, dst string, mode os.FileMode) error {

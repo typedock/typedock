@@ -1,6 +1,6 @@
 {% extends "base.html" %}
 {% block title %}{{ post.title }} - {{ site.name }}{% endblock %}
-{% block description %}{{ post.meta_description|default:post.excerpt }}{% endblock %}
+{% block description %}{% if seo and seo.Description %}{{ seo.Description }}{% else %}{{ post.meta_description|default:post.excerpt }}{% endif %}{% endblock %}
 {% block content %}
 <div class="container post-layout">
     <article class="post">

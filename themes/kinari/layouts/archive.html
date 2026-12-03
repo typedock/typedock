@@ -24,7 +24,7 @@
                         {% if post.date %}<time datetime="{{ post.published_at }}">{{ post.date }}</time>{% endif %}
                         {% if post.author_name %}<span class="entry-meta-sep" aria-hidden="true">&middot;</span><span>{{ post.author_name }}</span>{% endif %}
                     </div>
-                    {% if post.excerpt %}<p class="post-card-excerpt">{{ post.excerpt }}</p>{% endif %}
+                    {% if post.excerpt %}<p class="post-card-excerpt">{{ post.excerpt }}</p>{% elif post.body_text %}<p class="post-card-excerpt">{{ post.body_text|excerpt:140 }}</p>{% endif %}
                     <a href="{{ post.url }}" class="post-card-more">Read &rarr;</a>
                 </article>
                 {% endfor %}

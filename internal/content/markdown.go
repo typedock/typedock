@@ -19,7 +19,9 @@ func RenderPostMarkdown(post *Post) string {
 	if post.AuthorName != "" {
 		b.WriteString("author: " + yamlQuote(post.AuthorName) + "\n")
 	}
-	if post.Excerpt != "" {
+	if post.MetaDescription != "" {
+		b.WriteString("description: " + yamlQuote(post.MetaDescription) + "\n")
+	} else if post.Excerpt != "" {
 		b.WriteString("description: " + yamlQuote(post.Excerpt) + "\n")
 	}
 	if len(post.Categories) > 0 {

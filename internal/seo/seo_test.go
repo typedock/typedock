@@ -143,3 +143,27 @@ func TestSitemapsRSSAndRobots(t *testing.T) {
 		t.Fatalf("disallow-all robots.txt failed: %s", rec.Body.String())
 	}
 }
+
+func TestSEOMetaDescriptionBodyFallback(t *testing.T) {
+	svc, posts, _ := setupSEOTest(t)
+
+	p, err := posts.Create(content.PostInput{
+		PostType: "post",
+		Title:    "Body Fallback Post",
+		Slug:     "body-fallback",
+		Body:     `{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"Opening paragraph used for SEO description when excerpt is empty."}]}]}`,
+		Status:   "published",
+	})
+	if err != nil {
+		t.Fatalf("Create post: %v", err)
+	}
+	if p.Excerpt != "" {
+		t.Fatalf("expected empty excerpt, got %q", p.Excerpt)
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/posts/body-fallback", nil)
+	m := svc.BuildMeta(req, "post", p, "", "", nil)
+	if m.Description != "Opening paragraph used for SEO description when excerpt is empty." {
+		t.Fatalf("BuildMeta Description = %q", m.Description)
+	}
+}
