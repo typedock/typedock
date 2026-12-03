@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"net/url"
 	"os"
@@ -36,6 +37,8 @@ const (
 	maxBinaryBytes    = 128 << 20 // 128 MiB
 	maxAssetFileBytes = 20 << 20  // 20 MiB
 )
+
+var managedAdminSubtrees = []string{"dist", "assets"}
 
 // Asset describes a platform-specific release artifact (archive or raw binary) in the update manifest.
 type Asset struct {
@@ -101,6 +104,10 @@ type ApplyResult struct {
 	Verification   string `json:"verification"`
 	SHA256         string `json:"sha256"`
 	AssetsUpdated  int    `json:"assets_updated,omitempty"`
+}
+
+type adminBackupManifest struct {
+	Subtrees map[string]bool `json:"subtrees"`
 }
 
 // Updater handles single-binary self-updates (GitHub Releases or custom manifest)
@@ -272,8 +279,10 @@ func (u *Updater) parseGitHubRelease(gh *githubRelease, plat, sourceURL string) 
 }
 
 // Apply downloads the release artifact (archive or raw binary), verifies its SHA-256 checksum
-// (and minisign signature if a public key is configured), backs up the DB and current binary
-// to `.prev`, atomically swaps the binary into place, and updates admin static assets if present.
+// (and minisign signature if a public key is configured), stages both binary and admin assets
+// before mutating live files, backs up the DB, current binary (`.prev`), and current admin
+// assets, and atomically swaps them into place. On any failure, live files and previous `.prev`
+// backups remain intact.
 func (u *Updater) Apply(ctx context.Context, check *CheckResult, pubKey, targetBinary string) (*ApplyResult, error) {
 	if check == nil {
 		return nil, errors.New("check result is required")
@@ -398,7 +407,52 @@ func (u *Updater) Apply(ctx context.Context, check *CheckResult, pubKey, targetB
 		}
 	}
 
-	// 6. Back up SQLite database before replacing the binary.
+	// 6. Stage admin static assets on the same filesystem BEFORE mutating live binary or `.prev`.
+	wantAdminSync := false
+	var adminDir, adminStageDir, adminOldDir, adminBackupDir, adminBackupTmp string
+	var touchedSubtrees []string
+	if len(adminAssets) > 0 && u.Config != nil && u.Config.PublicDir != "" {
+		if info, statErr := os.Stat(u.Config.PublicDir); statErr == nil && info.IsDir() {
+			wantAdminSync = true
+			adminDir = filepath.Join(u.Config.PublicDir, "admin")
+			adminBackupDir = u.adminBackupDir(targetBinary)
+
+			if err := os.MkdirAll(adminDir, 0o755); err != nil {
+				return nil, fmt.Errorf("prepare admin assets directory: %w", err)
+			}
+			// Verify adminDir is writable before mutating anything.
+			if err := verifyDirWritable(adminDir); err != nil {
+				return nil, fmt.Errorf("admin assets directory not writable: %w", err)
+			}
+
+			adminStageDir, err = os.MkdirTemp(u.Config.PublicDir, ".admin-stage-*")
+			if err != nil {
+				return nil, fmt.Errorf("create admin assets staging directory: %w", err)
+			}
+			defer os.RemoveAll(adminStageDir)
+
+			touchedSubtrees, err = stageAdminAssets(adminStageDir, adminAssets)
+			if err != nil {
+				return nil, fmt.Errorf("stage admin assets: %w", err)
+			}
+
+			adminOldDir, err = os.MkdirTemp(u.Config.PublicDir, ".admin-old-*")
+			if err != nil {
+				return nil, fmt.Errorf("create admin assets swap directory: %w", err)
+			}
+			defer os.RemoveAll(adminOldDir)
+
+			// Snapshot existing managed subtrees to a temporary backup directory.
+			adminBackupTmp = adminBackupDir + ".tmp"
+			_ = os.RemoveAll(adminBackupTmp)
+			defer os.RemoveAll(adminBackupTmp)
+			if err := snapshotAdminSubtrees(adminDir, adminBackupTmp, touchedSubtrees); err != nil {
+				return nil, fmt.Errorf("backup current admin assets: %w", err)
+			}
+		}
+	}
+
+	// 7. Back up SQLite database before replacing live files.
 	var dbBackupPath string
 	if u.Config != nil && u.Config.DBDriver == "sqlite" && u.Config.DBSQLitePath != "" && u.Config.DBSQLitePath != ":memory:" {
 		if _, err := os.Stat(u.Config.DBSQLitePath); err == nil {
@@ -412,30 +466,57 @@ func (u *Updater) Apply(ctx context.Context, check *CheckResult, pubKey, targetB
 		}
 	}
 
-	// 7. Back up current binary to <target>.prev.
+	// 8. Stage current binary backup to `<target>.prev.tmp` so an existing `.prev` is not clobbered on failure.
 	prevPath := targetBinary + ".prev"
+	prevTmpPath := prevPath + ".tmp"
+	_ = os.Remove(prevTmpPath)
+	defer os.Remove(prevTmpPath)
+	hasExistingBinary := false
 	if _, err := os.Stat(targetBinary); err == nil {
-		if err := copyFile(targetBinary, prevPath, 0o755); err != nil {
+		hasExistingBinary = true
+		if err := copyFile(targetBinary, prevTmpPath, 0o755); err != nil {
 			return nil, fmt.Errorf("backup current binary: %w", err)
 		}
 	}
 
-	// 8. Atomically swap staged binary into place.
-	if err := os.Rename(stagedPath, targetBinary); err != nil {
-		_ = Rollback(targetBinary)
-		return nil, fmt.Errorf("atomic binary swap failed (rolled back): %w", err)
+	// 9. Swap staged admin subtrees into place (reversible via adminOldDir if anything fails).
+	var swappedSubtrees []string
+	if wantAdminSync {
+		swappedSubtrees, err = swapAdminSubtrees(adminStageDir, adminDir, adminOldDir, touchedSubtrees)
+		if err != nil {
+			revertSwappedSubtrees(adminDir, adminOldDir, swappedSubtrees)
+			return nil, fmt.Errorf("swap admin assets failed (reverted): %w", err)
+		}
 	}
 
-	// 9. Update admin static assets (admin/dist/* & admin/assets/*) when present in archive.
-	assetsUpdated := 0
-	if len(adminAssets) > 0 && u.Config != nil && u.Config.PublicDir != "" {
-		if info, statErr := os.Stat(u.Config.PublicDir); statErr == nil && info.IsDir() {
-			n, syncErr := syncAdminAssets(filepath.Join(u.Config.PublicDir, "admin"), adminAssets)
-			if syncErr != nil {
-				return nil, fmt.Errorf("binary updated to %s, but failed to sync admin assets: %w", check.LatestVersion, syncErr)
-			}
-			assetsUpdated = n
+	// 10. Atomically swap staged binary into place; revert admin assets if binary swap fails.
+	if err := os.Rename(stagedPath, targetBinary); err != nil {
+		if wantAdminSync {
+			revertSwappedSubtrees(adminDir, adminOldDir, swappedSubtrees)
 		}
+		return nil, fmt.Errorf("atomic binary swap failed (reverted): %w", err)
+	}
+
+	// 11. Commit `.prev` backups now that both binary and admin assets are live.
+	if hasExistingBinary {
+		if err := os.Rename(prevTmpPath, prevPath); err != nil {
+			// Live update succeeded; best-effort copy fallback for .prev.
+			_ = copyFile(prevTmpPath, prevPath, 0o755)
+		}
+	}
+	if wantAdminSync {
+		_ = os.RemoveAll(adminBackupDir)
+		if err := os.Rename(adminBackupTmp, adminBackupDir); err != nil {
+			_ = copyDir(adminBackupTmp, adminBackupDir)
+		}
+	} else if u.Config != nil {
+		// Remove any stale admin asset backup from an earlier archive-based update.
+		_ = os.RemoveAll(u.adminBackupDir(targetBinary))
+	}
+
+	assetsUpdated := 0
+	if wantAdminSync {
+		assetsUpdated = len(adminAssets)
 	}
 
 	return &ApplyResult{
@@ -450,8 +531,9 @@ func (u *Updater) Apply(ctx context.Context, check *CheckResult, pubKey, targetB
 	}, nil
 }
 
-// Rollback restores `<targetBinary>.prev` back over `targetBinary`.
-func Rollback(targetBinary string) error {
+// Rollback restores `<targetBinary>.prev` back over `targetBinary` and, when a matching
+// admin assets backup exists and Config.PublicDir is set, restores the previous admin JS/CSS.
+func (u *Updater) Rollback(targetBinary string) error {
 	if targetBinary == "" {
 		exe, err := os.Executable()
 		if err != nil {
@@ -463,7 +545,52 @@ func Rollback(targetBinary string) error {
 	if _, err := os.Stat(prevPath); err != nil {
 		return fmt.Errorf("no previous binary backup found at %s", prevPath)
 	}
-	return os.Rename(prevPath, targetBinary)
+
+	var adminBackupDir, adminDir string
+	restoreAdmin := false
+	if u != nil && u.Config != nil && u.Config.PublicDir != "" {
+		adminBackupDir = u.adminBackupDir(targetBinary)
+		if _, err := os.Stat(filepath.Join(adminBackupDir, "manifest.json")); err == nil {
+			adminDir = filepath.Join(u.Config.PublicDir, "admin")
+			restoreAdmin = true
+		}
+	}
+
+	// Restore admin assets first so if it fails, the binary and `.prev` remain untouched.
+	var rollbackOldDir string
+	var restoredSubtrees []string
+	if restoreAdmin {
+		var err error
+		rollbackOldDir, restoredSubtrees, err = restoreAdminBackup(adminBackupDir, adminDir, u.Config.PublicDir)
+		if err != nil {
+			return fmt.Errorf("restore previous admin assets: %w", err)
+		}
+		defer os.RemoveAll(rollbackOldDir)
+	}
+
+	if err := os.Rename(prevPath, targetBinary); err != nil {
+		if restoreAdmin {
+			revertSwappedSubtrees(adminDir, rollbackOldDir, restoredSubtrees)
+		}
+		return err
+	}
+
+	if restoreAdmin {
+		_ = os.RemoveAll(adminBackupDir)
+	}
+	return nil
+}
+
+// Rollback restores `<targetBinary>.prev` back over `targetBinary` (binary-only convenience wrapper).
+func Rollback(targetBinary string) error {
+	return (&Updater{}).Rollback(targetBinary)
+}
+
+func (u *Updater) adminBackupDir(targetBinary string) string {
+	if u != nil && u.Config != nil && u.Config.DataDir != "" {
+		return filepath.Join(u.Config.BackupsDir(), "admin-prev")
+	}
+	return filepath.Join(filepath.Dir(targetBinary), ".typedock-admin.prev")
 }
 
 func (u *Updater) newRequest(ctx context.Context, rawURL string) (*http.Request, error) {
@@ -746,24 +873,200 @@ func readLimitedBytes(r io.Reader, maxBytes int64) ([]byte, error) {
 	return data, nil
 }
 
-func syncAdminAssets(adminDir string, assets map[string][]byte) (int, error) {
-	updated := 0
-	for rel, data := range assets {
-		dst := filepath.Join(adminDir, filepath.FromSlash(rel))
-		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
-			return updated, err
-		}
-		tmp := dst + ".tmp"
-		if err := os.WriteFile(tmp, data, 0o644); err != nil {
-			return updated, err
-		}
-		if err := os.Rename(tmp, dst); err != nil {
-			_ = os.Remove(tmp)
-			return updated, err
-		}
-		updated++
+func verifyDirWritable(dir string) error {
+	probe, err := os.CreateTemp(dir, ".write-probe-*")
+	if err != nil {
+		return err
 	}
-	return updated, nil
+	name := probe.Name()
+	_ = probe.Close()
+	return os.Remove(name)
+}
+
+func stageAdminAssets(stageDir string, assets map[string][]byte) ([]string, error) {
+	touchedMap := make(map[string]bool)
+	for rel, data := range assets {
+		dst := filepath.Join(stageDir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+			return nil, err
+		}
+		if err := os.WriteFile(dst, data, 0o644); err != nil {
+			return nil, err
+		}
+		for _, sub := range managedAdminSubtrees {
+			if strings.HasPrefix(rel, sub+"/") {
+				touchedMap[sub] = true
+			}
+		}
+	}
+	var touched []string
+	for _, sub := range managedAdminSubtrees {
+		if touchedMap[sub] {
+			touched = append(touched, sub)
+		}
+	}
+	return touched, nil
+}
+
+func snapshotAdminSubtrees(adminDir, backupDir string, subtrees []string) error {
+	if err := os.MkdirAll(backupDir, 0o755); err != nil {
+		return err
+	}
+	manifest := adminBackupManifest{Subtrees: make(map[string]bool, len(subtrees))}
+	for _, sub := range subtrees {
+		src := filepath.Join(adminDir, sub)
+		info, err := os.Stat(src)
+		if errors.Is(err, os.ErrNotExist) {
+			manifest.Subtrees[sub] = false
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if !info.IsDir() {
+			return fmt.Errorf("expected directory at %s", src)
+		}
+		manifest.Subtrees[sub] = true
+		if err := copyDir(src, filepath.Join(backupDir, sub)); err != nil {
+			return err
+		}
+	}
+	raw, err := json.Marshal(manifest)
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(filepath.Join(backupDir, "manifest.json"), raw, 0o644)
+}
+
+func swapAdminSubtrees(stageDir, adminDir, oldDir string, subtrees []string) ([]string, error) {
+	var swapped []string
+	for _, sub := range subtrees {
+		live := filepath.Join(adminDir, sub)
+		staged := filepath.Join(stageDir, sub)
+		old := filepath.Join(oldDir, sub)
+
+		hadLive := false
+		if _, err := os.Stat(live); err == nil {
+			if err := os.Rename(live, old); err != nil {
+				return swapped, err
+			}
+			hadLive = true
+		}
+		if err := os.Rename(staged, live); err != nil {
+			if hadLive {
+				_ = os.Rename(old, live)
+			}
+			return swapped, err
+		}
+		swapped = append(swapped, sub)
+	}
+	return swapped, nil
+}
+
+func revertSwappedSubtrees(adminDir, oldDir string, swapped []string) {
+	for _, sub := range swapped {
+		live := filepath.Join(adminDir, sub)
+		old := filepath.Join(oldDir, sub)
+		_ = os.RemoveAll(live)
+		if _, err := os.Stat(old); err == nil {
+			_ = os.Rename(old, live)
+		}
+	}
+}
+
+func restoreAdminBackup(backupDir, adminDir, publicDir string) (string, []string, error) {
+	raw, err := os.ReadFile(filepath.Join(backupDir, "manifest.json"))
+	if err != nil {
+		return "", nil, err
+	}
+	var manifest adminBackupManifest
+	if err := json.Unmarshal(raw, &manifest); err != nil {
+		return "", nil, err
+	}
+	if err := os.MkdirAll(adminDir, 0o755); err != nil {
+		return "", nil, err
+	}
+	if err := verifyDirWritable(adminDir); err != nil {
+		return "", nil, err
+	}
+
+	stageDir, err := os.MkdirTemp(publicDir, ".admin-rollback-stage-*")
+	if err != nil {
+		return "", nil, err
+	}
+	defer os.RemoveAll(stageDir)
+
+	oldDir, err := os.MkdirTemp(publicDir, ".admin-rollback-old-*")
+	if err != nil {
+		return "", nil, err
+	}
+
+	// Copy backed-up subtrees into stageDir on the same filesystem as adminDir first.
+	for _, sub := range managedAdminSubtrees {
+		existed, tracked := manifest.Subtrees[sub]
+		if !tracked || !existed {
+			continue
+		}
+		if err := copyDir(filepath.Join(backupDir, sub), filepath.Join(stageDir, sub)); err != nil {
+			_ = os.RemoveAll(oldDir)
+			return "", nil, err
+		}
+	}
+
+	var restored []string
+	for _, sub := range managedAdminSubtrees {
+		existed, tracked := manifest.Subtrees[sub]
+		if !tracked {
+			continue
+		}
+		live := filepath.Join(adminDir, sub)
+		old := filepath.Join(oldDir, sub)
+		hadLive := false
+		if _, err := os.Stat(live); err == nil {
+			if err := os.Rename(live, old); err != nil {
+				revertSwappedSubtrees(adminDir, oldDir, restored)
+				_ = os.RemoveAll(oldDir)
+				return "", nil, err
+			}
+			hadLive = true
+		}
+		if existed {
+			if err := os.Rename(filepath.Join(stageDir, sub), live); err != nil {
+				if hadLive {
+					_ = os.Rename(old, live)
+				}
+				revertSwappedSubtrees(adminDir, oldDir, restored)
+				_ = os.RemoveAll(oldDir)
+				return "", nil, err
+			}
+		}
+		restored = append(restored, sub)
+	}
+	return oldDir, restored, nil
+}
+
+func copyDir(src, dst string) error {
+	return filepath.WalkDir(src, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(src, p)
+		if err != nil {
+			return err
+		}
+		target := filepath.Join(dst, rel)
+		if d.IsDir() {
+			return os.MkdirAll(target, 0o755)
+		}
+		if !d.Type().IsRegular() {
+			return nil
+		}
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		return copyFile(p, target, info.Mode().Perm())
+	})
 }
 
 func lookupChecksum(checksumsText, filename string) (string, bool) {
@@ -819,31 +1122,102 @@ func parseSemver(v string) (semver, bool) {
 	if s == "" {
 		return semver{}, false
 	}
+	// SemVer 2.0.0 §10: build metadata (+...) MUST be ignored for version precedence.
+	if idx := strings.IndexByte(s, '+'); idx >= 0 {
+		s = s[:idx]
+	}
 	var pre string
-	if idx := strings.IndexAny(s, "-+"); idx >= 0 {
+	if idx := strings.IndexByte(s, '-'); idx >= 0 {
 		pre = s[idx+1:]
 		s = s[:idx]
+		if pre == "" {
+			return semver{}, false
+		}
 	}
 	parts := strings.Split(s, ".")
 	if len(parts) < 2 || len(parts) > 3 {
 		return semver{}, false
 	}
 	maj, err := strconv.Atoi(parts[0])
-	if err != nil {
+	if err != nil || maj < 0 {
 		return semver{}, false
 	}
 	min, err := strconv.Atoi(parts[1])
-	if err != nil {
+	if err != nil || min < 0 {
 		return semver{}, false
 	}
 	pat := 0
 	if len(parts) == 3 {
 		pat, err = strconv.Atoi(parts[2])
-		if err != nil {
+		if err != nil || pat < 0 {
 			return semver{}, false
 		}
 	}
 	return semver{major: maj, minor: min, patch: pat, pre: pre}, true
+}
+
+func isASCIIUint(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func compareASCIIUint(a, b string) int {
+	a = strings.TrimLeft(a, "0")
+	b = strings.TrimLeft(b, "0")
+	if len(a) != len(b) {
+		if len(a) < len(b) {
+			return -1
+		}
+		return 1
+	}
+	return strings.Compare(a, b)
+}
+
+// comparePrerelease compares two SemVer 2.0.0 prerelease strings per §11.4.
+// Returns >0 if a > b, <0 if a < b, 0 if equal.
+func comparePrerelease(a, b string) int {
+	pa := strings.Split(a, ".")
+	pb := strings.Split(b, ".")
+	n := len(pa)
+	if len(pb) < n {
+		n = len(pb)
+	}
+	for i := 0; i < n; i++ {
+		if pa[i] == pb[i] {
+			continue
+		}
+		aNum := isASCIIUint(pa[i])
+		bNum := isASCIIUint(pb[i])
+		switch {
+		case aNum && bNum:
+			if c := compareASCIIUint(pa[i], pb[i]); c != 0 {
+				return c
+			}
+		case aNum && !bNum:
+			// Numeric identifiers always have lower precedence than non-numeric identifiers.
+			return -1
+		case !aNum && bNum:
+			return 1
+		default:
+			if c := strings.Compare(pa[i], pb[i]); c != 0 {
+				return c
+			}
+		}
+	}
+	if len(pa) != len(pb) {
+		if len(pa) < len(pb) {
+			return -1
+		}
+		return 1
+	}
+	return 0
 }
 
 func isNewerVersion(current, latest string) bool {
@@ -867,13 +1241,16 @@ func isNewerVersion(current, latest string) bool {
 		return lat.patch > cur.patch
 	}
 	// Same major.minor.patch: stable release (empty pre) is newer than a prerelease/dev build.
+	if cur.pre == "" && lat.pre == "" {
+		return false
+	}
 	if cur.pre != "" && lat.pre == "" {
 		return true
 	}
 	if cur.pre == "" && lat.pre != "" {
 		return false
 	}
-	return lat.pre > cur.pre
+	return comparePrerelease(lat.pre, cur.pre) > 0
 }
 
 func copyFile(src, dst string, mode os.FileMode) error {

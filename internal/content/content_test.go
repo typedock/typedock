@@ -260,8 +260,23 @@ func TestPostCreateKeepsEmptyExcerptAndPlainTextHelpers(t *testing.T) {
 	if got := PlainTextFromPost("", "# Heading\n\nMarkdown **fallback** text."); got != "Heading Markdown fallback text." {
 		t.Fatalf("PlainTextFromPost markdown fallback = %q", got)
 	}
-	if got := TruncatePlainText("<p>あいうえお<strong>かきくけこ</strong></p>", 6); got != "あいうえおか..." {
+	if got := StripHTMLToPlainText("<p>あいうえお<strong>かきくけこ</strong></p>"); got != "あいうえおかきくけこ" {
+		t.Fatalf("StripHTMLToPlainText = %q, want %q", got, "あいうえおかきくけこ")
+	}
+	if got := TruncatePlainText(StripHTMLToPlainText("<p>あいうえお<strong>かきくけこ</strong></p>"), 6); got != "あいうえおか..." {
 		t.Fatalf("TruncatePlainText = %q, want %q", got, "あいうえおか...")
+	}
+	// Literal '<' and '>' in plain text must not be stripped as HTML.
+	mathBody := `{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"条件は x < 10 です。また a < b and c > d も保持されます。"}]}]}`
+	mathPlain := PlainTextFromPost(mathBody, "")
+	if got := TruncatePlainText(mathPlain, 160); got != "条件は x < 10 です。また a < b and c > d も保持されます。" {
+		t.Fatalf("TruncatePlainText dropped '<' text: got %q", got)
+	}
+	if got := StripHTMLToPlainText("<p>条件は x &lt; 10 です</p>"); got != "条件は x < 10 です" {
+		t.Fatalf("StripHTMLToPlainText entity unescape = %q", got)
+	}
+	if got := StripHTMLToPlainText("条件は x < 10 です"); got != "条件は x < 10 です" {
+		t.Fatalf("StripHTMLToPlainText bare '<' = %q", got)
 	}
 
 	mdNoDesc := RenderPostMarkdown(p)

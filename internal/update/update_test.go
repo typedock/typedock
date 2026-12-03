@@ -207,15 +207,16 @@ func makeTestZip(t *testing.T, files map[string][]byte) []byte {
 	return buf.Bytes()
 }
 
-func TestUpdaterGitHubReleaseTarGzWithoutMinisign(t *testing.T) {
+func TestUpdaterGitHubReleaseTarGzWithoutMinisignAndFullRollback(t *testing.T) {
 	newBinary := []byte("ELF-FAKE-TYPEDOCK-v0.3.0")
 	archiveBytes := makeTestTarGz(t, map[string][]byte{
-		"typedock":                           newBinary,
-		"public/admin/dist/editor.bundle.js": []byte("console.log('v0.3.0');"),
-		"public/admin/assets/css/admin.css":  []byte("body{color:#111}"),
-		"themes/default/templates/home.html": []byte("SHOULD-NOT-OVERWRITE"),
-		"config.json":                        []byte(`{"app_env":"evil"}`),
-		"public/admin/assets/js/.gitkeep":    []byte(""),
+		"typedock":                            newBinary,
+		"public/admin/dist/editor.bundle.js":  []byte("console.log('v0.3.0');"),
+		"public/admin/assets/css/admin.css":   []byte("body{color:#111}"),
+		"public/admin/assets/js/v030-only.js": []byte("window.v030=true;"),
+		"themes/default/templates/home.html":  []byte("SHOULD-NOT-OVERWRITE"),
+		"config.json":                         []byte(`{"app_env":"evil"}`),
+		"public/admin/assets/js/.gitkeep":     []byte(""),
 	})
 	sum := sha256.Sum256(archiveBytes)
 	sumHex := hex.EncodeToString(sum[:])
@@ -251,8 +252,14 @@ func TestUpdaterGitHubReleaseTarGzWithoutMinisign(t *testing.T) {
 	tmp := t.TempDir()
 	publicDir := filepath.Join(tmp, "public")
 	_ = os.MkdirAll(filepath.Join(publicDir, "admin", "dist"), 0o755)
+	_ = os.MkdirAll(filepath.Join(publicDir, "admin", "assets", "css"), 0o755)
 	_ = os.MkdirAll(filepath.Join(tmp, "themes", "default", "templates"), 0o755)
 	_ = os.MkdirAll(filepath.Join(tmp, "storage"), 0o755)
+
+	oldJSPath := filepath.Join(publicDir, "admin", "dist", "editor.bundle.js")
+	oldCSSPath := filepath.Join(publicDir, "admin", "assets", "css", "admin.css")
+	_ = os.WriteFile(oldJSPath, []byte("console.log('v0.2.2');"), 0o644)
+	_ = os.WriteFile(oldCSSPath, []byte("body{color:#000}"), 0o644)
 
 	userTheme := filepath.Join(tmp, "themes", "default", "templates", "home.html")
 	_ = os.WriteFile(userTheme, []byte("USER-CUSTOM-THEME"), 0o644)
@@ -296,21 +303,25 @@ func TestUpdaterGitHubReleaseTarGzWithoutMinisign(t *testing.T) {
 	if res.Verification != "sha256" {
 		t.Fatalf("expected verification=sha256, got %q", res.Verification)
 	}
-	if res.AssetsUpdated != 2 {
-		t.Fatalf("expected 2 admin assets updated, got %d", res.AssetsUpdated)
+	if res.AssetsUpdated != 3 {
+		t.Fatalf("expected 3 admin assets updated, got %d", res.AssetsUpdated)
 	}
 
 	gotBin, _ := os.ReadFile(binPath)
 	if !bytes.Equal(gotBin, newBinary) {
 		t.Fatalf("binary mismatch: got %q", string(gotBin))
 	}
-	gotJS, _ := os.ReadFile(filepath.Join(publicDir, "admin", "dist", "editor.bundle.js"))
+	gotJS, _ := os.ReadFile(oldJSPath)
 	if string(gotJS) != "console.log('v0.3.0');" {
 		t.Fatalf("admin bundle not updated: got %q", string(gotJS))
 	}
-	gotCSS, _ := os.ReadFile(filepath.Join(publicDir, "admin", "assets", "css", "admin.css"))
+	gotCSS, _ := os.ReadFile(oldCSSPath)
 	if string(gotCSS) != "body{color:#111}" {
 		t.Fatalf("admin css not updated: got %q", string(gotCSS))
+	}
+	newOnlyJS := filepath.Join(publicDir, "admin", "assets", "js", "v030-only.js")
+	if _, err := os.Stat(newOnlyJS); err != nil {
+		t.Fatalf("expected new v0.3.0 admin asset to exist: %v", err)
 	}
 	// User theme & config must remain untouched
 	if got, _ := os.ReadFile(userTheme); string(got) != "USER-CUSTOM-THEME" {
@@ -318,6 +329,94 @@ func TestUpdaterGitHubReleaseTarGzWithoutMinisign(t *testing.T) {
 	}
 	if got, _ := os.ReadFile(userCfg); string(got) != `{"app_env":"production"}` {
 		t.Fatalf("config.json was overwritten: %q", string(got))
+	}
+
+	// Rollback via Updater must restore BOTH binary AND admin assets to v0.2.2 (and drop v0.3.0-only files).
+	if err := upd.Rollback(binPath); err != nil {
+		t.Fatalf("upd.Rollback: %v", err)
+	}
+	if got, _ := os.ReadFile(binPath); !bytes.Equal(got, oldBinary) {
+		t.Fatalf("binary not rolled back: got %q", string(got))
+	}
+	if got, _ := os.ReadFile(oldJSPath); string(got) != "console.log('v0.2.2');" {
+		t.Fatalf("admin bundle not rolled back: got %q", string(got))
+	}
+	if got, _ := os.ReadFile(oldCSSPath); string(got) != "body{color:#000}" {
+		t.Fatalf("admin css not rolled back: got %q", string(got))
+	}
+	if _, err := os.Stat(newOnlyJS); !os.IsNotExist(err) {
+		t.Fatalf("expected v0.3.0-only admin asset to be removed after rollback, err=%v", err)
+	}
+}
+
+func TestUpdaterAssetFailurePreservesBinaryAndPrev(t *testing.T) {
+	newBinary := []byte("ELF-FAKE-TYPEDOCK-v0.3.0")
+	archiveBytes := makeTestTarGz(t, map[string][]byte{
+		"typedock":                           newBinary,
+		"public/admin/dist/editor.bundle.js": []byte("console.log('v0.3.0');"),
+	})
+	sum := sha256.Sum256(archiveBytes)
+	sumHex := hex.EncodeToString(sum[:])
+	archiveName := "typedock_0.3.0_linux_amd64.tar.gz"
+
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/releases/latest":
+			_ = json.NewEncoder(w).Encode(githubRelease{
+				TagName: "v0.3.0",
+				Assets: []githubAsset{
+					{
+						Name:               archiveName,
+						BrowserDownloadURL: srv.URL + "/dl/" + archiveName,
+						Digest:             "sha256:" + sumHex,
+					},
+				},
+			})
+		case "/dl/" + archiveName:
+			_, _ = w.Write(archiveBytes)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	tmp := t.TempDir()
+	publicDir := filepath.Join(tmp, "public")
+	_ = os.MkdirAll(publicDir, 0o755)
+	// Place a regular file at public/admin so preparing/writing admin assets deterministically fails (even as root).
+	_ = os.WriteFile(filepath.Join(publicDir, "admin"), []byte("blocker"), 0o644)
+
+	binPath := filepath.Join(tmp, "app.cgi")
+	curBinary := []byte("ELF-CURRENT-v0.2.2")
+	prevBinary := []byte("ELF-ORIGINAL-PREV-v0.2.1")
+	_ = os.WriteFile(binPath, curBinary, 0o755)
+	_ = os.WriteFile(binPath+".prev", prevBinary, 0o755)
+
+	cfg := &core.Config{
+		RootDir:           tmp,
+		DataDir:           filepath.Join(tmp, "storage"),
+		PublicDir:         publicDir,
+		UpdateManifestURL: srv.URL + "/releases/latest",
+	}
+	upd := NewUpdater(cfg)
+	upd.HTTPClient = srv.Client()
+	upd.Platform = "linux/amd64"
+
+	check, err := upd.CheckLatest(context.Background(), "")
+	if err != nil {
+		t.Fatalf("CheckLatest: %v", err)
+	}
+	if _, err := upd.Apply(context.Background(), check, "", binPath); err == nil {
+		t.Fatalf("expected Apply to fail when public/admin cannot be updated")
+	}
+
+	// Neither live binary nor existing .prev may be modified on asset update failure.
+	if got, _ := os.ReadFile(binPath); !bytes.Equal(got, curBinary) {
+		t.Fatalf("live binary was modified despite asset failure: got %q", string(got))
+	}
+	if got, _ := os.ReadFile(binPath + ".prev"); !bytes.Equal(got, prevBinary) {
+		t.Fatalf("existing .prev backup was overwritten despite asset failure: got %q", string(got))
 	}
 }
 
@@ -420,6 +519,19 @@ func TestIsNewerVersion(t *testing.T) {
 		{"0.2.2", "v0.2.3", true},
 		{"0.2.2", "v0.10.0", true},
 		{"1.0.0", "v0.9.9", false},
+		// SemVer 2.0.0 prerelease identifier precedence
+		{"0.3.0-rc.9", "0.3.0-rc.10", true},
+		{"0.3.0-rc.10", "0.3.0-rc.9", false},
+		{"0.3.0-alpha", "0.3.0-alpha.1", true},
+		{"0.3.0-alpha.1", "0.3.0-alpha", false},
+		{"0.3.0-1", "0.3.0-alpha", true},
+		{"0.3.0-alpha", "0.3.0-1", false},
+		{"0.3.0-alpha.beta", "0.3.0-beta", true},
+		{"0.3.0-rc.1+build.5", "0.3.0-rc.2+build.1", true},
+		// SemVer 2.0.0 build metadata MUST be ignored for precedence
+		{"0.3.0+build.1", "0.3.0+build.2", false},
+		{"0.3.0+build.1", "0.3.0", false},
+		{"0.3.0", "0.3.0+build.1", false},
 	}
 	for _, tc := range cases {
 		if got := isNewerVersion(tc.cur, tc.latest); got != tc.want {

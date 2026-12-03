@@ -145,7 +145,7 @@ func (h *Handler) handleSettingsUpdateApply(w http.ResponseWriter, r *http.Reque
 }
 
 func (h *Handler) handleSettingsUpdateRollback(w http.ResponseWriter, r *http.Request) {
-	if err := update.Rollback(""); err != nil {
+	if err := update.NewUpdater(h.Config).Rollback(""); err != nil {
 		setFlash(w, r, "error", fmt.Sprintf("Rollback failed: %v", err))
 		http.Redirect(w, r, core.URL(r.Context(), "/admin/settings/update"), http.StatusFound)
 		return
@@ -156,7 +156,7 @@ func (h *Handler) handleSettingsUpdateRollback(w http.ResponseWriter, r *http.Re
 	} else if core.IsFastCGI() {
 		restartHint = "FastCGI worker is restarting automatically; reload this page in a moment."
 	}
-	setFlash(w, r, "success", "Rolled back binary from .prev backup. "+restartHint)
+	setFlash(w, r, "success", "Rolled back binary and admin assets from previous backup. "+restartHint)
 	http.Redirect(w, r, core.URL(r.Context(), "/admin/settings/update"), http.StatusFound)
 
 	if core.IsFastCGI() {

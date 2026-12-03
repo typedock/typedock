@@ -528,13 +528,14 @@ func runCLI(cmd string, cfg *core.Config, database *db.DB, email, pass string, d
 		if err != nil {
 			return err
 		}
-		fmt.Printf("Updated to %s (binary=%s db_backup=%s)\n", res.Version, res.TargetBinary, res.DBBackupPath)
+		fmt.Printf("Updated to %s (binary=%s db_backup=%s verification=%s assets=%d)\n",
+			res.Version, res.TargetBinary, res.DBBackupPath, res.Verification, res.AssetsUpdated)
 		return nil
 	case "rollback":
-		if err := update.Rollback(""); err != nil {
+		if err := update.NewUpdater(cfg).Rollback(""); err != nil {
 			return err
 		}
-		fmt.Println("Rolled back binary from .prev backup")
+		fmt.Println("Rolled back binary and admin assets from previous backup")
 		return nil
 	default:
 		return fmt.Errorf("unknown cli command: %q (supported: migrate, seed, queue-work, check-update, update, rollback, version)", cmd)

@@ -94,6 +94,7 @@ func PlainTextFromPost(body, bodyMarkdown string) string {
 
 // StripHTMLToPlainText removes HTML tags, unescapes HTML entities, and collapses whitespace.
 // Block-level tags insert a space boundary while inline tags (e.g. <strong>, <a>) do not split words.
+// Bare '<' characters that do not start a valid closed HTML tag (e.g. "x < 10") are preserved literally.
 func StripHTMLToPlainText(s string) string {
 	if strings.TrimSpace(s) == "" {
 		return ""
@@ -101,23 +102,26 @@ func StripHTMLToPlainText(s string) string {
 	var b strings.Builder
 	b.Grow(len(s))
 	for i := 0; i < len(s); {
-		if s[i] == '<' {
+		if s[i] == '<' && i+1 < len(s) && isHTMLTagStart(s[i+1]) {
 			end := strings.IndexByte(s[i+1:], '>')
-			if end < 0 {
-				break
+			if end >= 0 {
+				tag := strings.TrimSpace(s[i+1 : i+1+end])
+				if isBlockHTMLTag(tag) {
+					b.WriteByte(' ')
+				}
+				i += end + 2
+				continue
 			}
-			tag := strings.TrimSpace(s[i+1 : i+1+end])
-			if isBlockHTMLTag(tag) {
-				b.WriteByte(' ')
-			}
-			i += end + 2
-			continue
 		}
 		b.WriteByte(s[i])
 		i++
 	}
 	unescaped := html.UnescapeString(b.String())
 	return strings.TrimSpace(multiSpaceRe.ReplaceAllString(unescaped, " "))
+}
+
+func isHTMLTagStart(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '/' || c == '!' || c == '?'
 }
 
 func isBlockHTMLTag(tag string) bool {
@@ -135,12 +139,13 @@ func isBlockHTMLTag(tag string) bool {
 	}
 }
 
-// TruncatePlainText strips HTML, collapses whitespace, and truncates to maxRunes (default 160).
+// TruncatePlainText collapses whitespace in plain text and truncates to maxRunes (default 160).
+// Unlike StripHTMLToPlainText, it does not treat '<' or '>' as HTML markup.
 func TruncatePlainText(s string, maxRunes int) string {
 	if maxRunes <= 0 {
 		maxRunes = 160
 	}
-	plain := StripHTMLToPlainText(s)
+	plain := strings.TrimSpace(multiSpaceRe.ReplaceAllString(s, " "))
 	if plain == "" {
 		return ""
 	}
