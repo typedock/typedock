@@ -19,23 +19,22 @@ const (
 	ctxKeyCSP
 )
 
-// IsFastCGI returns true when os.Stdin is a socket (e.g. spawned by Apache mod_fcgid).
-func IsFastCGI() bool {
-	fi, err := os.Stdin.Stat()
-	if err != nil {
-		return false
-	}
-	return (fi.Mode() & os.ModeSocket) != 0
-}
-
 // IsCGI returns true when launched as a standard CGI script (RFC 3875),
-// e.g. GATEWAY_INTERFACE="CGI/1.1" and stdin is not a FastCGI socket.
+// i.e. GATEWAY_INTERFACE="CGI/..." is set in the process environment.
+// Under FastCGI (spec §2.3 & §6.2), GATEWAY_INTERFACE is sent per-request
+// inside FCGI_PARAMS rather than in the worker's startup environment.
 func IsCGI() bool {
-	if IsFastCGI() {
-		return false
-	}
 	gw := strings.ToUpper(strings.TrimSpace(os.Getenv("GATEWAY_INTERFACE")))
 	return strings.HasPrefix(gw, "CGI/")
+}
+
+// IsFastCGI returns true when os.Stdin (FD 0) is an unconnected listening socket
+// (e.g. spawned by Apache mod_fcgid) and the process was not invoked as CGI.
+func IsFastCGI() bool {
+	if IsCGI() {
+		return false
+	}
+	return stdinIsListeningSocket()
 }
 
 func requestEnv(r *http.Request, key string) string {
