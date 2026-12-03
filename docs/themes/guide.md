@@ -88,6 +88,22 @@ Every setting field defined in `theme.json` is rendered into `:root` CSS custom 
 
 For example, `settings.colors.fields.accent` becomes `var(--td-colors-accent)`. Admins can adjust values safely in the admin UI without touching CSS files.
 
+## Excerpts & Template Filters
+
+`post.excerpt` (and `page.excerpt`) contains **only** the author-written excerpt and is empty when left blank. This keeps single post ledes (`{% if post.excerpt %}`) from duplicating the opening paragraph.
+
+For listing cards (`archive.html`, `home.html`, `search.html`, `author.html`, `related-posts.html`), fall back to `post.body_text` with the built-in `excerpt` filter (default `160` characters, strips HTML and truncates safely by Unicode rune):
+
+```django
+{% if post.excerpt %}
+    <p class="post-card-excerpt">{{ post.excerpt }}</p>
+{% elif post.body_text %}
+    <p class="post-card-excerpt">{{ post.body_text|excerpt:140 }}</p>
+{% endif %}
+```
+
+Other built-in Pongo2 filters: `short_date` (`YYYY-MM-DD`) and `slug_path` (segment-preserving URL encoding).
+
 ## Installing a Theme
 
 Place your theme folder directly inside `themes/<slug>/` (or mount it at `/app/themes/<slug>` in Docker), then activate it under **Admin → Appearance → Themes**.

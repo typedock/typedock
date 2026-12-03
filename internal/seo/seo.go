@@ -134,6 +134,8 @@ func (s *Service) BuildMeta(r *http.Request, pageType string, post *content.Post
 			m.Description = post.MetaDescription
 		} else if post.Excerpt != "" {
 			m.Description = post.Excerpt
+		} else if autoDesc := content.TruncatePlainText(content.PlainTextFromPost(post.Body, post.BodyMarkdown), 160); autoDesc != "" {
+			m.Description = autoDesc
 		}
 		if strings.TrimSpace(post.CanonicalURL) != "" {
 			m.Canonical = s.AbsoluteURL(r, strings.TrimSpace(post.CanonicalURL))
@@ -462,11 +464,7 @@ func (s *Service) RenderRSS(r *http.Request) ([]byte, error) {
 		}
 		desc := p.Excerpt
 		if desc == "" {
-			plain := content.ToPlainText(p.Body)
-			if len([]rune(plain)) > 200 {
-				plain = string([]rune(plain)[:200]) + "..."
-			}
-			desc = plain
+			desc = content.TruncatePlainText(content.PlainTextFromPost(p.Body, p.BodyMarkdown), 200)
 		}
 		var cats []string
 		for _, c := range p.Categories {

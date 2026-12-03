@@ -339,15 +339,7 @@ func (s *PostService) Create(in PostInput) (*Post, error) {
 	if status == "published" && publishedAt == "" {
 		publishedAt = now
 	}
-	excerpt := in.Excerpt
-	if strings.TrimSpace(excerpt) == "" && strings.TrimSpace(in.Body) != "" {
-		plain := ToPlainText(in.Body)
-		if len([]rune(plain)) > 160 {
-			excerpt = string([]rune(plain)[:160]) + "..."
-		} else {
-			excerpt = plain
-		}
-	}
+	excerpt := strings.TrimSpace(in.Excerpt)
 
 	id := core.NewID()
 	_, err := s.db.Exec(`
@@ -438,7 +430,7 @@ func (s *PostService) Update(id string, in PostInput) (*Post, error) {
 			post_type = ?, status = ?, parent_id = ?, template = ?, layout = ?,
 			published_at = ?, scheduled_at = ?, updated_at = ?
 		WHERE id = ?
-	`, slug, title, nullStr(in.Body), nullStr(in.BodyMarkdown), nullStr(in.Excerpt),
+	`, slug, title, nullStr(in.Body), nullStr(in.BodyMarkdown), nullStr(strings.TrimSpace(in.Excerpt)),
 		postType, status, nullStr(parentID), nullStr(in.Template), nullStr(in.Layout),
 		nullStr(publishedAt), nullStr(in.ScheduledAt), now, id)
 	if err != nil {
@@ -466,7 +458,7 @@ func (s *PostService) Update(id string, in PostInput) (*Post, error) {
 func (s *PostService) Autosave(id, title, body, excerpt, authorID string) error {
 	now := core.NowUTC()
 	_, err := s.db.Exec(`UPDATE posts SET title = ?, body = ?, excerpt = ?, updated_at = ? WHERE id = ?`,
-		strings.TrimSpace(title), nullStr(body), nullStr(excerpt), now, id)
+		strings.TrimSpace(title), nullStr(body), nullStr(strings.TrimSpace(excerpt)), now, id)
 	if err != nil {
 		return err
 	}

@@ -16,7 +16,7 @@
                 {% for post in posts %}
                 <article class="post-card">
                     <h2 class="post-card-title"><a href="{{ post.url }}">{{ post.title }}</a></h2>
-                    {% if post.excerpt %}<p class="post-card-excerpt">{{ post.excerpt }}</p>{% endif %}
+                    {% if post.excerpt %}<p class="post-card-excerpt">{{ post.excerpt }}</p>{% elif post.body_text %}<p class="post-card-excerpt">{{ post.body_text|excerpt:160 }}</p>{% endif %}
                     <a href="{{ post.url }}" class="post-card-more">Read &rarr;</a>
                 </article>
                 {% endfor %}

@@ -204,3 +204,104 @@ func TestThemeAssetCacheBusting(t *testing.T) {
 		t.Fatalf("second render = %q, want substring %q", out2, want)
 	}
 }
+
+func TestExcerptFilterAndKinariLedeBehavior(t *testing.T) {
+	cfg := core.DefaultConfig(t.TempDir())
+	cfg.DBSQLitePath = ":memory:"
+	database, err := db.Open(cfg)
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer database.Close()
+	if _, err := database.Migrate(); err != nil {
+		t.Fatalf("Migrate: %v", err)
+	}
+
+	themesDir, err := filepath.Abs("../../themes")
+	if err != nil {
+		t.Fatalf("abs themes dir: %v", err)
+	}
+	siteSvc := content.NewSiteService(database)
+	loader := NewLoader(themesDir, siteSvc, nil)
+	if _, err := loader.Activate("kinari", false); err != nil {
+		t.Fatalf("Activate(kinari): %v", err)
+	}
+	engine := NewEngine(loader, NewSettingsService(siteSvc), nil, siteSvc)
+
+	bodyText := "これは本文の冒頭です。リード文が空の記事では単一記事ページに二重表示されず、一覧カードでは自動的に切り詰めて表示されます。"
+	rc := &component.RenderContext{PageType: "post", PostsArchiveSlug: "posts"}
+
+	// Single post without explicit excerpt: no .entry-lede, but <meta name="description"> falls back via seo.Description.
+	singleNoExcerpt, err := engine.RenderLayout("single.html", map[string]any{
+		"seo": map[string]any{"Description": content.TruncatePlainText(bodyText, 160)},
+		"post": map[string]any{
+			"title":         "No Excerpt",
+			"excerpt":       "",
+			"body_text":     bodyText,
+			"rendered_body": "<p>" + bodyText + "</p>",
+		},
+	}, nil, rc)
+	if err != nil {
+		t.Fatalf("RenderLayout(single no excerpt): %v", err)
+	}
+	if strings.Contains(singleNoExcerpt, `class="entry-lede"`) {
+		t.Fatalf("expected no .entry-lede when excerpt is empty:\n%s", singleNoExcerpt)
+	}
+	if !strings.Contains(singleNoExcerpt, `<meta name="description" content="`+bodyText+`">`) {
+		t.Fatalf("expected meta description fallback from seo.Description:\n%s", singleNoExcerpt)
+	}
+
+	// Single post with explicit excerpt: .entry-lede is rendered.
+	singleWithExcerpt, err := engine.RenderLayout("single.html", map[string]any{
+		"post": map[string]any{
+			"title":         "With Excerpt",
+			"excerpt":       "著者が書いた導入リード文",
+			"body_text":     bodyText,
+			"rendered_body": "<p>" + bodyText + "</p>",
+		},
+	}, nil, rc)
+	if err != nil {
+		t.Fatalf("RenderLayout(single with excerpt): %v", err)
+	}
+	if !strings.Contains(singleWithExcerpt, `<p class="entry-lede">著者が書いた導入リード文</p>`) {
+		t.Fatalf("expected .entry-lede when excerpt is explicitly set:\n%s", singleWithExcerpt)
+	}
+
+	// Archive card without explicit excerpt: falls back to body_text|excerpt:140.
+	archiveHTML, err := engine.RenderLayout("archive.html", map[string]any{
+		"posts": []map[string]any{
+			{
+				"title":     "No Excerpt",
+				"excerpt":   "",
+				"body_text": bodyText,
+				"url":       "/posts/no-excerpt",
+			},
+		},
+	}, nil, &component.RenderContext{PageType: "archive", PostsArchiveSlug: "posts"})
+	if err != nil {
+		t.Fatalf("RenderLayout(archive): %v", err)
+	}
+	if !strings.Contains(archiveHTML, `<p class="post-card-excerpt">`+bodyText+`</p>`) {
+		t.Fatalf("expected archive card to fall back to body_text via excerpt filter:\n%s", archiveHTML)
+	}
+
+	// Verify |excerpt:140 truncates long body_text on archive cards.
+	longBody := strings.Repeat("あ", 160)
+	archiveLongHTML, err := engine.RenderLayout("archive.html", map[string]any{
+		"posts": []map[string]any{
+			{
+				"title":     "Long Body",
+				"excerpt":   "",
+				"body_text": longBody,
+				"url":       "/posts/long-body",
+			},
+		},
+	}, nil, &component.RenderContext{PageType: "archive", PostsArchiveSlug: "posts"})
+	if err != nil {
+		t.Fatalf("RenderLayout(archive long): %v", err)
+	}
+	wantTrunc := `<p class="post-card-excerpt">` + strings.Repeat("あ", 140) + `...</p>`
+	if !strings.Contains(archiveLongHTML, wantTrunc) {
+		t.Fatalf("expected truncated excerpt %q in archive HTML:\n%s", wantTrunc, archiveLongHTML)
+	}
+}
