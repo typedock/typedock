@@ -6,6 +6,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.2.4] - 2026-12-04
+
+### Added
+- Pure-Go Hrana over WebSocket (`wss://` / `ws://`, `hrana3`/`hrana2`) transport for libSQL (`internal/db/libsql_ws.go`) with automatic WS-to-HTTP fallback and endpoint caching for `libsql://` URLs, HTTP `baton` + `base_url` and WebSocket transactions, `sql.Named` (`named_args`) parameter binding, and unpadded Base64 BLOB decoding (`CGO_ENABLED=0`).
+- Component `textarea` parameter support in the Tiptap block editor (`admin/src/editor/extensions/component-block.js`), safe plugin Markdown helper `ctx.renderMarkdown(text)` (`internal/plugin/markdown.go`), and HTML-standard `<details><summary>` `faq_item` accordion block in `plugins/advanced-blocks`.
+- Knowledge Base components `child_pages` (cards/list of direct child pages) and `page_tree` (nested hierarchy navigation with `aria-current="page"`), plus static page search on `/search` with `?type=all|post|page` filter tabs and `Page` badges in `default` and `kinari` themes.
+- Custom post/page template selection (`page-*.html` / `single-*.html` auto-discovery, optional display labels via `theme.json` `"templates"`, admin editor selector with automatic ancestor template inheritance for child pages, and safe fallback to `page.html`/`single.html`), along with a bundled 3-column BetterDocs-style `page-docs.html` layout for `default` and `kinari`.
+
+### Fixed
+- Fixed Bunny Database / distributed libSQL install migration failures (`no such table: migrations`) by propagating Hrana `replication_index` for read-your-writes consistency across HTTP requests, and hardened WebSocket transaction failure/disconnect handling so broken or failed-commit streams are never returned to the pool or reconnected mid-transaction.
+- Fixed MySQL 8 installation failure (Error 1071 `Specified key was too long` on `ix_posts_slug`) by aligning `posts.slug` to `VARCHAR(500)` (2000 bytes in `utf8mb4` < 3072-byte InnoDB limit), added quote-aware MySQL/PostgreSQL DML rewriting (`INSERT OR IGNORE`, `INSERT OR REPLACE`, `ON CONFLICT(...) DO UPDATE` / `DO NOTHING`), applied `TranslateDDL` to plugin DDL in `ScopedDB.Exec`, and switched MySQL DSN assembly to `mysql.NewConfig().FormatDSN()`.
+
 ## [0.2.3] - 2026-12-03
 
 ### Added

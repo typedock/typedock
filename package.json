@@ -1,6 +1,6 @@
 {
   "name": "typedock-editor-assets",
-  "version": "0.2.3",
+  "version": "0.2.4",
   "private": true,
   "description": "Build pipeline for the TypeDock Tiptap 3 editor bundle. End users receive the compiled files in public/admin/dist/; only developers run this.",
   "scripts": {
