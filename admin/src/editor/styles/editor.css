@@ -407,8 +407,16 @@
 .component-modal-body .form-group span { display: block; font-weight: 600; font-size: 0.875em; margin-bottom: 4px; }
 .component-modal-body .form-group input[type="text"],
 .component-modal-body .form-group input[type="number"],
-.component-modal-body .form-group select {
+.component-modal-body .form-group select,
+.component-modal-body .form-group textarea {
   width: 100%; padding: 6px 10px; border: 1px solid #d1d5db; border-radius: 4px; font-size: 0.95em;
+  box-sizing: border-box;
+}
+.component-modal-body .form-group textarea {
+  font-family: inherit;
+  line-height: 1.5;
+  min-height: 96px;
+  resize: vertical;
 }
 .component-modal-body .form-group small { display: block; color: #6b7280; font-size: 0.8em; margin-top: 4px; }
 .component-modal-footer {

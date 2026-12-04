@@ -106,7 +106,7 @@ type ParamOption struct {
 type ParamSpec struct {
 	Name    string        `json:"name"`
 	Label   string        `json:"label"`
-	Type    string        `json:"type"` // "text" | "number" | "integer" | "boolean" | "select"
+	Type    string        `json:"type"` // "text" | "textarea" | "number" | "integer" | "boolean" | "select"
 	Default any           `json:"default,omitempty"`
 	Hint    string        `json:"hint,omitempty"`
 	Options []ParamOption `json:"options,omitempty"`

@@ -11,7 +11,12 @@ function summarizeParams(params) {
   if (entries.length === 0) return ''
   return entries
     .slice(0, 4)
-    .map(([k, v]) => `${k}: ${typeof v === 'object' ? JSON.stringify(v) : v}`)
+    .map(([k, v]) => {
+      const raw = typeof v === 'object' ? JSON.stringify(v) : String(v ?? '')
+      const flat = raw.replace(/\s+/g, ' ').trim()
+      const short = flat.length > 60 ? flat.slice(0, 57) + '…' : flat
+      return `${k}: ${short}`
+    })
     .join(', ')
 }
 
@@ -151,6 +156,9 @@ function openComponentParamsModal(componentType, currentParams, onSave) {
         .join('')
       fields += `<label class="form-group"><span>${label}</span>
         <select name="${escapeHtml(p.name)}">${opts}</select>${hint}</label>`
+    } else if (p.type === 'textarea') {
+      fields += `<label class="form-group"><span>${label}</span>
+        <textarea name="${escapeHtml(p.name)}" rows="5">${escapeHtml(val)}</textarea>${hint}</label>`
     } else {
       fields += `<label class="form-group"><span>${label}</span>
         <input type="text" name="${escapeHtml(p.name)}" value="${escapeHtml(val)}">${hint}</label>`

@@ -187,6 +187,7 @@ func (rt *JSRuntime) buildContextObject() *goja.Object {
 	_ = obj.Set("newId", func() string { return core.NewID() })
 	_ = obj.Set("now", func() string { return core.NowUTC() })
 	_ = obj.Set("escapeHtml", func(s string) string { return html.EscapeString(s) })
+	_ = obj.Set("renderMarkdown", RenderSafeMarkdown)
 
 	// ctx.db()
 	_ = obj.Set("db", func() map[string]any {
