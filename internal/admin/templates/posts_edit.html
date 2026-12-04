@@ -172,10 +172,15 @@
 
         {% if post_type == "post" %}
         <details class="meta-section" open>
-            <summary>{{ t('editor.categories') }}</summary>
+            <summary>
+                <span>{{ t('editor.categories') }}</span>
+                {% if can_manage_categories %}
+                <a class="meta-section-link" href="{{ url('/admin/categories') }}" target="_blank" rel="noopener noreferrer" onclick="event.stopPropagation()">{{ t('editor.manage_categories') }} &nearr;</a>
+                {% endif %}
+            </summary>
             <div class="meta-body">
                 {% if categories %}
-                    <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(180px,1fr));gap:.5rem">
+                    <div class="td-category-grid">
                     {% for c in categories %}
                         <label class="checkbox-label">
                             <input type="checkbox" name="category_ids[]" value="{{ c.ID }}" {% if c.Selected %}checked{% endif %}>
@@ -184,26 +189,42 @@
                     {% endfor %}
                     </div>
                 {% else %}
-                    <p class="meta-hint">{{ t('editor.no_categories') }} <a href="{{ url('/admin/categories') }}">{{ t('editor.create_one') }}</a>.</p>
+                    <p class="meta-hint">{{ t('editor.no_categories') }} {% if can_manage_categories %}<a href="{{ url('/admin/categories') }}" target="_blank" rel="noopener noreferrer">{{ t('editor.create_one') }} &nearr;</a>{% endif %}</p>
                 {% endif %}
             </div>
         </details>
 
-        <details class="meta-section" open>
-            <summary>{{ t('editor.tags') }}</summary>
-            <div class="meta-body">
-                {% if tags %}
-                    <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(160px,1fr));gap:.5rem">
-                    {% for t_item in tags %}
-                        <label class="checkbox-label">
-                            <input type="checkbox" name="tag_ids[]" value="{{ t_item.ID }}" {% if t_item.Selected %}checked{% endif %}>
-                            <span>#{{ t_item.Name }}</span>
-                        </label>
-                    {% endfor %}
-                    </div>
-                {% else %}
-                    <p class="meta-hint">{{ t('editor.no_tags') }} <a href="{{ url('/admin/tags') }}">{{ t('editor.create_one') }}</a>.</p>
+        <details class="meta-section meta-section--overflow" open>
+            <summary>
+                <span>{{ t('editor.tags') }} <span id="td-tags-count" class="td-tags-count"></span></span>
+                {% if can_manage_tags %}
+                <a class="meta-section-link" href="{{ url('/admin/tags') }}" target="_blank" rel="noopener noreferrer" onclick="event.stopPropagation()">{{ t('editor.manage_tags') }} &nearr;</a>
                 {% endif %}
+            </summary>
+            <div class="meta-body">
+                <div id="td-tag-picker" class="td-tag-picker"
+                    data-can-create="{% if can_manage_tags %}1{% else %}0{% endif %}"
+                    data-popular-label="{{ t('editor.tags_popular') }}"
+                    data-show-all-label="{{ t('editor.tags_show_all') }}"
+                    data-create-fmt="{{ t('editor.tags_create_fmt') }}"
+                    data-new-badge="{{ t('editor.tags_new_badge') }}"
+                    data-empty-match="{{ t('editor.tags_empty_match') }}">
+                    <div class="td-tag-inputs">
+                        {% for t_item in tags %}{% if t_item.Selected %}<input type="hidden" name="tag_ids[]" value="{{ t_item.ID }}">{% endif %}{% endfor %}
+                    </div>
+                    <div class="td-tag-chips"></div>
+                    <div class="td-tag-combobox">
+                        <input type="text" class="td-tag-input" autocomplete="off" spellcheck="false"
+                            placeholder="{% if can_manage_tags %}{{ t('editor.tags_placeholder') }}{% else %}{{ t('editor.tags_search_only') }}{% endif %}">
+                        <div class="td-tag-dropdown" hidden></div>
+                    </div>
+                    <div class="td-tag-popular" hidden></div>
+                    <details class="td-tag-all" hidden>
+                        <summary class="td-tag-all-summary"></summary>
+                        <div class="td-tag-all-list"></div>
+                    </details>
+                </div>
+                <script type="application/json" id="td-tags-data">{{ tags_json|safe }}</script>
             </div>
         </details>
         {% endif %}
@@ -284,6 +305,9 @@
 </script>
 <script src="{{ asset('/admin/dist/editor.bundle.js') }}" defer></script>
 <script src="{{ asset('/admin/assets/js/seo-og-image.js') }}"></script>
+{% if post_type == "post" %}
+<script src="{{ asset('/admin/assets/js/tag-picker.js') }}"></script>
+{% endif %}
 {% if ai_writing_enabled %}
 <script>
 (function() {

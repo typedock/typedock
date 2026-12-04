@@ -238,6 +238,48 @@ func (s *TagService) Create(name, slug string) (*Tag, error) {
 	return s.GetByID(id)
 }
 
+// FindOrCreateByName resolves an existing tag by case-insensitive name (ignoring leading '#' / '＃'),
+// or creates a new tag with a unique auto-generated slug.
+func (s *TagService) FindOrCreateByName(rawName string) (*Tag, error) {
+	name := strings.TrimSpace(rawName)
+	name = strings.TrimSpace(strings.TrimLeft(name, "#＃"))
+	if name == "" {
+		return nil, nil
+	}
+	if runes := []rune(name); len(runes) > 100 {
+		name = strings.TrimSpace(string(runes[:100]))
+		if name == "" {
+			return nil, nil
+		}
+	}
+
+	existing, err := s.List()
+	if err != nil {
+		return nil, err
+	}
+	usedSlugs := make(map[string]bool, len(existing))
+	for _, t := range existing {
+		usedSlugs[t.Slug] = true
+		if strings.EqualFold(strings.TrimSpace(t.Name), name) {
+			return t, nil
+		}
+	}
+
+	baseSlug := Slugify(name, "tag")
+	slug := baseSlug
+	for i := 2; usedSlugs[slug]; i++ {
+		slug = fmt.Sprintf("%s-%d", baseSlug, i)
+	}
+	created, err := s.Create(name, slug)
+	if err != nil {
+		if existingBySlug, gerr := s.GetBySlug(slug); gerr == nil && existingBySlug != nil && strings.EqualFold(strings.TrimSpace(existingBySlug.Name), name) {
+			return existingBySlug, nil
+		}
+		return nil, err
+	}
+	return created, nil
+}
+
 func (s *TagService) Update(id, name, slug string) error {
 	name = strings.TrimSpace(name)
 	if name == "" {

@@ -236,6 +236,56 @@ func TestPostTaxonomyAndMenuServices(t *testing.T) {
 	}
 }
 
+func TestTagFindOrCreateByName(t *testing.T) {
+	database := setupContentDB(t)
+	tagSvc := NewTagService(database)
+
+	// Blank and hash-only inputs return nil without creating a tag.
+	for _, blank := range []string{"", "   ", "#", "＃＃  "} {
+		got, err := tagSvc.FindOrCreateByName(blank)
+		if err != nil || got != nil {
+			t.Fatalf("FindOrCreateByName(%q) = (%+v, %v), want (nil, nil)", blank, got, err)
+		}
+	}
+
+	// Leading '#' and surrounding spaces are stripped; slug is auto-generated.
+	goTag, err := tagSvc.FindOrCreateByName("  #GoLang  ")
+	if err != nil || goTag == nil {
+		t.Fatalf("FindOrCreateByName(#GoLang): (%+v, %v)", goTag, err)
+	}
+	if goTag.Name != "GoLang" || goTag.Slug != "golang" {
+		t.Fatalf("got tag = %+v, want Name=GoLang Slug=golang", goTag)
+	}
+
+	// Case-insensitive match (including full-width '＃') reuses the existing tag.
+	sameTag, err := tagSvc.FindOrCreateByName("＃golang")
+	if err != nil || sameTag == nil || sameTag.ID != goTag.ID {
+		t.Fatalf("expected existing tag ID %q, got (%+v, %v)", goTag.ID, sameTag, err)
+	}
+
+	// Japanese tag name preserves Unicode slug.
+	jaTag, err := tagSvc.FindOrCreateByName("#設計パターン")
+	if err != nil || jaTag == nil {
+		t.Fatalf("FindOrCreateByName(Japanese): (%+v, %v)", jaTag, err)
+	}
+	if jaTag.Name != "設計パターン" || jaTag.Slug != "設計パターン" {
+		t.Fatalf("got Japanese tag = %+v", jaTag)
+	}
+
+	// Distinct names that collapse to the same base slug get auto-suffixed (-2, -3).
+	cppTag, err := tagSvc.FindOrCreateByName("C++")
+	if err != nil || cppTag == nil {
+		t.Fatalf("FindOrCreateByName(C++): (%+v, %v)", cppTag, err)
+	}
+	csTag, err := tagSvc.FindOrCreateByName("C#")
+	if err != nil || csTag == nil {
+		t.Fatalf("FindOrCreateByName(C#): (%+v, %v)", csTag, err)
+	}
+	if cppTag.Slug != "c" || csTag.Slug != "c-2" {
+		t.Fatalf("expected slug collision suffixing: C++=%q, C#=%q", cppTag.Slug, csTag.Slug)
+	}
+}
+
 func TestPostCreateKeepsEmptyExcerptAndPlainTextHelpers(t *testing.T) {
 	database := setupContentDB(t)
 	postSvc := NewPostService(database)
