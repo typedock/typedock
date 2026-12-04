@@ -59,6 +59,18 @@ function boot(ctx) {
       '<a class="td-cta-btn" href="' + href + '"' + targetAttr + ' style="' + style + '">' + label + '</a></div>';
   }
 
+  function renderFAQItem(params) {
+    var question = esc((params && params.question) || "Frequently asked question?");
+    var rawAnswer = String((params && params.answer) || "");
+    var answerHtml = ctx.renderMarkdown ? ctx.renderMarkdown(rawAnswer) : ('<p>' + esc(rawAnswer) + '</p>');
+    var isOpen = params && (params.open === true || params.open === "true" || params.open === "1");
+    var openAttr = isOpen ? " open" : "";
+    return '<details class="td-faq-item"' + openAttr + '>' +
+      '<summary class="td-faq-summary">' + question + '</summary>' +
+      '<div class="td-faq-answer">' + answerHtml + '</div>' +
+      '</details>';
+  }
+
   ctx.registerBlock("speech_bubble", "Speech Bubble", renderSpeechBubble, {
     icon: "💬",
     description: "Dialogue bubble with speaker name and optional avatar.",
@@ -144,23 +156,49 @@ function boot(ctx) {
     ]
   });
 
+  ctx.registerBlock("faq_item", "FAQ Accordion", renderFAQItem, {
+    icon: "❓",
+    description: "Collapsible FAQ item using standard HTML details/summary with Markdown answers.",
+    placeable: ["block", "slot"],
+    params: [
+      { name: "question", label: "Question", type: "text", default: "Frequently asked question?" },
+      {
+        name: "answer",
+        label: "Answer (Markdown)",
+        type: "textarea",
+        default: "Write the answer here. Supports **bold**, [links](https://example.com), and bullet lists.",
+        hint: "Supports Markdown: **bold**, *italic*, [links](https://...), `code`, and - lists."
+      },
+      { name: "open", label: "Open by default", type: "boolean", default: false }
+    ]
+  });
+
   ctx.registerAdminMenu("Advanced Blocks");
   ctx.registerAdminRoute("GET", "/", function () {
     var previewSpeech = renderSpeechBubble({ speaker: "Author", text: "Type / in the Post or Page editor and choose Speech Bubble!", side: "left" });
     var previewCallout = renderCallout({ variant: "tip", title: "Tip", body: "Click the gear icon (⚙) on any inserted block to edit its parameters." });
     var previewCTA = renderCTAButton({ label: "Explore Documentation", href: "#", variant: "primary", align: "left" });
+    var previewFAQ = renderFAQItem({
+      question: "Can I use formatting inside FAQ answers?",
+      answer: "Yes! Write **bold text**, [links](https://example.com), or lists:\n\n- Pure HTML `<details>` / `<summary>`\n- Zero frontend JavaScript required",
+      open: true
+    });
     return '<!doctype html><html><head><meta charset="utf-8"><style>' +
       'body{font-family:system-ui,-apple-system,sans-serif;margin:0;padding:24px;color:#0f172a;background:#fff;max-width:760px}' +
       'h2{margin:0 0 8px;font-size:18px}h3{margin:22px 0 8px;font-size:14px;color:#334155}' +
       '.guide{background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;padding:14px 16px;font-size:13px;line-height:1.65;margin-bottom:20px}' +
       'code{background:#e2e8f0;padding:2px 6px;border-radius:4px;font-size:12px}' +
       '.card{border:1px solid #e2e8f0;border-radius:8px;padding:14px 16px;margin-bottom:14px}' +
+      '.td-faq-item{border:1px solid #e2e8f0;border-radius:8px;margin:12px 0;background:#fff}' +
+      '.td-faq-summary{padding:12px 16px;font-weight:600;cursor:pointer}' +
+      '.td-faq-answer{padding:0 16px 14px;line-height:1.6;color:#334155}' +
+      '.td-faq-answer p:first-child{margin-top:0}.td-faq-answer p:last-child{margin-bottom:0}' +
       '.meta{font-size:12px;color:#64748b;margin-top:6px}</style></head><body>' +
       '<h2>Advanced Blocks</h2>' +
       '<div class="guide"><strong>How to use in Posts &amp; Pages:</strong><br>' +
       '1. Open any Post or Page editor and type <code>/</code> on an empty line.<br>' +
-      '2. Under <strong>Components</strong>, select <strong>💬 Speech Bubble</strong>, <strong>💡 Callout Box</strong>, or <strong>🔘 CTA Button</strong>.<br>' +
-      '3. Click the <strong>⚙</strong> button on the inserted block to customize its text, style, and links.</div>' +
+      '2. Under <strong>Components</strong>, select <strong>💬 Speech Bubble</strong>, <strong>💡 Callout Box</strong>, <strong>🔘 CTA Button</strong>, or <strong>❓ FAQ Accordion</strong>.<br>' +
+      '3. Click the <strong>⚙</strong> button on the inserted block to customize its text, Markdown, style, and links.</div>' +
       '<h3>Live Previews</h3>' +
       '<div class="card"><strong>💬 Speech Bubble</strong> (<code>speech_bubble</code>)' + previewSpeech +
       '<div class="meta">Params: <code>speaker</code>, <code>text</code>, <code>side</code>, <code>avatar</code></div></div>' +
@@ -168,6 +206,8 @@ function boot(ctx) {
       '<div class="meta">Params: <code>variant</code> (info/tip/warning/danger), <code>title</code>, <code>body</code></div></div>' +
       '<div class="card"><strong>🔘 CTA Button</strong> (<code>cta_button</code>)' + previewCTA +
       '<div class="meta">Params: <code>label</code>, <code>href</code>, <code>variant</code>, <code>align</code>, <code>target</code></div></div>' +
+      '<div class="card"><strong>❓ FAQ Accordion</strong> (<code>faq_item</code>)' + previewFAQ +
+      '<div class="meta">Params: <code>question</code>, <code>answer</code> (Markdown), <code>open</code></div></div>' +
       '</body></html>';
   });
 }

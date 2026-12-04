@@ -1,0 +1,11 @@
+{% if root or tree_html %}
+<nav class="td-c-page-tree" aria-label="{{ title|default:'Documentation Navigation' }}">
+    {% if title %}<p class="td-c-page-tree-title">{{ title }}</p>{% endif %}
+    {% if root %}
+    <div class="td-page-tree-root{% if root.active %} is-active{% endif %}">
+        <a href="{{ root.url }}"{% if root.active %} aria-current="page"{% endif %}>{{ root.title }}</a>
+    </div>
+    {% endif %}
+    {% if tree_html %}{{ tree_html|safe }}{% endif %}
+</nav>
+{% endif %}

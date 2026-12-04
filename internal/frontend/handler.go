@@ -5,6 +5,7 @@ import (
 	"html"
 	"math"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -192,7 +193,13 @@ func (h *Handler) renderHome(w http.ResponseWriter, r *http.Request, pageNum int
 		if homePage, err := h.Posts.GetByID(siteInfo.HomePageID); err == nil && homePage != nil && homePage.Status == "published" {
 			rc.Post = homePage
 			layout := "page.html"
-			if h.Engine.HasLayout("home.html") {
+			if strings.TrimSpace(homePage.Template) != "" {
+				if custom := h.Engine.ResolveLayout("page", homePage.Template); custom != "page.html" {
+					layout = custom
+				} else if h.Engine.HasLayout("home.html") {
+					layout = "home.html"
+				}
+			} else if h.Engine.HasLayout("home.html") {
 				layout = "home.html"
 			}
 			h.renderLayout(w, r, layout, map[string]any{
@@ -313,7 +320,8 @@ func (h *Handler) handleSinglePost(w http.ResponseWriter, r *http.Request, slug 
 	}
 	crumbs = append(crumbs, map[string]any{"label": post.Title, "url": ""})
 
-	h.renderLayout(w, r, "single.html", map[string]any{
+	layout := h.Engine.ResolveLayout("post", post.Template)
+	h.renderLayout(w, r, layout, map[string]any{
 		"body_class":   "single single-post",
 		"post":         h.buildPostView(post, rc),
 		"preview_mode": isPreview,
@@ -334,10 +342,11 @@ func (h *Handler) handlePostMarkdown(w http.ResponseWriter, r *http.Request, slu
 
 func (h *Handler) renderSinglePage(w http.ResponseWriter, r *http.Request, pagePost *content.Post, isPreview bool) {
 	rc := h.newRenderContext(r, "page", pagePost, nil)
+	ancestors := h.Posts.PageAncestors(pagePost)
 	crumbs := []map[string]any{
 		{"label": "Home", "url": rc.URL("/")},
 	}
-	for _, anc := range h.Posts.PageAncestors(pagePost) {
+	for _, anc := range ancestors {
 		crumbs = append(crumbs, map[string]any{
 			"label": anc.Title,
 			"url":   rc.URL("/" + content.EncodeSlugPath(anc.Slug)),
@@ -345,8 +354,24 @@ func (h *Handler) renderSinglePage(w http.ResponseWriter, r *http.Request, pageP
 	}
 	crumbs = append(crumbs, map[string]any{"label": pagePost.Title, "url": ""})
 
-	h.renderLayout(w, r, "page.html", map[string]any{
-		"body_class":   "page",
+	// Inherit nearest ancestor's custom template when this page uses the default template.
+	effectiveTpl := strings.TrimSpace(pagePost.Template)
+	if effectiveTpl == "" {
+		for i := len(ancestors) - 1; i >= 0; i-- {
+			if t := strings.TrimSpace(ancestors[i].Template); t != "" {
+				effectiveTpl = t
+				break
+			}
+		}
+	}
+	layout := h.Engine.ResolveLayout("page", effectiveTpl)
+	bodyClass := "page"
+	if layout != "page.html" {
+		bodyClass += " page-template-" + strings.TrimSuffix(layout, ".html")
+	}
+
+	h.renderLayout(w, r, layout, map[string]any{
+		"body_class":   bodyClass,
 		"page":         h.buildPostView(pagePost, rc),
 		"preview_mode": isPreview,
 		"breadcrumbs":  crumbs,
@@ -419,6 +444,15 @@ func (h *Handler) handleAuthor(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) handleSearch(w http.ResponseWriter, r *http.Request) {
 	q := strings.TrimSpace(r.URL.Query().Get("q"))
+	rawType := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("type")))
+	searchType := "all"
+	filterPostType := ""
+	switch rawType {
+	case "post", "page":
+		searchType = rawType
+		filterPostType = rawType
+	}
+
 	pageNum := parsePageQuery(r)
 	siteInfo := h.Site.Info()
 	perPage := siteInfo.PostsPerPage
@@ -427,7 +461,7 @@ func (h *Handler) handleSearch(w http.ResponseWriter, r *http.Request) {
 	var total int
 	if q != "" {
 		posts, total, _ = h.Posts.List(content.PostFilter{
-			PostType: "post",
+			PostType: filterPostType,
 			Status:   "published",
 			Query:    q,
 			Limit:    perPage,
@@ -437,16 +471,23 @@ func (h *Handler) handleSearch(w http.ResponseWriter, r *http.Request) {
 	rc := h.newRenderContext(r, "search", nil, nil)
 	rc.Query = q
 
+	searchBase := "/search?q=" + url.QueryEscape(q)
+	if searchType != "all" {
+		searchBase += "&type=" + searchType
+	}
+
 	h.renderLayout(w, r, "search.html", map[string]any{
-		"body_class":  "search",
-		"query":       q,
-		"total_items": total,
-		"posts":       h.buildPostViews(posts, rc),
+		"body_class":    "search",
+		"query":         q,
+		"query_escaped": url.QueryEscape(q),
+		"search_type":   searchType,
+		"total_items":   total,
+		"posts":         h.buildPostViews(posts, rc),
 		"breadcrumbs": []map[string]any{
 			{"label": "Home", "url": rc.URL("/")},
 			{"label": "Search", "url": ""},
 		},
-		"pagination": buildPaginationQuery(pageNum, perPage, total, rc.URL("/search?q="+q)),
+		"pagination": buildPaginationQuery(pageNum, perPage, total, rc.URL(searchBase)),
 	}, rc, http.StatusOK)
 }
 
@@ -562,6 +603,7 @@ func (h *Handler) buildPostView(p *content.Post, rc *component.RenderContext) ma
 		"id":               p.ID,
 		"title":            p.Title,
 		"slug":             p.Slug,
+		"post_type":        p.PostType,
 		"excerpt":          p.Excerpt,
 		"body_text":        content.PlainTextFromPost(p.Body, p.BodyMarkdown),
 		"rendered_body":    renderedBody,
@@ -599,6 +641,7 @@ func (h *Handler) buildPostViews(posts []*content.Post, rc *component.RenderCont
 			"id":           p.ID,
 			"title":        p.Title,
 			"slug":         p.Slug,
+			"post_type":    p.PostType,
 			"excerpt":      p.Excerpt,
 			"body_text":    content.PlainTextFromPost(p.Body, p.BodyMarkdown),
 			"published_at": pubDate,

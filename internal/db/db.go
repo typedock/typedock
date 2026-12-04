@@ -7,15 +7,25 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
 
-	_ "github.com/go-sql-driver/mysql"
+	"github.com/go-sql-driver/mysql"
 	_ "github.com/jackc/pgx/v5/stdlib"
 	_ "modernc.org/sqlite"
 
 	"github.com/typedock/typedock/internal/core"
+)
+
+var (
+	insertOrIgnoreRe    = regexp.MustCompile(`(?is)^(\s*)INSERT\s+OR\s+IGNORE\s+INTO\b`)
+	insertOrReplaceRe   = regexp.MustCompile(`(?is)^(\s*)INSERT\s+OR\s+REPLACE\s+INTO\b`)
+	insertIntoLeadRe    = regexp.MustCompile(`(?is)^(\s*)INSERT\s+INTO\b`)
+	onConflictUpdateRe  = regexp.MustCompile(`(?is)\bON\s+CONFLICT\s*\([^)]*\)\s*DO\s+UPDATE\s+SET\b`)
+	onConflictNothingRe = regexp.MustCompile(`(?is)\s*\bON\s+CONFLICT(?:\s*\([^)]*\))?\s*DO\s+NOTHING\s*;?\s*$`)
+	excludedColRe       = regexp.MustCompile(`(?i)\bexcluded\.([a-zA-Z_][a-zA-Z0-9_]*)`)
 )
 
 // DB wraps *sql.DB along with driver metadata and dialect-aware query rebinding.
@@ -24,29 +34,124 @@ type DB struct {
 	Driver string
 }
 
-// Rebind converts standard `?` SQL placeholders into dialect-specific placeholders
-// (e.g. `$1, $2, ...` for PostgreSQL) while skipping quoted string literals.
+// Rebind converts standard `?` SQL placeholders and SQLite-oriented upsert syntax
+// into dialect-specific SQL (e.g. `$1, $2, ...` for PostgreSQL, `ON DUPLICATE KEY UPDATE`
+// and `INSERT IGNORE` for MySQL) while skipping quoted string literals.
 func (d *DB) Rebind(query string) string {
 	return RebindForDriver(d.Driver, query)
 }
 
-// RebindForDriver rewrites `?` placeholders according to the target driver dialect.
+// RebindForDriver rewrites placeholders and dialect-specific DML clauses according to driver.
 func RebindForDriver(driver, query string) string {
-	if driver != "postgres" {
+	switch driver {
+	case "mysql":
+		return rewriteMySQLQuery(query)
+	case "postgres":
+		return rewritePostgresQuery(query)
+	default:
 		return query
 	}
+}
+
+func isPosInsideQuotes(s string, pos int) bool {
+	inSingle := false
+	inDouble := false
+	for i := 0; i < pos && i < len(s); i++ {
+		ch := s[i]
+		if ch == '\'' && !inDouble {
+			if inSingle && i+1 < len(s) && s[i+1] == '\'' {
+				i++
+				continue
+			}
+			inSingle = !inSingle
+			continue
+		}
+		if ch == '"' && !inSingle {
+			if inDouble && i+1 < len(s) && s[i+1] == '"' {
+				i++
+				continue
+			}
+			inDouble = !inDouble
+		}
+	}
+	return inSingle || inDouble
+}
+
+func replaceUnquotedExcluded(s string) string {
+	matches := excludedColRe.FindAllStringSubmatchIndex(s, -1)
+	if len(matches) == 0 {
+		return s
+	}
 	var b strings.Builder
-	b.Grow(len(query) + 16)
+	b.Grow(len(s) + 16)
+	last := 0
+	for _, m := range matches {
+		if isPosInsideQuotes(s, m[0]) {
+			continue
+		}
+		b.WriteString(s[last:m[0]])
+		b.WriteString("VALUES(")
+		b.WriteString(s[m[2]:m[3]])
+		b.WriteByte(')')
+		last = m[1]
+	}
+	b.WriteString(s[last:])
+	return b.String()
+}
+
+func rewriteMySQLQuery(query string) string {
+	out := query
+	if insertOrIgnoreRe.MatchString(out) {
+		out = insertOrIgnoreRe.ReplaceAllString(out, "${1}INSERT IGNORE INTO")
+	} else if insertOrReplaceRe.MatchString(out) {
+		out = insertOrReplaceRe.ReplaceAllString(out, "${1}REPLACE INTO")
+	}
+
+	if !strings.HasPrefix(strings.ToUpper(strings.TrimSpace(out)), "INSERT") {
+		return out
+	}
+
+	if loc := onConflictNothingRe.FindStringIndex(out); loc != nil && !isPosInsideQuotes(out, loc[0]) {
+		out = strings.TrimRight(out[:loc[0]], " \t\n\r")
+		out = insertIntoLeadRe.ReplaceAllString(out, "${1}INSERT IGNORE INTO")
+		return out
+	}
+
+	matches := onConflictUpdateRe.FindAllStringIndex(out, -1)
+	for i := len(matches) - 1; i >= 0; i-- {
+		loc := matches[i]
+		if isPosInsideQuotes(out, loc[0]) {
+			continue
+		}
+		prefix := out[:loc[0]]
+		tail := replaceUnquotedExcluded(out[loc[1]:])
+		return prefix + "ON DUPLICATE KEY UPDATE" + tail
+	}
+
+	return out
+}
+
+func rewritePostgresQuery(query string) string {
+	out := query
+	if insertOrIgnoreRe.MatchString(out) {
+		out = insertOrIgnoreRe.ReplaceAllString(out, "${1}INSERT INTO")
+		if !strings.Contains(strings.ToUpper(out), "ON CONFLICT") {
+			out = strings.TrimRight(out, "; \t\n\r") + " ON CONFLICT DO NOTHING"
+		}
+	}
+
+	var b strings.Builder
+	b.Grow(len(out) + 16)
 	argIdx := 1
 	inSingle := false
 	inDouble := false
 
-	for i := 0; i < len(query); i++ {
-		ch := query[i]
+	for i := 0; i < len(out); i++ {
+		ch := out[i]
 		if ch == '\'' && !inDouble {
 			b.WriteByte(ch)
-			if inSingle && i+1 < len(query) && query[i+1] == '\'' {
-				b.WriteByte(query[i+1])
+			if inSingle && i+1 < len(out) && out[i+1] == '\'' {
+				b.WriteByte(out[i+1])
 				i++
 				continue
 			}
@@ -69,7 +174,7 @@ func RebindForDriver(driver, query string) string {
 	return b.String()
 }
 
-// TranslateDDL adjusts SQLite-oriented migration DDL for PostgreSQL or MySQL.
+// TranslateDDL adjusts SQLite-oriented migration and plugin DDL for PostgreSQL or MySQL.
 func TranslateDDL(driver, stmt string) string {
 	switch driver {
 	case "postgres":
@@ -78,6 +183,10 @@ func TranslateDDL(driver, stmt string) string {
 		return out
 	case "mysql":
 		out := strings.ReplaceAll(stmt, "TEXT PRIMARY KEY", "VARCHAR(255) PRIMARY KEY")
+		out = strings.ReplaceAll(out, "TEXT NOT NULL UNIQUE", "VARCHAR(255) NOT NULL UNIQUE")
+		out = strings.ReplaceAll(out, "TEXT UNIQUE", "VARCHAR(255) UNIQUE")
+		out = strings.ReplaceAll(out, "TEXT NOT NULL DEFAULT ''", "VARCHAR(500) NOT NULL DEFAULT ''")
+		out = strings.ReplaceAll(out, "TEXT DEFAULT ''", "VARCHAR(500) DEFAULT ''")
 		trimmed := strings.TrimSpace(out)
 		if strings.HasPrefix(strings.ToUpper(trimmed), "CREATE TABLE") && !strings.Contains(strings.ToUpper(trimmed), "ENGINE=") {
 			out = strings.TrimRight(out, "; \t\n") + " ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci"
@@ -113,7 +222,7 @@ func (d *DB) QueryRowContext(ctx context.Context, query string, args ...any) *sq
 }
 
 // Open initializes the database connection according to cfg.
-// Supports pure-Go drivers: sqlite (default), mysql, postgres/pgsql, and libsql (Turso Hrana HTTP).
+// Supports pure-Go drivers: sqlite (default), mysql, postgres/pgsql, and libsql (Hrana WebSocket/HTTP).
 func Open(cfg *core.Config) (*DB, error) {
 	driver := strings.ToLower(strings.TrimSpace(cfg.DBDriver))
 	if driver == "" {
@@ -204,8 +313,17 @@ func openMySQL(cfg *core.Config) (*DB, error) {
 		if host == "" {
 			host = "127.0.0.1"
 		}
-		dsn = fmt.Sprintf("%s:%s@tcp(%s:%d)/%s?charset=utf8mb4&parseTime=false&multiStatements=false&loc=UTC",
-			cfg.DBUsername, cfg.DBPassword, host, port, cfg.DBDatabase)
+		mc := mysql.NewConfig()
+		mc.User = cfg.DBUsername
+		mc.Passwd = cfg.DBPassword
+		mc.Net = "tcp"
+		mc.Addr = fmt.Sprintf("%s:%d", host, port)
+		mc.DBName = cfg.DBDatabase
+		mc.Params = map[string]string{"charset": "utf8mb4"}
+		mc.Loc = time.UTC
+		mc.ParseTime = false
+		mc.MultiStatements = false
+		dsn = mc.FormatDSN()
 	}
 	sqlDB, err := sql.Open("mysql", dsn)
 	if err != nil {
@@ -281,6 +399,8 @@ func openLibSQL(cfg *core.Config) (*DB, error) {
 		return nil, fmt.Errorf("open libsql: %w", err)
 	}
 	sqlDB.SetMaxOpenConns(4)
+	sqlDB.SetMaxIdleConns(4)
+	sqlDB.SetConnMaxIdleTime(2 * time.Minute)
 	if err := sqlDB.Ping(); err != nil {
 		_ = sqlDB.Close()
 		return nil, fmt.Errorf("ping libsql: %w", err)

@@ -328,11 +328,16 @@ func (h *Handler) renderPostEditor(w http.ResponseWriter, r *http.Request, p *co
 		previewURL = publicURL + "?preview=1"
 	}
 
+	var allPages []*content.Post
+	if postType == "page" {
+		allPages, _, _ = h.Posts.List(content.PostFilter{PostType: "page", Limit: 500})
+	}
+	customTemplates, inheritedTemplateLabel, effectiveTplLabels := h.buildTemplateSelectorData(p, postType, allPages)
+
 	var parentPages []map[string]any
 	slugInputValue := p.Slug
 	parentPrefix := ""
 	if postType == "page" {
-		allPages, _, _ := h.Posts.List(content.PostFilter{PostType: "page", Limit: 500})
 		excluded := h.Posts.DescendantPageIDs(p.ID)
 		if p.ID != "" {
 			excluded[p.ID] = true
@@ -345,10 +350,11 @@ func (h *Handler) renderPostEditor(w http.ResponseWriter, r *http.Request, p *co
 				parentPrefix = pg.Slug + "/"
 			}
 			parentPages = append(parentPages, map[string]any{
-				"ID":       pg.ID,
-				"Title":    pg.Title,
-				"Slug":     pg.Slug,
-				"Selected": pg.ID == p.ParentID,
+				"ID":                     pg.ID,
+				"Title":                  pg.Title,
+				"Slug":                   pg.Slug,
+				"EffectiveTemplateLabel": effectiveTplLabels[pg.ID],
+				"Selected":               pg.ID == p.ParentID,
 			})
 		}
 		if p.ParentID != "" && parentPrefix != "" && strings.HasPrefix(p.Slug, parentPrefix) {
@@ -384,7 +390,9 @@ func (h *Handler) renderPostEditor(w http.ResponseWriter, r *http.Request, p *co
 		"preview_url":         previewURL,
 		"parent_pages":        parentPages,
 		"parent_prefix":       parentPrefix,
-		"slug_input_value":    slugInputValue,
+		"slug_input_value":         slugInputValue,
+		"custom_templates":         customTemplates,
+		"inherited_template_label": inheritedTemplateLabel,
 		"route_warnings":      routeWarnings,
 		"permalink_mode":      siteInfo.PostPermalinkMode,
 		"site_timezone":       siteInfo.Timezone,
@@ -495,6 +503,7 @@ func (h *Handler) parsePostForm(r *http.Request, u *auth.User) (content.PostInpu
 		Excerpt:         strings.TrimSpace(r.FormValue("excerpt")),
 		PostType:        postType,
 		ParentID:        parentID,
+		Template:        sanitizeTemplateInput(postType, r.FormValue("template")),
 		Status:          status,
 		PublishedAt:     pubAt,
 		ScheduledAt:     schedAt,

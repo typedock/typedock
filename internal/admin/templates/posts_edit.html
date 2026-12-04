@@ -64,9 +64,9 @@
             <div class="form-group" style="margin:0">
                 <label for="page-parent-id" style="font-size:.78rem;color:#64748b">{{ t('editor.parent_page') }}</label>
                 <select name="parent_id" id="page-parent-id">
-                    <option value="" data-slug="">{{ t('editor.parent_none') }}</option>
+                    <option value="" data-slug="" data-template-label="">{{ t('editor.parent_none') }}</option>
                     {% for pg in parent_pages %}
-                    <option value="{{ pg.ID }}" data-slug="{{ pg.Slug }}" {% if pg.Selected %}selected{% endif %}>{{ pg.Title }} (/{{ pg.Slug }})</option>
+                    <option value="{{ pg.ID }}" data-slug="{{ pg.Slug }}" data-template-label="{{ pg.EffectiveTemplateLabel }}" {% if pg.Selected %}selected{% endif %}>{{ pg.Title }} (/{{ pg.Slug }})</option>
                     {% endfor %}
                 </select>
             </div>
@@ -101,6 +101,13 @@
                     inp.value = parts.length ? parts[parts.length - 1] : '';
                 }
                 if (hint) hint.textContent = pslug ? childHint : rootHint;
+                var defOpt = document.getElementById('post-template-default-opt');
+                if (defOpt) {
+                    var defLabel = defOpt.getAttribute('data-default-label') || 'Default';
+                    var inhPrefix = defOpt.getAttribute('data-inherit-prefix') || 'Inherit from parent';
+                    var parentTpl = opt ? (opt.getAttribute('data-template-label') || '') : '';
+                    defOpt.textContent = parentTpl ? (defLabel + ' (' + inhPrefix + ': ' + parentTpl + ')') : defLabel;
+                }
             });
         })();
         </script>
@@ -114,6 +121,21 @@
             {{ t('editor.public_url_preview') }}: <code>{{ public_path }}</code>
         </div>
         {% endif %}
+        {% endif %}
+
+        {% if custom_templates %}
+        <div style="display:flex;align-items:center;gap:.65rem;flex-wrap:wrap;margin-bottom:.75rem">
+            <label for="post-template" style="font-size:.78rem;color:#64748b;margin:0;white-space:nowrap">{{ t('editor.template') }}</label>
+            <select name="template" id="post-template" style="width:auto;min-width:220px;padding:.38rem .6rem;font-size:.875rem;border:1px solid #cbd5e1;border-radius:6px;background:#fff">
+                <option value="" id="post-template-default-opt" data-default-label="{{ t('editor.template_default') }}" data-inherit-prefix="{{ t('editor.template_inherit_prefix') }}" {% if not post.Template %}selected{% endif %}>{% if inherited_template_label %}{{ t('editor.template_default') }} ({{ t('editor.template_inherit_prefix') }}: {{ inherited_template_label }}){% else %}{{ t('editor.template_default') }}{% endif %}</option>
+                {% for tpl in custom_templates %}
+                <option value="{{ tpl.Name }}" {% if tpl.Selected %}selected{% endif %}>{{ tpl.Label }} ({{ tpl.Name }})</option>
+                {% endfor %}
+            </select>
+            {% if post_type == "page" %}
+            <span style="font-size:.76rem;color:#64748b">{{ t('editor.template_hint_page') }}</span>
+            {% endif %}
+        </div>
         {% endif %}
 
         <div class="editor-shell">

@@ -1,0 +1,74 @@
+package content
+
+import "strings"
+
+func pageOrderBySQL(order string) string {
+	switch strings.ToLower(strings.TrimSpace(order)) {
+	case "slug":
+		return ` ORDER BY p.slug ASC, p.title ASC`
+	case "created_asc":
+		return ` ORDER BY p.created_at ASC, p.title ASC`
+	case "created_desc":
+		return ` ORDER BY p.created_at DESC, p.title ASC`
+	default:
+		return ` ORDER BY p.title ASC, p.created_at ASC`
+	}
+}
+
+// ListChildPages returns published direct child pages of parentID.
+// When parentID is empty, it returns published top-level pages (parent_id IS NULL OR parent_id = ”).
+func (s *PostService) ListChildPages(parentID, order string) ([]*Post, error) {
+	var (
+		q    string
+		args []any
+	)
+	if strings.TrimSpace(parentID) == "" {
+		q = postSelectSQL + ` WHERE p.post_type = 'page' AND p.status = 'published' AND (p.parent_id IS NULL OR p.parent_id = '')`
+	} else {
+		q = postSelectSQL + ` WHERE p.post_type = 'page' AND p.status = 'published' AND p.parent_id = ?`
+		args = append(args, parentID)
+	}
+	q += pageOrderBySQL(order) + ` LIMIT 200`
+
+	rows, err := s.db.Query(q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var pages []*Post
+	for rows.Next() {
+		p, err := scanPost(rows)
+		if err != nil {
+			return nil, err
+		}
+		pages = append(pages, p)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return pages, nil
+}
+
+// ListPublishedPages returns published pages ordered by the requested key (for building navigation trees).
+func (s *PostService) ListPublishedPages(order string) ([]*Post, error) {
+	q := postSelectSQL + ` WHERE p.post_type = 'page' AND p.status = 'published'` + pageOrderBySQL(order) + ` LIMIT 1000`
+	rows, err := s.db.Query(q)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var pages []*Post
+	for rows.Next() {
+		p, err := scanPost(rows)
+		if err != nil {
+			return nil, err
+		}
+		pages = append(pages, p)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return pages, nil
+}

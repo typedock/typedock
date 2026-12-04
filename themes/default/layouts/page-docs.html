@@ -1,0 +1,23 @@
+{% extends "base.html" %}
+{% block title %}{{ page.title }} - {{ site.name }}{% endblock %}
+{% block description %}{% if seo and seo.Description %}{{ seo.Description }}{% else %}{{ page.meta_description|default:page.excerpt }}{% endif %}{% endblock %}
+{% block content %}
+<div class="container td-docs-layout">
+    <aside class="td-docs-sidebar" aria-label="Documentation navigation">
+        {{ component("search_form") }}
+        {{ component("page_tree") }}
+    </aside>
+    <article class="td-docs-main page">
+        {% include "../partials/breadcrumb.html" %}
+        <header class="page-header">
+            <h1 class="page-title">{{ page.title }}</h1>
+        </header>
+        <div class="page-body">
+            {{ page.rendered_body|safe }}
+        </div>
+    </article>
+    <aside class="td-docs-toc" aria-label="On this page">
+        {{ component("toc") }}
+    </aside>
+</div>
+{% endblock %}
