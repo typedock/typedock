@@ -24,7 +24,10 @@ import (
 	"github.com/typedock/typedock/internal/mail"
 )
 
-const DefaultJSTimeout = 200 * time.Millisecond
+const (
+	DefaultJSTimeout     = 200 * time.Millisecond
+	maxPluginJSONLDBytes = 64 * 1024
+)
 
 // RouteHandler handles a plugin-registered HTTP route.
 type RouteHandler func(w http.ResponseWriter, r *http.Request)
@@ -471,6 +474,19 @@ func (rt *JSRuntime) buildContextObject() *goja.Object {
 						"currentPath": rc.CurrentPath,
 						"currentUrl":  rc.AbsoluteURL(rc.CurrentPath),
 						"query":       rc.Query,
+						"addJsonLd": func(node map[string]any) {
+							if rc == nil || len(node) == 0 {
+								return
+							}
+							raw, err := json.Marshal(node)
+							if err != nil || len(raw) > maxPluginJSONLDBytes {
+								return
+							}
+							var clean map[string]any
+							if json.Unmarshal(raw, &clean) == nil {
+								rc.AddJSONLD(clean)
+							}
+						},
 					}
 					if rc.Post != nil {
 						postPath := rc.PostPath(rc.Post)

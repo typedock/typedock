@@ -97,7 +97,7 @@ func TestKnowledgeBaseDocsTemplatesFAQAndPageSearchE2E(t *testing.T) {
 	}
 	csrf = extractCSRF(t, string(newPageHTML))
 
-	// 4. Create root /docs page via admin form with template=page-docs, child_pages block, and faq_item block
+	// 4. Create root /docs page via admin form with template=page-docs, child_pages block, and faq_item blocks (schema default, true, false)
 	docsBodyJSON, _ := json.Marshal(map[string]any{
 		"type": "doc",
 		"content": []any{
@@ -120,6 +120,30 @@ func TestKnowledgeBaseDocsTemplatesFAQAndPageSearchE2E(t *testing.T) {
 						"question": "Does TypeDock need CGO?",
 						"answer":   "No, it builds with **CGO_ENABLED=0**.\n\n- Linux amd64\n- FreeBSD amd64\n- See [Install Guide](/sub/docs/install)",
 						"open":     true,
+					},
+				},
+			},
+			map[string]any{
+				"type": "componentBlock",
+				"attrs": map[string]any{
+					"component": "faq_item",
+					"params": map[string]any{
+						"question": "Can I use MySQL 8?",
+						"answer":   "Yes, SQLite, **MySQL 8**, and Turso/libSQL are supported.",
+						"open":     false,
+						"schema":   true,
+					},
+				},
+			},
+			map[string]any{
+				"type": "componentBlock",
+				"attrs": map[string]any{
+					"component": "faq_item",
+					"params": map[string]any{
+						"question": "Hidden from FAQ schema?",
+						"answer":   "This accordion renders in HTML only.",
+						"open":     false,
+						"schema":   false,
 					},
 				},
 			},
@@ -209,7 +233,7 @@ func TestKnowledgeBaseDocsTemplatesFAQAndPageSearchE2E(t *testing.T) {
 		t.Fatalf("create blog post: %v", err)
 	}
 
-	// 6. Verify root /sub/docs renders page-docs.html + child_pages + faq_item + page_tree
+	// 6. Verify root /sub/docs renders page-docs.html + child_pages + faq_item + page_tree + merged FAQPage JSON-LD
 	resp, err = client.Get(base + "/docs")
 	if err != nil || resp.StatusCode != 200 {
 		t.Fatalf("GET /sub/docs: %v %d", err, resp.StatusCode)
@@ -227,10 +251,51 @@ func TestKnowledgeBaseDocsTemplatesFAQAndPageSearchE2E(t *testing.T) {
 		`<strong>CGO_ENABLED=0</strong>`,
 		`<li>FreeBSD amd64</li>`,
 		`<a href="/sub/docs/install">Install Guide</a>`,
+		`Hidden from FAQ schema?`,
 	} {
 		if !strings.Contains(docsHTML, want) {
 			t.Errorf("GET /sub/docs missing %q", want)
 		}
+	}
+
+	// Verify JSON-LD @graph contains exactly ONE merged FAQPage with only the 2 opted-in questions
+	const ldPrefix = `<script type="application/ld+json">`
+	ldStart := strings.Index(docsHTML, ldPrefix)
+	if ldStart < 0 {
+		t.Fatalf("GET /sub/docs missing JSON-LD script")
+	}
+	ldRest := docsHTML[ldStart+len(ldPrefix):]
+	ldEnd := strings.Index(ldRest, `</script>`)
+	if ldEnd < 0 {
+		t.Fatalf("GET /sub/docs unterminated JSON-LD script")
+	}
+	var ldDoc struct {
+		Graph []map[string]any `json:"@graph"`
+	}
+	if err := json.Unmarshal([]byte(ldRest[:ldEnd]), &ldDoc); err != nil {
+		t.Fatalf("unmarshal /sub/docs JSON-LD: %v", err)
+	}
+	faqNodes := 0
+	var gotQuestions []string
+	for _, node := range ldDoc.Graph {
+		if node["@type"] == "FAQPage" {
+			faqNodes++
+			if items, ok := node["mainEntity"].([]any); ok {
+				for _, it := range items {
+					if qm, ok := it.(map[string]any); ok {
+						if name, ok := qm["name"].(string); ok {
+							gotQuestions = append(gotQuestions, name)
+						}
+					}
+				}
+			}
+		}
+	}
+	if faqNodes != 1 {
+		t.Fatalf("expected exactly 1 FAQPage in /sub/docs JSON-LD @graph, got %d (%#v)", faqNodes, ldDoc.Graph)
+	}
+	if len(gotQuestions) != 2 || gotQuestions[0] != "Does TypeDock need CGO?" || gotQuestions[1] != "Can I use MySQL 8?" {
+		t.Fatalf("expected 2 opted-in FAQ questions in JSON-LD, got %#v", gotQuestions)
 	}
 
 	// 7. Verify grandchild /sub/docs/install/bunny inherits page-docs.html + highlights current item in page_tree + renders TOC
@@ -252,6 +317,9 @@ func TestKnowledgeBaseDocsTemplatesFAQAndPageSearchE2E(t *testing.T) {
 		if !strings.Contains(bunnyHTML, want) {
 			t.Errorf("GET /sub/docs/install/bunny missing %q", want)
 		}
+	}
+	if strings.Contains(bunnyHTML, `"@type":"FAQPage"`) {
+		t.Errorf("expected /sub/docs/install/bunny (no FAQ blocks) not to emit FAQPage JSON-LD")
 	}
 
 	// 8. Verify /sub/about uses default page.html (no td-docs-layout)

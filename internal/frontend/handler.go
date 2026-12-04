@@ -515,6 +515,9 @@ func (h *Handler) renderLayout(w http.ResponseWriter, r *http.Request, layout st
 			}
 		}
 		meta := h.SEO.BuildMeta(r, rc.PageType, rc.Post, titleOv, descOv, crumbs)
+		if rc != nil && len(rc.JSONLD) > 0 && rc.Post != nil {
+			meta.ExtraGraph = rc.JSONLD
+		}
 		data["seo"] = meta
 		data["seo_head"] = h.SEO.RenderHeadHTML(meta)
 	}
