@@ -9,6 +9,18 @@ const HIGHLIGHT_COLORS = [
 
 const FORM_CONTROL_SELECTOR = 'select, input, textarea, option'
 
+function isPlainTextBlockRange(range) {
+  for (let i = range.startIndex; i < range.endIndex; i++) {
+    const child = range.parent.child(i)
+    if (!child.isTextblock) return false
+    for (let j = 0; j < child.childCount; j++) {
+      const inline = child.child(j)
+      if (!inline.isText && inline.type.name !== 'hardBreak') return false
+    }
+  }
+  return true
+}
+
 export function convertSelectionToCodeBlock(editor) {
   const state = editor?.state
   const codeBlockType = state?.schema?.nodes?.codeBlock
@@ -21,7 +33,11 @@ export function convertSelectionToCodeBlock(editor) {
     return
   }
   const range = sel.$from.blockRange(sel.$to)
-  if (range && range.parent.canReplaceWith(range.startIndex, range.endIndex, codeBlockType)) {
+  if (
+    range &&
+    isPlainTextBlockRange(range) &&
+    range.parent.canReplaceWith(range.startIndex, range.endIndex, codeBlockType)
+  ) {
     const text = state.doc.textBetween(range.start, range.end, '\n', (node) =>
       node.type.name === 'hardBreak' ? '\n' : '',
     )

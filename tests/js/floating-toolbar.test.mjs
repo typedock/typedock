@@ -2,6 +2,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { Editor } from '@tiptap/core'
 import { StarterKit } from '@tiptap/starter-kit'
 
+import { CustomImage } from '../../admin/src/editor/extensions/custom-image.js'
+import { ComponentBlock } from '../../admin/src/editor/extensions/component-block.js'
 import { FloatingToolbar, convertSelectionToCodeBlock } from '../../admin/src/editor/ui/floating-toolbar.js'
 
 function createEditorStub() {
@@ -116,6 +118,38 @@ describe('FloatingToolbar', () => {
       content: [{ type: 'text', text: 'line 1\nline 2\nline 3' }],
     })
     expect(editor.isActive('codeBlock')).toBe(true)
+
+    editor.destroy()
+  })
+
+  it('preserves intermediate image and FAQ component blocks when converting a spanning selection to code block', () => {
+    const host = document.createElement('div')
+    document.body.appendChild(host)
+    const editor = new Editor({
+      element: host,
+      extensions: [StarterKit, CustomImage, ComponentBlock],
+      content: {
+        type: 'doc',
+        content: [
+          { type: 'paragraph', content: [{ type: 'text', text: 'before' }] },
+          { type: 'image', attrs: { src: '/uploads/a.png', alt: 'A' } },
+          { type: 'componentBlock', attrs: { component: 'faq_item', params: { question: 'Q?', answer: 'A' } } },
+          { type: 'paragraph', content: [{ type: 'text', text: 'after' }] },
+        ],
+      },
+    })
+
+    // Select from inside the first paragraph across image & faq_item into the last paragraph
+    const endPos = editor.state.doc.content.size - 1
+    editor.commands.setTextSelection({ from: 2, to: endPos })
+    convertSelectionToCodeBlock(editor)
+
+    const json = editor.getJSON()
+    expect(json.content.slice(0, 4).map((n) => n.type)).toEqual(['codeBlock', 'image', 'componentBlock', 'codeBlock'])
+    expect(json.content[0].content).toEqual([{ type: 'text', text: 'before' }])
+    expect(json.content[1].attrs.src).toBe('/uploads/a.png')
+    expect(json.content[2].attrs.component).toBe('faq_item')
+    expect(json.content[3].content).toEqual([{ type: 'text', text: 'after' }])
 
     editor.destroy()
   })
