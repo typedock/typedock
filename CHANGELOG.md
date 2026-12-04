@@ -6,6 +6,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.2.5] - 2026-12-04
+
+### Added
+- Merged `FAQPage` JSON-LD output (`internal/seo/seo.go`) aggregated from `faq_item` blocks in posts and pages with a per-block `schema` boolean toggle (`plugins/advanced-blocks` bumped to `1.1.0`).
+- Inline tag creation and scalable tag picker combobox in the post editor (`public/admin/assets/js/tag-picker.js`, `TagService.FindOrCreateByName`, RBAC-gated via `tags:manage`) supporting name/slug search, IME composition guards, comma-separated entry/paste, top-12 popular tags quick-add, collapsible all-tags list, and `target="_blank"` category/tag management links.
+- Version-gated bundled JS plugin synchronization and rollback in the self-updater (`internal/update/updater.go`): installs missing official plugins and atomically upgrades bundled plugins with strictly newer `plugin.json` versions while backing up to `plugins-prev` and leaving unchanged, locally forked, or third-party plugins untouched.
+- Block-type conversion from paragraphs/text blocks to a code block in the editor floating toolbar (`admin/src/editor/ui/floating-toolbar.js`), preserving non-text blocks (images, FAQ/component blocks) on spanning selections.
+
+### Fixed
+- Fixed unreadable dark-on-dark code block text in the Tiptap editor by inheriting code block text color inside `.typedock-editor pre code`.
+- Fixed component parameter modal closing unexpectedly when dragging text selection from a `<textarea>` outside the modal backdrop, and enabled slash-menu matching by component type slug (e.g. `/faq`, `/faq_item`).
+
 ## [0.2.4] - 2026-12-04
 
 ### Added
