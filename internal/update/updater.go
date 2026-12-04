@@ -17,7 +17,9 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"regexp"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -38,7 +40,10 @@ const (
 	maxAssetFileBytes = 20 << 20  // 20 MiB
 )
 
-var managedAdminSubtrees = []string{"dist", "assets"}
+var (
+	managedAdminSubtrees     = []string{"dist", "assets"}
+	validBundledPluginSlugRe = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,63}$`)
+)
 
 // Asset describes a platform-specific release artifact (archive or raw binary) in the update manifest.
 type Asset struct {
@@ -96,18 +101,28 @@ type CheckResult struct {
 
 // ApplyResult summarizes a completed binary self-update.
 type ApplyResult struct {
-	Version        string `json:"version"`
-	TargetBinary   string `json:"target_binary"`
-	PreviousBinary string `json:"previous_binary"`
-	DBBackupPath   string `json:"db_backup_path,omitempty"`
-	TrustedComment string `json:"trusted_comment,omitempty"`
-	Verification   string `json:"verification"`
-	SHA256         string `json:"sha256"`
-	AssetsUpdated  int    `json:"assets_updated,omitempty"`
+	Version        string   `json:"version"`
+	TargetBinary   string   `json:"target_binary"`
+	PreviousBinary string   `json:"previous_binary"`
+	DBBackupPath   string   `json:"db_backup_path,omitempty"`
+	TrustedComment string   `json:"trusted_comment,omitempty"`
+	Verification   string   `json:"verification"`
+	SHA256         string   `json:"sha256"`
+	AssetsUpdated  int      `json:"assets_updated,omitempty"`
+	PluginsUpdated []string `json:"plugins_updated,omitempty"`
 }
 
 type adminBackupManifest struct {
 	Subtrees map[string]bool `json:"subtrees"`
+}
+
+type pluginBackupManifest struct {
+	Plugins map[string]bool `json:"plugins"` // slug -> existed before update
+}
+
+type extractedArchive struct {
+	AdminAssets map[string][]byte
+	Plugins     map[string]map[string][]byte // slug -> (relPath -> content)
 }
 
 // Updater handles single-binary self-updates (GitHub Releases or custom manifest)
@@ -279,10 +294,10 @@ func (u *Updater) parseGitHubRelease(gh *githubRelease, plat, sourceURL string) 
 }
 
 // Apply downloads the release artifact (archive or raw binary), verifies its SHA-256 checksum
-// (and minisign signature if a public key is configured), stages both binary and admin assets
-// before mutating live files, backs up the DB, current binary (`.prev`), and current admin
-// assets, and atomically swaps them into place. On any failure, live files and previous `.prev`
-// backups remain intact.
+// (and minisign signature if a public key is configured), stages binary, admin assets, and
+// version-newer bundled JS plugins before mutating live files, backs up the DB, current binary
+// (`.prev`), current admin assets, and updated bundled plugins, and atomically swaps them into
+// place. On any failure, live files and previous `.prev` backups remain intact.
 func (u *Updater) Apply(ctx context.Context, check *CheckResult, pubKey, targetBinary string) (*ApplyResult, error) {
 	if check == nil {
 		return nil, errors.New("check result is required")
@@ -383,16 +398,16 @@ func (u *Updater) Apply(ctx context.Context, check *CheckResult, pubKey, targetB
 	_ = os.Remove(stagedPath)
 	defer os.Remove(stagedPath)
 
-	var adminAssets map[string][]byte
+	var extracted extractedArchive
 	kind := detectArtifactKind(check.Asset.Filename, check.Asset.URL, dlPath)
 	switch kind {
 	case artifactTarGz:
-		adminAssets, err = extractTarGz(dlPath, stagedPath)
+		extracted, err = extractTarGz(dlPath, stagedPath)
 		if err != nil {
 			return nil, fmt.Errorf("extract tar.gz release archive: %w", err)
 		}
 	case artifactZip:
-		adminAssets, err = extractZip(dlPath, stagedPath)
+		extracted, err = extractZip(dlPath, stagedPath)
 		if err != nil {
 			return nil, fmt.Errorf("extract zip release archive: %w", err)
 		}
@@ -406,6 +421,7 @@ func (u *Updater) Apply(ctx context.Context, check *CheckResult, pubKey, targetB
 			}
 		}
 	}
+	adminAssets := extracted.AdminAssets
 
 	// 6. Stage admin static assets on the same filesystem BEFORE mutating live binary or `.prev`.
 	wantAdminSync := false
@@ -452,6 +468,51 @@ func (u *Updater) Apply(ctx context.Context, check *CheckResult, pubKey, targetB
 		}
 	}
 
+	// 6b. Stage eligible bundled plugins (new or strictly newer version only; user/3rd-party plugins untouched).
+	wantPluginSync := false
+	var pluginsDir, pluginsStageDir, pluginsOldDir, pluginsBackupDir, pluginsBackupTmp string
+	var pluginsToSync []string
+	if len(extracted.Plugins) > 0 && u.Config != nil && u.Config.PluginsDir != "" {
+		if info, statErr := os.Stat(u.Config.PluginsDir); statErr == nil && info.IsDir() {
+			pluginsDir = u.Config.PluginsDir
+			pluginsToSync, err = selectBundledPluginsToSync(pluginsDir, extracted.Plugins)
+			if err != nil {
+				return nil, fmt.Errorf("inspect bundled plugins: %w", err)
+			}
+			if len(pluginsToSync) > 0 {
+				wantPluginSync = true
+				pluginsBackupDir = u.pluginsBackupDir(targetBinary)
+
+				if err := verifyDirWritable(pluginsDir); err != nil {
+					return nil, fmt.Errorf("plugins directory not writable: %w", err)
+				}
+
+				pluginsStageDir, err = os.MkdirTemp(pluginsDir, ".plugins-stage-*")
+				if err != nil {
+					return nil, fmt.Errorf("create plugins staging directory: %w", err)
+				}
+				defer os.RemoveAll(pluginsStageDir)
+
+				if err := stagePluginDirs(pluginsStageDir, extracted.Plugins, pluginsToSync); err != nil {
+					return nil, fmt.Errorf("stage bundled plugins: %w", err)
+				}
+
+				pluginsOldDir, err = os.MkdirTemp(pluginsDir, ".plugins-old-*")
+				if err != nil {
+					return nil, fmt.Errorf("create plugins swap directory: %w", err)
+				}
+				defer os.RemoveAll(pluginsOldDir)
+
+				pluginsBackupTmp = pluginsBackupDir + ".tmp"
+				_ = os.RemoveAll(pluginsBackupTmp)
+				defer os.RemoveAll(pluginsBackupTmp)
+				if err := snapshotPluginDirs(pluginsDir, pluginsBackupTmp, pluginsToSync); err != nil {
+					return nil, fmt.Errorf("backup current bundled plugins: %w", err)
+				}
+			}
+		}
+	}
+
 	// 7. Back up SQLite database before replacing live files.
 	var dbBackupPath string
 	if u.Config != nil && u.Config.DBDriver == "sqlite" && u.Config.DBSQLitePath != "" && u.Config.DBSQLitePath != ":memory:" {
@@ -489,15 +550,31 @@ func (u *Updater) Apply(ctx context.Context, check *CheckResult, pubKey, targetB
 		}
 	}
 
-	// 10. Atomically swap staged binary into place; revert admin assets if binary swap fails.
+	// 9b. Swap staged bundled plugin directories into place; revert both on failure.
+	var swappedPlugins []string
+	if wantPluginSync {
+		swappedPlugins, err = swapAdminSubtrees(pluginsStageDir, pluginsDir, pluginsOldDir, pluginsToSync)
+		if err != nil {
+			revertSwappedSubtrees(pluginsDir, pluginsOldDir, swappedPlugins)
+			if wantAdminSync {
+				revertSwappedSubtrees(adminDir, adminOldDir, swappedSubtrees)
+			}
+			return nil, fmt.Errorf("swap bundled plugins failed (reverted): %w", err)
+		}
+	}
+
+	// 10. Atomically swap staged binary into place; revert plugins & admin assets if binary swap fails.
 	if err := os.Rename(stagedPath, targetBinary); err != nil {
+		if wantPluginSync {
+			revertSwappedSubtrees(pluginsDir, pluginsOldDir, swappedPlugins)
+		}
 		if wantAdminSync {
 			revertSwappedSubtrees(adminDir, adminOldDir, swappedSubtrees)
 		}
 		return nil, fmt.Errorf("atomic binary swap failed (reverted): %w", err)
 	}
 
-	// 11. Commit `.prev` backups now that both binary and admin assets are live.
+	// 11. Commit `.prev` backups now that binary, admin assets, and bundled plugins are live.
 	if hasExistingBinary {
 		if err := os.Rename(prevTmpPath, prevPath); err != nil {
 			// Live update succeeded; best-effort copy fallback for .prev.
@@ -512,6 +589,14 @@ func (u *Updater) Apply(ctx context.Context, check *CheckResult, pubKey, targetB
 	} else if u.Config != nil {
 		// Remove any stale admin asset backup from an earlier archive-based update.
 		_ = os.RemoveAll(u.adminBackupDir(targetBinary))
+	}
+	if wantPluginSync {
+		_ = os.RemoveAll(pluginsBackupDir)
+		if err := os.Rename(pluginsBackupTmp, pluginsBackupDir); err != nil {
+			_ = copyDir(pluginsBackupTmp, pluginsBackupDir)
+		}
+	} else if u.Config != nil {
+		_ = os.RemoveAll(u.pluginsBackupDir(targetBinary))
 	}
 
 	assetsUpdated := 0
@@ -528,11 +613,12 @@ func (u *Updater) Apply(ctx context.Context, check *CheckResult, pubKey, targetB
 		Verification:   verification,
 		SHA256:         sumHex,
 		AssetsUpdated:  assetsUpdated,
+		PluginsUpdated: pluginsToSync,
 	}, nil
 }
 
-// Rollback restores `<targetBinary>.prev` back over `targetBinary` and, when a matching
-// admin assets backup exists and Config.PublicDir is set, restores the previous admin JS/CSS.
+// Rollback restores `<targetBinary>.prev` back over `targetBinary` and, when matching
+// backups exist, restores previous admin JS/CSS assets and bundled plugins.
 func (u *Updater) Rollback(targetBinary string) error {
 	if targetBinary == "" {
 		exe, err := os.Executable()
@@ -556,6 +642,16 @@ func (u *Updater) Rollback(targetBinary string) error {
 		}
 	}
 
+	var pluginsBackupDir, pluginsDir string
+	restorePlugins := false
+	if u != nil && u.Config != nil && u.Config.PluginsDir != "" {
+		pluginsBackupDir = u.pluginsBackupDir(targetBinary)
+		if _, err := os.Stat(filepath.Join(pluginsBackupDir, "manifest.json")); err == nil {
+			pluginsDir = u.Config.PluginsDir
+			restorePlugins = true
+		}
+	}
+
 	// Restore admin assets first so if it fails, the binary and `.prev` remain untouched.
 	var rollbackOldDir string
 	var restoredSubtrees []string
@@ -568,7 +664,24 @@ func (u *Updater) Rollback(targetBinary string) error {
 		defer os.RemoveAll(rollbackOldDir)
 	}
 
+	var pluginsRollbackOldDir string
+	var restoredPlugins []string
+	if restorePlugins {
+		var err error
+		pluginsRollbackOldDir, restoredPlugins, err = restorePluginsBackup(pluginsBackupDir, pluginsDir)
+		if err != nil {
+			if restoreAdmin {
+				revertSwappedSubtrees(adminDir, rollbackOldDir, restoredSubtrees)
+			}
+			return fmt.Errorf("restore previous bundled plugins: %w", err)
+		}
+		defer os.RemoveAll(pluginsRollbackOldDir)
+	}
+
 	if err := os.Rename(prevPath, targetBinary); err != nil {
+		if restorePlugins {
+			revertSwappedSubtrees(pluginsDir, pluginsRollbackOldDir, restoredPlugins)
+		}
 		if restoreAdmin {
 			revertSwappedSubtrees(adminDir, rollbackOldDir, restoredSubtrees)
 		}
@@ -577,6 +690,9 @@ func (u *Updater) Rollback(targetBinary string) error {
 
 	if restoreAdmin {
 		_ = os.RemoveAll(adminBackupDir)
+	}
+	if restorePlugins {
+		_ = os.RemoveAll(pluginsBackupDir)
 	}
 	return nil
 }
@@ -591,6 +707,13 @@ func (u *Updater) adminBackupDir(targetBinary string) string {
 		return filepath.Join(u.Config.BackupsDir(), "admin-prev")
 	}
 	return filepath.Join(filepath.Dir(targetBinary), ".typedock-admin.prev")
+}
+
+func (u *Updater) pluginsBackupDir(targetBinary string) string {
+	if u != nil && u.Config != nil && u.Config.DataDir != "" {
+		return filepath.Join(u.Config.BackupsDir(), "plugins-prev")
+	}
+	return filepath.Join(filepath.Dir(targetBinary), ".typedock-plugins.prev")
 }
 
 func (u *Updater) newRequest(ctx context.Context, rawURL string) (*http.Request, error) {
@@ -731,22 +854,45 @@ func extractAdminAssetRelPath(cleanPath string) (string, bool) {
 	return rel, true
 }
 
-func extractTarGz(archivePath, binaryDst string) (map[string][]byte, error) {
+func extractBundledPluginRelPath(cleanPath string) (slug, rel string, ok bool) {
+	if !strings.HasPrefix(cleanPath, "plugins/") {
+		return "", "", false
+	}
+	rest := strings.TrimPrefix(cleanPath, "plugins/")
+	slash := strings.IndexByte(rest, '/')
+	if slash <= 0 || slash == len(rest)-1 {
+		return "", "", false
+	}
+	slug = rest[:slash]
+	rel = rest[slash+1:]
+	if !validBundledPluginSlugRe.MatchString(slug) {
+		return "", "", false
+	}
+	if rel == "" || path.Base(rel) == ".gitkeep" {
+		return "", "", false
+	}
+	return slug, rel, true
+}
+
+func extractTarGz(archivePath, binaryDst string) (extractedArchive, error) {
+	out := extractedArchive{
+		AdminAssets: make(map[string][]byte),
+		Plugins:     make(map[string]map[string][]byte),
+	}
 	f, err := os.Open(archivePath)
 	if err != nil {
-		return nil, err
+		return out, err
 	}
 	defer f.Close()
 
 	gzr, err := gzip.NewReader(f)
 	if err != nil {
-		return nil, err
+		return out, err
 	}
 	defer gzr.Close()
 
 	tr := tar.NewReader(gzr)
 	foundBin := false
-	adminAssets := make(map[string][]byte)
 
 	for {
 		hdr, err := tr.Next()
@@ -754,7 +900,7 @@ func extractTarGz(archivePath, binaryDst string) (map[string][]byte, error) {
 			break
 		}
 		if err != nil {
-			return nil, err
+			return out, err
 		}
 		if hdr.Typeflag != tar.TypeReg && hdr.Typeflag != tar.TypeRegA {
 			continue
@@ -766,7 +912,7 @@ func extractTarGz(archivePath, binaryDst string) (map[string][]byte, error) {
 
 		if !foundBin && isReleaseBinaryPath(cleanPath) {
 			if err := writeLimitedFile(binaryDst, tr, maxBinaryBytes, 0o755); err != nil {
-				return nil, fmt.Errorf("extract binary %s: %w", cleanPath, err)
+				return out, fmt.Errorf("extract binary %s: %w", cleanPath, err)
 			}
 			foundBin = true
 			continue
@@ -775,27 +921,42 @@ func extractTarGz(archivePath, binaryDst string) (map[string][]byte, error) {
 		if rel, ok := extractAdminAssetRelPath(cleanPath); ok {
 			data, err := readLimitedBytes(tr, maxAssetFileBytes)
 			if err != nil {
-				return nil, fmt.Errorf("extract admin asset %s: %w", cleanPath, err)
+				return out, fmt.Errorf("extract admin asset %s: %w", cleanPath, err)
 			}
-			adminAssets[rel] = data
+			out.AdminAssets[rel] = data
+			continue
+		}
+
+		if slug, rel, ok := extractBundledPluginRelPath(cleanPath); ok {
+			data, err := readLimitedBytes(tr, maxAssetFileBytes)
+			if err != nil {
+				return out, fmt.Errorf("extract bundled plugin %s: %w", cleanPath, err)
+			}
+			if out.Plugins[slug] == nil {
+				out.Plugins[slug] = make(map[string][]byte)
+			}
+			out.Plugins[slug][rel] = data
 		}
 	}
 
 	if !foundBin {
-		return nil, errors.New("release binary not found in tar.gz archive")
+		return out, errors.New("release binary not found in tar.gz archive")
 	}
-	return adminAssets, nil
+	return out, nil
 }
 
-func extractZip(archivePath, binaryDst string) (map[string][]byte, error) {
+func extractZip(archivePath, binaryDst string) (extractedArchive, error) {
+	out := extractedArchive{
+		AdminAssets: make(map[string][]byte),
+		Plugins:     make(map[string]map[string][]byte),
+	}
 	zr, err := zip.OpenReader(archivePath)
 	if err != nil {
-		return nil, err
+		return out, err
 	}
 	defer zr.Close()
 
 	foundBin := false
-	adminAssets := make(map[string][]byte)
 
 	for _, zf := range zr.File {
 		if zf.FileInfo().IsDir() || (zf.Mode()&os.ModeSymlink) != 0 {
@@ -809,12 +970,12 @@ func extractZip(archivePath, binaryDst string) (map[string][]byte, error) {
 		if !foundBin && isReleaseBinaryPath(cleanPath) {
 			rc, err := zf.Open()
 			if err != nil {
-				return nil, err
+				return out, err
 			}
 			wErr := writeLimitedFile(binaryDst, rc, maxBinaryBytes, 0o755)
 			_ = rc.Close()
 			if wErr != nil {
-				return nil, fmt.Errorf("extract binary %s: %w", cleanPath, wErr)
+				return out, fmt.Errorf("extract binary %s: %w", cleanPath, wErr)
 			}
 			foundBin = true
 			continue
@@ -823,21 +984,223 @@ func extractZip(archivePath, binaryDst string) (map[string][]byte, error) {
 		if rel, ok := extractAdminAssetRelPath(cleanPath); ok {
 			rc, err := zf.Open()
 			if err != nil {
-				return nil, err
+				return out, err
 			}
 			data, rErr := readLimitedBytes(rc, maxAssetFileBytes)
 			_ = rc.Close()
 			if rErr != nil {
-				return nil, fmt.Errorf("extract admin asset %s: %w", cleanPath, rErr)
+				return out, fmt.Errorf("extract admin asset %s: %w", cleanPath, rErr)
 			}
-			adminAssets[rel] = data
+			out.AdminAssets[rel] = data
+			continue
+		}
+
+		if slug, rel, ok := extractBundledPluginRelPath(cleanPath); ok {
+			rc, err := zf.Open()
+			if err != nil {
+				return out, err
+			}
+			data, rErr := readLimitedBytes(rc, maxAssetFileBytes)
+			_ = rc.Close()
+			if rErr != nil {
+				return out, fmt.Errorf("extract bundled plugin %s: %w", cleanPath, rErr)
+			}
+			if out.Plugins[slug] == nil {
+				out.Plugins[slug] = make(map[string][]byte)
+			}
+			out.Plugins[slug][rel] = data
 		}
 	}
 
 	if !foundBin {
-		return nil, errors.New("release binary not found in zip archive")
+		return out, errors.New("release binary not found in zip archive")
 	}
-	return adminAssets, nil
+	return out, nil
+}
+
+func pluginManifestVersion(raw []byte) (string, bool) {
+	var m struct {
+		Version string `json:"version"`
+	}
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return "", false
+	}
+	v := strings.TrimSpace(m.Version)
+	if v == "" {
+		v = "1.0.0"
+	}
+	return v, true
+}
+
+// selectBundledPluginsToSync picks bundled plugin slugs that should be installed (missing locally)
+// or upgraded (archive plugin.json version is strictly newer than the local plugin.json version).
+// Third-party/custom plugins not present in archivePlugins and locally equal/newer forks are untouched.
+func selectBundledPluginsToSync(pluginsDir string, archivePlugins map[string]map[string][]byte) ([]string, error) {
+	slugs := make([]string, 0, len(archivePlugins))
+	for slug := range archivePlugins {
+		slugs = append(slugs, slug)
+	}
+	sort.Strings(slugs)
+
+	var selected []string
+	for _, slug := range slugs {
+		files := archivePlugins[slug]
+		archiveManifestRaw, ok := files["plugin.json"]
+		if !ok {
+			continue
+		}
+		archiveVer, ok := pluginManifestVersion(archiveManifestRaw)
+		if !ok {
+			continue
+		}
+
+		liveDir := filepath.Join(pluginsDir, slug)
+		info, err := os.Stat(liveDir)
+		if errors.Is(err, os.ErrNotExist) {
+			selected = append(selected, slug)
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		if !info.IsDir() {
+			return nil, fmt.Errorf("expected directory at %s", liveDir)
+		}
+
+		localManifestRaw, err := os.ReadFile(filepath.Join(liveDir, "plugin.json"))
+		if err != nil {
+			// Skip unmanaged directories lacking plugin.json rather than clobbering unknown user data.
+			continue
+		}
+		localVer, ok := pluginManifestVersion(localManifestRaw)
+		if !ok {
+			continue
+		}
+		if isNewerVersion(localVer, archiveVer) {
+			selected = append(selected, slug)
+		}
+	}
+	return selected, nil
+}
+
+func stagePluginDirs(stageDir string, archivePlugins map[string]map[string][]byte, slugs []string) error {
+	for _, slug := range slugs {
+		files := archivePlugins[slug]
+		for rel, data := range files {
+			dst := filepath.Join(stageDir, slug, filepath.FromSlash(rel))
+			if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+				return err
+			}
+			if err := os.WriteFile(dst, data, 0o644); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func snapshotPluginDirs(pluginsDir, backupDir string, slugs []string) error {
+	if err := os.MkdirAll(backupDir, 0o755); err != nil {
+		return err
+	}
+	manifest := pluginBackupManifest{Plugins: make(map[string]bool, len(slugs))}
+	for _, slug := range slugs {
+		src := filepath.Join(pluginsDir, slug)
+		info, err := os.Stat(src)
+		if errors.Is(err, os.ErrNotExist) {
+			manifest.Plugins[slug] = false
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if !info.IsDir() {
+			return fmt.Errorf("expected directory at %s", src)
+		}
+		manifest.Plugins[slug] = true
+		if err := copyDir(src, filepath.Join(backupDir, slug)); err != nil {
+			return err
+		}
+	}
+	raw, err := json.Marshal(manifest)
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(filepath.Join(backupDir, "manifest.json"), raw, 0o644)
+}
+
+func restorePluginsBackup(backupDir, pluginsDir string) (string, []string, error) {
+	raw, err := os.ReadFile(filepath.Join(backupDir, "manifest.json"))
+	if err != nil {
+		return "", nil, err
+	}
+	var manifest pluginBackupManifest
+	if err := json.Unmarshal(raw, &manifest); err != nil {
+		return "", nil, err
+	}
+	if err := os.MkdirAll(pluginsDir, 0o755); err != nil {
+		return "", nil, err
+	}
+	if err := verifyDirWritable(pluginsDir); err != nil {
+		return "", nil, err
+	}
+
+	slugs := make([]string, 0, len(manifest.Plugins))
+	for slug := range manifest.Plugins {
+		if validBundledPluginSlugRe.MatchString(slug) {
+			slugs = append(slugs, slug)
+		}
+	}
+	sort.Strings(slugs)
+
+	stageDir, err := os.MkdirTemp(pluginsDir, ".plugins-rollback-stage-*")
+	if err != nil {
+		return "", nil, err
+	}
+	defer os.RemoveAll(stageDir)
+
+	oldDir, err := os.MkdirTemp(pluginsDir, ".plugins-rollback-old-*")
+	if err != nil {
+		return "", nil, err
+	}
+
+	for _, slug := range slugs {
+		if !manifest.Plugins[slug] {
+			continue
+		}
+		if err := copyDir(filepath.Join(backupDir, slug), filepath.Join(stageDir, slug)); err != nil {
+			_ = os.RemoveAll(oldDir)
+			return "", nil, err
+		}
+	}
+
+	var restored []string
+	for _, slug := range slugs {
+		existed := manifest.Plugins[slug]
+		live := filepath.Join(pluginsDir, slug)
+		old := filepath.Join(oldDir, slug)
+		hadLive := false
+		if _, err := os.Stat(live); err == nil {
+			if err := os.Rename(live, old); err != nil {
+				revertSwappedSubtrees(pluginsDir, oldDir, restored)
+				_ = os.RemoveAll(oldDir)
+				return "", nil, err
+			}
+			hadLive = true
+		}
+		if existed {
+			if err := os.Rename(filepath.Join(stageDir, slug), live); err != nil {
+				if hadLive {
+					_ = os.Rename(old, live)
+				}
+				revertSwappedSubtrees(pluginsDir, oldDir, restored)
+				_ = os.RemoveAll(oldDir)
+				return "", nil, err
+			}
+		}
+		restored = append(restored, slug)
+	}
+	return oldDir, restored, nil
 }
 
 func writeLimitedFile(dst string, r io.Reader, maxBytes int64, mode os.FileMode) error {
