@@ -141,6 +141,13 @@ func (s *ScopedDB) Exec(query string, args ...any) (int64, error) {
 	if err := s.ValidateSQL(query); err != nil {
 		return 0, err
 	}
+	upper := strings.ToUpper(strings.TrimSpace(query))
+	if strings.HasPrefix(upper, "CREATE TABLE") ||
+		strings.HasPrefix(upper, "ALTER TABLE") ||
+		strings.HasPrefix(upper, "CREATE INDEX") ||
+		strings.HasPrefix(upper, "CREATE UNIQUE INDEX") {
+		query = db.TranslateDDL(s.db.Driver, query)
+	}
 	res, err := s.db.Exec(query, args...)
 	if err != nil {
 		return 0, err

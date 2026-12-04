@@ -149,7 +149,7 @@ func allMigrations() []Migration {
 			SQL: []string{
 				`CREATE TABLE posts (
 					id VARCHAR(36) PRIMARY KEY,
-					slug VARCHAR(1000) NOT NULL,
+					slug VARCHAR(500) NOT NULL,
 					title VARCHAR(500) NOT NULL,
 					body TEXT NULL,
 					body_markdown TEXT NULL,
