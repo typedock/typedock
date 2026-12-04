@@ -113,7 +113,7 @@ func (d *DB) QueryRowContext(ctx context.Context, query string, args ...any) *sq
 }
 
 // Open initializes the database connection according to cfg.
-// Supports pure-Go drivers: sqlite (default), mysql, postgres/pgsql, and libsql (Turso Hrana HTTP).
+// Supports pure-Go drivers: sqlite (default), mysql, postgres/pgsql, and libsql (Hrana WebSocket/HTTP).
 func Open(cfg *core.Config) (*DB, error) {
 	driver := strings.ToLower(strings.TrimSpace(cfg.DBDriver))
 	if driver == "" {
@@ -281,6 +281,8 @@ func openLibSQL(cfg *core.Config) (*DB, error) {
 		return nil, fmt.Errorf("open libsql: %w", err)
 	}
 	sqlDB.SetMaxOpenConns(4)
+	sqlDB.SetMaxIdleConns(4)
+	sqlDB.SetConnMaxIdleTime(2 * time.Minute)
 	if err := sqlDB.Ping(); err != nil {
 		_ = sqlDB.Close()
 		return nil, fmt.Errorf("ping libsql: %w", err)
