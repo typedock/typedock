@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/typedock/typedock/internal/component"
+	"github.com/typedock/typedock/internal/content"
 )
 
 func TestRenderSafeMarkdown(t *testing.T) {
@@ -63,21 +64,31 @@ func TestAdvancedBlocksFAQItem(t *testing.T) {
 		t.Fatal("expected faq_item component to be registered")
 	}
 	foundTextarea := false
+	foundSchemaBool := false
 	for _, p := range def.Params {
 		if p.Name == "answer" && p.Type == "textarea" {
 			foundTextarea = true
+		}
+		if p.Name == "schema" && p.Type == "boolean" && p.Default == true {
+			foundSchemaBool = true
 		}
 	}
 	if !foundTextarea {
 		t.Fatalf("expected faq_item answer param to have type=textarea, got %#v", def.Params)
 	}
+	if !foundSchemaBool {
+		t.Fatalf("expected faq_item schema param to have type=boolean default=true, got %#v", def.Params)
+	}
 
 	renderer := component.NewRenderer(mgr.Components, nil, nil)
+
+	// Without rc.Post (e.g. archive context): HTML renders, but no FAQPage JSON-LD is recorded
+	archiveRC := &component.RenderContext{PageType: "archive"}
 	out, err := renderer.Render("faq_item", map[string]any{
 		"question": "How do I <script>x</script> install?",
 		"answer":   "Follow **these steps**:\n\n- Download binary\n- Visit [Docs](/docs) or <https://example.com/help>\n- Contact <help@example.com>\n- Bad [link](javascript:alert(1))",
 		"open":     true,
-	}, &component.RenderContext{})
+	}, archiveRC)
 	if err != nil {
 		t.Fatalf("Render(faq_item): %v", err)
 	}
@@ -96,5 +107,47 @@ func TestAdvancedBlocksFAQItem(t *testing.T) {
 	}
 	if strings.Contains(out, "javascript:") || strings.Contains(out, "<script>") {
 		t.Errorf("faq_item output leaked unsafe markup:\n%s", out)
+	}
+	if len(archiveRC.JSONLD) != 0 {
+		t.Errorf("expected no JSON-LD when rc.Post is nil, got %#v", archiveRC.JSONLD)
+	}
+
+	// With rc.Post: default (schema omitted) and schema=true record FAQPage JSON-LD; schema=false skips it
+	pageRC := &component.RenderContext{
+		PageType: "page",
+		Post:     &content.Post{ID: "p1", Title: "FAQ Page", Slug: "faq", PostType: "page"},
+	}
+	if _, err := renderer.Render("faq_item", map[string]any{
+		"question": "Default schema question?",
+		"answer":   "Yes, **default ON**.",
+	}, pageRC); err != nil {
+		t.Fatalf("Render default schema: %v", err)
+	}
+	if _, err := renderer.Render("faq_item", map[string]any{
+		"question": "Explicitly enabled question?",
+		"answer":   "Included too.",
+		"schema":   true,
+	}, pageRC); err != nil {
+		t.Fatalf("Render schema=true: %v", err)
+	}
+	if _, err := renderer.Render("faq_item", map[string]any{
+		"question": "Opted out question?",
+		"answer":   "Should stay out of JSON-LD.",
+		"schema":   false,
+	}, pageRC); err != nil {
+		t.Fatalf("Render schema=false: %v", err)
+	}
+	if _, err := renderer.Render("faq_item", map[string]any{
+		"question": "String false question?",
+		"answer":   "Also opted out.",
+		"schema":   "false",
+	}, pageRC); err != nil {
+		t.Fatalf("Render schema=string false: %v", err)
+	}
+	if len(pageRC.JSONLD) != 2 {
+		t.Fatalf("expected 2 JSON-LD entries (default + true), got %d: %#v", len(pageRC.JSONLD), pageRC.JSONLD)
+	}
+	if pageRC.JSONLD[0]["@type"] != "FAQPage" || pageRC.JSONLD[1]["@type"] != "FAQPage" {
+		t.Fatalf("expected FAQPage @type in JSON-LD entries, got %#v", pageRC.JSONLD)
 	}
 }

@@ -1,8 +1,8 @@
 {
   "slug": "advanced-blocks",
   "name": "Advanced Blocks",
-  "version": "1.0.0",
-  "description": "Adds speech_bubble, callout, and cta_button editorial components.",
+  "version": "1.1.0",
+  "description": "Adds speech_bubble, callout, cta_button, and faq_item editorial components.",
   "author": "TypeDock",
   "entry": "plugin.js"
 }

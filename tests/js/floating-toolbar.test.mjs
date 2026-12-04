@@ -1,6 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { Editor } from '@tiptap/core'
+import { StarterKit } from '@tiptap/starter-kit'
 
-import { FloatingToolbar } from '../../admin/src/editor/ui/floating-toolbar.js'
+import { CustomImage } from '../../admin/src/editor/extensions/custom-image.js'
+import { ComponentBlock } from '../../admin/src/editor/extensions/component-block.js'
+import { FloatingToolbar, convertSelectionToCodeBlock } from '../../admin/src/editor/ui/floating-toolbar.js'
 
 function createEditorStub() {
   const handlers = {}
@@ -20,6 +24,7 @@ function createEditorStub() {
         toggleItalic: () => ({ run: vi.fn() }),
         toggleStrike: () => ({ run: vi.fn() }),
         toggleCode: () => ({ run: vi.fn() }),
+        toggleCodeBlock: () => ({ run: vi.fn() }),
         toggleHighlight: () => ({ run: vi.fn() }),
         setParagraph: () => ({ run: vi.fn() }),
         toggleHeading: () => ({ run: vi.fn() }),
@@ -87,5 +92,78 @@ describe('FloatingToolbar', () => {
     const toolbar = document.querySelector('.floating-toolbar')
     editor.__handlers.selectionUpdate()
     expect(toolbar.hidden).toBe(true)
+  })
+
+  it('converts selected multiple paragraphs and hard breaks into a single code block', () => {
+    const host = document.createElement('div')
+    document.body.appendChild(host)
+    const editor = new Editor({
+      element: host,
+      extensions: [StarterKit],
+      content: '<p>keep me</p><p>line 1<br>line 2</p><p>line 3</p>',
+    })
+
+    // Select across the 2nd and 3rd paragraphs (preserving the 1st paragraph)
+    editor.commands.setTextSelection({ from: 11, to: 30 })
+    convertSelectionToCodeBlock(editor)
+
+    const json = editor.getJSON()
+    expect(json.content[0]).toEqual({
+      type: 'paragraph',
+      content: [{ type: 'text', text: 'keep me' }],
+    })
+    expect(json.content[1]).toEqual({
+      type: 'codeBlock',
+      attrs: { language: null },
+      content: [{ type: 'text', text: 'line 1\nline 2\nline 3' }],
+    })
+    expect(editor.isActive('codeBlock')).toBe(true)
+
+    editor.destroy()
+  })
+
+  it('preserves intermediate image and FAQ component blocks when converting a spanning selection to code block', () => {
+    const host = document.createElement('div')
+    document.body.appendChild(host)
+    const editor = new Editor({
+      element: host,
+      extensions: [StarterKit, CustomImage, ComponentBlock],
+      content: {
+        type: 'doc',
+        content: [
+          { type: 'paragraph', content: [{ type: 'text', text: 'before' }] },
+          { type: 'image', attrs: { src: '/uploads/a.png', alt: 'A' } },
+          { type: 'componentBlock', attrs: { component: 'faq_item', params: { question: 'Q?', answer: 'A' } } },
+          { type: 'paragraph', content: [{ type: 'text', text: 'after' }] },
+        ],
+      },
+    })
+
+    // Select from inside the first paragraph across image & faq_item into the last paragraph
+    const endPos = editor.state.doc.content.size - 1
+    editor.commands.setTextSelection({ from: 2, to: endPos })
+    convertSelectionToCodeBlock(editor)
+
+    const json = editor.getJSON()
+    expect(json.content.slice(0, 4).map((n) => n.type)).toEqual(['codeBlock', 'image', 'componentBlock', 'codeBlock'])
+    expect(json.content[0].content).toEqual([{ type: 'text', text: 'before' }])
+    expect(json.content[1].attrs.src).toBe('/uploads/a.png')
+    expect(json.content[2].attrs.component).toBe('faq_item')
+    expect(json.content[3].content).toEqual([{ type: 'text', text: 'after' }])
+
+    editor.destroy()
+  })
+
+  it('shows codeBlock option in block type select and syncs active codeBlock state', () => {
+    const editor = createEditorStub()
+    editor.isActive = vi.fn((type) => type === 'codeBlock')
+    FloatingToolbar.init(editor)
+
+    const select = document.querySelector('.floating-toolbar select[data-cmd="heading"]')
+    const optionValues = Array.from(select.options).map((o) => o.value)
+    expect(optionValues).toContain('codeBlock')
+
+    editor.__handlers.selectionUpdate()
+    expect(select.value).toBe('codeBlock')
   })
 })

@@ -59,12 +59,31 @@ function boot(ctx) {
       '<a class="td-cta-btn" href="' + href + '"' + targetAttr + ' style="' + style + '">' + label + '</a></div>';
   }
 
-  function renderFAQItem(params) {
-    var question = esc((params && params.question) || "Frequently asked question?");
+  function renderFAQItem(params, renderCtx) {
+    var rawQuestion = String((params && params.question) || "").trim();
+    var question = esc(rawQuestion || "Frequently asked question?");
     var rawAnswer = String((params && params.answer) || "");
     var answerHtml = ctx.renderMarkdown ? ctx.renderMarkdown(rawAnswer) : ('<p>' + esc(rawAnswer) + '</p>');
     var isOpen = params && (params.open === true || params.open === "true" || params.open === "1");
     var openAttr = isOpen ? " open" : "";
+    var includeSchema = !(params && (params.schema === false || params.schema === "false" || params.schema === "0"));
+
+    if (includeSchema && renderCtx && renderCtx.addJsonLd && renderCtx.post && rawQuestion && answerHtml) {
+      renderCtx.addJsonLd({
+        "@type": "FAQPage",
+        "mainEntity": [
+          {
+            "@type": "Question",
+            "name": rawQuestion,
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": answerHtml
+            }
+          }
+        ]
+      });
+    }
+
     return '<details class="td-faq-item"' + openAttr + '>' +
       '<summary class="td-faq-summary">' + question + '</summary>' +
       '<div class="td-faq-answer">' + answerHtml + '</div>' +
@@ -158,7 +177,7 @@ function boot(ctx) {
 
   ctx.registerBlock("faq_item", "FAQ Accordion", renderFAQItem, {
     icon: "❓",
-    description: "Collapsible FAQ item using standard HTML details/summary with Markdown answers.",
+    description: "Collapsible FAQ item using standard HTML details/summary with Markdown answers and optional FAQPage JSON-LD.",
     placeable: ["block", "slot"],
     params: [
       { name: "question", label: "Question", type: "text", default: "Frequently asked question?" },
@@ -169,7 +188,14 @@ function boot(ctx) {
         default: "Write the answer here. Supports **bold**, [links](https://example.com), and bullet lists.",
         hint: "Supports Markdown: **bold**, *italic*, [links](https://...), `code`, and - lists."
       },
-      { name: "open", label: "Open by default", type: "boolean", default: false }
+      { name: "open", label: "Open by default", type: "boolean", default: false },
+      {
+        name: "schema",
+        label: "Output FAQPage JSON-LD",
+        type: "boolean",
+        default: true,
+        hint: "Include this Q&A in the page's Schema.org FAQPage structured data."
+      }
     ]
   });
 
@@ -181,7 +207,8 @@ function boot(ctx) {
     var previewFAQ = renderFAQItem({
       question: "Can I use formatting inside FAQ answers?",
       answer: "Yes! Write **bold text**, [links](https://example.com), or lists:\n\n- Pure HTML `<details>` / `<summary>`\n- Zero frontend JavaScript required",
-      open: true
+      open: true,
+      schema: true
     });
     return '<!doctype html><html><head><meta charset="utf-8"><style>' +
       'body{font-family:system-ui,-apple-system,sans-serif;margin:0;padding:24px;color:#0f172a;background:#fff;max-width:760px}' +
@@ -207,7 +234,7 @@ function boot(ctx) {
       '<div class="card"><strong>🔘 CTA Button</strong> (<code>cta_button</code>)' + previewCTA +
       '<div class="meta">Params: <code>label</code>, <code>href</code>, <code>variant</code>, <code>align</code>, <code>target</code></div></div>' +
       '<div class="card"><strong>❓ FAQ Accordion</strong> (<code>faq_item</code>)' + previewFAQ +
-      '<div class="meta">Params: <code>question</code>, <code>answer</code> (Markdown), <code>open</code></div></div>' +
+      '<div class="meta">Params: <code>question</code>, <code>answer</code> (Markdown), <code>open</code>, <code>schema</code> (FAQPage JSON-LD)</div></div>' +
       '</body></html>';
   });
 }

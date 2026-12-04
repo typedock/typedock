@@ -121,7 +121,7 @@ export const ComponentBlock = Node.create({
   },
 })
 
-function openComponentParamsModal(componentType, currentParams, onSave) {
+export function openComponentParamsModal(componentType, currentParams, onSave) {
   const def = window.typedockComponentDefs?.[componentType]
   const params = def?.params || []
 
@@ -198,7 +198,22 @@ function openComponentParamsModal(componentType, currentParams, onSave) {
     onSave(out)
     close()
   })
+
+  // Only close on backdrop click when both press and release happen directly on the overlay,
+  // so text selection drags starting inside inputs/textareas and ending outside do not dismiss the modal.
+  let startedOnOverlay = false
+  const onPointerDown = (e) => {
+    startedOnOverlay = e.target === overlay
+  }
+  const onPointerUp = (e) => {
+    if (e.target !== overlay) startedOnOverlay = false
+  }
+  overlay.addEventListener('pointerdown', onPointerDown)
+  overlay.addEventListener('mousedown', onPointerDown)
+  overlay.addEventListener('pointerup', onPointerUp)
+  overlay.addEventListener('mouseup', onPointerUp)
   overlay.addEventListener('click', (e) => {
-    if (e.target === overlay) close()
+    if (startedOnOverlay && e.target === overlay) close()
+    startedOnOverlay = false
   })
 }

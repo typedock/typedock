@@ -1,6 +1,7 @@
 package seo
 
 import (
+	"encoding/json"
 	"encoding/xml"
 	"net/http"
 	"net/http/httptest"
@@ -83,6 +84,98 @@ func TestSEOMetaAndJSONLD(t *testing.T) {
 		if !strings.Contains(htmlOut, want) {
 			t.Errorf("expected head HTML to contain %q, got:\n%s", want, htmlOut)
 		}
+	}
+}
+
+func TestRenderHeadHTMLExtraGraphMergesFAQPage(t *testing.T) {
+	svc, posts, _ := setupSEOTest(t)
+	p, _ := posts.GetBySlug("privacy", "page", true)
+
+	req := httptest.NewRequest(http.MethodGet, "/privacy", nil)
+	m := svc.BuildMeta(req, "page", p, "", "", nil)
+	m.ExtraGraph = []map[string]any{
+		{
+			"@context": "https://schema.org",
+			"@type":    "FAQPage",
+			"mainEntity": []any{
+				map[string]any{
+					"@type": "Question",
+					"name":  "Question 1?",
+					"acceptedAnswer": map[string]any{
+						"@type": "Answer",
+						"text":  "<p>Answer 1 with </script> escaped</p>",
+					},
+				},
+			},
+		},
+		{
+			"@type": "FAQPage",
+			"mainEntity": []any{
+				map[string]any{
+					"@type": "Question",
+					"name":  "Question 2?",
+					"acceptedAnswer": map[string]any{
+						"@type": "Answer",
+						"text":  "<p>Answer 2</p>",
+					},
+				},
+			},
+		},
+		{
+			"@context": "https://schema.org",
+			"@type":    "HowTo",
+			"name":     "Custom Entity",
+		},
+	}
+
+	htmlOut := svc.RenderHeadHTML(m)
+	const prefix = `<script type="application/ld+json">`
+	const suffix = `</script>`
+	start := strings.Index(htmlOut, prefix)
+	if start < 0 {
+		t.Fatalf("missing JSON-LD script in:\n%s", htmlOut)
+	}
+	rest := htmlOut[start+len(prefix):]
+	end := strings.Index(rest, suffix)
+	if end < 0 {
+		t.Fatalf("unterminated JSON-LD script in:\n%s", htmlOut)
+	}
+	rawJSON := rest[:end]
+	if strings.Contains(rawJSON, "</script>") {
+		t.Fatalf("expected </script> inside JSON-LD to be escaped, got:\n%s", rawJSON)
+	}
+
+	var doc struct {
+		Context string           `json:"@context"`
+		Graph   []map[string]any `json:"@graph"`
+	}
+	if err := json.Unmarshal([]byte(rawJSON), &doc); err != nil {
+		t.Fatalf("unmarshal JSON-LD: %v\nraw: %s", err, rawJSON)
+	}
+
+	faqCount := 0
+	var faqMainEntity []any
+	foundHowTo := false
+	for _, node := range doc.Graph {
+		if _, hasCtx := node["@context"]; hasCtx {
+			t.Errorf("unexpected nested @context in graph node: %#v", node)
+		}
+		switch node["@type"] {
+		case "FAQPage":
+			faqCount++
+			faqMainEntity, _ = node["mainEntity"].([]any)
+		case "HowTo":
+			foundHowTo = node["name"] == "Custom Entity"
+		}
+	}
+	if faqCount != 1 {
+		t.Fatalf("expected exactly 1 merged FAQPage in @graph, got %d (%#v)", faqCount, doc.Graph)
+	}
+	if len(faqMainEntity) != 2 {
+		t.Fatalf("expected 2 merged Question items in FAQPage.mainEntity, got %d (%#v)", len(faqMainEntity), faqMainEntity)
+	}
+	if !foundHowTo {
+		t.Fatalf("expected custom HowTo node to be preserved in @graph: %#v", doc.Graph)
 	}
 }
 

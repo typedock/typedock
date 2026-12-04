@@ -129,6 +129,9 @@ func (h *Handler) handleSettingsUpdateApply(w http.ResponseWriter, r *http.Reque
 	if res.AssetsUpdated > 0 {
 		details += fmt.Sprintf(", %d admin assets updated", res.AssetsUpdated)
 	}
+	if len(res.PluginsUpdated) > 0 {
+		details += fmt.Sprintf(", %d bundled plugins updated (%s)", len(res.PluginsUpdated), strings.Join(res.PluginsUpdated, ", "))
+	}
 	restartHint := "Restart the server process to activate the new version."
 	if core.IsCGI() {
 		restartHint = "CGI mode activates the new binary automatically on the next request."
@@ -156,7 +159,7 @@ func (h *Handler) handleSettingsUpdateRollback(w http.ResponseWriter, r *http.Re
 	} else if core.IsFastCGI() {
 		restartHint = "FastCGI worker is restarting automatically; reload this page in a moment."
 	}
-	setFlash(w, r, "success", "Rolled back binary and admin assets from previous backup. "+restartHint)
+	setFlash(w, r, "success", "Rolled back binary, admin assets, and bundled plugins from previous backup. "+restartHint)
 	http.Redirect(w, r, core.URL(r.Context(), "/admin/settings/update"), http.StatusFound)
 
 	if core.IsFastCGI() {

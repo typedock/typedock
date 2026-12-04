@@ -10,6 +10,8 @@ import (
 	"github.com/typedock/typedock/internal/content"
 )
 
+const maxJSONLDNodesPerRequest = 64
+
 // RenderContext carries page-level context into component providers and slot evaluators.
 type RenderContext struct {
 	PageType          string // "home" | "archive" | "post" | "page" | "search" | "author" | "category" | "tag"
@@ -21,6 +23,20 @@ type RenderContext struct {
 	PostPermalinkMode string
 	CurrentPath       string
 	Query             string
+	JSONLD            []map[string]any // Per-request Schema.org JSON-LD nodes contributed by rendered components
+}
+
+// AddJSONLD records a JSON-LD entity (without "@context") to be merged into the page's @graph.
+func (rc *RenderContext) AddJSONLD(node map[string]any) {
+	if rc == nil || len(node) == 0 || len(rc.JSONLD) >= maxJSONLDNodesPerRequest {
+		return
+	}
+	typ, _ := node["@type"].(string)
+	if strings.TrimSpace(typ) == "" {
+		return
+	}
+	delete(node, "@context")
+	rc.JSONLD = append(rc.JSONLD, node)
 }
 
 // URL builds a base-path-aware URL.

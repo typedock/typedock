@@ -37,6 +37,7 @@ type Meta struct {
 	TwitterHandle string
 	FeedURL       string
 	Breadcrumbs   []Breadcrumb
+	ExtraGraph    []map[string]any
 }
 
 // Service generates SEO tags, XML sitemaps, RSS 2.0 feeds, and robots.txt.
@@ -218,7 +219,7 @@ func (s *Service) RenderHeadHTML(m *Meta) string {
 			html.EscapeString(m.SiteName), html.EscapeString(m.FeedURL))
 	}
 
-	// JSON-LD structured data (@graph with WebSite/BlogPosting + optional BreadcrumbList)
+	// JSON-LD structured data (@graph with WebSite/BlogPosting + optional BreadcrumbList + component-contributed entities)
 	graph := []map[string]any{}
 	if m.OGType == "article" {
 		posting := map[string]any{
@@ -261,6 +262,56 @@ func (s *Service) RenderHeadHTML(m *Meta) string {
 			"@type":           "BreadcrumbList",
 			"itemListElement": items,
 		})
+	}
+
+	if len(m.ExtraGraph) > 0 {
+		// Merge multiple FAQPage contributions into a single FAQPage entity
+		// per Google's structured data guideline (duplicate FAQPage items cause Search Console errors).
+		var faqEntities []any
+		for _, rawNode := range m.ExtraGraph {
+			if len(rawNode) == 0 {
+				continue
+			}
+			typ, _ := rawNode["@type"].(string)
+			if strings.TrimSpace(typ) == "" {
+				continue
+			}
+			if typ == "FAQPage" {
+				switch me := rawNode["mainEntity"].(type) {
+				case []any:
+					for _, item := range me {
+						if item != nil {
+							faqEntities = append(faqEntities, item)
+						}
+					}
+				case []map[string]any:
+					for _, item := range me {
+						if len(item) > 0 {
+							faqEntities = append(faqEntities, item)
+						}
+					}
+				case map[string]any:
+					if len(me) > 0 {
+						faqEntities = append(faqEntities, me)
+					}
+				}
+				continue
+			}
+			cloned := make(map[string]any, len(rawNode))
+			for k, v := range rawNode {
+				if k == "@context" {
+					continue
+				}
+				cloned[k] = v
+			}
+			graph = append(graph, cloned)
+		}
+		if len(faqEntities) > 0 {
+			graph = append(graph, map[string]any{
+				"@type":      "FAQPage",
+				"mainEntity": faqEntities,
+			})
+		}
 	}
 
 	if rawLD, err := json.Marshal(map[string]any{

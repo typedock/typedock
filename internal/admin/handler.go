@@ -310,9 +310,14 @@ func (h *Handler) renderPostEditor(w http.ResponseWriter, r *http.Request, p *co
 	}
 	allTags, _ := h.Tags.List()
 	tagRows := make([]map[string]any, 0, len(allTags))
+	tagCatalog := make([]map[string]any, 0, len(allTags))
 	for _, t := range allTags {
-		tagRows = append(tagRows, map[string]any{"ID": t.ID, "Name": t.Name, "Selected": selectedTags[t.ID]})
+		sel := selectedTags[t.ID]
+		tagRows = append(tagRows, map[string]any{"ID": t.ID, "Name": t.Name, "Slug": t.Slug, "PostCount": t.PostCount, "Selected": sel})
+		tagCatalog = append(tagCatalog, map[string]any{"id": t.ID, "name": t.Name, "slug": t.Slug, "postCount": t.PostCount, "selected": sel})
 	}
+	tagsJSONBytes, _ := json.Marshal(tagCatalog)
+	tagsJSONSafe := strings.ReplaceAll(string(tagsJSONBytes), "</", `<\/`)
 
 	siteInfo := h.Site.Info()
 	pubSource := p.PublishedAt
@@ -397,9 +402,12 @@ func (h *Handler) renderPostEditor(w http.ResponseWriter, r *http.Request, p *co
 		"permalink_mode":      siteInfo.PostPermalinkMode,
 		"site_timezone":       siteInfo.Timezone,
 		"seo_noindex":         strings.Contains(strings.ToLower(p.Robots), "noindex"),
-		"categories":          catRows,
-		"tags":                tagRows,
-		"revisions":           revisions,
+		"categories":            catRows,
+		"tags":                  tagRows,
+		"tags_json":             tagsJSONSafe,
+		"can_manage_categories": auth.Can(u, "categories:manage"),
+		"can_manage_tags":       auth.Can(u, "tags:manage"),
+		"revisions":             revisions,
 		"component_defs_json": string(compJSON),
 		"ai_writing_enabled":  h.Plugins != nil && h.Plugins.IsEnabled("simple-ai-writing"),
 	})
@@ -485,6 +493,26 @@ func (h *Handler) parsePostForm(r *http.Request, u *auth.User) (content.PostInpu
 	tagIDs := r.Form["tag_ids[]"]
 	if tagIDs == nil {
 		tagIDs = []string{}
+	}
+	if postType == "post" && h.Tags != nil && auth.Can(u, "tags:manage") {
+		seenTag := make(map[string]bool, len(tagIDs))
+		for _, tid := range tagIDs {
+			seenTag[tid] = true
+		}
+		newTags := r.Form["new_tags[]"]
+		if len(newTags) > 50 {
+			newTags = newTags[:50]
+		}
+		for _, rawName := range newTags {
+			tag, err := h.Tags.FindOrCreateByName(rawName)
+			if err != nil || tag == nil {
+				continue
+			}
+			if !seenTag[tag.ID] {
+				tagIDs = append(tagIDs, tag.ID)
+				seenTag[tag.ID] = true
+			}
+		}
 	}
 
 	schedAt := ""
