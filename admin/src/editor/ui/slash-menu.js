@@ -125,6 +125,7 @@ export function filterItems(query) {
       label: def.name || type,
       icon: def.icon || '🧩',
       group: 'Components',
+      keywords: [type],
       cmd: (editor) =>
         editor.chain().focus().setComponentBlock(type, def.defaultParams || {}).run(),
     })
