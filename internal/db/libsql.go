@@ -213,12 +213,13 @@ type libsqlConn struct {
 	useHTTP          bool
 	pendingHTTPCache bool
 	inTx             bool
+	bad              bool
 	httpBaton        string
 	httpStreamURL    string
 }
 
 func (c *libsqlConn) IsValid() bool {
-	if c.inTx {
+	if c.bad || c.inTx {
 		return false
 	}
 	if c.ws != nil && c.ws.broken {
@@ -240,6 +241,7 @@ func (c *libsqlConn) Prepare(query string) (driver.Stmt, error) {
 
 func (c *libsqlConn) Close() error {
 	c.inTx = false
+	c.bad = true
 	c.httpBaton = ""
 	c.httpStreamURL = ""
 	if c.ws != nil {
@@ -251,6 +253,25 @@ func (c *libsqlConn) Close() error {
 }
 
 func (c *libsqlConn) ensureTransport(ctx context.Context) error {
+	// Never dial a fresh stream or switch transports while a transaction is active;
+	// doing so would silently execute subsequent SQL in autocommit mode outside BEGIN.
+	if c.inTx {
+		if c.useHTTP {
+			if c.httpBaton == "" {
+				c.bad = true
+				return errors.New("libsql HTTP transaction stream lost")
+			}
+			return nil
+		}
+		if c.ws == nil || c.ws.broken {
+			c.bad = true
+			return errors.New("libsql WebSocket connection lost during active transaction")
+		}
+		return nil
+	}
+	if c.bad {
+		return driver.ErrBadConn
+	}
 	if c.ws != nil && !c.ws.broken {
 		return nil
 	}
@@ -677,18 +698,38 @@ func (t *libsqlTx) finish(sqlStmt string) error {
 	}()
 	ctx := context.Background()
 	stmt := t.conn.buildStmt(sqlStmt, nil, false)
-	if !t.conn.useHTTP && t.conn.ws != nil {
-		_, err := t.conn.execWS(ctx, stmt)
-		return err
+	if !t.conn.useHTTP {
+		if t.conn.ws == nil || t.conn.ws.broken {
+			t.conn.bad = true
+			if sqlStmt == "ROLLBACK" {
+				return nil
+			}
+			return errors.New("libsql WebSocket connection lost before commit")
+		}
+		if _, err := t.conn.execWS(ctx, stmt); err != nil {
+			// On COMMIT failure (e.g. deferred constraint violation or SQLITE_BUSY),
+			// SQLite may leave the transaction open on the stream. Attempt a best-effort
+			// ROLLBACK and taint the connection so database/sql discards it from the pool.
+			if sqlStmt == "COMMIT" && t.conn.ws != nil && !t.conn.ws.broken {
+				_, _ = t.conn.execWS(ctx, t.conn.buildStmt("ROLLBACK", nil, false))
+			}
+			t.conn.bad = true
+			return err
+		}
+		return nil
 	}
 	if t.conn.httpBaton == "" {
+		t.conn.bad = true
 		if sqlStmt == "ROLLBACK" {
 			return nil
 		}
 		return errors.New("libsql HTTP transaction stream expired before commit")
 	}
-	_, err := t.conn.execHTTP(ctx, stmt, true)
-	return err
+	if _, err := t.conn.execHTTP(ctx, stmt, true); err != nil {
+		t.conn.bad = true
+		return err
+	}
+	return nil
 }
 
 type libsqlResult struct {

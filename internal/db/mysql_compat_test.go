@@ -64,6 +64,15 @@ func TestRebindForDriverMySQLAndPostgresUpserts(t *testing.T) {
 		}
 	})
 
+	t.Run("mysql ON CONFLICT DO UPDATE preserves excluded.* inside string literals", func(t *testing.T) {
+		q := `INSERT INTO posts (id, body, note, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET body = 'it''s excluded.title', note = "excluded.note", updated_at = excluded.updated_at`
+		got := RebindForDriver("mysql", q)
+		want := `INSERT INTO posts (id, body, note, updated_at) VALUES (?, ?, ?, ?) ON DUPLICATE KEY UPDATE body = 'it''s excluded.title', note = "excluded.note", updated_at = VALUES(updated_at)`
+		if got != want {
+			t.Fatalf("mismatch:\ngot:  %q\nwant: %q", got, want)
+		}
+	})
+
 	t.Run("mysql ON CONFLICT DO NOTHING", func(t *testing.T) {
 		q := `INSERT INTO locales (code, name) VALUES (?, ?) ON CONFLICT(code) DO NOTHING`
 		got := RebindForDriver("mysql", q)

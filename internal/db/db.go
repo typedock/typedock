@@ -67,10 +67,36 @@ func isPosInsideQuotes(s string, pos int) bool {
 			continue
 		}
 		if ch == '"' && !inSingle {
+			if inDouble && i+1 < len(s) && s[i+1] == '"' {
+				i++
+				continue
+			}
 			inDouble = !inDouble
 		}
 	}
 	return inSingle || inDouble
+}
+
+func replaceUnquotedExcluded(s string) string {
+	matches := excludedColRe.FindAllStringSubmatchIndex(s, -1)
+	if len(matches) == 0 {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s) + 16)
+	last := 0
+	for _, m := range matches {
+		if isPosInsideQuotes(s, m[0]) {
+			continue
+		}
+		b.WriteString(s[last:m[0]])
+		b.WriteString("VALUES(")
+		b.WriteString(s[m[2]:m[3]])
+		b.WriteByte(')')
+		last = m[1]
+	}
+	b.WriteString(s[last:])
+	return b.String()
 }
 
 func rewriteMySQLQuery(query string) string {
@@ -98,7 +124,7 @@ func rewriteMySQLQuery(query string) string {
 			continue
 		}
 		prefix := out[:loc[0]]
-		tail := excludedColRe.ReplaceAllString(out[loc[1]:], "VALUES($1)")
+		tail := replaceUnquotedExcluded(out[loc[1]:])
 		return prefix + "ON DUPLICATE KEY UPDATE" + tail
 	}
 

@@ -26,6 +26,22 @@ func TestRenderSafeMarkdown(t *testing.T) {
 		}
 	}
 
+	// Autolinks (angle-bracket URLs, emails, bare GFM URLs) must render without panicking
+	auto := RenderSafeMarkdown("Visit <https://example.com/faq> or email <support@example.com> or https://example.org/docs and <javascript:alert(1)> tail.")
+	for _, want := range []string{
+		`<a href="https://example.com/faq">https://example.com/faq</a>`,
+		`<a href="mailto:support@example.com">support@example.com</a>`,
+		`<a href="https://example.org/docs">https://example.org/docs</a>`,
+		"tail.",
+	} {
+		if !strings.Contains(auto, want) {
+			t.Errorf("RenderSafeMarkdown autolink missing %q in:\n%s", want, auto)
+		}
+	}
+	if strings.Contains(strings.ToLower(auto), "javascript:") {
+		t.Errorf("RenderSafeMarkdown leaked unsafe autolink:\n%s", auto)
+	}
+
 	// Security: raw HTML and dangerous link schemes must be neutralized
 	xss := `<script>alert(1)</script><img src=x onerror=alert(2)> [bad](javascript:alert(3)) [bad2](data:text/html,<script>) [bad3](//evil.example/x)`
 	safe := RenderSafeMarkdown(xss)
@@ -59,7 +75,7 @@ func TestAdvancedBlocksFAQItem(t *testing.T) {
 	renderer := component.NewRenderer(mgr.Components, nil, nil)
 	out, err := renderer.Render("faq_item", map[string]any{
 		"question": "How do I <script>x</script> install?",
-		"answer":   "Follow **these steps**:\n\n- Download binary\n- Visit [Docs](/docs)\n- Bad [link](javascript:alert(1))",
+		"answer":   "Follow **these steps**:\n\n- Download binary\n- Visit [Docs](/docs) or <https://example.com/help>\n- Contact <help@example.com>\n- Bad [link](javascript:alert(1))",
 		"open":     true,
 	}, &component.RenderContext{})
 	if err != nil {
@@ -70,6 +86,8 @@ func TestAdvancedBlocksFAQItem(t *testing.T) {
 		`<summary class="td-faq-summary">How do I &lt;script&gt;x&lt;/script&gt; install?</summary>`,
 		`<strong>these steps</strong>`,
 		`<a href="/docs">Docs</a>`,
+		`<a href="https://example.com/help">https://example.com/help</a>`,
+		`<a href="mailto:help@example.com">help@example.com</a>`,
 		`<li>Download binary</li>`,
 	} {
 		if !strings.Contains(out, want) {

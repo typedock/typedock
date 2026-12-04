@@ -18,7 +18,9 @@ const maxPluginMarkdownBytes = 64 * 1024
 
 type safeURLTransformer struct{}
 
-func (safeURLTransformer) Transform(node *ast.Document, _ text.Reader, _ parser.Context) {
+func (safeURLTransformer) Transform(node *ast.Document, reader text.Reader, _ parser.Context) {
+	src := reader.Source()
+	var toRemove []ast.Node
 	_ = ast.Walk(node, func(n ast.Node, entering bool) (ast.WalkStatus, error) {
 		if !entering {
 			return ast.WalkContinue, nil
@@ -29,13 +31,9 @@ func (safeURLTransformer) Transform(node *ast.Document, _ text.Reader, _ parser.
 				v.Destination = []byte("#")
 			}
 		case *ast.AutoLink:
-			u := string(v.URL(nil))
+			u := string(v.URL(src))
 			if v.AutoLinkType == ast.AutoLinkURL && !isSafeMarkdownURL(u) {
-				// Replace unsafe autolink with plain text
-				p := n.Parent()
-				if p != nil {
-					p.RemoveChild(p, n)
-				}
+				toRemove = append(toRemove, n)
 			}
 		case *ast.Image:
 			if !isSafeMarkdownURL(string(v.Destination)) {
@@ -44,6 +42,11 @@ func (safeURLTransformer) Transform(node *ast.Document, _ text.Reader, _ parser.
 		}
 		return ast.WalkContinue, nil
 	})
+	for _, n := range toRemove {
+		if p := n.Parent(); p != nil {
+			p.RemoveChild(p, n)
+		}
+	}
 }
 
 func isSafeMarkdownURL(raw string) bool {
@@ -57,7 +60,6 @@ func isSafeMarkdownURL(raw string) bool {
 		strings.HasPrefix(lower, "mailto:") ||
 		strings.HasPrefix(s, "/") ||
 		strings.HasPrefix(s, "#") {
-		// Reject protocol-relative //evil.example unless explicitly desired? Keep // safe? Better reject //.
 		if strings.HasPrefix(s, "//") {
 			return false
 		}
