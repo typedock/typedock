@@ -1,0 +1,29 @@
+{% if pages %}
+<section class="td-c-child-pages td-c-child-pages--{{ layout|default:'cards' }}">
+    {% if title %}<h2 class="td-c-child-pages-title">{{ title }}</h2>{% endif %}
+    {% if layout == "list" %}
+    <ul class="td-c-child-pages-list">
+        {% for p in pages %}
+        <li class="td-c-child-pages-list-item">
+            <a href="{{ p.url }}">{{ p.title }}</a>
+            {% if show_excerpt %}
+                {% if p.excerpt %}<p class="td-c-child-pages-excerpt">{{ p.excerpt }}</p>{% elif p.body_text %}<p class="td-c-child-pages-excerpt">{{ p.body_text|excerpt:120 }}</p>{% endif %}
+            {% endif %}
+        </li>
+        {% endfor %}
+    </ul>
+    {% else %}
+    <div class="td-c-child-pages-grid">
+        {% for p in pages %}
+        <a class="td-c-child-pages-card" href="{{ p.url }}">
+            <h3 class="td-c-child-pages-card-title">{{ p.title }}</h3>
+            {% if show_excerpt %}
+                {% if p.excerpt %}<p class="td-c-child-pages-excerpt">{{ p.excerpt }}</p>{% elif p.body_text %}<p class="td-c-child-pages-excerpt">{{ p.body_text|excerpt:120 }}</p>{% endif %}
+            {% endif %}
+            <span class="td-c-child-pages-more">Read &rarr;</span>
+        </a>
+        {% endfor %}
+    </div>
+    {% endif %}
+</section>
+{% endif %}

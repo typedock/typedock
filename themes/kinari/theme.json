@@ -3,6 +3,9 @@
     "version": "1.1.0",
     "description": "A warm, paper-toned magazine theme showcasing TypeDock's theme-settings system. Colours, fonts and layout adjust from the admin UI; the header/footer layouts are driven entirely by slots.",
     "author": "TypeDock",
+    "templates": {
+        "page-docs": "Documentation"
+    },
     "settings": {
         "colors": {
             "label": "Colors",

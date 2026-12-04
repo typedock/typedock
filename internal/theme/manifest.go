@@ -24,6 +24,7 @@ type Manifest struct {
 	Settings    map[string]SettingGroup `json:"settings"`
 	Menus       map[string]MenuDef      `json:"menus"`
 	Slots       map[string]SlotDef      `json:"slots"`
+	Templates   map[string]string       `json:"templates"`
 }
 
 type SettingGroup struct {

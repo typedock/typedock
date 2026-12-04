@@ -8,7 +8,7 @@ import (
 	"github.com/typedock/typedock/internal/content"
 )
 
-// ProviderDeps bundles services required by the 9 core TypeDock component providers.
+// ProviderDeps bundles services required by the core TypeDock component providers.
 type ProviderDeps struct {
 	Posts      *content.PostService
 	Categories *content.CategoryService
@@ -18,7 +18,7 @@ type ProviderDeps struct {
 	Site       *content.SiteService
 }
 
-// RegisterCoreComponents registers all 9 core TypeDock providers plus custom_html and link_list.
+// RegisterCoreComponents registers all core TypeDock providers plus custom_html, link_list, child_pages, and page_tree.
 func RegisterCoreComponents(reg *Registry, deps ProviderDeps) {
 	// 1. latest_posts
 	reg.Register(&Definition{
@@ -394,7 +394,7 @@ func RegisterCoreComponents(reg *Registry, deps ProviderDeps) {
 		Template:           "custom-html.html",
 		RequiresCapability: "content:unfiltered_html",
 		Params: []ParamSpec{
-			{Name: "html", Label: "HTML Markup", Type: "text", Default: "", Hint: "Raw HTML snippet (Admin/Editor only)."},
+			{Name: "html", Label: "HTML Markup", Type: "textarea", Default: "", Hint: "Raw HTML snippet (Admin/Editor only)."},
 		},
 		Provider: func(ctx *RenderContext, params map[string]any) (map[string]any, error) {
 			return map[string]any{
@@ -402,6 +402,9 @@ func RegisterCoreComponents(reg *Registry, deps ProviderDeps) {
 			}, nil
 		},
 	})
+
+	// 12 & 13. child_pages & page_tree (Knowledge Base / documentation components)
+	registerPageComponents(reg, deps)
 }
 
 func wrapPostSummaries(posts []*content.Post, ctx *RenderContext) []map[string]any {
@@ -453,8 +456,11 @@ func wrapMenuItems(items []*content.MenuItem, ctx *RenderContext) []map[string]a
 
 func paramString(m map[string]any, key, def string) string {
 	if v, ok := m[key]; ok && v != nil {
-		if s, ok := v.(string); ok && s != "" {
-			return s
+		if s, ok := v.(string); ok {
+			if s != "" {
+				return s
+			}
+			return def
 		}
 		return fmt.Sprint(v)
 	}

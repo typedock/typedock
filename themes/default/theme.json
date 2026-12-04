@@ -3,6 +3,9 @@
     "version": "1.0.0",
     "description": "TypeDock Default Theme",
     "author": "TypeDock",
+    "templates": {
+        "page-docs": "Documentation"
+    },
     "menus": {
         "header": {
             "label": "Header Navigation",
