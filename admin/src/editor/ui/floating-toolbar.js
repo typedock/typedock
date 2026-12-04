@@ -1,3 +1,5 @@
+import { TextSelection } from '@tiptap/pm/state'
+
 const HIGHLIGHT_COLORS = [
   { color: 'yellow', swatch: '#fef08a' },
   { color: 'red', swatch: '#fecaca' },
@@ -6,6 +8,43 @@ const HIGHLIGHT_COLORS = [
 ]
 
 const FORM_CONTROL_SELECTOR = 'select, input, textarea, option'
+
+export function convertSelectionToCodeBlock(editor) {
+  const state = editor?.state
+  const codeBlockType = state?.schema?.nodes?.codeBlock
+  const sel = state?.selection
+  if (!codeBlockType || !sel?.$from || !sel?.$to) {
+    editor.chain().focus().toggleCodeBlock().run()
+    return
+  }
+  if (editor.isActive('codeBlock') && sel.$from.sameParent(sel.$to)) {
+    return
+  }
+  const range = sel.$from.blockRange(sel.$to)
+  if (range && range.parent.canReplaceWith(range.startIndex, range.endIndex, codeBlockType)) {
+    const text = state.doc.textBetween(range.start, range.end, '\n', (node) =>
+      node.type.name === 'hardBreak' ? '\n' : '',
+    )
+    const node = text
+      ? codeBlockType.create(null, state.schema.text(text))
+      : codeBlockType.create()
+    editor
+      .chain()
+      .focus()
+      .command(({ tr, dispatch }) => {
+        if (dispatch) {
+          tr.replaceWith(range.start, range.end, node)
+          const pos = Math.min(range.start + 1, tr.doc.content.size)
+          const end = Math.min(pos + text.length, tr.doc.content.size)
+          tr.setSelection(TextSelection.create(tr.doc, pos, end))
+        }
+        return true
+      })
+      .run()
+    return
+  }
+  editor.chain().focus().setCodeBlock().run()
+}
 
 export const FloatingToolbar = {
   init(editor) {
@@ -36,6 +75,7 @@ export const FloatingToolbar = {
         <option value="2">Heading 2</option>
         <option value="3">Heading 3</option>
         <option value="4">Heading 4</option>
+        <option value="codeBlock">Code block</option>
       </select>
       <span class="toolbar-sep toolbar-extension-sep" hidden></span>
       <span class="toolbar-extension-actions"></span>
@@ -111,6 +151,7 @@ export const FloatingToolbar = {
     blockTypeSelect.addEventListener('change', (e) => {
       const v = e.target.value
       if (v === 'paragraph') editor.chain().focus().setParagraph().run()
+      else if (v === 'codeBlock') convertSelectionToCodeBlock(editor)
       else editor.chain().focus().toggleHeading({ level: parseInt(v, 10) }).run()
       e.target.value = currentBlockValue(editor)
       state.interactingWithFormControl = false
@@ -160,6 +201,7 @@ function renderExtensionActions(toolbar) {
 }
 
 function currentBlockValue(editor) {
+  if (editor.isActive('codeBlock')) return 'codeBlock'
   if (editor.isActive('heading', { level: 2 })) return '2'
   if (editor.isActive('heading', { level: 3 })) return '3'
   if (editor.isActive('heading', { level: 4 })) return '4'

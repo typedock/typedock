@@ -18,15 +18,37 @@
 .typedock-editor blockquote { border-left: 3px solid #1be0bb; padding-left: 1rem; color: #65736f; }
 .typedock-editor pre.editor-code-block,
 .typedock-editor pre {
-  background: #0a0f0d; color: #dff7f1; padding: 12px 16px; border-radius: 6px;
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.9em;
+  background: #0f172a;
+  color: #f1f5f9;
+  caret-color: #f8fafc;
+  padding: 14px 16px;
+  border-radius: 6px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.9em;
+  line-height: 1.6;
   overflow-x: auto;
 }
 .typedock-editor code {
-  background: #f1f5f9; padding: 0.1em 0.35em; border-radius: 3px;
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.92em;
+  background: #f1f5f9;
+  color: #0f172a;
+  padding: 0.1em 0.35em;
+  border-radius: 3px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.92em;
 }
-.typedock-editor pre code { background: transparent; padding: 0; }
+.typedock-editor pre.editor-code-block code,
+.typedock-editor pre code {
+  background: transparent;
+  color: inherit;
+  padding: 0;
+  border-radius: 0;
+  font-size: inherit;
+}
+.typedock-editor pre ::selection,
+.typedock-editor pre::selection {
+  background: rgba(56, 189, 248, 0.35);
+  color: #ffffff;
+}
 .typedock-editor a { color: #07866e; text-decoration: underline; }
 .typedock-editor hr { border: 0; border-top: 1px solid #dfe8e4; margin: 2em 0; }
 .typedock-editor ul { list-style: disc; padding-left: 1.5rem; }

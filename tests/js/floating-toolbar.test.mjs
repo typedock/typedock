@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { Editor } from '@tiptap/core'
+import { StarterKit } from '@tiptap/starter-kit'
 
-import { FloatingToolbar } from '../../admin/src/editor/ui/floating-toolbar.js'
+import { FloatingToolbar, convertSelectionToCodeBlock } from '../../admin/src/editor/ui/floating-toolbar.js'
 
 function createEditorStub() {
   const handlers = {}
@@ -20,6 +22,7 @@ function createEditorStub() {
         toggleItalic: () => ({ run: vi.fn() }),
         toggleStrike: () => ({ run: vi.fn() }),
         toggleCode: () => ({ run: vi.fn() }),
+        toggleCodeBlock: () => ({ run: vi.fn() }),
         toggleHighlight: () => ({ run: vi.fn() }),
         setParagraph: () => ({ run: vi.fn() }),
         toggleHeading: () => ({ run: vi.fn() }),
@@ -87,5 +90,46 @@ describe('FloatingToolbar', () => {
     const toolbar = document.querySelector('.floating-toolbar')
     editor.__handlers.selectionUpdate()
     expect(toolbar.hidden).toBe(true)
+  })
+
+  it('converts selected multiple paragraphs and hard breaks into a single code block', () => {
+    const host = document.createElement('div')
+    document.body.appendChild(host)
+    const editor = new Editor({
+      element: host,
+      extensions: [StarterKit],
+      content: '<p>keep me</p><p>line 1<br>line 2</p><p>line 3</p>',
+    })
+
+    // Select across the 2nd and 3rd paragraphs (preserving the 1st paragraph)
+    editor.commands.setTextSelection({ from: 11, to: 30 })
+    convertSelectionToCodeBlock(editor)
+
+    const json = editor.getJSON()
+    expect(json.content[0]).toEqual({
+      type: 'paragraph',
+      content: [{ type: 'text', text: 'keep me' }],
+    })
+    expect(json.content[1]).toEqual({
+      type: 'codeBlock',
+      attrs: { language: null },
+      content: [{ type: 'text', text: 'line 1\nline 2\nline 3' }],
+    })
+    expect(editor.isActive('codeBlock')).toBe(true)
+
+    editor.destroy()
+  })
+
+  it('shows codeBlock option in block type select and syncs active codeBlock state', () => {
+    const editor = createEditorStub()
+    editor.isActive = vi.fn((type) => type === 'codeBlock')
+    FloatingToolbar.init(editor)
+
+    const select = document.querySelector('.floating-toolbar select[data-cmd="heading"]')
+    const optionValues = Array.from(select.options).map((o) => o.value)
+    expect(optionValues).toContain('codeBlock')
+
+    editor.__handlers.selectionUpdate()
+    expect(select.value).toBe('codeBlock')
   })
 })
