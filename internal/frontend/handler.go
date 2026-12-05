@@ -695,7 +695,7 @@ func (h *Handler) serveAdminStatic(w http.ResponseWriter, r *http.Request) {
 	}
 	base := filepath.Join(h.Config.PublicDir, "admin")
 	full := filepath.Join(h.Config.PublicDir, filepath.FromSlash(rel))
-	if tryServeSafeFile(w, r, base, full, "public, max-age=3600") {
+	if tryServeSafeFile(w, r, base, full, staticCacheControl(r)) {
 		return
 	}
 	if r.URL.Path == core.DefaultFaviconPath {
@@ -717,8 +717,15 @@ func serveSafeFile(w http.ResponseWriter, r *http.Request, allowedRoot, fullPath
 		http.NotFound(w, r)
 		return
 	}
-	w.Header().Set("Cache-Control", "public, max-age=3600")
+	w.Header().Set("Cache-Control", staticCacheControl(r))
 	http.ServeFile(w, r, absFull)
+}
+
+func staticCacheControl(r *http.Request) string {
+	if r != nil && strings.TrimSpace(r.URL.Query().Get("v")) != "" {
+		return "public, max-age=31536000, immutable"
+	}
+	return "public, max-age=3600"
 }
 
 func parsePageQuery(r *http.Request) int {

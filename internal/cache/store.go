@@ -57,9 +57,12 @@ type l1Namespace struct {
 
 // Store provides a thread-safe, two-tier (L1 in-memory + L2 atomic filesystem) cache
 // with multi-process invalidation suitable for both Standalone/Docker and FastCGI workers.
+const defaultMaxL1Entries = 512
+
 type Store struct {
-	baseDir string
-	nowFunc func() time.Time
+	baseDir      string
+	nowFunc      func() time.Time
+	maxL1Entries int
 
 	mu sync.RWMutex
 	l1 map[string]*l1Namespace
@@ -69,10 +72,18 @@ type Store struct {
 // If baseDir is empty, Store operates as L1-only (useful for ephemeral/in-memory tests).
 func NewStore(baseDir string) *Store {
 	return &Store{
-		baseDir: strings.TrimSpace(baseDir),
-		nowFunc: time.Now,
-		l1:      make(map[string]*l1Namespace),
+		baseDir:      strings.TrimSpace(baseDir),
+		nowFunc:      time.Now,
+		maxL1Entries: defaultMaxL1Entries,
+		l1:           make(map[string]*l1Namespace),
 	}
+}
+
+// SetMaxL1Entries configures the maximum number of entries retained in L1 memory per namespace.
+func (s *Store) SetMaxL1Entries(n int) {
+	s.mu.Lock()
+	s.maxL1Entries = n
+	s.mu.Unlock()
 }
 
 func (s *Store) now() time.Time {
@@ -216,6 +227,40 @@ func (s *Store) putL1(safeNS, gen, key string, ent *Entry) {
 			entries:    make(map[string]*Entry),
 		}
 		s.l1[safeNS] = bucket
+	}
+	maxEntries := s.maxL1Entries
+	if maxEntries <= 0 {
+		maxEntries = defaultMaxL1Entries
+	}
+	if _, exists := bucket.entries[key]; !exists && len(bucket.entries) >= maxEntries {
+		now := s.now()
+		// First prune entries past StaleUntil.
+		for k, existing := range bucket.entries {
+			if s.classify(existing, now) == LookupMiss {
+				delete(bucket.entries, k)
+			}
+		}
+		// If still at capacity, evict the oldest entry by FetchedAt/ExpiresAt.
+		for len(bucket.entries) >= maxEntries {
+			var oldestKey string
+			var oldestTime time.Time
+			first := true
+			for k, existing := range bucket.entries {
+				ts := existing.FetchedAt
+				if ts.IsZero() {
+					ts = existing.ExpiresAt
+				}
+				if first || ts.Before(oldestTime) {
+					first = false
+					oldestKey = k
+					oldestTime = ts
+				}
+			}
+			if oldestKey == "" {
+				break
+			}
+			delete(bucket.entries, oldestKey)
+		}
 	}
 	bucket.entries[key] = ent.Clone()
 }

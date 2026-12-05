@@ -45,6 +45,9 @@ func (d *DB) UpsertSiteOption(key string, value any, group string) error {
 		VALUES (?, ?, ?, ?)
 		ON CONFLICT(key_name) DO UPDATE SET value = excluded.value, group_name = excluded.group_name, updated_at = excluded.updated_at
 	`, key, string(raw), group, now)
+	if err == nil {
+		d.BumpSiteOptionsGen()
+	}
 	return err
 }
 

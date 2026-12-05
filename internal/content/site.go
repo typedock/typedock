@@ -3,33 +3,116 @@ package content
 import (
 	"database/sql"
 	"encoding/json"
-	"errors"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/typedock/typedock/internal/core"
 	"github.com/typedock/typedock/internal/db"
 )
 
-// SiteService reads and writes JSON-encoded options in `site_options`.
+const defaultSiteCacheTTL = 2 * time.Second
+
+// SiteService reads and writes JSON-encoded options in `site_options`
+// with a short-lived, generation-checked in-memory snapshot cache.
 type SiteService struct {
-	db *db.DB
+	db       *db.DB
+	cacheTTL time.Duration
+
+	mu         sync.RWMutex
+	rawCache   map[string]string
+	cacheGen   uint64
+	cacheValid bool
+	loadedAt   time.Time
 }
 
 func NewSiteService(database *db.DB) *SiteService {
-	return &SiteService{db: database}
+	return &SiteService{
+		db:       database,
+		cacheTTL: defaultSiteCacheTTL,
+	}
+}
+
+// InvalidateCache clears the in-process site_options cache so the next read queries the database.
+func (s *SiteService) InvalidateCache() {
+	s.mu.Lock()
+	s.cacheValid = false
+	s.rawCache = nil
+	s.mu.Unlock()
+}
+
+func (s *SiteService) loadSnapshot() (map[string]string, error) {
+	if s == nil || s.db == nil {
+		return map[string]string{}, nil
+	}
+	curGen := s.db.SiteOptionsGen()
+	ttl := s.cacheTTL
+	if ttl <= 0 {
+		ttl = defaultSiteCacheTTL
+	}
+
+	s.mu.RLock()
+	if s.cacheValid && s.cacheGen == curGen && time.Since(s.loadedAt) < ttl {
+		snap := s.rawCache
+		s.mu.RUnlock()
+		return snap, nil
+	}
+	s.mu.RUnlock()
+
+	rows, err := s.db.Query(`SELECT key_name, value FROM site_options`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	snap := make(map[string]string)
+	for rows.Next() {
+		var k string
+		var raw sql.NullString
+		if err := rows.Scan(&k, &raw); err != nil {
+			return nil, err
+		}
+		if raw.Valid {
+			snap[k] = raw.String
+		} else {
+			snap[k] = ""
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	// Only publish the snapshot if no concurrent write bumped the generation mid-query.
+	if s.db.SiteOptionsGen() == curGen {
+		s.mu.Lock()
+		s.rawCache = snap
+		s.cacheGen = curGen
+		s.cacheValid = true
+		s.loadedAt = time.Now()
+		s.mu.Unlock()
+	}
+	return snap, nil
 }
 
 func (s *SiteService) GetRaw(key string) (string, bool, error) {
-	var val sql.NullString
-	err := s.db.QueryRow(`SELECT value FROM site_options WHERE key_name = ? LIMIT 1`, key).Scan(&val)
-	if errors.Is(err, sql.ErrNoRows) {
-		return "", false, nil
-	}
+	snap, err := s.loadSnapshot()
 	if err != nil {
 		return "", false, err
 	}
-	return val.String, true, nil
+	val, ok := snap[key]
+	if !ok {
+		return "", false, nil
+	}
+	return val, true, nil
+}
+
+func decodeOptionValue(raw string) any {
+	var out any
+	if err := json.Unmarshal([]byte(raw), &out); err != nil {
+		return raw
+	}
+	return out
 }
 
 func (s *SiteService) Get(key string) (any, bool) {
@@ -37,16 +120,16 @@ func (s *SiteService) Get(key string) (any, bool) {
 	if err != nil || !ok || raw == "" {
 		return nil, false
 	}
-	var out any
-	if err := json.Unmarshal([]byte(raw), &out); err != nil {
-		return raw, true
-	}
-	return out, true
+	return decodeOptionValue(raw), true
 }
 
-func (s *SiteService) GetString(key, def string) string {
-	v, ok := s.Get(key)
-	if !ok || v == nil {
+func optionString(snap map[string]string, key, def string) string {
+	raw, ok := snap[key]
+	if !ok || raw == "" {
+		return def
+	}
+	v := decodeOptionValue(raw)
+	if v == nil {
 		return def
 	}
 	switch x := v.(type) {
@@ -64,9 +147,13 @@ func (s *SiteService) GetString(key, def string) string {
 	}
 }
 
-func (s *SiteService) GetInt(key string, def int) int {
-	v, ok := s.Get(key)
-	if !ok || v == nil {
+func optionInt(snap map[string]string, key string, def int) int {
+	raw, ok := snap[key]
+	if !ok || raw == "" {
+		return def
+	}
+	v := decodeOptionValue(raw)
+	if v == nil {
 		return def
 	}
 	switch x := v.(type) {
@@ -78,6 +165,22 @@ func (s *SiteService) GetInt(key string, def int) int {
 		}
 	}
 	return def
+}
+
+func (s *SiteService) GetString(key, def string) string {
+	snap, err := s.loadSnapshot()
+	if err != nil {
+		return def
+	}
+	return optionString(snap, key, def)
+}
+
+func (s *SiteService) GetInt(key string, def int) int {
+	snap, err := s.loadSnapshot()
+	if err != nil {
+		return def
+	}
+	return optionInt(snap, key, def)
 }
 
 func (s *SiteService) GetBool(key string, def bool) bool {
@@ -118,28 +221,22 @@ func (s *SiteService) Set(key string, value any, group string) error {
 		VALUES (?, ?, ?, ?)
 		ON CONFLICT(key_name) DO UPDATE SET value = excluded.value, group_name = excluded.group_name, updated_at = excluded.updated_at
 	`, key, string(raw), group, now)
+	if err == nil {
+		s.db.BumpSiteOptionsGen()
+		s.InvalidateCache()
+	}
 	return err
 }
 
 func (s *SiteService) All() map[string]any {
-	rows, err := s.db.Query(`SELECT key_name, value FROM site_options`)
+	snap, err := s.loadSnapshot()
 	if err != nil {
 		return map[string]any{}
 	}
-	defer rows.Close()
-	out := map[string]any{}
-	for rows.Next() {
-		var k string
-		var raw sql.NullString
-		if err := rows.Scan(&k, &raw); err == nil {
-			if raw.Valid && raw.String != "" {
-				var v any
-				if json.Unmarshal([]byte(raw.String), &v) == nil {
-					out[k] = v
-				} else {
-					out[k] = raw.String
-				}
-			}
+	out := make(map[string]any, len(snap))
+	for k, raw := range snap {
+		if raw != "" {
+			out[k] = decodeOptionValue(raw)
 		}
 	}
 	return out
@@ -164,38 +261,42 @@ type SiteInfo struct {
 }
 
 func (s *SiteService) Info() SiteInfo {
-	slug := strings.Trim(s.GetString("site.posts_archive_slug", "posts"), "/")
+	snap, err := s.loadSnapshot()
+	if err != nil {
+		snap = map[string]string{}
+	}
+	slug := strings.Trim(optionString(snap, "site.posts_archive_slug", "posts"), "/")
 	if slug == "" {
 		slug = "posts"
 	}
-	ppp := s.GetInt("site.posts_per_page", 10)
+	ppp := optionInt(snap, "site.posts_per_page", 10)
 	if ppp <= 0 || ppp > 100 {
 		ppp = 10
 	}
-	lang := s.GetString("site.language", "en")
+	lang := optionString(snap, "site.language", "en")
 	defaultTZ := "UTC"
 	if lang == "ja" {
 		defaultTZ = "Asia/Tokyo"
 	}
-	tz := s.GetString("site.timezone", defaultTZ)
-	adminLocale := strings.TrimSpace(s.GetString("site.admin_locale", "auto"))
+	tz := optionString(snap, "site.timezone", defaultTZ)
+	adminLocale := strings.TrimSpace(optionString(snap, "site.admin_locale", "auto"))
 	if adminLocale == "" {
 		adminLocale = "auto"
 	}
 	return SiteInfo{
-		Name:              s.GetString("site.name", "TypeDock"),
-		Description:       s.GetString("site.description", ""),
+		Name:              optionString(snap, "site.name", "TypeDock"),
+		Description:       optionString(snap, "site.description", ""),
 		Language:          lang,
 		AdminLocale:       adminLocale,
 		Timezone:          tz,
-		ActiveTheme:       s.GetString("theme.active", "default"),
-		HomeMode:          s.GetString("site.home_mode", "archive"),
-		HomePageID:        s.GetString("site.home_page_id", ""),
+		ActiveTheme:       optionString(snap, "theme.active", "default"),
+		HomeMode:          optionString(snap, "site.home_mode", "archive"),
+		HomePageID:        optionString(snap, "site.home_page_id", ""),
 		PostsArchiveSlug:  slug,
-		PostsArchiveLabel: s.GetString("site.posts_archive_label", "Posts"),
-		PostPermalinkMode: NormalizePermalinkMode(s.GetString("site.post_permalink_mode", PermalinkModeArchive)),
+		PostsArchiveLabel: optionString(snap, "site.posts_archive_label", "Posts"),
+		PostPermalinkMode: NormalizePermalinkMode(optionString(snap, "site.post_permalink_mode", PermalinkModeArchive)),
 		PostsPerPage:      ppp,
-		FaviconMediaID:    s.GetString("site.favicon_media_id", ""),
-		FaviconURL:        s.GetString("site.favicon_url", ""),
+		FaviconMediaID:    optionString(snap, "site.favicon_media_id", ""),
+		FaviconURL:        optionString(snap, "site.favicon_url", ""),
 	}
 }

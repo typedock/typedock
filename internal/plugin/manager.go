@@ -600,14 +600,27 @@ func normalizeSubPath(p string) string {
 
 // --- HTTP Dispatch & Redirect Middleware ---
 
+func isRedirectBypassPath(p string) bool {
+	return strings.HasPrefix(p, "/admin") ||
+		strings.HasPrefix(p, "/api/") ||
+		strings.HasPrefix(p, "/themes/") ||
+		strings.HasPrefix(p, "/uploads/") ||
+		p == "/healthz" ||
+		p == "/favicon.ico" ||
+		p == "/favicon.svg"
+}
+
 // RedirectMiddleware checks registered plugin redirect resolvers on public GET/HEAD requests.
 func (m *Manager) RedirectMiddleware() func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if (r.Method == http.MethodGet || r.Method == http.MethodHead) &&
-				!strings.HasPrefix(r.URL.Path, "/admin") &&
-				!strings.HasPrefix(r.URL.Path, "/api/") {
+			if (r.Method == http.MethodGet || r.Method == http.MethodHead) && !isRedirectBypassPath(r.URL.Path) {
 				m.mu.RLock()
+				if len(m.redirects) == 0 {
+					m.mu.RUnlock()
+					next.ServeHTTP(w, r)
+					return
+				}
 				resolvers := make([]registeredRedirect, len(m.redirects))
 				copy(resolvers, m.redirects)
 				m.mu.RUnlock()
