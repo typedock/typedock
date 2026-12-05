@@ -3,84 +3,10 @@ package admin
 import (
 	"net/http"
 	"strings"
-	"sync"
-	"time"
 
 	"github.com/typedock/typedock/internal/auth"
 	"github.com/typedock/typedock/internal/core"
 )
-
-const (
-	maxTwoFAAttempts = 5
-	twoFAWindow      = 15 * time.Minute
-)
-
-type twoFAAttemptState struct {
-	count     int
-	expiresAt time.Time
-}
-
-type twoFAAttemptLimiter struct {
-	mu       sync.Mutex
-	attempts map[string]twoFAAttemptState
-}
-
-func newTwoFAAttemptLimiter() *twoFAAttemptLimiter {
-	return &twoFAAttemptLimiter{
-		attempts: make(map[string]twoFAAttemptState),
-	}
-}
-
-func (l *twoFAAttemptLimiter) recordFailed(key string) int {
-	now := time.Now().UTC()
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	if l.attempts == nil {
-		l.attempts = make(map[string]twoFAAttemptState)
-	}
-	// Opportunistically prune expired entries so map stays bounded.
-	if len(l.attempts) > 1000 {
-		for k, v := range l.attempts {
-			if now.After(v.expiresAt) {
-				delete(l.attempts, k)
-			}
-		}
-	}
-	st := l.attempts[key]
-	if now.After(st.expiresAt) {
-		st = twoFAAttemptState{count: 0, expiresAt: now.Add(twoFAWindow)}
-	}
-	st.count++
-	l.attempts[key] = st
-	return st.count
-}
-
-func (l *twoFAAttemptLimiter) clear(key string) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	delete(l.attempts, key)
-}
-
-func (h *Handler) twoFAAttemptKey(r *http.Request, userID string) string {
-	if c, err := r.Cookie(auth.SessionCookieName); err == nil && c.Value != "" {
-		return userID + ":" + c.Value
-	}
-	return userID
-}
-
-func (h *Handler) recordFailed2FA(key string) int {
-	if h.twoFALimiter == nil {
-		return 1
-	}
-	return h.twoFALimiter.recordFailed(key)
-}
-
-func (h *Handler) clearFailed2FA(key string) {
-	if h.twoFALimiter == nil {
-		return
-	}
-	h.twoFALimiter.clear(key)
-}
 
 func (h *Handler) registerSecurityAndAPIRoutes(
 	mux *http.ServeMux,
@@ -113,6 +39,12 @@ func (h *Handler) handleLogin2FAGet(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, core.URL(r.Context(), "/admin/dashboard"), http.StatusFound)
 		return
 	}
+	if auth.IsUserLocked(u) {
+		h.Auth.DestroySession(w, r)
+		setFlash(w, r, "error", "Too many invalid 2FA attempts. Account temporarily locked. Please try again later.")
+		http.Redirect(w, r, core.URL(r.Context(), "/admin/login"), http.StatusFound)
+		return
+	}
 	h.render(w, r, "login_2fa.html", "", map[string]any{
 		"email":        u.Email,
 		"hide_sidebar": true,
@@ -125,14 +57,22 @@ func (h *Handler) handleLogin2FAPost(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, core.URL(r.Context(), "/admin/login"), http.StatusFound)
 		return
 	}
-	attemptKey := h.twoFAAttemptKey(r, u.ID)
+	if !u.TwoFactorEnabled || auth.TwoFactorVerified(r.Context()) {
+		http.Redirect(w, r, core.URL(r.Context(), "/admin/dashboard"), http.StatusFound)
+		return
+	}
+	if auth.IsUserLocked(u) {
+		h.Auth.DestroySession(w, r)
+		setFlash(w, r, "error", "Too many invalid 2FA attempts. Account temporarily locked. Please try again later.")
+		http.Redirect(w, r, core.URL(r.Context(), "/admin/login"), http.StatusFound)
+		return
+	}
 	code := strings.TrimSpace(r.FormValue("code"))
 	if !h.Auth.VerifyUserTOTP(u.ID, code) {
-		attempts := h.recordFailed2FA(attemptKey)
-		if attempts >= maxTwoFAAttempts {
-			h.clearFailed2FA(attemptKey)
+		_, locked, err := h.Auth.RecordFailed2FAAttempt(u.ID)
+		if err != nil || locked {
 			h.Auth.DestroySession(w, r)
-			setFlash(w, r, "error", "Too many invalid 2FA attempts. Please sign in again.")
+			setFlash(w, r, "error", "Too many invalid 2FA attempts. Account temporarily locked. Please try again later.")
 			http.Redirect(w, r, core.URL(r.Context(), "/admin/login"), http.StatusFound)
 			return
 		}
@@ -143,7 +83,7 @@ func (h *Handler) handleLogin2FAPost(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	h.clearFailed2FA(attemptKey)
+	_ = h.Auth.ClearLoginAttempts(u.ID)
 	_ = h.Auth.MarkSession2FAVerified(r)
 	http.Redirect(w, r, core.URL(r.Context(), "/admin/dashboard"), http.StatusFound)
 }

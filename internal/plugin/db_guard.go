@@ -14,10 +14,6 @@ var (
 
 	// Reject multi-statement queries and dangerous admin/meta commands or indirect views/triggers.
 	forbiddenSQLRe = regexp.MustCompile(`(?i)\b(attach|detach|pragma|vacuum|reindex|sqlite_master|sqlite_schema|sqlite_temp_master|sqlite_temp_schema|pg_catalog|information_schema|trigger|view|explain)\b`)
-	// Strip single-quoted string literals before scanning for keywords/tables.
-	sqlStringLitRe = regexp.MustCompile(`'(?:''|[^'])*'`)
-	// Strip SQL comments.
-	sqlCommentRe = regexp.MustCompile(`(?m)--.*$|/\*[\s\S]*?\*/`)
 )
 
 // ScopedDB restricts a plugin's SQL execution to tables prefixed with `plugin_<safe_slug>_`.
@@ -49,10 +45,135 @@ func (s *ScopedDB) Table(name string) string {
 	return s.prefix + clean
 }
 
+// stripSQLCommentsAndStrings performs a single-pass lexical scan over query so
+// comment markers inside quoted strings or identifiers (e.g. '--' or '/*') are
+// never misinterpreted as comments, and real SQL comments/string literals are
+// neutralized before keyword and table-reference inspection.
+func stripSQLCommentsAndStrings(query string) (string, error) {
+	var b strings.Builder
+	b.Grow(len(query))
+
+	for i := 0; i < len(query); {
+		ch := query[i]
+
+		// Single-quoted string literal: consume verbatim (handling '' escapes) and emit ''
+		if ch == '\'' {
+			i++
+			closed := false
+			backslashes := 0
+			for i < len(query) {
+				if query[i] == '\\' {
+					backslashes++
+					i++
+					continue
+				}
+				if query[i] == '\'' {
+					// Reject odd backslashes right before a quote because MySQL/Postgres E'...'
+					// treat \' as an escaped quote while SQLite treats it as closing the literal.
+					if backslashes%2 == 1 {
+						return "", errors.New("backslash-escaped quotes in string literals are not allowed")
+					}
+					i++
+					if i < len(query) && query[i] == '\'' {
+						backslashes = 0
+						i++
+						continue
+					}
+					closed = true
+					break
+				}
+				backslashes = 0
+				i++
+			}
+			if !closed {
+				return "", errors.New("unterminated string literal")
+			}
+			b.WriteString("''")
+			continue
+		}
+
+		// Reject PostgreSQL dollar-quoted string literals ($$...$$ or $tag$...$tag$)
+		// which could otherwise hide comment markers across dialects.
+		if ch == '$' && i+1 < len(query) {
+			next := query[i+1]
+			if next == '$' || (next >= 'a' && next <= 'z') || (next >= 'A' && next <= 'Z') || next == '_' {
+				return "", errors.New("dollar-quoted string literals are not allowed")
+			}
+		}
+
+		// Quoted identifiers ("...", `...`, [...]): preserve verbatim for identifier extraction
+		if ch == '"' || ch == '`' || ch == '[' {
+			closeCh := ch
+			if ch == '[' {
+				closeCh = ']'
+			}
+			start := i
+			i++
+			closed := false
+			for i < len(query) {
+				if query[i] == closeCh {
+					i++
+					if closeCh != ']' && i < len(query) && query[i] == closeCh {
+						i++
+						continue
+					}
+					closed = true
+					break
+				}
+				i++
+			}
+			if !closed {
+				return "", errors.New("unterminated quoted identifier")
+			}
+			b.WriteString(query[start:i])
+			continue
+		}
+
+		// Line comment: -- ... until newline or EOF
+		if ch == '-' && i+1 < len(query) && query[i+1] == '-' {
+			i += 2
+			for i < len(query) && query[i] != '\n' {
+				i++
+			}
+			b.WriteByte(' ')
+			continue
+		}
+
+		// Block comment: /* ... */ (reject MySQL executable conditional comments /*! ... */)
+		if ch == '/' && i+1 < len(query) && query[i+1] == '*' {
+			if i+2 < len(query) && query[i+2] == '!' {
+				return "", errors.New("conditional SQL comments are not allowed")
+			}
+			i += 2
+			closed := false
+			for i+1 < len(query) {
+				if query[i] == '*' && query[i+1] == '/' {
+					i += 2
+					closed = true
+					break
+				}
+				i++
+			}
+			if !closed {
+				return "", errors.New("unterminated block comment")
+			}
+			b.WriteByte(' ')
+			continue
+		}
+
+		b.WriteByte(ch)
+		i++
+	}
+
+	return b.String(), nil
+}
+
 // ValidateSQL ensures query is a single statement referencing only tables with s.prefix.
 func (s *ScopedDB) ValidateSQL(query string) error {
-	cleaned := sqlCommentRe.ReplaceAllString(query, " ")
-	noStrings := sqlStringLitRe.ReplaceAllString(cleaned, "''")
+	noStrings, err := stripSQLCommentsAndStrings(query)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrDisallowedSQL, err)
+	}
 	trimmed := strings.TrimSpace(strings.TrimRight(strings.TrimSpace(noStrings), ";"))
 	if trimmed == "" {
 		return fmt.Errorf("%w: empty query", ErrDisallowedSQL)

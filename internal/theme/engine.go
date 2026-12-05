@@ -49,8 +49,10 @@ type templateDep struct {
 // It also records the exact files read (and any absent active-theme override paths) so Engine can
 // validate cached templates with a few targeted os.Stat calls instead of walking entire directories.
 type fallbackLoader struct {
-	activeDir     string
-	defaultDir    string
+	activeDir  string
+	defaultDir string
+
+	mu            sync.Mutex
 	deps          []templateDep
 	seenDeps      map[string]bool
 	missingActive []string
@@ -58,6 +60,8 @@ type fallbackLoader struct {
 }
 
 func (l *fallbackLoader) recordMissing(p string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
 	if l.seenMissing == nil {
 		l.seenMissing = map[string]bool{}
 	}
@@ -68,6 +72,8 @@ func (l *fallbackLoader) recordMissing(p string) {
 }
 
 func (l *fallbackLoader) recordDep(p string, mt time.Time) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
 	if l.seenDeps == nil {
 		l.seenDeps = map[string]bool{}
 	}
@@ -75,6 +81,31 @@ func (l *fallbackLoader) recordDep(p string, mt time.Time) {
 		l.seenDeps[p] = true
 		l.deps = append(l.deps, templateDep{path: p, modTime: mt})
 	}
+}
+
+func (l *fallbackLoader) isFresh() bool {
+	l.mu.Lock()
+	deps := make([]templateDep, len(l.deps))
+	copy(deps, l.deps)
+	missing := make([]string, len(l.missingActive))
+	copy(missing, l.missingActive)
+	l.mu.Unlock()
+
+	if len(deps) == 0 {
+		return false
+	}
+	for _, d := range deps {
+		fi, err := os.Stat(d.path)
+		if err != nil || !fi.ModTime().Equal(d.modTime) {
+			return false
+		}
+	}
+	for _, p := range missing {
+		if _, err := os.Stat(p); err == nil {
+			return false
+		}
+	}
+	return true
 }
 
 func (l *fallbackLoader) Abs(base, name string) string {
@@ -133,27 +164,12 @@ func (l *fallbackLoader) Get(path string) (io.Reader, error) {
 }
 
 type cachedTemplate struct {
-	tpl           *pongo2.Template
-	deps          []templateDep
-	missingActive []string
+	tpl    *pongo2.Template
+	loader *fallbackLoader
 }
 
 func (c cachedTemplate) isFresh() bool {
-	if len(c.deps) == 0 {
-		return false
-	}
-	for _, d := range c.deps {
-		fi, err := os.Stat(d.path)
-		if err != nil || !fi.ModTime().Equal(d.modTime) {
-			return false
-		}
-	}
-	for _, p := range c.missingActive {
-		if _, err := os.Stat(p); err == nil {
-			return false
-		}
-	}
-	return true
+	return c.loader != nil && c.loader.isFresh()
 }
 
 // Engine renders Pongo2 dynamic theme layouts and component templates with per-file mtime auto-reload caching.
@@ -202,9 +218,8 @@ func (e *Engine) getTemplate(themeSlug, relPath string) (*pongo2.Template, error
 
 	e.mu.Lock()
 	e.cache[cacheKey] = cachedTemplate{
-		tpl:           tpl,
-		deps:          fl.deps,
-		missingActive: fl.missingActive,
+		tpl:    tpl,
+		loader: fl,
 	}
 	e.mu.Unlock()
 	return tpl, nil

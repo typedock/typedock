@@ -46,8 +46,6 @@ type Handler struct {
 	Mail           *mail.Service
 	OnConfigReload func() (*auth.Service, error)
 	tpl            *templateEngine
-
-	twoFALimiter *twoFAAttemptLimiter
 }
 
 func safeScriptJSON(v any) string {
@@ -65,9 +63,6 @@ func NewHandler(h Handler) (*Handler, error) {
 		return nil, err
 	}
 	h.tpl = tpl
-	if h.twoFALimiter == nil {
-		h.twoFALimiter = newTwoFAAttemptLimiter()
-	}
 	return &h, nil
 }
 

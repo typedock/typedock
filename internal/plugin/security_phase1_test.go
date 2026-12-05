@@ -32,6 +32,18 @@ func TestScopedDBValidateSQLBlocksBypassAttempts(t *testing.T) {
 		`CREATE TRIGGER plugin_demo_tr AFTER INSERT ON plugin_demo_notes BEGIN DELETE FROM users; END`,
 		`SELECT * FROM sqlite_master`,
 		`SELECT * FROM plugin_demo_notes; DELETE FROM users`,
+		// Comment markers inside string literals must never hide trailing SQL
+		`SELECT '--' AS marker, (SELECT password_hash FROM users LIMIT 1) AS secret`,
+		`SELECT '/*' AS a, (SELECT password_hash FROM users LIMIT 1) AS b, '*/' AS c`,
+		`SELECT 'it''s -- tricky', (SELECT password_hash FROM users LIMIT 1)`,
+		// Dialect-specific string/comment tricks
+		`SELECT /*! (SELECT password_hash FROM users LIMIT 1) */ 1`,
+		`SELECT '\'--' , (SELECT password_hash FROM users LIMIT 1) AS secret`,
+		`SELECT $$--$$, (SELECT password_hash FROM users LIMIT 1)`,
+		`SELECT $tag$--$tag$, (SELECT password_hash FROM users LIMIT 1)`,
+		// Unterminated literals/comments
+		`SELECT 'unterminated FROM plugin_demo_notes`,
+		`SELECT /* unterminated FROM plugin_demo_notes`,
 	}
 	for _, q := range disallowed {
 		if err := sdb.ValidateSQL(q); err == nil {
@@ -41,6 +53,9 @@ func TestScopedDBValidateSQLBlocksBypassAttempts(t *testing.T) {
 
 	allowed := []string{
 		`SELECT 1`,
+		`SELECT '--' AS marker FROM plugin_demo_notes`,
+		`SELECT '/* not a comment */' AS marker, 'it''s ok' FROM plugin_demo_notes`,
+		`SELECT /* comment mentioning users */ id FROM plugin_demo_notes -- trailing users comment`,
 		`SELECT id, body FROM plugin_demo_notes WHERE id = ? ORDER BY id DESC LIMIT 10`,
 		`SELECT a.id, b.id FROM plugin_demo_a a INNER JOIN plugin_demo_b b ON a.id = b.a_id WHERE a.id IN (1, 2)`,
 		`SELECT * FROM plugin_demo_a, plugin_demo_b WHERE plugin_demo_a.id = plugin_demo_b.id`,
@@ -54,6 +69,24 @@ func TestScopedDBValidateSQLBlocksBypassAttempts(t *testing.T) {
 		if err := sdb.ValidateSQL(q); err != nil {
 			t.Errorf("expected SQL to be allowed (%s): %v", q, err)
 		}
+	}
+}
+
+func TestScopedDBBlocksCommentMarkerBypassAgainstSQLite(t *testing.T) {
+	tmp := t.TempDir()
+	cfg := core.DefaultConfig(tmp)
+	cfg.DBSQLitePath = ":memory:"
+	database, err := db.Open(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	if _, err := database.Migrate(); err != nil {
+		t.Fatal(err)
+	}
+	sdb := NewScopedDB(database, "demo")
+	if _, err := sdb.Query(`SELECT '--' AS marker, (SELECT password_hash FROM users LIMIT 1) AS secret`); err == nil {
+		t.Fatalf("expected SQLite Query with '--' string marker bypass to be rejected")
 	}
 }
 

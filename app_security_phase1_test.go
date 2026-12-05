@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -57,10 +58,24 @@ func TestPhase1AdminSecurityFixesE2E(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv := httptest.NewServer(handler)
+	// When cgiMode is true, every HTTP request builds a brand-new handler instance sharing the DB,
+	// simulating CGI process-per-request / multi-worker FastCGI execution.
+	var cgiMode atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if cgiMode.Load() {
+			freshHandler, err := buildAppHandler(cfg, database, nil)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
+			freshHandler.ServeHTTP(w, r)
+			return
+		}
+		handler.ServeHTTP(w, r)
+	}))
 	defer srv.Close()
 
-	newLoggedInClient := func(email, password string) (*http.Client, string) {
+	attemptLogin := func(email, password string) (*http.Client, string, int) {
 		jar, _ := cookiejar.New(nil)
 		c := &http.Client{
 			Jar: jar,
@@ -87,8 +102,13 @@ func TestPhase1AdminSecurityFixesE2E(t *testing.T) {
 			t.Fatalf("POST login: %v", err)
 		}
 		resp.Body.Close()
-		if resp.StatusCode != http.StatusFound {
-			t.Fatalf("login failed for %s: status=%d", email, resp.StatusCode)
+		return c, csrf, resp.StatusCode
+	}
+
+	newLoggedInClient := func(email, password string) (*http.Client, string) {
+		c, csrf, status := attemptLogin(email, password)
+		if status != http.StatusFound {
+			t.Fatalf("login failed for %s: status=%d", email, status)
 		}
 		return c, csrf
 	}
@@ -234,7 +254,7 @@ func TestPhase1AdminSecurityFixesE2E(t *testing.T) {
 		t.Fatalf("restricted custom_html block survived revision restore by author: %s", restoredPost.Body)
 	}
 
-	// --- 4. 2FA login brute-force rate limit & 2FA disable re-auth ---
+	// --- 4. DB-backed 2FA login brute-force rate limit (works across CGI/FastCGI) & 2FA disable re-auth ---
 	secret, err := auth.GenerateTOTPSecret()
 	if err != nil {
 		t.Fatal(err)
@@ -247,9 +267,13 @@ func TestPhase1AdminSecurityFixesE2E(t *testing.T) {
 		t.Fatalf("EnableTOTP: %v", err)
 	}
 
+	// Enable CGI mode (new Handler instance per request) to prove 2FA attempt limits persist in DB.
+	cgiMode.Store(true)
+
 	// Sign in as admin -> redirected to /admin/login/2fa
 	twoFAClient, twoFACSRF := newLoggedInClient("admin@example.com", "adminpass123")
-	// 4 invalid attempts should stay on 2FA page (200), 5th should destroy session & redirect to /admin/login.
+	// 4 invalid attempts across fresh CGI handler instances should stay on 2FA page (200),
+	// and the 5th should lock the account, destroy the session, and redirect to /admin/login.
 	for attempt := 1; attempt <= 5; attempt++ {
 		r2, err := twoFAClient.PostForm(srv.URL+"/admin/login/2fa", url.Values{
 			"_csrf_token": {twoFACSRF},
@@ -277,6 +301,18 @@ func TestPhase1AdminSecurityFixesE2E(t *testing.T) {
 	if rCheck.StatusCode != http.StatusFound || !strings.HasSuffix(rCheck.Header.Get("Location"), "/admin/login") {
 		t.Fatalf("expected destroyed session to redirect to /admin/login, got %d loc=%q", rCheck.StatusCode, rCheck.Header.Get("Location"))
 	}
+
+	// Account must now be locked in DB: immediate password re-login must be rejected (200 with error, not 302).
+	_, _, lockedStatus := attemptLogin("admin@example.com", "adminpass123")
+	if lockedStatus != http.StatusOK {
+		t.Fatalf("expected locked account login to return 200 error page, got %d", lockedStatus)
+	}
+
+	// Clear lockout (simulating lockout window expiry) and switch back to persistent handler.
+	if err := authSvc.ClearLoginAttempts(adminUser.ID); err != nil {
+		t.Fatalf("ClearLoginAttempts: %v", err)
+	}
+	cgiMode.Store(false)
 
 	// Sign in again and complete 2FA with valid code.
 	adminClient, adminCSRF := newLoggedInClient("admin@example.com", "adminpass123")

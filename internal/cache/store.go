@@ -256,7 +256,7 @@ func (s *Store) putL1(safeNS, gen, key string, ent *Entry) {
 					oldestTime = ts
 				}
 			}
-			if oldestKey == "" {
+			if first {
 				break
 			}
 			delete(bucket.entries, oldestKey)
