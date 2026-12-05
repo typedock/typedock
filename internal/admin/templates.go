@@ -99,6 +99,7 @@ func (h *Handler) render(w http.ResponseWriter, r *http.Request, tplName, active
 			"favicon_media_id":    siteInfo.FaviconMediaID,
 			"favicon_url":         siteInfo.FaviconURL,
 		},
+		"base_path":               core.BasePath(r.Context()),
 		"admin_locale":            adminLocale,
 		"supported_admin_locales": SupportedAdminLocales,
 		"current_uri":             currentURI,

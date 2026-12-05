@@ -1,5 +1,11 @@
+import { adminUrl } from './base-path.js'
+
 function csrfToken() {
-  return document.querySelector('input[name="_csrf_token"]')?.value || ''
+  return (
+    document.querySelector('input[name="_csrf_token"]')?.value ||
+    document.querySelector('meta[name="csrf-token"]')?.getAttribute('content') ||
+    ''
+  )
 }
 
 export async function uploadImage(file) {
@@ -7,7 +13,7 @@ export async function uploadImage(file) {
   formData.append('file', file)
   formData.append('_csrf_token', csrfToken())
 
-  const resp = await fetch('/admin/api/media/upload', {
+  const resp = await fetch(adminUrl('/admin/api/media/upload'), {
     method: 'POST',
     body: formData,
     credentials: 'same-origin',

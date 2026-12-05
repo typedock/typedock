@@ -1,5 +1,6 @@
 import { Node } from '@tiptap/core'
 import { isolateFromProseMirror } from '../ui/dom-isolation.js'
+import { adminUrl, isSafeHttpUrl } from '../ui/base-path.js'
 
 function escapeHtml(str) {
   return String(str ?? '')
@@ -122,40 +123,41 @@ export const Embed = Node.create({
 
       const submitUrl = async (rawUrl) => {
         const url = (rawUrl || '').trim()
-        if (!url) return
+        if (!isSafeHttpUrl(url)) return
         const liveInput = dom.querySelector('input')
         if (liveInput) {
           liveInput.disabled = true
           liveInput.placeholder = 'Fetching embed…'
         }
+        const applyAttrs = (attrs) => {
+          if (typeof getPos !== 'function') return
+          const pos = getPos()
+          if (typeof pos !== 'number') return
+          editor
+            .chain()
+            .focus()
+            .setNodeSelection(pos)
+            .updateAttributes('embed', attrs)
+            .run()
+        }
         try {
-          const resp = await fetch(`/admin/api/oembed?url=${encodeURIComponent(url)}`, {
+          const resp = await fetch(adminUrl(`/admin/api/oembed?url=${encodeURIComponent(url)}`), {
             credentials: 'same-origin',
           })
           const data = resp.ok ? await resp.json() : {}
-          if (typeof getPos !== 'function') return
-          editor
-            .chain()
-            .focus()
-            .updateAttributes('embed', {
-              url,
-              provider: data.provider_name?.toLowerCase() || null,
-              html: data.html || `<a href="${escapeHtml(url)}" target="_blank" rel="noopener">${escapeHtml(url)}</a>`,
-              width: data.width || null,
-              height: data.height || null,
-            })
-            .run()
+          applyAttrs({
+            url,
+            provider: data.provider_name?.toLowerCase() || null,
+            html: data.html || `<a href="${escapeHtml(url)}" target="_blank" rel="noopener">${escapeHtml(url)}</a>`,
+            width: data.width || null,
+            height: data.height || null,
+          })
         } catch (err) {
           console.error('[embed] oEmbed fetch failed', err)
-          if (typeof getPos !== 'function') return
-          editor
-            .chain()
-            .focus()
-            .updateAttributes('embed', {
-              url,
-              html: `<a href="${escapeHtml(url)}" target="_blank" rel="noopener">${escapeHtml(url)}</a>`,
-            })
-            .run()
+          applyAttrs({
+            url,
+            html: `<a href="${escapeHtml(url)}" target="_blank" rel="noopener">${escapeHtml(url)}</a>`,
+          })
         }
       }
 

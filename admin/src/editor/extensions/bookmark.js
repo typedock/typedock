@@ -1,5 +1,6 @@
 import { Node } from '@tiptap/core'
 import { isolateFromProseMirror } from '../ui/dom-isolation.js'
+import { adminUrl, isSafeHttpUrl } from '../ui/base-path.js'
 
 function escapeHtml(str) {
   return String(str ?? '')
@@ -74,33 +75,38 @@ export const Bookmark = Node.create({
 
       const submitUrl = async (rawUrl) => {
         const url = (rawUrl || '').trim()
-        if (!url) return
+        if (!isSafeHttpUrl(url)) return
         const liveInput = dom.querySelector('[data-bookmark-input]')
         if (liveInput) {
           liveInput.disabled = true
           liveInput.placeholder = 'Fetching preview…'
         }
+        const applyAttrs = (attrs) => {
+          if (typeof getPos !== 'function') return
+          const pos = getPos()
+          if (typeof pos !== 'number') return
+          editor
+            .chain()
+            .focus()
+            .setNodeSelection(pos)
+            .updateAttributes('bookmark', attrs)
+            .run()
+        }
         try {
-          const resp = await fetch(`/admin/api/ogp?url=${encodeURIComponent(url)}`, {
+          const resp = await fetch(adminUrl(`/admin/api/ogp?url=${encodeURIComponent(url)}`), {
             credentials: 'same-origin',
             headers: { 'X-CSRF-Token': fetchCsrf() },
           })
           const ogp = resp.ok ? await resp.json() : {}
-          if (typeof getPos !== 'function') return
-          editor
-            .chain()
-            .focus()
-            .updateAttributes('bookmark', {
-              url,
-              title: ogp.title || url,
-              description: ogp.description || null,
-              thumbnail: ogp.image || null,
-              favicon: ogp.favicon || null,
-            })
-            .run()
+          applyAttrs({
+            url,
+            title: ogp.title || url,
+            description: ogp.description || null,
+            thumbnail: ogp.image || null,
+            favicon: ogp.favicon || null,
+          })
         } catch (err) {
-          if (typeof getPos !== 'function') return
-          editor.chain().focus().updateAttributes('bookmark', { url, title: url }).run()
+          applyAttrs({ url, title: url })
         }
       }
 
