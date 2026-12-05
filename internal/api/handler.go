@@ -41,13 +41,13 @@ func (h *Handler) Register(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/v1/posts/{id}", h.withAPIKey("posts:read", func(w http.ResponseWriter, r *http.Request, u *auth.User, k *auth.APIKey) {
 		h.handleContentGet(w, r, "post")
 	}))
-	mux.HandleFunc("PUT /api/v1/posts/{id}", h.withAPIKey("posts:read", func(w http.ResponseWriter, r *http.Request, u *auth.User, k *auth.APIKey) {
+	mux.HandleFunc("PUT /api/v1/posts/{id}", h.withAPIKey("", func(w http.ResponseWriter, r *http.Request, u *auth.User, k *auth.APIKey) {
 		h.handleContentUpdate(w, r, u, k, "post")
 	}))
-	mux.HandleFunc("PATCH /api/v1/posts/{id}", h.withAPIKey("posts:read", func(w http.ResponseWriter, r *http.Request, u *auth.User, k *auth.APIKey) {
+	mux.HandleFunc("PATCH /api/v1/posts/{id}", h.withAPIKey("", func(w http.ResponseWriter, r *http.Request, u *auth.User, k *auth.APIKey) {
 		h.handleContentUpdate(w, r, u, k, "post")
 	}))
-	mux.HandleFunc("DELETE /api/v1/posts/{id}", h.withAPIKey("posts:read", func(w http.ResponseWriter, r *http.Request, u *auth.User, k *auth.APIKey) {
+	mux.HandleFunc("DELETE /api/v1/posts/{id}", h.withAPIKey("", func(w http.ResponseWriter, r *http.Request, u *auth.User, k *auth.APIKey) {
 		h.handleContentDelete(w, r, u, k, "post")
 	}))
 
@@ -61,13 +61,13 @@ func (h *Handler) Register(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/v1/pages/{id}", h.withAPIKey("pages:read", func(w http.ResponseWriter, r *http.Request, u *auth.User, k *auth.APIKey) {
 		h.handleContentGet(w, r, "page")
 	}))
-	mux.HandleFunc("PUT /api/v1/pages/{id}", h.withAPIKey("pages:read", func(w http.ResponseWriter, r *http.Request, u *auth.User, k *auth.APIKey) {
+	mux.HandleFunc("PUT /api/v1/pages/{id}", h.withAPIKey("", func(w http.ResponseWriter, r *http.Request, u *auth.User, k *auth.APIKey) {
 		h.handleContentUpdate(w, r, u, k, "page")
 	}))
-	mux.HandleFunc("PATCH /api/v1/pages/{id}", h.withAPIKey("pages:read", func(w http.ResponseWriter, r *http.Request, u *auth.User, k *auth.APIKey) {
+	mux.HandleFunc("PATCH /api/v1/pages/{id}", h.withAPIKey("", func(w http.ResponseWriter, r *http.Request, u *auth.User, k *auth.APIKey) {
 		h.handleContentUpdate(w, r, u, k, "page")
 	}))
-	mux.HandleFunc("DELETE /api/v1/pages/{id}", h.withAPIKey("pages:read", func(w http.ResponseWriter, r *http.Request, u *auth.User, k *auth.APIKey) {
+	mux.HandleFunc("DELETE /api/v1/pages/{id}", h.withAPIKey("", func(w http.ResponseWriter, r *http.Request, u *auth.User, k *auth.APIKey) {
 		h.handleContentDelete(w, r, u, k, "page")
 	}))
 
@@ -75,7 +75,7 @@ func (h *Handler) Register(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/v1/media", h.withAPIKey("media:read", h.handleMediaList))
 	mux.HandleFunc("POST /api/v1/media", h.withAPIKey("media:upload", h.handleMediaUpload))
 	mux.HandleFunc("GET /api/v1/media/{id}", h.withAPIKey("media:read", h.handleMediaGet))
-	mux.HandleFunc("DELETE /api/v1/media/{id}", h.withAPIKey("media:delete_own", h.handleMediaDelete))
+	mux.HandleFunc("DELETE /api/v1/media/{id}", h.withAPIKey("", h.handleMediaDelete))
 }
 
 type authedHandler func(w http.ResponseWriter, r *http.Request, u *auth.User, k *auth.APIKey)
@@ -147,7 +147,11 @@ type contentPayload struct {
 	Title           *string  `json:"title"`
 	Slug            *string  `json:"slug"`
 	Body            *string  `json:"body"`
+	BodyMarkdown    *string  `json:"body_markdown"`
 	Excerpt         *string  `json:"excerpt"`
+	ParentID        *string  `json:"parent_id"`
+	Template        *string  `json:"template"`
+	Layout          *string  `json:"layout"`
 	Status          *string  `json:"status"`
 	PublishedAt     *string  `json:"published_at"`
 	ScheduledAt     *string  `json:"scheduled_at"`
@@ -156,6 +160,19 @@ type contentPayload struct {
 	OGImageID       *string  `json:"og_image_id"`
 	SEOTitle        *string  `json:"seo_title"`
 	MetaDescription *string  `json:"meta_description"`
+	CanonicalURL    *string  `json:"canonical_url"`
+	Robots          *string  `json:"robots"`
+}
+
+func sanitizeCanonicalURL(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if strings.HasPrefix(s, "https://") || strings.HasPrefix(s, "http://") || (strings.HasPrefix(s, "/") && !strings.HasPrefix(s, "//")) {
+		return s
+	}
+	return ""
 }
 
 func (h *Handler) handleContentList(w http.ResponseWriter, r *http.Request, postType string) {
@@ -234,12 +251,21 @@ func (h *Handler) handleContentCreate(w http.ResponseWriter, r *http.Request, u 
 		})
 	}
 
+	parentID := ""
+	if postType == "page" {
+		parentID = strings.TrimSpace(strVal(payload.ParentID))
+	}
+
 	created, err := h.Posts.Create(content.PostInput{
 		PostType:        postType,
 		Title:           title,
 		Slug:            strVal(payload.Slug),
 		Body:            body,
+		BodyMarkdown:    strVal(payload.BodyMarkdown),
 		Excerpt:         strVal(payload.Excerpt),
+		ParentID:        parentID,
+		Template:        strings.TrimSpace(strVal(payload.Template)),
+		Layout:          strings.TrimSpace(strVal(payload.Layout)),
 		Status:          status,
 		AuthorID:        u.ID,
 		PublishedAt:     strVal(payload.PublishedAt),
@@ -249,6 +275,8 @@ func (h *Handler) handleContentCreate(w http.ResponseWriter, r *http.Request, u 
 		OGImageID:       strVal(payload.OGImageID),
 		SEOTitle:        strVal(payload.SEOTitle),
 		MetaDescription: strVal(payload.MetaDescription),
+		CanonicalURL:    sanitizeCanonicalURL(strVal(payload.CanonicalURL)),
+		Robots:          strings.TrimSpace(strVal(payload.Robots)),
 		SaveRevision:    true,
 	})
 	if err != nil {
@@ -305,9 +333,33 @@ func (h *Handler) handleContentUpdate(w http.ResponseWriter, r *http.Request, u 
 			return auth.Can(u, cap)
 		})
 	}
+	bodyMarkdown := existing.BodyMarkdown
+	if payload.BodyMarkdown != nil {
+		bodyMarkdown = *payload.BodyMarkdown
+	}
 	excerpt := existing.Excerpt
 	if payload.Excerpt != nil {
 		excerpt = *payload.Excerpt
+	}
+	parentID := existing.ParentID
+	if postType == "page" && payload.ParentID != nil {
+		parentID = strings.TrimSpace(*payload.ParentID)
+	}
+	template := existing.Template
+	if payload.Template != nil {
+		template = strings.TrimSpace(*payload.Template)
+	}
+	layout := existing.Layout
+	if payload.Layout != nil {
+		layout = strings.TrimSpace(*payload.Layout)
+	}
+	canonicalURL := existing.CanonicalURL
+	if payload.CanonicalURL != nil {
+		canonicalURL = sanitizeCanonicalURL(*payload.CanonicalURL)
+	}
+	robots := existing.Robots
+	if payload.Robots != nil {
+		robots = strings.TrimSpace(*payload.Robots)
 	}
 	status := existing.Status
 	if payload.Status != nil {
@@ -337,7 +389,11 @@ func (h *Handler) handleContentUpdate(w http.ResponseWriter, r *http.Request, u 
 		Title:           title,
 		Slug:            slug,
 		Body:            body,
+		BodyMarkdown:    bodyMarkdown,
 		Excerpt:         excerpt,
+		ParentID:        parentID,
+		Template:        template,
+		Layout:          layout,
 		Status:          status,
 		AuthorID:        existing.AuthorID,
 		PublishedAt:     coalescePtr(payload.PublishedAt, existing.PublishedAt),
@@ -347,6 +403,8 @@ func (h *Handler) handleContentUpdate(w http.ResponseWriter, r *http.Request, u 
 		OGImageID:       coalescePtr(payload.OGImageID, existing.OGImageID),
 		SEOTitle:        coalescePtr(payload.SEOTitle, existing.SEOTitle),
 		MetaDescription: coalescePtr(payload.MetaDescription, existing.MetaDescription),
+		CanonicalURL:    canonicalURL,
+		Robots:          robots,
 		SaveRevision:    true,
 	})
 	if err != nil {
@@ -430,9 +488,14 @@ func (h *Handler) handleMediaGet(w http.ResponseWriter, r *http.Request, u *auth
 }
 
 func (h *Handler) handleMediaUpload(w http.ResponseWriter, r *http.Request, u *auth.User, k *auth.APIKey) {
-	if err := r.ParseMultipartForm(32 << 20); err != nil {
+	const maxBody = (32 << 20) + (1 << 20)
+	r.Body = http.MaxBytesReader(w, r.Body, maxBody)
+	if err := r.ParseMultipartForm(8 << 20); err != nil {
 		writeJSONError(w, http.StatusBadRequest, "multipart form required")
 		return
+	}
+	if r.MultipartForm != nil {
+		defer func() { _ = r.MultipartForm.RemoveAll() }()
 	}
 	f, hdr, err := r.FormFile("file")
 	if err != nil {
@@ -460,7 +523,9 @@ func (h *Handler) handleMediaDelete(w http.ResponseWriter, r *http.Request, u *a
 		writeJSONError(w, http.StatusNotFound, "media not found")
 		return
 	}
-	if !auth.Can(u, "media:manage_any") && item.UploadedBy != u.ID {
+	canManageAny := auth.Can(u, "media:manage_any") && k.Allows("media:manage_any")
+	canDeleteOwn := auth.Can(u, "media:delete_own") && k.Allows("media:delete_own") && item.UploadedBy != "" && item.UploadedBy == u.ID
+	if !canManageAny && !canDeleteOwn {
 		writeJSONError(w, http.StatusForbidden, "cannot delete media uploaded by another user")
 		return
 	}

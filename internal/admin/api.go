@@ -19,9 +19,17 @@ import (
 )
 
 func (h *Handler) handleAPIMediaUpload(w http.ResponseWriter, r *http.Request) {
-	if err := r.ParseMultipartForm(h.Config.UploadMaxBytes); err != nil {
+	maxBytes := int64(16 << 20)
+	if h.Config != nil && h.Config.UploadMaxBytes > 0 {
+		maxBytes = h.Config.UploadMaxBytes
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxBytes+(1<<20))
+	if err := r.ParseMultipartForm(8 << 20); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid multipart upload"})
 		return
+	}
+	if r.MultipartForm != nil {
+		defer func() { _ = r.MultipartForm.RemoveAll() }()
 	}
 	file, header, err := r.FormFile("file")
 	if err != nil {
@@ -193,8 +201,13 @@ func writeJSON(w http.ResponseWriter, status int, payload any) {
 }
 
 var (
-	titleTagRe = regexp.MustCompile(`(?is)<title[^>]*>(.*?)</title>`)
-	metaTagRe  = regexp.MustCompile(`(?is)<meta\s+[^>]+>`)
+	titleTagRe    = regexp.MustCompile(`(?is)<title[^>]*>(.*?)</title>`)
+	metaTagRe     = regexp.MustCompile(`(?is)<meta\s+[^>]+>`)
+	attrRegexByNm = map[string]*regexp.Regexp{
+		"property": regexp.MustCompile(`(?i)\bproperty\s*=\s*(?:"([^"]*)"|'([^']*)')`),
+		"name":     regexp.MustCompile(`(?i)\bname\s*=\s*(?:"([^"]*)"|'([^']*)')`),
+		"content":  regexp.MustCompile(`(?i)\bcontent\s*=\s*(?:"([^"]*)"|'([^']*)')`),
+	}
 )
 
 func extractHTMLTitle(doc string) string {
@@ -218,7 +231,10 @@ func extractMeta(doc, attrName, attrValue string) string {
 }
 
 func extractAttr(tag, name string) string {
-	re := regexp.MustCompile(`(?i)\b` + regexp.QuoteMeta(name) + `\s*=\s*(?:"([^"]*)"|'([^']*)')`)
+	re, ok := attrRegexByNm[strings.ToLower(name)]
+	if !ok {
+		re = regexp.MustCompile(`(?i)\b` + regexp.QuoteMeta(name) + `\s*=\s*(?:"([^"]*)"|'([^']*)')`)
+	}
 	if m := re.FindStringSubmatch(tag); len(m) == 3 {
 		if m[1] != "" {
 			return m[1]
@@ -237,7 +253,11 @@ func resolveRelURL(base *url.URL, raw string) string {
 	if err != nil {
 		return ""
 	}
-	return base.ResolveReference(ref).String()
+	resolved := base.ResolveReference(ref)
+	if resolved.Scheme != "http" && resolved.Scheme != "https" {
+		return ""
+	}
+	return resolved.String()
 }
 
 func firstNonEmpty(vals ...string) string {

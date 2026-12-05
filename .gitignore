@@ -20,11 +20,12 @@
 /public/uploads/*
 !/public/uploads/.gitkeep
 
-# IDE / OS
+# IDE / OS / local browser scratch
 .DS_Store
 .idea/
 .vscode/
 *.swp
+/.playwright-cli/
 
 # Workspace tooling & internal planning notes
 /skills/

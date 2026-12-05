@@ -53,19 +53,23 @@ func (s *SettingsService) All(m *Manifest) map[string]map[string]any {
 	return merged
 }
 
-// Get retrieves a dotted setting like "typography.font_family" with fallback def.
-func (s *SettingsService) Get(m *Manifest, dottedKey string, def any) any {
-	all := s.All(m)
+// LookupSetting reads a dotted setting key like "typography.font_family" from an already merged settings map.
+func LookupSetting(merged map[string]map[string]any, dottedKey string, def any) any {
 	parts := strings.SplitN(dottedKey, ".", 2)
 	if len(parts) != 2 {
 		return def
 	}
-	if gm, ok := all[parts[0]]; ok {
+	if gm, ok := merged[parts[0]]; ok {
 		if v, exists := gm[parts[1]]; exists && v != nil && v != "" {
 			return v
 		}
 	}
 	return def
+}
+
+// Get retrieves a dotted setting like "typography.font_family" with fallback def.
+func (s *SettingsService) Get(m *Manifest, dottedKey string, def any) any {
+	return LookupSetting(s.All(m), dottedKey, def)
 }
 
 // Save stores user-submitted theme settings for slug.

@@ -48,6 +48,15 @@ type Handler struct {
 	tpl            *templateEngine
 }
 
+func safeScriptJSON(v any) string {
+	b, _ := json.Marshal(v)
+	s := string(b)
+	s = strings.ReplaceAll(s, "</", `<\/`)
+	s = strings.ReplaceAll(s, "\u2028", "\\u2028")
+	s = strings.ReplaceAll(s, "\u2029", "\\u2029")
+	return s
+}
+
 func NewHandler(h Handler) (*Handler, error) {
 	tpl, err := newTemplateEngine()
 	if err != nil {
@@ -382,7 +391,7 @@ func (h *Handler) renderPostEditor(w http.ResponseWriter, r *http.Request, p *co
 		}
 		compCatalog[d.Type] = d.EditorSchema()
 	}
-	compJSON, _ := json.Marshal(compCatalog)
+	compJSONSafe := safeScriptJSON(compCatalog)
 
 	h.render(w, r, "posts_edit.html", nav, map[string]any{
 		"post":                p,
@@ -408,14 +417,14 @@ func (h *Handler) renderPostEditor(w http.ResponseWriter, r *http.Request, p *co
 		"can_manage_categories": auth.Can(u, "categories:manage"),
 		"can_manage_tags":       auth.Can(u, "tags:manage"),
 		"revisions":             revisions,
-		"component_defs_json": string(compJSON),
+		"component_defs_json": compJSONSafe,
 		"ai_writing_enabled":  h.Plugins != nil && h.Plugins.IsEnabled("simple-ai-writing"),
 	})
 }
 
 func (h *Handler) handlePostCreate(w http.ResponseWriter, r *http.Request) {
 	u := auth.CurrentUser(r.Context())
-	in, removed := h.parsePostForm(r, u)
+	in, removed := h.parsePostForm(r, u, "")
 	in.AuthorID = u.ID
 	in.SaveRevision = true
 
@@ -450,7 +459,7 @@ func (h *Handler) handlePostUpdate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	in, removed := h.parsePostForm(r, u)
+	in, removed := h.parsePostForm(r, u, existing.PostType)
 	in.AuthorID = u.ID
 	in.SaveRevision = true
 
@@ -467,9 +476,12 @@ func (h *Handler) handlePostUpdate(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, core.URL(r.Context(), "/admin/posts/"+id+"/edit"), http.StatusFound)
 }
 
-func (h *Handler) parsePostForm(r *http.Request, u *auth.User) (content.PostInput, []string) {
+func (h *Handler) parsePostForm(r *http.Request, u *auth.User, forcedPostType string) (content.PostInput, []string) {
 	_ = r.ParseForm()
-	postType := r.FormValue("post_type")
+	postType := forcedPostType
+	if postType == "" {
+		postType = r.FormValue("post_type")
+	}
 	if postType != "page" {
 		postType = "post"
 	}
@@ -550,7 +562,7 @@ func sanitizeCanonicalInput(raw string) string {
 	if s == "" {
 		return ""
 	}
-	if strings.HasPrefix(s, "https://") || strings.HasPrefix(s, "http://") || strings.HasPrefix(s, "/") {
+	if strings.HasPrefix(s, "https://") || strings.HasPrefix(s, "http://") || (strings.HasPrefix(s, "/") && !strings.HasPrefix(s, "//")) {
 		return s
 	}
 	return ""
@@ -576,10 +588,25 @@ func (h *Handler) handlePostRevisionRestore(w http.ResponseWriter, r *http.Reque
 		http.Error(w, "403 Forbidden", http.StatusForbidden)
 		return
 	}
-	if _, err := h.Posts.RestoreRevision(id, revID, u.ID); err != nil {
+	var removed []string
+	filterFn := func(rawBody string) string {
+		if h.Components == nil {
+			return rawBody
+		}
+		filtered, rem := content.FilterUnsafeBlocks(rawBody, h.Components.RequiredCapability, func(cap string) bool {
+			return auth.Can(u, cap)
+		})
+		removed = rem
+		return filtered
+	}
+	if _, err := h.Posts.RestoreRevisionFiltered(id, revID, u.ID, filterFn); err != nil {
 		setFlash(w, r, "error", err.Error())
 	} else {
-		setFlash(w, r, "success", "Revision restored (previous version saved to history).")
+		msg := "Revision restored (previous version saved to history)."
+		if len(removed) > 0 {
+			msg += " Removed restricted blocks: " + strings.Join(removed, ", ")
+		}
+		setFlash(w, r, "success", msg)
 	}
 	http.Redirect(w, r, core.URL(r.Context(), "/admin/posts/"+id+"/edit"), http.StatusFound)
 }
@@ -647,10 +674,18 @@ func (h *Handler) handleMediaIndex(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handleMediaUploadForm(w http.ResponseWriter, r *http.Request) {
-	if err := r.ParseMultipartForm(h.Config.UploadMaxBytes); err != nil {
+	maxBytes := int64(16 << 20)
+	if h.Config != nil && h.Config.UploadMaxBytes > 0 {
+		maxBytes = h.Config.UploadMaxBytes
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxBytes+(1<<20))
+	if err := r.ParseMultipartForm(8 << 20); err != nil {
 		setFlash(w, r, "error", "Failed to read upload.")
 		http.Redirect(w, r, core.URL(r.Context(), "/admin/media"), http.StatusFound)
 		return
+	}
+	if r.MultipartForm != nil {
+		defer func() { _ = r.MultipartForm.RemoveAll() }()
 	}
 	file, hdr, err := r.FormFile("file")
 	if err != nil {
@@ -669,8 +704,27 @@ func (h *Handler) handleMediaUploadForm(w http.ResponseWriter, r *http.Request) 
 }
 
 func (h *Handler) handleMediaDelete(w http.ResponseWriter, r *http.Request) {
-	_ = h.Media.Delete(r.PathValue("id"))
-	setFlash(w, r, "success", "Media deleted.")
+	id := r.PathValue("id")
+	item, err := h.Media.GetByID(id, "")
+	if err != nil {
+		setFlash(w, r, "error", "Failed to load media.")
+		http.Redirect(w, r, core.URL(r.Context(), "/admin/media"), http.StatusFound)
+		return
+	}
+	if item == nil {
+		http.NotFound(w, r)
+		return
+	}
+	u := auth.CurrentUser(r.Context())
+	if !auth.Can(u, "media:manage_any") && (item.UploadedBy == "" || item.UploadedBy != u.ID) {
+		http.Error(w, "403 Forbidden", http.StatusForbidden)
+		return
+	}
+	if err := h.Media.Delete(id); err != nil {
+		setFlash(w, r, "error", "Failed to delete media.")
+	} else {
+		setFlash(w, r, "success", "Media deleted.")
+	}
 	http.Redirect(w, r, core.URL(r.Context(), "/admin/media"), http.StatusFound)
 }
 
@@ -1135,7 +1189,7 @@ func (h *Handler) handleSlotsIndex(w http.ResponseWriter, r *http.Request) {
 			"paramsHint":  strings.Join(paramHints, " / "),
 		}
 	}
-	compMetaBytes, _ := json.Marshal(compMeta)
+	compMetaSafe := safeScriptJSON(compMeta)
 
 	customCountBySlot := map[string]int{}
 	for _, pl := range placements {
@@ -1200,7 +1254,7 @@ func (h *Handler) handleSlotsIndex(w http.ResponseWriter, r *http.Request) {
 		"theme_manifest":       m,
 		"slot_names":           slotNames,
 		"components":           comps,
-		"components_meta_json": string(compMetaBytes),
+		"components_meta_json": compMetaSafe,
 		"placements":           placementRows,
 		"edit_placement":       editPlacement,
 	})
@@ -1283,9 +1337,34 @@ func (h *Handler) handleSlotDelete(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) handleSettingsGeneralGet(w http.ResponseWriter, r *http.Request) {
 	pages, _, _ := h.Posts.List(content.PostFilter{PostType: "page", Status: "published", Limit: 100})
+	siteInfo := h.Site.Info()
+	favMediaID := strings.TrimSpace(siteInfo.FaviconMediaID)
+	favPreviewURL := strings.TrimSpace(siteInfo.FaviconURL)
+	if favPreviewURL == "" && favMediaID != "" && h.Media != nil {
+		if item, err := h.Media.GetByID(favMediaID, ""); err == nil && item != nil {
+			favPreviewURL = item.URL
+		}
+	}
+	if favPreviewURL != "" {
+		bp := core.BasePath(r.Context())
+		if bp == "" || !strings.HasPrefix(favPreviewURL, bp+"/") {
+			favPreviewURL = core.URL(r.Context(), favPreviewURL)
+		}
+	}
+	publicDir := ""
+	if h.Config != nil {
+		publicDir = h.Config.PublicDir
+	}
+	defaultFaviconURL := core.AppendVersionQuery(
+		core.URL(r.Context(), core.DefaultFaviconPath),
+		core.SafeAssetVersion(publicDir, core.DefaultFaviconPath),
+	)
 	h.render(w, r, "settings_general.html", "settings", map[string]any{
-		"pages":     pages,
-		"timezones": CommonTimezones,
+		"pages":               pages,
+		"timezones":           CommonTimezones,
+		"favicon_media_id":    favMediaID,
+		"favicon_preview_url": favPreviewURL,
+		"default_favicon_url": defaultFaviconURL,
 	})
 }
 
@@ -1340,6 +1419,19 @@ func (h *Handler) handleSettingsGeneralPost(w http.ResponseWriter, r *http.Reque
 	_ = h.Site.Set("site.posts_archive_label", strings.TrimSpace(r.FormValue("posts_archive_label")), "general")
 	_ = h.Site.Set("site.post_permalink_mode", permalinkMode, "general")
 	_ = h.Site.Set("site.posts_per_page", ppp, "general")
+
+	if _, hasFavField := r.PostForm["favicon_media_id"]; hasFavField {
+		favMediaID := strings.TrimSpace(r.FormValue("favicon_media_id"))
+		if favMediaID == "" {
+			_ = h.Site.Set("site.favicon_media_id", "", "general")
+			_ = h.Site.Set("site.favicon_url", "", "general")
+		} else if h.Media != nil {
+			if item, err := h.Media.GetByID(favMediaID, ""); err == nil && item != nil && strings.HasPrefix(item.MimeType, "image/") {
+				_ = h.Site.Set("site.favicon_media_id", item.ID, "general")
+				_ = h.Site.Set("site.favicon_url", item.URL, "general")
+			}
+		}
+	}
 
 	setFlash(w, r, "success", "General settings saved.")
 	http.Redirect(w, r, core.URL(r.Context(), "/admin/settings/general"), http.StatusFound)

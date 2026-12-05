@@ -530,6 +530,11 @@ func (s *PostService) GetRevision(postID, revID string) (*PostRevision, error) {
 
 // RestoreRevision saves the current post state as a safety revision and restores title & body from revID.
 func (s *PostService) RestoreRevision(postID, revID, authorID string) (*Post, error) {
+	return s.RestoreRevisionFiltered(postID, revID, authorID, nil)
+}
+
+// RestoreRevisionFiltered restores a revision while allowing callers to sanitize the restored body (e.g. RBAC block filtering).
+func (s *PostService) RestoreRevisionFiltered(postID, revID, authorID string, filterBody func(string) string) (*Post, error) {
 	existing, err := s.GetByID(postID)
 	if err != nil {
 		return nil, err
@@ -547,10 +552,15 @@ func (s *PostService) RestoreRevision(postID, revID, authorID string) (*Post, er
 	// Save a safety snapshot before overwriting
 	_ = s.createRevision(existing.ID, existing.Title, existing.Body, existing.BodyMarkdown, authorID)
 
+	restoredBody := rev.Body
+	if filterBody != nil {
+		restoredBody = filterBody(restoredBody)
+	}
+
 	now := core.NowUTC()
 	_, err = s.db.Exec(`
 		UPDATE posts SET title = ?, body = ?, body_markdown = ?, updated_at = ? WHERE id = ?
-	`, rev.Title, nullStr(rev.Body), nullStr(rev.BodyMarkdown), now, postID)
+	`, rev.Title, nullStr(restoredBody), nullStr(rev.BodyMarkdown), now, postID)
 	if err != nil {
 		return nil, err
 	}

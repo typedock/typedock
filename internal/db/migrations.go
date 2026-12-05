@@ -532,6 +532,22 @@ func allMigrations() []Migration {
 			Name:    "MigrateLegacyAfterPostSlot",
 			Fn:      migrateLegacyAfterPostSlot,
 		},
+		{
+			Version: "20240001000024",
+			Name:    "AddPerformanceIndexes",
+			SQL: []string{
+				`CREATE INDEX ix_post_categories_category_post ON post_categories (category_id, post_id)`,
+				`CREATE INDEX ix_post_tags_tag_post ON post_tags (tag_id, post_id)`,
+				`CREATE INDEX ix_posts_type_slug ON posts (post_type, slug)`,
+				`CREATE INDEX ix_posts_author_type_status ON posts (author_id, post_type, status)`,
+				`CREATE INDEX ix_posts_parent ON posts (parent_id)`,
+				`CREATE INDEX ix_posts_status_scheduled ON posts (status, scheduled_at)`,
+				`CREATE INDEX ix_post_revisions_post_created ON post_revisions (post_id, created_at)`,
+				`CREATE INDEX ix_sessions_expires ON sessions (expires_at)`,
+				`CREATE INDEX ix_sessions_user ON sessions (user_id)`,
+				`CREATE INDEX ix_media_uploaded_created ON media (uploaded_by, created_at)`,
+			},
+		},
 	}
 }
 

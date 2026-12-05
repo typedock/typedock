@@ -50,14 +50,16 @@ type Item struct {
 }
 
 var allowedMimeExt = map[string]string{
-	"image/jpeg":      ".jpg",
-	"image/png":       ".png",
-	"image/gif":       ".gif",
-	"image/webp":      ".webp",
-	"application/pdf": ".pdf",
-	"audio/mpeg":      ".mp3",
-	"video/mp4":       ".mp4",
-	"text/plain":      ".txt",
+	"image/jpeg":               ".jpg",
+	"image/png":                ".png",
+	"image/gif":                ".gif",
+	"image/webp":               ".webp",
+	"image/x-icon":             ".ico",
+	"image/vnd.microsoft.icon": ".ico",
+	"application/pdf":          ".pdf",
+	"audio/mpeg":               ".mp3",
+	"video/mp4":                ".mp4",
+	"text/plain":               ".txt",
 }
 
 type Service struct {
@@ -118,6 +120,16 @@ func (s *Service) Upload(origFilename string, r io.Reader, uploadedBy string, ba
 	if len(data) >= 12 && string(data[0:4]) == "RIFF" && string(data[8:12]) == "WEBP" {
 		mimeType = "image/webp"
 	}
+	// Detect ICO explicitly (ICONDIR header: 00 00 01 00 + non-zero count)
+	if len(data) >= 6 && data[0] == 0x00 && data[1] == 0x00 && data[2] == 0x01 && data[3] == 0x00 && (data[4] != 0x00 || data[5] != 0x00) {
+		mimeType = "image/x-icon"
+	}
+	// Classify SVG explicitly so bare "<svg..." uploads are never accepted as text/plain (XSS safety).
+	trimmed := bytes.TrimSpace(bytes.TrimPrefix(sniff, []byte{0xEF, 0xBB, 0xBF}))
+	if strings.EqualFold(filepath.Ext(origFilename), ".svg") ||
+		(len(trimmed) >= 4 && strings.EqualFold(string(trimmed[:4]), "<svg")) {
+		mimeType = "image/svg+xml"
+	}
 
 	ext, ok := allowedMimeExt[mimeType]
 	if !ok {
@@ -125,10 +137,26 @@ func (s *Service) Upload(origFilename string, r io.Reader, uploadedBy string, ba
 	}
 
 	var width, height int
-	if strings.HasPrefix(mimeType, "image/") && mimeType != "image/webp" {
-		if cfg, _, err := image.DecodeConfig(bytes.NewReader(data)); err == nil {
-			width = cfg.Width
-			height = cfg.Height
+	switch mimeType {
+	case "image/x-icon", "image/vnd.microsoft.icon":
+		if len(data) >= 22 {
+			w := int(data[6])
+			h := int(data[7])
+			if w == 0 {
+				w = 256
+			}
+			if h == 0 {
+				h = 256
+			}
+			width, height = w, h
+		}
+	case "image/webp":
+	default:
+		if strings.HasPrefix(mimeType, "image/") {
+			if cfg, _, err := image.DecodeConfig(bytes.NewReader(data)); err == nil {
+				width = cfg.Width
+				height = cfg.Height
+			}
 		}
 	}
 

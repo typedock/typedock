@@ -7,6 +7,7 @@ import (
 	"html"
 	"io"
 	"net/http"
+	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
@@ -608,9 +609,13 @@ button{margin-top:14px;background:#0f172a;color:#fff;border:0;padding:9px 16px;b
 
 func (p *WordPressImportPlugin) handleImport(w http.ResponseWriter, r *http.Request) {
 	base := core.URL(r.Context(), "/admin/plugins/import-wordpress/_frame/")
-	if err := r.ParseMultipartForm(32 << 20); err != nil {
+	r.Body = http.MaxBytesReader(w, r.Body, (32<<20)+(1<<20))
+	if err := r.ParseMultipartForm(8 << 20); err != nil {
 		http.Redirect(w, r, base+"?err=Upload+failed", http.StatusFound)
 		return
+	}
+	if r.MultipartForm != nil {
+		defer func() { _ = r.MultipartForm.RemoveAll() }()
 	}
 	f, _, err := r.FormFile("wxr_file")
 	if err != nil {
@@ -625,7 +630,7 @@ func (p *WordPressImportPlugin) handleImport(w http.ResponseWriter, r *http.Requ
 	}
 	report, err := p.ImportWXR(f, authorID)
 	if err != nil {
-		http.Redirect(w, r, base+"?err="+err.Error(), http.StatusFound)
+		http.Redirect(w, r, base+"?err="+url.QueryEscape(err.Error()), http.StatusFound)
 		return
 	}
 	summary := fmt.Sprintf("Imported+%d+items+(%d+skipped,+%d+errors)", report.Imported, report.Skipped, len(report.Errors))

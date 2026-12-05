@@ -58,6 +58,15 @@ func VerifyPassword(password, hash string) bool {
 	return bcrypt.CompareHashAndPassword([]byte(hash), []byte(password)) == nil
 }
 
+// IsUserLocked reports whether u currently has an active lockout window.
+func IsUserLocked(u *User) bool {
+	if u == nil || u.LockedUntil == "" {
+		return false
+	}
+	lockedAt, err := core.ParseTime(u.LockedUntil)
+	return err == nil && time.Now().UTC().Before(lockedAt)
+}
+
 // Authenticate validates email + password, applying brute-force lockout rules.
 func (s *Service) Authenticate(email, password string) (*User, error) {
 	email = strings.TrimSpace(strings.ToLower(email))
@@ -73,38 +82,83 @@ func (s *Service) Authenticate(email, password string) (*User, error) {
 		return nil, err
 	}
 
-	// Check lockout
+	// Check lockout; if a previous lockout window has expired, clear stale count.
 	if u.LockedUntil != "" {
-		if lockedAt, err := core.ParseTime(u.LockedUntil); err == nil && time.Now().UTC().Before(lockedAt) {
-			return nil, ErrAccountLocked
+		if lockedAt, err := core.ParseTime(u.LockedUntil); err == nil {
+			if time.Now().UTC().Before(lockedAt) {
+				return nil, ErrAccountLocked
+			}
+			u.LoginAttempts = 0
+			u.LockedUntil = ""
+			_, _ = s.db.Exec(
+				`UPDATE users SET login_attempts = 0, locked_until = NULL, updated_at = ? WHERE id = ?`,
+				core.NowUTC(), u.ID,
+			)
 		}
 	}
 
 	if !VerifyPassword(password, u.PasswordHash) {
-		attempts := u.LoginAttempts + 1
-		var lockedUntil any
-		if attempts >= MaxLoginAttempts {
-			lockedUntil = core.FormatTime(time.Now().UTC().Add(LockoutDuration))
+		_, locked, err := s.RecordFailed2FAAttempt(u.ID)
+		if err != nil {
+			return nil, err
 		}
-		_, _ = s.db.Exec(
-			`UPDATE users SET login_attempts = ?, locked_until = ?, updated_at = ? WHERE id = ?`,
-			attempts, lockedUntil, core.NowUTC(), u.ID,
-		)
-		if attempts >= MaxLoginAttempts {
+		if locked {
 			return nil, ErrAccountLocked
 		}
 		return nil, ErrInvalidCredentials
 	}
 
 	now := core.NowUTC()
-	_, _ = s.db.Exec(
-		`UPDATE users SET login_attempts = 0, locked_until = NULL, last_login_at = ?, updated_at = ? WHERE id = ?`,
-		now, now, u.ID,
-	)
-	u.LoginAttempts = 0
-	u.LockedUntil = ""
+	if u.TwoFactorEnabled {
+		// Defer clearing login_attempts until the TOTP challenge also succeeds so
+		// repeated password logins cannot reset the 2FA brute-force counter.
+		_, _ = s.db.Exec(
+			`UPDATE users SET last_login_at = ?, updated_at = ? WHERE id = ?`,
+			now, now, u.ID,
+		)
+	} else {
+		_, _ = s.db.Exec(
+			`UPDATE users SET login_attempts = 0, locked_until = NULL, last_login_at = ?, updated_at = ? WHERE id = ?`,
+			now, now, u.ID,
+		)
+		u.LoginAttempts = 0
+		u.LockedUntil = ""
+	}
 	u.LastLoginAt = now
 	return u, nil
+}
+
+// RecordFailed2FAAttempt atomically increments users.login_attempts in the database so
+// login and 2FA brute-force limits apply consistently across Standalone, FastCGI, and CGI workers.
+// When attempts reach MaxLoginAttempts, locked_until is set and locked=true is returned.
+func (s *Service) RecordFailed2FAAttempt(userID string) (attempts int, locked bool, err error) {
+	now := core.NowUTC()
+	lockedUntil := core.FormatTime(time.Now().UTC().Add(LockoutDuration))
+	// Note: locked_until is placed before login_attempts in SET so MySQL's left-to-right
+	// assignment evaluation matches SQLite/PostgreSQL old-row evaluation of `login_attempts + 1`.
+	if _, err := s.db.Exec(
+		`UPDATE users
+		 SET locked_until = CASE WHEN login_attempts + 1 >= ? THEN ? ELSE locked_until END,
+		     login_attempts = login_attempts + 1,
+		     updated_at = ?
+		 WHERE id = ?`,
+		MaxLoginAttempts, lockedUntil, now, userID,
+	); err != nil {
+		return 0, false, err
+	}
+	if err := s.db.QueryRow(`SELECT login_attempts FROM users WHERE id = ? LIMIT 1`, userID).Scan(&attempts); err != nil {
+		return 0, false, err
+	}
+	return attempts, attempts >= MaxLoginAttempts, nil
+}
+
+// ClearLoginAttempts resets login_attempts and locked_until for userID (e.g. after 2FA succeeds).
+func (s *Service) ClearLoginAttempts(userID string) error {
+	_, err := s.db.Exec(
+		`UPDATE users SET login_attempts = 0, locked_until = NULL, updated_at = ? WHERE id = ?`,
+		core.NowUTC(), userID,
+	)
+	return err
 }
 
 // CreateSession inserts a new verified session row and writes the session cookie to w.

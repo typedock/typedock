@@ -5,9 +5,10 @@
  *   - /admin/media (library page drop-zone + grid refresh)
  *   - Block editor "Insert image" toolbar button
  *   - SEO panel OG image field
+ *   - General settings site favicon field
  *
  * Contract:
- *   window.TypeDockMedia.openPicker({ accept, onSelect })
+ *   window.TypeDockMedia.openPicker({ accept, onSelect, uploadUrl, browseUrl })
  *     accept    - 'image' | 'all'  (server-side filter, defaults to 'image')
  *     onSelect  - fn(mediaItem)    mediaItem fields: id, url, thumbnail_url,
  *                                   mime_type, original_filename, alt_text
@@ -28,15 +29,35 @@
  * window.TypeDockMedia lets both reach it without a build step.
  */
 
-const UPLOAD_URL = '/admin/api/media/upload';
-const BROWSE_URL = '/admin/api/media';
+function appBasePath() {
+    const raw = document.querySelector('meta[name="app-base-path"]')?.getAttribute('content') || '';
+    const trimmed = raw.trim().replace(/\/+$/, '');
+    return trimmed === '/' ? '' : trimmed;
+}
+
+function resolveAdminPath(path) {
+    if (!path || /^https?:\/\//i.test(path) || path.startsWith('//')) return path;
+    const base = appBasePath();
+    const rel = path.startsWith('/') ? path : `/${path}`;
+    if (!base || rel === base || rel.startsWith(`${base}/`)) return rel;
+    return `${base}${rel}`;
+}
+
+function defaultUploadUrl() {
+    return resolveAdminPath('/admin/api/media/upload');
+}
+
+function defaultBrowseUrl() {
+    return resolveAdminPath('/admin/api/media');
+}
 
 function csrfTokenFromDom() {
-    // Every admin POST carries a hidden _csrf_token. Grab the first one as a
-    // reasonable default for uploads triggered from pages that don't pass a
-    // token explicitly (e.g. the block editor).
+    // Every admin POST carries a hidden _csrf_token and base.html also exposes
+    // <meta name="csrf-token">. Check both so uploads work from any admin view.
     const el = document.querySelector('input[name="_csrf_token"]');
-    return el ? el.value : '';
+    if (el && el.value) return el.value;
+    const meta = document.querySelector('meta[name="csrf-token"]');
+    return meta ? (meta.getAttribute('content') || '') : '';
 }
 
 async function uploadFile(file, { csrf, uploadUrl } = {}) {
@@ -44,7 +65,7 @@ async function uploadFile(file, { csrf, uploadUrl } = {}) {
     form.append('file', file);
     form.append('_csrf_token', csrf || csrfTokenFromDom());
 
-    const res = await fetch(uploadUrl || UPLOAD_URL, {
+    const res = await fetch(uploadUrl || defaultUploadUrl(), {
         method: 'POST',
         body: form,
         credentials: 'same-origin',
@@ -62,8 +83,8 @@ async function uploadFile(file, { csrf, uploadUrl } = {}) {
     return body.media;
 }
 
-async function listMedia({ page = 1, q = '', type = 'image' } = {}) {
-    const url = new URL(BROWSE_URL, window.location.origin);
+async function listMedia({ page = 1, q = '', type = 'image', browseUrl } = {}) {
+    const url = new URL(browseUrl || defaultBrowseUrl(), window.location.origin);
     url.searchParams.set('page', String(page));
     url.searchParams.set('per_page', '40');
     url.searchParams.set('type', type);
@@ -85,7 +106,7 @@ function attachDropZone(root, { onUploaded, onError } = {}) {
 
     const input = root.querySelector('input[type="file"]');
     const label = root.querySelector('.upload-drop-zone');
-    const uploadUrl = root.dataset.uploadUrl || UPLOAD_URL;
+    const uploadUrl = root.dataset.uploadUrl || defaultUploadUrl();
     const csrf = root.dataset.csrf || csrfTokenFromDom();
 
     async function handleFiles(fileList) {
@@ -150,7 +171,7 @@ function renderModalShell() {
             </div>
             <div class="td-modal-toolbar">
                 <label class="btn btn-primary td-picker-upload">
-                    <input type="file" accept="image/*" hidden>
+                    <input type="file" accept="image/*,.ico" hidden>
                     <span>Upload new</span>
                 </label>
                 <input type="search" class="td-picker-search" placeholder="Search by filename or alt text…">
@@ -168,7 +189,7 @@ function renderModalShell() {
     return root;
 }
 
-function openPicker({ accept = 'image', onSelect } = {}) {
+function openPicker({ accept = 'image', onSelect, uploadUrl, browseUrl } = {}) {
     const root = renderModalShell();
     root.hidden = false;
     document.body.classList.add('td-modal-open');
@@ -234,7 +255,7 @@ function openPicker({ accept = 'image', onSelect } = {}) {
     async function load(query = '') {
         status.textContent = 'Loading…';
         try {
-            const data = await listMedia({ q: query, type: accept });
+            const data = await listMedia({ q: query, type: accept, browseUrl });
             items = data.items || [];
             selected = null;
             confirm.disabled = true;
@@ -263,7 +284,7 @@ function openPicker({ accept = 'image', onSelect } = {}) {
         if (!file) return;
         status.textContent = `Uploading ${file.name}…`;
         try {
-            const media = await uploadFile(file);
+            const media = await uploadFile(file, { uploadUrl });
             items.unshift(media);
             selected = media;
             renderGrid();

@@ -424,6 +424,7 @@ func buildApp(
 		handler = queueSvc.PiggybackMiddleware(60 * time.Second)(handler)
 	}
 	handler = pluginMgr.RedirectMiddleware()(handler)
+	handler = core.GzipMiddleware()(handler)
 	handler = core.SecurityHeadersMiddleware()(handler)
 	handler = core.BasePathMiddleware(cfg.AppBasePath)(handler)
 	handler = core.RequestLoggerMiddleware(logger)(handler)

@@ -82,9 +82,13 @@
     <div class="card-body">
         {% if totp_enabled %}
             <div class="alert alert-success mb-4">{{ t('users.2fa_enabled_msg') }}</div>
-            <form method="post" action="{{ url('/admin/settings/security/2fa/disable') }}" onsubmit="return confirm('{{ t('users.2fa_disable_confirm') }}')">
+            <form method="post" action="{{ url('/admin/settings/security/2fa/disable') }}" class="flex flex-wrap items-end gap-3" onsubmit="return confirm('{{ t('users.2fa_disable_confirm') }}')">
                 <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
                 <input type="hidden" name="redirect" value="/admin/users#two-factor">
+                <div>
+                    <label class="form-label" for="users-disable-2fa-password">{{ t('users.2fa_disable_password_label') }}</label>
+                    <input id="users-disable-2fa-password" name="password" type="password" autocomplete="current-password" required class="form-input" style="width:240px">
+                </div>
                 <button type="submit" class="btn btn-danger btn-sm">{{ t('users.2fa_disable_btn') }}</button>
             </form>
         {% else %}

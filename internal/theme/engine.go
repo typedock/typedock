@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"fmt"
 	"io"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -41,10 +40,72 @@ func init() {
 	})
 }
 
+type templateDep struct {
+	path    string
+	modTime time.Time
+}
+
 // fallbackLoader resolves templates in the active theme directory first, then falls back to themes/default.
+// It also records the exact files read (and any absent active-theme override paths) so Engine can
+// validate cached templates with a few targeted os.Stat calls instead of walking entire directories.
 type fallbackLoader struct {
 	activeDir  string
 	defaultDir string
+
+	mu            sync.Mutex
+	deps          []templateDep
+	seenDeps      map[string]bool
+	missingActive []string
+	seenMissing   map[string]bool
+}
+
+func (l *fallbackLoader) recordMissing(p string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.seenMissing == nil {
+		l.seenMissing = map[string]bool{}
+	}
+	if !l.seenMissing[p] {
+		l.seenMissing[p] = true
+		l.missingActive = append(l.missingActive, p)
+	}
+}
+
+func (l *fallbackLoader) recordDep(p string, mt time.Time) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.seenDeps == nil {
+		l.seenDeps = map[string]bool{}
+	}
+	if !l.seenDeps[p] {
+		l.seenDeps[p] = true
+		l.deps = append(l.deps, templateDep{path: p, modTime: mt})
+	}
+}
+
+func (l *fallbackLoader) isFresh() bool {
+	l.mu.Lock()
+	deps := make([]templateDep, len(l.deps))
+	copy(deps, l.deps)
+	missing := make([]string, len(l.missingActive))
+	copy(missing, l.missingActive)
+	l.mu.Unlock()
+
+	if len(deps) == 0 {
+		return false
+	}
+	for _, d := range deps {
+		fi, err := os.Stat(d.path)
+		if err != nil || !fi.ModTime().Equal(d.modTime) {
+			return false
+		}
+	}
+	for _, p := range missing {
+		if _, err := os.Stat(p); err == nil {
+			return false
+		}
+	}
+	return true
 }
 
 func (l *fallbackLoader) Abs(base, name string) string {
@@ -82,6 +143,7 @@ func (l *fallbackLoader) resolveRel(rel string) string {
 	if l.defaultDir != "" && l.defaultDir != l.activeDir {
 		pDefault := filepath.Join(l.defaultDir, filepath.FromSlash(rel))
 		if _, err := os.Stat(pDefault); err == nil {
+			l.recordMissing(pActive)
 			return pDefault
 		}
 	}
@@ -89,19 +151,28 @@ func (l *fallbackLoader) resolveRel(rel string) string {
 }
 
 func (l *fallbackLoader) Get(path string) (io.Reader, error) {
+	fi, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
 	b, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
 	}
+	l.recordDep(path, fi.ModTime())
 	return bytes.NewReader(b), nil
 }
 
 type cachedTemplate struct {
-	tpl     *pongo2.Template
-	maxTime time.Time
+	tpl    *pongo2.Template
+	loader *fallbackLoader
 }
 
-// Engine renders Pongo2 dynamic theme layouts and component templates with mtime-based auto-reload caching.
+func (c cachedTemplate) isFresh() bool {
+	return c.loader != nil && c.loader.isFresh()
+}
+
+// Engine renders Pongo2 dynamic theme layouts and component templates with per-file mtime auto-reload caching.
 type Engine struct {
 	Loader   *Loader
 	Settings *SettingsService
@@ -123,19 +194,17 @@ func NewEngine(loader *Loader, settings *SettingsService, menus *content.MenuSer
 }
 
 func (e *Engine) getTemplate(themeSlug, relPath string) (*pongo2.Template, error) {
-	activeDir := filepath.Join(e.Loader.ThemesDir, themeSlug)
-	defaultDir := filepath.Join(e.Loader.ThemesDir, "default")
-
-	maxMtime := maxThemeMtime(activeDir, defaultDir)
 	cacheKey := themeSlug + ":" + relPath
 
 	e.mu.RLock()
-	if entry, ok := e.cache[cacheKey]; ok && !maxMtime.After(entry.maxTime) {
-		e.mu.RUnlock()
+	entry, ok := e.cache[cacheKey]
+	e.mu.RUnlock()
+	if ok && entry.isFresh() {
 		return entry.tpl, nil
 	}
-	e.mu.RUnlock()
 
+	activeDir := filepath.Join(e.Loader.ThemesDir, themeSlug)
+	defaultDir := filepath.Join(e.Loader.ThemesDir, "default")
 	fl := &fallbackLoader{activeDir: activeDir, defaultDir: defaultDir}
 	absPath := fl.resolveRel(relPath)
 	if absPath == "" {
@@ -148,7 +217,10 @@ func (e *Engine) getTemplate(themeSlug, relPath string) (*pongo2.Template, error
 	}
 
 	e.mu.Lock()
-	e.cache[cacheKey] = cachedTemplate{tpl: tpl, maxTime: maxMtime}
+	e.cache[cacheKey] = cachedTemplate{
+		tpl:    tpl,
+		loader: fl,
+	}
 	e.mu.Unlock()
 	return tpl, nil
 }
@@ -207,6 +279,15 @@ func (e *Engine) RenderLayout(layoutName string, data map[string]any, compRender
 		siteInfo = e.Site.Info()
 	}
 
+	faviconURL := strings.TrimSpace(siteInfo.FaviconURL)
+	if faviconURL == "" {
+		faviconURL = rc.URL(core.DefaultFaviconPath)
+	} else if rc.BasePath == "" || !strings.HasPrefix(faviconURL, rc.BasePath+"/") {
+		faviconURL = rc.URL(faviconURL)
+	}
+
+	menuCache := map[string][]map[string]any{}
+
 	ctx := pongo2.Context{
 		"site": map[string]any{
 			"name":                siteInfo.Name,
@@ -214,7 +295,7 @@ func (e *Engine) RenderLayout(layoutName string, data map[string]any, compRender
 			"locale":              siteInfo.Language,
 			"posts_archive_slug":  siteInfo.PostsArchiveSlug,
 			"posts_archive_label": siteInfo.PostsArchiveLabel,
-			"favicon_url":         siteInfo.FaviconURL,
+			"favicon_url":         faviconURL,
 		},
 		"theme": map[string]any{
 			"slug":          m.Slug,
@@ -223,12 +304,12 @@ func (e *Engine) RenderLayout(layoutName string, data map[string]any, compRender
 			"url":           rc.URL("/themes/" + m.Slug),
 			"settings":      mergedSettings,
 			"css_vars":      cssVars,
-			"custom_css":    e.Settings.Get(m, "advanced.custom_css", ""),
-			"font_family":   e.Settings.Get(m, "typography.font_family", "serif"),
-			"sidebar":       e.Settings.Get(m, "layout.sidebar", "right"),
-			"width":         e.Settings.Get(m, "layout.content_width", "normal"),
-			"header_layout": e.Settings.Get(m, "header.layout", "left"),
-			"header_sticky": e.Settings.Get(m, "header.sticky", true),
+			"custom_css":    LookupSetting(mergedSettings, "advanced.custom_css", ""),
+			"font_family":   LookupSetting(mergedSettings, "typography.font_family", "serif"),
+			"sidebar":       LookupSetting(mergedSettings, "layout.sidebar", "right"),
+			"width":         LookupSetting(mergedSettings, "layout.content_width", "normal"),
+			"header_layout": LookupSetting(mergedSettings, "header.layout", "left"),
+			"header_sticky": LookupSetting(mergedSettings, "header.sticky", true),
 		},
 		"base_path":    rc.BasePath,
 		"current_year": time.Now().Year(),
@@ -252,7 +333,7 @@ func (e *Engine) RenderLayout(layoutName string, data map[string]any, compRender
 			if len(args) > 1 {
 				def = args[1].Interface()
 			}
-			return pongo2.AsValue(e.Settings.Get(m, args[0].String(), def))
+			return pongo2.AsValue(LookupSetting(mergedSettings, args[0].String(), def))
 		},
 		"slot": func(name string) *pongo2.Value {
 			if compRenderer == nil {
@@ -281,16 +362,22 @@ func (e *Engine) RenderLayout(layoutName string, data map[string]any, compRender
 			if e.Menus == nil {
 				return nil
 			}
+			if cached, ok := menuCache[location]; ok {
+				return cached
+			}
 			menuObj, err := e.Menus.GetByLocation(location)
 			if err != nil || menuObj == nil {
 				if location == "header" {
 					menuObj, _ = e.Menus.GetByLocation("primary")
 				}
 				if menuObj == nil {
+					menuCache[location] = nil
 					return nil
 				}
 			}
-			return menuItemsForTemplate(menuObj.Items, rc)
+			items := menuItemsForTemplate(menuObj.Items, rc)
+			menuCache[location] = items
+			return items
 		},
 	}
 
@@ -314,30 +401,4 @@ func menuItemsForTemplate(items []*content.MenuItem, rc *component.RenderContext
 		})
 	}
 	return out
-}
-
-func maxThemeMtime(dirs ...string) time.Time {
-	var latest time.Time
-	seen := map[string]bool{}
-	for _, d := range dirs {
-		if d == "" || seen[d] {
-			continue
-		}
-		seen[d] = true
-		_ = filepath.WalkDir(d, func(path string, entry fs.DirEntry, err error) error {
-			if err != nil || entry.IsDir() {
-				return nil
-			}
-			if !strings.HasSuffix(path, ".html") && !strings.HasSuffix(path, ".json") {
-				return nil
-			}
-			if info, err := entry.Info(); err == nil {
-				if info.ModTime().After(latest) {
-					latest = info.ModTime()
-				}
-			}
-			return nil
-		})
-	}
-	return latest
 }

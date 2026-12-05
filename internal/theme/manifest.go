@@ -6,6 +6,8 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"sync"
+	"time"
 
 	"github.com/typedock/typedock/internal/component"
 	"github.com/typedock/typedock/internal/content"
@@ -56,24 +58,52 @@ type SlotDefault struct {
 	Params    map[string]any `json:"params"`
 }
 
-// Loader discovers and activates themes on disk.
+type cachedManifest struct {
+	manifest *Manifest
+	modTime  time.Time
+}
+
+// Loader discovers and activates themes on disk with mtime-validated manifest caching.
 type Loader struct {
 	ThemesDir string
 	Site      *content.SiteService
 	Slots     *component.SlotService
+
+	mu            sync.RWMutex
+	manifestCache map[string]cachedManifest
 }
 
 func NewLoader(themesDir string, site *content.SiteService, slots *component.SlotService) *Loader {
-	return &Loader{ThemesDir: themesDir, Site: site, Slots: slots}
+	return &Loader{
+		ThemesDir:     themesDir,
+		Site:          site,
+		Slots:         slots,
+		manifestCache: make(map[string]cachedManifest),
+	}
 }
 
-// Load reads a single theme's theme.json.
+// Load reads a single theme's theme.json (cached by file mtime).
 func (l *Loader) Load(slug string) (*Manifest, error) {
 	if slug == "" || slug == "." || slug == ".." || filepath.Base(slug) != slug {
 		return nil, fmt.Errorf("invalid theme slug %q", slug)
 	}
 	dir := filepath.Join(l.ThemesDir, slug)
-	raw, err := os.ReadFile(filepath.Join(dir, "theme.json"))
+	manifestPath := filepath.Join(dir, "theme.json")
+
+	fi, err := os.Stat(manifestPath)
+	if err != nil {
+		return nil, fmt.Errorf("read theme.json for %q: %w", slug, err)
+	}
+	modTime := fi.ModTime()
+
+	l.mu.RLock()
+	if entry, ok := l.manifestCache[slug]; ok && entry.modTime.Equal(modTime) {
+		l.mu.RUnlock()
+		return entry.manifest, nil
+	}
+	l.mu.RUnlock()
+
+	raw, err := os.ReadFile(manifestPath)
 	if err != nil {
 		return nil, fmt.Errorf("read theme.json for %q: %w", slug, err)
 	}
@@ -93,6 +123,14 @@ func (l *Loader) Load(slug string) (*Manifest, error) {
 			break
 		}
 	}
+
+	l.mu.Lock()
+	if l.manifestCache == nil {
+		l.manifestCache = make(map[string]cachedManifest)
+	}
+	l.manifestCache[slug] = cachedManifest{manifest: &m, modTime: modTime}
+	l.mu.Unlock()
+
 	return &m, nil
 }
 

@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-sql-driver/mysql"
@@ -31,7 +32,32 @@ var (
 // DB wraps *sql.DB along with driver metadata and dialect-aware query rebinding.
 type DB struct {
 	*sql.DB
-	Driver string
+	Driver         string
+	siteOptionsGen atomic.Uint64
+}
+
+// SiteOptionsGen returns a monotonic counter bumped whenever site_options is mutated
+// through this DB handle (allowing in-process caches to invalidate immediately).
+func (d *DB) SiteOptionsGen() uint64 {
+	if d == nil {
+		return 0
+	}
+	return d.siteOptionsGen.Load()
+}
+
+// BumpSiteOptionsGen increments the in-process site_options generation counter.
+func (d *DB) BumpSiteOptionsGen() {
+	if d == nil {
+		return
+	}
+	d.siteOptionsGen.Add(1)
+}
+
+// Tx wraps *sql.Tx with dialect-aware query rebinding so transactions using `?`
+// placeholders work identically across SQLite, MySQL, PostgreSQL, and libSQL.
+type Tx struct {
+	*sql.Tx
+	driver string
 }
 
 // Rebind converts standard `?` SQL placeholders and SQLite-oriented upsert syntax
@@ -221,6 +247,62 @@ func (d *DB) QueryRowContext(ctx context.Context, query string, args ...any) *sq
 	return d.DB.QueryRowContext(ctx, d.Rebind(query), args...)
 }
 
+func (d *DB) Prepare(query string) (*sql.Stmt, error) {
+	return d.DB.Prepare(d.Rebind(query))
+}
+
+func (d *DB) PrepareContext(ctx context.Context, query string) (*sql.Stmt, error) {
+	return d.DB.PrepareContext(ctx, d.Rebind(query))
+}
+
+func (d *DB) Begin() (*Tx, error) {
+	tx, err := d.DB.Begin()
+	if err != nil {
+		return nil, err
+	}
+	return &Tx{Tx: tx, driver: d.Driver}, nil
+}
+
+func (d *DB) BeginTx(ctx context.Context, opts *sql.TxOptions) (*Tx, error) {
+	tx, err := d.DB.BeginTx(ctx, opts)
+	if err != nil {
+		return nil, err
+	}
+	return &Tx{Tx: tx, driver: d.Driver}, nil
+}
+
+func (t *Tx) Exec(query string, args ...any) (sql.Result, error) {
+	return t.Tx.Exec(RebindForDriver(t.driver, query), args...)
+}
+
+func (t *Tx) ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error) {
+	return t.Tx.ExecContext(ctx, RebindForDriver(t.driver, query), args...)
+}
+
+func (t *Tx) Query(query string, args ...any) (*sql.Rows, error) {
+	return t.Tx.Query(RebindForDriver(t.driver, query), args...)
+}
+
+func (t *Tx) QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error) {
+	return t.Tx.QueryContext(ctx, RebindForDriver(t.driver, query), args...)
+}
+
+func (t *Tx) QueryRow(query string, args ...any) *sql.Row {
+	return t.Tx.QueryRow(RebindForDriver(t.driver, query), args...)
+}
+
+func (t *Tx) QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row {
+	return t.Tx.QueryRowContext(ctx, RebindForDriver(t.driver, query), args...)
+}
+
+func (t *Tx) Prepare(query string) (*sql.Stmt, error) {
+	return t.Tx.Prepare(RebindForDriver(t.driver, query))
+}
+
+func (t *Tx) PrepareContext(ctx context.Context, query string) (*sql.Stmt, error) {
+	return t.Tx.PrepareContext(ctx, RebindForDriver(t.driver, query))
+}
+
 // Open initializes the database connection according to cfg.
 // Supports pure-Go drivers: sqlite (default), mysql, postgres/pgsql, and libsql (Hrana WebSocket/HTTP).
 func Open(cfg *core.Config) (*DB, error) {
@@ -264,7 +346,7 @@ func openSQLite(path string) (*DB, error) {
 	if isMemory {
 		dsn += sep + "_pragma=foreign_keys(ON)&_pragma=busy_timeout(5000)"
 	} else {
-		dsn += sep + "_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(ON)&_pragma=synchronous(NORMAL)"
+		dsn += sep + "_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(ON)&_pragma=synchronous(NORMAL)&_pragma=cache_size(-16000)&_pragma=temp_store(MEMORY)"
 	}
 
 	sqlDB, err := sql.Open("sqlite", dsn)
@@ -277,6 +359,7 @@ func openSQLite(path string) (*DB, error) {
 	} else {
 		sqlDB.SetMaxOpenConns(4)
 		sqlDB.SetMaxIdleConns(4)
+		sqlDB.SetConnMaxIdleTime(5 * time.Minute)
 	}
 
 	if err := sqlDB.Ping(); err != nil {
@@ -290,7 +373,12 @@ func openSQLite(path string) (*DB, error) {
 		"PRAGMA busy_timeout = 5000",
 	}
 	if !isMemory {
-		pragmas = append(pragmas, "PRAGMA journal_mode = WAL", "PRAGMA synchronous = NORMAL")
+		pragmas = append(pragmas,
+			"PRAGMA journal_mode = WAL",
+			"PRAGMA synchronous = NORMAL",
+			"PRAGMA cache_size = -16000",
+			"PRAGMA temp_store = MEMORY",
+		)
 	}
 	for _, p := range pragmas {
 		if _, err := sqlDB.Exec(p); err != nil {

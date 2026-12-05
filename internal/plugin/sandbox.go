@@ -29,6 +29,28 @@ const (
 	maxPluginJSONLDBytes = 64 * 1024
 )
 
+// allowedPluginSiteOptions enumerates non-sensitive public site options readable by JS plugins via ctx.getSiteOption.
+var allowedPluginSiteOptions = map[string]bool{
+	"site.name":                true,
+	"site.description":         true,
+	"site.language":            true,
+	"site.timezone":            true,
+	"site.date_format":         true,
+	"site.posts_per_page":      true,
+	"site.posts_archive_slug":  true,
+	"site.posts_archive_label": true,
+	"site.post_permalink_mode": true,
+	"site.favicon_url":         true,
+	"site.url":                 true,
+}
+
+func isPluginAllowedSiteOption(slug, key string) bool {
+	if strings.HasPrefix(key, "plugin."+slug+".") {
+		return true
+	}
+	return allowedPluginSiteOptions[key]
+}
+
 // RouteHandler handles a plugin-registered HTTP route.
 type RouteHandler func(w http.ResponseWriter, r *http.Request)
 
@@ -339,8 +361,11 @@ func (rt *JSRuntime) buildContextObject() *goja.Object {
 		}
 	})
 
-	// ctx.getSiteOption / ctx.setSiteOption
+	// ctx.getSiteOption / ctx.setSiteOption (strictly scoped to own plugin.<slug>.* or public site.* metadata)
 	_ = obj.Set("getSiteOption", func(key string, def ...any) any {
+		if !isPluginAllowedSiteOption(slug, key) {
+			panic(rt.vm.NewGoError(fmt.Errorf("plugin %q is not allowed to read site option %q", slug, key)))
+		}
 		if v, ok := rt.manager.Site.Get(key); ok && v != nil {
 			return v
 		}
@@ -761,7 +786,10 @@ func applyPluginComponentMeta(def *component.Definition, meta map[string]any) {
 
 func (rt *JSRuntime) wrapHTTPCallable(fn goja.Callable, isAdmin bool) RouteHandler {
 	return func(w http.ResponseWriter, r *http.Request) {
-		reqMap := buildJSRequest(r)
+		reqMap := buildJSRequest(w, r)
+		if r.MultipartForm != nil {
+			defer func() { _ = r.MultipartForm.RemoveAll() }()
+		}
 		var outVal goja.Value
 		err := rt.withTimeout(func() error {
 			var callErr error
@@ -786,7 +814,7 @@ func (rt *JSRuntime) wrapHTTPCallable(fn goja.Callable, isAdmin bool) RouteHandl
 	}
 }
 
-func buildJSRequest(r *http.Request) map[string]any {
+func buildJSRequest(w http.ResponseWriter, r *http.Request) map[string]any {
 	queryMap := map[string]string{}
 	for k, vals := range r.URL.Query() {
 		if len(vals) > 0 {
@@ -798,8 +826,17 @@ func buildJSRequest(r *http.Request) map[string]any {
 	var jsonBody any
 
 	if r.Body != nil && (r.Method == http.MethodPost || r.Method == http.MethodPut || r.Method == http.MethodPatch) {
+		const maxPluginBody = 2 << 20
+		r.Body = http.MaxBytesReader(w, r.Body, maxPluginBody)
 		ct := r.Header.Get("Content-Type")
-		if strings.HasPrefix(ct, "application/x-www-form-urlencoded") || strings.HasPrefix(ct, "multipart/form-data") {
+		if strings.HasPrefix(ct, "multipart/form-data") {
+			_ = r.ParseMultipartForm(maxPluginBody)
+			for k, vals := range r.Form {
+				if len(vals) > 0 {
+					formMap[k] = vals[0]
+				}
+			}
+		} else if strings.HasPrefix(ct, "application/x-www-form-urlencoded") {
 			_ = r.ParseForm()
 			for k, vals := range r.Form {
 				if len(vals) > 0 {
@@ -807,7 +844,7 @@ func buildJSRequest(r *http.Request) map[string]any {
 				}
 			}
 		} else {
-			b, _ := io.ReadAll(io.LimitReader(r.Body, 2<<20))
+			b, _ := io.ReadAll(io.LimitReader(r.Body, maxPluginBody))
 			rawBody = string(b)
 			r.Body = io.NopCloser(bytes.NewReader(b))
 			if strings.Contains(ct, "application/json") && len(b) > 0 {
@@ -818,8 +855,12 @@ func buildJSRequest(r *http.Request) map[string]any {
 
 	headers := map[string]string{}
 	for k, vals := range r.Header {
+		lk := strings.ToLower(k)
+		if lk == "cookie" || lk == "authorization" || lk == "proxy-authorization" {
+			continue
+		}
 		if len(vals) > 0 {
-			headers[strings.ToLower(k)] = vals[0]
+			headers[lk] = vals[0]
 		}
 	}
 

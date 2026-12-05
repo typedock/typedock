@@ -39,6 +39,12 @@ func (h *Handler) handleLogin2FAGet(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, core.URL(r.Context(), "/admin/dashboard"), http.StatusFound)
 		return
 	}
+	if auth.IsUserLocked(u) {
+		h.Auth.DestroySession(w, r)
+		setFlash(w, r, "error", "Too many invalid 2FA attempts. Account temporarily locked. Please try again later.")
+		http.Redirect(w, r, core.URL(r.Context(), "/admin/login"), http.StatusFound)
+		return
+	}
 	h.render(w, r, "login_2fa.html", "", map[string]any{
 		"email":        u.Email,
 		"hide_sidebar": true,
@@ -51,8 +57,25 @@ func (h *Handler) handleLogin2FAPost(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, core.URL(r.Context(), "/admin/login"), http.StatusFound)
 		return
 	}
+	if !u.TwoFactorEnabled || auth.TwoFactorVerified(r.Context()) {
+		http.Redirect(w, r, core.URL(r.Context(), "/admin/dashboard"), http.StatusFound)
+		return
+	}
+	if auth.IsUserLocked(u) {
+		h.Auth.DestroySession(w, r)
+		setFlash(w, r, "error", "Too many invalid 2FA attempts. Account temporarily locked. Please try again later.")
+		http.Redirect(w, r, core.URL(r.Context(), "/admin/login"), http.StatusFound)
+		return
+	}
 	code := strings.TrimSpace(r.FormValue("code"))
 	if !h.Auth.VerifyUserTOTP(u.ID, code) {
+		_, locked, err := h.Auth.RecordFailed2FAAttempt(u.ID)
+		if err != nil || locked {
+			h.Auth.DestroySession(w, r)
+			setFlash(w, r, "error", "Too many invalid 2FA attempts. Account temporarily locked. Please try again later.")
+			http.Redirect(w, r, core.URL(r.Context(), "/admin/login"), http.StatusFound)
+			return
+		}
 		h.render(w, r, "login_2fa.html", "", map[string]any{
 			"email":        u.Email,
 			"hide_sidebar": true,
@@ -60,6 +83,7 @@ func (h *Handler) handleLogin2FAPost(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
+	_ = h.Auth.ClearLoginAttempts(u.ID)
 	_ = h.Auth.MarkSession2FAVerified(r)
 	http.Redirect(w, r, core.URL(r.Context(), "/admin/dashboard"), http.StatusFound)
 }
@@ -115,6 +139,15 @@ func (h *Handler) handleSettings2FAEnable(w http.ResponseWriter, r *http.Request
 
 func (h *Handler) handleSettings2FADisable(w http.ResponseWriter, r *http.Request) {
 	u := auth.CurrentUser(r.Context())
+	password := r.FormValue("password")
+	code := strings.TrimSpace(r.FormValue("code"))
+	passwordOK := password != "" && auth.VerifyPassword(password, u.PasswordHash)
+	totpOK := code != "" && h.Auth.VerifyUserTOTP(u.ID, code)
+	if !passwordOK && !totpOK {
+		setFlash(w, r, "error", "Please enter your current password or a valid 6-digit authenticator code to disable 2FA.")
+		http.Redirect(w, r, core.URL(r.Context(), safe2FARedirect(r)), http.StatusFound)
+		return
+	}
 	if err := h.Auth.DisableTOTP(u.ID); err != nil {
 		setFlash(w, r, "error", err.Error())
 	} else {
