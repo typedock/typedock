@@ -6,6 +6,30 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.2.6] - 2026-12-05
+
+### Added
+- Favicon management (`site.favicon_url`) in Admin General Settings with media picker & live preview, `.ico` upload support (`image/x-icon` / `image/vnd.microsoft.icon`), default TypeDock SVG favicon (`public/admin/assets/img/favicon.svg`), automatic `<link rel="icon">` injection across public themes and admin UI, and `/favicon.ico` route handling.
+- Pooled `GzipMiddleware` (`internal/core/gzip.go`) with `sync.Pool` writers and immutable caching (`Cache-Control: public, max-age=31536000, immutable`) for versioned `?v=` static assets.
+- Database performance migration `20240001000024_AddPerformanceIndexes` adding 10 composite/covering indexes across `posts`, `post_categories`, `post_tags`, `menu_items`, `sessions`, `media`, `revisions`, and `jobs`, plus SQLite `cache_size` / `temp_store` / `mmap_size` PRAGMA tuning.
+- `test-js` (`npm run test:js`) job in `.github/workflows/ci.yml` and Vitest unit tests covering `APP_BASE_PATH` and editor URL sanitization.
+
+### Changed
+- Added cross-process generation-checked in-memory caching for `SiteService.All()` (`internal/content/site.go`), mtime-cached theme manifests and targeted dependency `os.Stat` freshness checks (`internal/theme/manifest.go`, `internal/theme/engine.go`), batch preloading in `MenuService.ResolveTree` (`internal/content/menu.go`), static-path bypass in `RedirectMiddleware`, and bounded L1 cache eviction (`maxL1Entries = 512`) in `internal/cache/store.go`.
+- Removed unused legacy admin scripts (`media-upload.js`, `term-slug-preview.js`, `user-profile.js`) and wired `APP_BASE_PATH` prefixing cleanly through admin templates and editor JS (`bookmark.js`, `embed.js`, `image-upload.js`, `media-picker.js`).
+
+### Security
+- Hardened plugin `ScopedDB.ValidateSQL` with a single-pass lexical comment/string sanitizer and AST-like table reference extractor blocking comma joins, subqueries, parenthesized tables, schema prefixes, string-embedded comment markers (`'--'`, `'/*'`), conditional comments (`/*!`), backslash quote escapes, and dollar-quoted strings.
+- Isolated plugin `ctx.getSiteOption` to public `site.*` / `seo.*` / own `plugin.<slug>.*` keys, stripped `Cookie`/`Authorization` headers from plugin HTTP requests, and added `sync.RWMutex` around plugin route dispatch and reload.
+- Enforced media ownership checks on `/admin/media/{id}/delete`, REST API `requirePerm` + `MaxBytesReader` + SSRF-safe thumbnail/webhook validation, `post_type` immutability on post updates, protocol-relative URL rejection, restricted-block stripping on revision restores, and password/TOTP re-authentication on 2FA disable.
+- Persisted 2FA brute-force attempt tracking atomically in `users.login_attempts` / `users.locked_until` so rate limiting and account lockout work consistently across Standalone, FastCGI, and CGI workers.
+
+### Fixed
+- Fixed `Tx.Exec` / `Tx.Query` / `Tx.QueryRow` missing placeholder rebinding (`?` -> `$1`) on PostgreSQL transactions (`internal/db/db.go`).
+- Fixed data race in `fallbackLoader` during concurrent dynamic `{% include var %}` template rendering (`internal/theme/engine.go`).
+- Fixed L1 cache eviction loop stalling when the oldest entry had an empty-string key `""` (`internal/cache/store.go`).
+- Fixed async editor node selection (`setNodeSelection(pos)`) and URL scheme validation in `bookmark.js` / `embed.js`.
+
 ## [0.2.5] - 2026-12-04
 
 ### Added
