@@ -5,7 +5,7 @@
 <div class="card" style="padding:1.25rem;margin-bottom:1.5rem">
     <form method="post" action="{{ url('/admin/media/upload') }}" enctype="multipart/form-data" style="display:flex;gap:1rem;align-items:center;flex-wrap:wrap">
         <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
-        <input type="file" name="file" required accept="image/*,.pdf,.mp4,.mp3,.txt">
+        <input type="file" name="file" required accept="image/*,.ico,.pdf,.mp4,.mp3,.txt">
         <button type="submit" class="btn btn-primary btn-sm">Upload File</button>
     </form>
 </div>

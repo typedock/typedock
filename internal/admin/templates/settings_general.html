@@ -14,6 +14,27 @@
             <label>{{ t('settings.general.site_desc') }}</label>
             <textarea name="site_description" rows="2">{{ site.description }}</textarea>
         </div>
+        <div class="form-group" id="favicon-field" data-default-url="{{ default_favicon_url }}" data-upload-url="{{ url('/admin/api/media/upload') }}" data-browse-url="{{ url('/admin/api/media') }}">
+            <label>{{ t('settings.general.favicon') }}</label>
+            <input type="hidden" name="favicon_media_id" id="favicon-id" value="{{ favicon_media_id }}">
+            <div style="display:flex;align-items:center;gap:1rem;flex-wrap:wrap">
+                <div id="favicon-preview" style="width:48px;height:48px;border-radius:10px;border:1px solid #e2e8f0;background:#f8fafc;display:flex;align-items:center;justify-content:center;overflow:hidden;padding:4px;flex-shrink:0">
+                    {% if favicon_preview_url %}
+                        <img src="{{ favicon_preview_url }}" alt="Favicon" style="width:100%;height:100%;object-fit:contain">
+                    {% else %}
+                        <img src="{{ default_favicon_url }}" alt="TypeDock" style="width:100%;height:100%;object-fit:contain">
+                    {% endif %}
+                </div>
+                <div style="display:flex;flex-direction:column;gap:.4rem">
+                    <div style="display:flex;align-items:center;gap:.5rem;flex-wrap:wrap">
+                        <button type="button" class="btn btn-secondary btn-sm" id="favicon-pick">{{ t('settings.general.favicon_choose') }}</button>
+                        <button type="button" class="btn btn-ghost btn-sm" id="favicon-clear" {% if not favicon_media_id and not favicon_preview_url %}hidden{% endif %}>{{ t('settings.general.favicon_reset') }}</button>
+                    </div>
+                    <span id="favicon-status" style="font-size:.75rem;color:#64748b" {% if favicon_media_id or favicon_preview_url %}hidden{% endif %}>{{ t('settings.general.favicon_default_badge') }}</span>
+                </div>
+            </div>
+            <div class="text-xs text-slate-500 mt-1">{{ t('settings.general.favicon_hint') }}</div>
+        </div>
         <div style="display:grid;grid-template-columns:1fr 1fr;gap:1rem">
             <div class="form-group">
                 <label>{{ t('settings.general.site_lang') }}</label>
@@ -82,4 +103,8 @@
         <button type="submit" class="btn btn-primary">{{ t('settings.general.save') }}</button>
     </form>
 </div>
+{% endblock %}
+{% block scripts %}
+<script src="{{ asset('/admin/assets/js/media-picker.js') }}"></script>
+<script src="{{ asset('/admin/assets/js/favicon-picker.js') }}"></script>
 {% endblock %}

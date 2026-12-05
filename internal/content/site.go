@@ -159,6 +159,7 @@ type SiteInfo struct {
 	PostsArchiveLabel string
 	PostPermalinkMode string
 	PostsPerPage      int
+	FaviconMediaID    string
 	FaviconURL        string
 }
 
@@ -194,6 +195,7 @@ func (s *SiteService) Info() SiteInfo {
 		PostsArchiveLabel: s.GetString("site.posts_archive_label", "Posts"),
 		PostPermalinkMode: NormalizePermalinkMode(s.GetString("site.post_permalink_mode", PermalinkModeArchive)),
 		PostsPerPage:      ppp,
+		FaviconMediaID:    s.GetString("site.favicon_media_id", ""),
 		FaviconURL:        s.GetString("site.favicon_url", ""),
 	}
 }

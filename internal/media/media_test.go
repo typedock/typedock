@@ -48,14 +48,38 @@ func TestMediaUploadListDelete(t *testing.T) {
 		t.Fatalf("uploaded file missing on disk: %v", err)
 	}
 
-	// Reject HTML/script uploads
+	// Upload a valid 32x32 ICO header + minimal payload
+	icoData := make([]byte, 32)
+	icoData[0], icoData[1] = 0x00, 0x00 // reserved
+	icoData[2], icoData[3] = 0x01, 0x00 // type = ICO
+	icoData[4], icoData[5] = 0x01, 0x00 // count = 1
+	icoData[6], icoData[7] = 32, 32     // 32x32
+	icoItem, err := svc.Upload("site.ico", bytes.NewReader(icoData), "", "/blog")
+	if err != nil {
+		t.Fatalf("Upload ico: %v", err)
+	}
+	if icoItem.MimeType != "image/x-icon" || icoItem.Width != 32 || icoItem.Height != 32 {
+		t.Fatalf("unexpected ico metadata: %+v", icoItem)
+	}
+	if filepath.Ext(icoItem.Path) != ".ico" {
+		t.Fatalf("expected .ico extension, got %q", icoItem.Path)
+	}
+
+	// Reject HTML/script and SVG uploads (XSS safety)
 	if _, err := svc.Upload("xss.html", bytes.NewBufferString("<html><script>alert(1)</script></html>"), "", ""); err == nil {
 		t.Error("expected HTML upload to be rejected")
+	}
+	if _, err := svc.Upload("xss.svg", bytes.NewBufferString(`<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>`), "", ""); err == nil {
+		t.Error("expected SVG upload to be rejected")
 	}
 
 	items, total, err := svc.List("hello", "image", 10, 0, "/blog")
 	if err != nil || total != 1 || len(items) != 1 {
 		t.Fatalf("List() = %d/%d err=%v", len(items), total, err)
+	}
+	icoItems, icoTotal, err := svc.List("site.ico", "image", 10, 0, "/blog")
+	if err != nil || icoTotal != 1 || len(icoItems) != 1 {
+		t.Fatalf("List(site.ico, image) = %d/%d err=%v", len(icoItems), icoTotal, err)
 	}
 
 	if err := svc.Delete(it.ID); err != nil {

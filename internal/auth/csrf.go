@@ -13,9 +13,11 @@ import (
 )
 
 const (
-	CSRFCookieName = "typedock_csrf"
-	CSRFFormField  = "_csrf_token"
-	CSRFHeaderName = "X-CSRF-Token"
+	CSRFCookieName        = "typedock_csrf"
+	CSRFFormField         = "_csrf_token"
+	CSRFHeaderName        = "X-CSRF-Token"
+	maxCSRFMultipartBytes = 64 << 20
+	maxCSRFFormBytes      = 8 << 20
 )
 
 type authCtxKey int
@@ -75,6 +77,12 @@ func SessionMiddleware(svc *Service) func(http.Handler) http.Handler {
 func CSRFMiddleware(secret string) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			defer func() {
+				if r.MultipartForm != nil {
+					_ = r.MultipartForm.RemoveAll()
+				}
+			}()
+
 			token := readValidCSRFCookie(r, secret)
 			if token == "" {
 				var err error
@@ -86,7 +94,7 @@ func CSRFMiddleware(secret string) func(http.Handler) http.Handler {
 
 			switch r.Method {
 			case http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete:
-				if !verifyCSRFRequest(r, token) {
+				if !verifyCSRFRequest(w, r, token) {
 					if strings.HasPrefix(r.URL.Path, "/admin/api/") || strings.Contains(r.Header.Get("Accept"), "application/json") {
 						w.Header().Set("Content-Type", "application/json")
 						w.WriteHeader(419)
@@ -200,7 +208,7 @@ func setCSRFCookie(w http.ResponseWriter, r *http.Request, token string) {
 	})
 }
 
-func verifyCSRFRequest(r *http.Request, cookieToken string) bool {
+func verifyCSRFRequest(w http.ResponseWriter, r *http.Request, cookieToken string) bool {
 	if cookieToken == "" {
 		return false
 	}
@@ -208,8 +216,10 @@ func verifyCSRFRequest(r *http.Request, cookieToken string) bool {
 	if reqToken == "" {
 		ct := r.Header.Get("Content-Type")
 		if strings.HasPrefix(ct, "multipart/form-data") {
-			_ = r.ParseMultipartForm(32 << 20)
+			r.Body = http.MaxBytesReader(w, r.Body, maxCSRFMultipartBytes)
+			_ = r.ParseMultipartForm(8 << 20)
 		} else if strings.HasPrefix(ct, "application/x-www-form-urlencoded") {
+			r.Body = http.MaxBytesReader(w, r.Body, maxCSRFFormBytes)
 			_ = r.ParseForm()
 		}
 		reqToken = r.FormValue(CSRFFormField)

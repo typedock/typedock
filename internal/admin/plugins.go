@@ -88,10 +88,14 @@ func (h *Handler) handlePluginUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	const maxUpload = 20 << 20
-	if err := r.ParseMultipartForm(maxUpload); err != nil {
+	r.Body = http.MaxBytesReader(w, r.Body, maxUpload+(1<<20))
+	if err := r.ParseMultipartForm(8 << 20); err != nil {
 		setFlash(w, r, "error", "Failed to parse upload: "+err.Error())
 		http.Redirect(w, r, core.URL(r.Context(), "/admin/plugins"), http.StatusFound)
 		return
+	}
+	if r.MultipartForm != nil {
+		defer func() { _ = r.MultipartForm.RemoveAll() }()
 	}
 	f, hdr, err := r.FormFile("plugin_zip")
 	if err != nil {

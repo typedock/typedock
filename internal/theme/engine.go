@@ -207,6 +207,13 @@ func (e *Engine) RenderLayout(layoutName string, data map[string]any, compRender
 		siteInfo = e.Site.Info()
 	}
 
+	faviconURL := strings.TrimSpace(siteInfo.FaviconURL)
+	if faviconURL == "" {
+		faviconURL = rc.URL(core.DefaultFaviconPath)
+	} else if rc.BasePath == "" || !strings.HasPrefix(faviconURL, rc.BasePath+"/") {
+		faviconURL = rc.URL(faviconURL)
+	}
+
 	ctx := pongo2.Context{
 		"site": map[string]any{
 			"name":                siteInfo.Name,
@@ -214,7 +221,7 @@ func (e *Engine) RenderLayout(layoutName string, data map[string]any, compRender
 			"locale":              siteInfo.Language,
 			"posts_archive_slug":  siteInfo.PostsArchiveSlug,
 			"posts_archive_label": siteInfo.PostsArchiveLabel,
-			"favicon_url":         siteInfo.FaviconURL,
+			"favicon_url":         faviconURL,
 		},
 		"theme": map[string]any{
 			"slug":          m.Slug,

@@ -2,9 +2,12 @@ import { Node } from '@tiptap/core'
 import { isolateFromProseMirror } from '../ui/dom-isolation.js'
 
 function escapeHtml(str) {
-  const d = document.createElement('div')
-  d.textContent = String(str ?? '')
-  return d.innerHTML
+  return String(str ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;')
 }
 
 export const Embed = Node.create({

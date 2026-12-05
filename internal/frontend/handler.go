@@ -43,6 +43,8 @@ func (h *Handler) Register(mux *http.ServeMux) {
 	mux.HandleFunc("GET /uploads/", h.serveUpload)
 	mux.HandleFunc("GET /admin/dist/", h.serveAdminStatic)
 	mux.HandleFunc("GET /admin/assets/", h.serveAdminStatic)
+	mux.HandleFunc("GET /favicon.ico", h.serveFavicon)
+	mux.HandleFunc("GET /favicon.svg", h.serveFavicon)
 
 	// Dedicated public routes
 	mux.HandleFunc("GET /search", h.handleSearch)
@@ -693,7 +695,14 @@ func (h *Handler) serveAdminStatic(w http.ResponseWriter, r *http.Request) {
 	}
 	base := filepath.Join(h.Config.PublicDir, "admin")
 	full := filepath.Join(h.Config.PublicDir, filepath.FromSlash(rel))
-	serveSafeFile(w, r, base, full)
+	if tryServeSafeFile(w, r, base, full, "public, max-age=3600") {
+		return
+	}
+	if r.URL.Path == core.DefaultFaviconPath {
+		core.ServeDefaultFavicon(w, r)
+		return
+	}
+	http.NotFound(w, r)
 }
 
 func serveSafeFile(w http.ResponseWriter, r *http.Request, allowedRoot, fullPath string) {

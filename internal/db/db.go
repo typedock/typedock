@@ -34,6 +34,13 @@ type DB struct {
 	Driver string
 }
 
+// Tx wraps *sql.Tx with dialect-aware query rebinding so transactions using `?`
+// placeholders work identically across SQLite, MySQL, PostgreSQL, and libSQL.
+type Tx struct {
+	*sql.Tx
+	driver string
+}
+
 // Rebind converts standard `?` SQL placeholders and SQLite-oriented upsert syntax
 // into dialect-specific SQL (e.g. `$1, $2, ...` for PostgreSQL, `ON DUPLICATE KEY UPDATE`
 // and `INSERT IGNORE` for MySQL) while skipping quoted string literals.
@@ -219,6 +226,62 @@ func (d *DB) QueryRow(query string, args ...any) *sql.Row {
 
 func (d *DB) QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row {
 	return d.DB.QueryRowContext(ctx, d.Rebind(query), args...)
+}
+
+func (d *DB) Prepare(query string) (*sql.Stmt, error) {
+	return d.DB.Prepare(d.Rebind(query))
+}
+
+func (d *DB) PrepareContext(ctx context.Context, query string) (*sql.Stmt, error) {
+	return d.DB.PrepareContext(ctx, d.Rebind(query))
+}
+
+func (d *DB) Begin() (*Tx, error) {
+	tx, err := d.DB.Begin()
+	if err != nil {
+		return nil, err
+	}
+	return &Tx{Tx: tx, driver: d.Driver}, nil
+}
+
+func (d *DB) BeginTx(ctx context.Context, opts *sql.TxOptions) (*Tx, error) {
+	tx, err := d.DB.BeginTx(ctx, opts)
+	if err != nil {
+		return nil, err
+	}
+	return &Tx{Tx: tx, driver: d.Driver}, nil
+}
+
+func (t *Tx) Exec(query string, args ...any) (sql.Result, error) {
+	return t.Tx.Exec(RebindForDriver(t.driver, query), args...)
+}
+
+func (t *Tx) ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error) {
+	return t.Tx.ExecContext(ctx, RebindForDriver(t.driver, query), args...)
+}
+
+func (t *Tx) Query(query string, args ...any) (*sql.Rows, error) {
+	return t.Tx.Query(RebindForDriver(t.driver, query), args...)
+}
+
+func (t *Tx) QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error) {
+	return t.Tx.QueryContext(ctx, RebindForDriver(t.driver, query), args...)
+}
+
+func (t *Tx) QueryRow(query string, args ...any) *sql.Row {
+	return t.Tx.QueryRow(RebindForDriver(t.driver, query), args...)
+}
+
+func (t *Tx) QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row {
+	return t.Tx.QueryRowContext(ctx, RebindForDriver(t.driver, query), args...)
+}
+
+func (t *Tx) Prepare(query string) (*sql.Stmt, error) {
+	return t.Tx.Prepare(RebindForDriver(t.driver, query))
+}
+
+func (t *Tx) PrepareContext(ctx context.Context, query string) (*sql.Stmt, error) {
+	return t.Tx.PrepareContext(ctx, RebindForDriver(t.driver, query))
 }
 
 // Open initializes the database connection according to cfg.

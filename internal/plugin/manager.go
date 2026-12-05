@@ -637,7 +637,7 @@ func (m *Manager) HandlePublicRoute(w http.ResponseWriter, r *http.Request) {
 	if len(parts) == 2 && parts[1] != "" {
 		sub = normalizeSubPath(parts[1])
 	}
-	if h := m.matchRoute(m.publicRoutes, slug, r.Method, sub); h != nil {
+	if h := m.matchRoute(false, slug, r.Method, sub); h != nil {
 		h(w, r)
 		return
 	}
@@ -655,7 +655,7 @@ func (m *Manager) HandleAdminFrame(w http.ResponseWriter, r *http.Request) {
 	slug := strings.Trim(parts[0], "/")
 	sub := normalizeSubPath(parts[1])
 
-	if h := m.matchRoute(m.adminRoutes, slug, r.Method, sub); h != nil {
+	if h := m.matchRoute(true, slug, r.Method, sub); h != nil {
 		// Apply plugin-declared admin CSP (or safe iframe default) before handler executes.
 		csp := "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; frame-ancestors 'self'"
 		if man := m.ManifestBySlug(slug); man != nil && man.AdminCSP != "" {
@@ -668,9 +668,13 @@ func (m *Manager) HandleAdminFrame(w http.ResponseWriter, r *http.Request) {
 	http.NotFound(w, r)
 }
 
-func (m *Manager) matchRoute(routes []registeredRoute, slug, method, sub string) RouteHandler {
+func (m *Manager) matchRoute(isAdmin bool, slug, method, sub string) RouteHandler {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
+	routes := m.publicRoutes
+	if isAdmin {
+		routes = m.adminRoutes
+	}
 	for _, rt := range routes {
 		if rt.pluginSlug == slug && (rt.method == method || rt.method == "ANY" || rt.method == "*") && rt.subPath == sub {
 			return rt.handler

@@ -1,9 +1,12 @@
 import { Node } from '@tiptap/core'
 
 function escapeHtml(str) {
-  const d = document.createElement('div')
-  d.textContent = String(str ?? '')
-  return d.innerHTML
+  return String(str ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;')
 }
 
 function summarizeParams(params) {

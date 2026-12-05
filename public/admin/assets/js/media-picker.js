@@ -5,9 +5,10 @@
  *   - /admin/media (library page drop-zone + grid refresh)
  *   - Block editor "Insert image" toolbar button
  *   - SEO panel OG image field
+ *   - General settings site favicon field
  *
  * Contract:
- *   window.TypeDockMedia.openPicker({ accept, onSelect })
+ *   window.TypeDockMedia.openPicker({ accept, onSelect, uploadUrl, browseUrl })
  *     accept    - 'image' | 'all'  (server-side filter, defaults to 'image')
  *     onSelect  - fn(mediaItem)    mediaItem fields: id, url, thumbnail_url,
  *                                   mime_type, original_filename, alt_text
@@ -62,8 +63,8 @@ async function uploadFile(file, { csrf, uploadUrl } = {}) {
     return body.media;
 }
 
-async function listMedia({ page = 1, q = '', type = 'image' } = {}) {
-    const url = new URL(BROWSE_URL, window.location.origin);
+async function listMedia({ page = 1, q = '', type = 'image', browseUrl } = {}) {
+    const url = new URL(browseUrl || BROWSE_URL, window.location.origin);
     url.searchParams.set('page', String(page));
     url.searchParams.set('per_page', '40');
     url.searchParams.set('type', type);
@@ -150,7 +151,7 @@ function renderModalShell() {
             </div>
             <div class="td-modal-toolbar">
                 <label class="btn btn-primary td-picker-upload">
-                    <input type="file" accept="image/*" hidden>
+                    <input type="file" accept="image/*,.ico" hidden>
                     <span>Upload new</span>
                 </label>
                 <input type="search" class="td-picker-search" placeholder="Search by filename or alt text…">
@@ -168,7 +169,7 @@ function renderModalShell() {
     return root;
 }
 
-function openPicker({ accept = 'image', onSelect } = {}) {
+function openPicker({ accept = 'image', onSelect, uploadUrl, browseUrl } = {}) {
     const root = renderModalShell();
     root.hidden = false;
     document.body.classList.add('td-modal-open');
@@ -234,7 +235,7 @@ function openPicker({ accept = 'image', onSelect } = {}) {
     async function load(query = '') {
         status.textContent = 'Loading…';
         try {
-            const data = await listMedia({ q: query, type: accept });
+            const data = await listMedia({ q: query, type: accept, browseUrl });
             items = data.items || [];
             selected = null;
             confirm.disabled = true;
@@ -263,7 +264,7 @@ function openPicker({ accept = 'image', onSelect } = {}) {
         if (!file) return;
         status.textContent = `Uploading ${file.name}…`;
         try {
-            const media = await uploadFile(file);
+            const media = await uploadFile(file, { uploadUrl });
             items.unshift(media);
             selected = media;
             renderGrid();
