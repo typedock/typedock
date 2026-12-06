@@ -456,20 +456,20 @@ func (p *CloudStoragePlugin) handleSave(w http.ResponseWriter, r *http.Request) 
 		ps = "1"
 	}
 	_ = p.ctx.Site.Set("plugin.cloud-storage.path_style", ps, "plugin:cloud-storage")
-	http.Redirect(w, r, base+"?msg=Configuration+saved", http.StatusFound)
+	redirectWithMsg(w, r, base, "msg", "Configuration saved")
 }
 
 func (p *CloudStoragePlugin) handleTest(w http.ResponseWriter, r *http.Request) {
 	base := core.URL(r.Context(), "/admin/plugins/cloud-storage/_frame/")
 	cfg := p.loadConfig()
 	if _, err := core.ValidateExternalURL(cfg.Endpoint); err != nil {
-		http.Redirect(w, r, base+"?err=Invalid+endpoint:+"+url.QueryEscape(err.Error()), http.StatusFound)
+		redirectWithMsg(w, r, base, "err", "Invalid endpoint: "+err.Error())
 		return
 	}
 	client := p.newClient(cfg)
 	if err := client.TestConnection(); err != nil {
-		http.Redirect(w, r, base+"?err="+url.QueryEscape(err.Error()), http.StatusFound)
+		redirectWithMsg(w, r, base, "err", err.Error())
 		return
 	}
-	http.Redirect(w, r, base+"?msg=Bucket+connection+succeeded", http.StatusFound)
+	redirectWithMsg(w, r, base, "msg", "Bucket connection succeeded")
 }

@@ -274,16 +274,16 @@ func (p *ImageOptimizerPlugin) handleSave(w http.ResponseWriter, r *http.Request
 	if q, err := strconv.Atoi(r.FormValue("jpeg_quality")); err == nil && q >= 30 && q <= 100 {
 		_ = p.ctx.Site.Set("plugin.image-optimizer.jpeg_quality", q, "plugin:image-optimizer")
 	}
-	http.Redirect(w, r, base+"?msg=Settings+saved", http.StatusFound)
+	redirectWithMsg(w, r, base, "msg", "Settings saved")
 }
 
 func (p *ImageOptimizerPlugin) handleOptimizeAll(w http.ResponseWriter, r *http.Request) {
 	base := core.URL(r.Context(), "/admin/plugins/image-optimizer/_frame/")
 	stats, err := p.OptimizeAll()
 	if err != nil {
-		http.Redirect(w, r, base+"?msg=Error:+"+err.Error(), http.StatusFound)
+		redirectWithMsg(w, r, base, "err", "Error: "+err.Error())
 		return
 	}
-	msg := fmt.Sprintf("Optimized+%d/%d+images+(saved+%.1f+KB)", stats.Optimized, stats.Scanned, float64(stats.BytesSaved)/1024.0)
-	http.Redirect(w, r, base+"?msg="+msg, http.StatusFound)
+	msg := fmt.Sprintf("Optimized %d/%d images (saved %.1f KB)", stats.Optimized, stats.Scanned, float64(stats.BytesSaved)/1024.0)
+	redirectWithMsg(w, r, base, "msg", msg)
 }

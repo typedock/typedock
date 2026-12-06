@@ -4,26 +4,10 @@ import (
 	"testing"
 
 	"github.com/typedock/typedock/internal/core"
-	"github.com/typedock/typedock/internal/db"
 )
 
-func openPhase2TestDB(t *testing.T) *db.DB {
-	t.Helper()
-	cfg := core.DefaultConfig(t.TempDir())
-	cfg.DBSQLitePath = ":memory:"
-	database, err := db.Open(cfg)
-	if err != nil {
-		t.Fatalf("db.Open: %v", err)
-	}
-	t.Cleanup(func() { _ = database.Close() })
-	if _, err := database.Migrate(); err != nil {
-		t.Fatalf("Migrate: %v", err)
-	}
-	return database
-}
-
 func TestSiteServiceCacheCoherence(t *testing.T) {
-	database := openPhase2TestDB(t)
+	database := setupContentDB(t)
 	svc1 := NewSiteService(database)
 	svc2 := NewSiteService(database)
 
@@ -55,7 +39,7 @@ func TestSiteServiceCacheCoherence(t *testing.T) {
 }
 
 func TestMenuResolveTreeBatchPreload(t *testing.T) {
-	database := openPhase2TestDB(t)
+	database := setupContentDB(t)
 	siteSvc := NewSiteService(database)
 	postSvc := NewPostService(database)
 	catSvc := NewCategoryService(database)

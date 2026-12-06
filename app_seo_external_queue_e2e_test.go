@@ -18,7 +18,7 @@ import (
 	"github.com/typedock/typedock/internal/db"
 )
 
-func TestPhase3EndToEndWorkflow(t *testing.T) {
+func TestSEOExternalSourcesAndQueueE2E(t *testing.T) {
 	wd, _ := filepath.Abs(".")
 	tmp := t.TempDir()
 	cfg := core.DefaultConfig(wd)
@@ -112,7 +112,7 @@ func TestPhase3EndToEndWorkflow(t *testing.T) {
 	}
 	resp.Body.Close()
 
-	// 3. Visit Phase 3 admin pages & verify tabbed Settings / Appearance navigation
+	// 3. Visit settings admin pages & verify tabbed Settings / Appearance navigation
 	for _, path := range []string{
 		"/admin/settings/general",
 		"/admin/settings/mail",

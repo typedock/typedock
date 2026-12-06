@@ -9,7 +9,7 @@ import (
 	"github.com/typedock/typedock/internal/core"
 )
 
-func TestPhase1AdminSanitizersAndScriptJSON(t *testing.T) {
+func TestSanitizersAndScriptJSON(t *testing.T) {
 	// core.SanitizeLinkURL must reject protocol-relative URLs and unsafe schemes.
 	cases := []struct {
 		in   string

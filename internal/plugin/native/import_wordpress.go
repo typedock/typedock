@@ -7,7 +7,6 @@ import (
 	"html"
 	"io"
 	"net/http"
-	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
@@ -611,7 +610,7 @@ func (p *WordPressImportPlugin) handleImport(w http.ResponseWriter, r *http.Requ
 	base := core.URL(r.Context(), "/admin/plugins/import-wordpress/_frame/")
 	r.Body = http.MaxBytesReader(w, r.Body, (32<<20)+(1<<20))
 	if err := r.ParseMultipartForm(8 << 20); err != nil {
-		http.Redirect(w, r, base+"?err=Upload+failed", http.StatusFound)
+		redirectWithMsg(w, r, base, "err", "Upload failed")
 		return
 	}
 	if r.MultipartForm != nil {
@@ -619,7 +618,7 @@ func (p *WordPressImportPlugin) handleImport(w http.ResponseWriter, r *http.Requ
 	}
 	f, _, err := r.FormFile("wxr_file")
 	if err != nil {
-		http.Redirect(w, r, base+"?err=Select+a+WXR+XML+file", http.StatusFound)
+		redirectWithMsg(w, r, base, "err", "Select a WXR XML file")
 		return
 	}
 	defer f.Close()
@@ -630,9 +629,9 @@ func (p *WordPressImportPlugin) handleImport(w http.ResponseWriter, r *http.Requ
 	}
 	report, err := p.ImportWXR(f, authorID)
 	if err != nil {
-		http.Redirect(w, r, base+"?err="+url.QueryEscape(err.Error()), http.StatusFound)
+		redirectWithMsg(w, r, base, "err", err.Error())
 		return
 	}
-	summary := fmt.Sprintf("Imported+%d+items+(%d+skipped,+%d+errors)", report.Imported, report.Skipped, len(report.Errors))
-	http.Redirect(w, r, base+"?msg="+summary, http.StatusFound)
+	summary := fmt.Sprintf("Imported %d items (%d skipped, %d errors)", report.Imported, report.Skipped, len(report.Errors))
+	redirectWithMsg(w, r, base, "msg", summary)
 }
