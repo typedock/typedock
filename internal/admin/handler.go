@@ -1399,67 +1399,81 @@ func (h *Handler) handleSettingsGeneralPost(w http.ResponseWriter, r *http.Reque
 		ppp = 10
 	}
 	archiveSlug := content.Slugify(r.FormValue("posts_archive_slug"), "posts")
-	_ = h.Site.Set("site.name", strings.TrimSpace(r.FormValue("site_name")), "general")
-	_ = h.Site.Set("site.description", strings.TrimSpace(r.FormValue("site_description")), "general")
-	_ = h.Site.Set("site.language", strings.TrimSpace(r.FormValue("site_language")), "general")
-	adminLoc := strings.TrimSpace(r.FormValue("admin_locale"))
-	cookiePath := core.BasePath(r.Context())
-	if cookiePath == "" {
-		cookiePath = "/"
+	opts := []content.Option{
+		{Key: "site.name", Value: strings.TrimSpace(r.FormValue("site_name"))},
+		{Key: "site.description", Value: strings.TrimSpace(r.FormValue("site_description"))},
+		{Key: "site.language", Value: strings.TrimSpace(r.FormValue("site_language"))},
 	}
-	if adminLoc == "auto" {
-		_ = h.Site.Set("site.admin_locale", "auto", "general")
-		// Clear explicit browser cookie so Accept-Language detection takes effect immediately
-		http.SetCookie(w, &http.Cookie{
-			Name:     adminLocaleCookieName,
-			Value:    "",
-			Path:     cookiePath,
-			MaxAge:   -1,
-			HttpOnly: true,
-			Secure:   core.IsHTTPS(r),
-			SameSite: http.SameSiteLaxMode,
-		})
-	} else if isSupportedAdminLocale(adminLoc) {
-		_ = h.Site.Set("site.admin_locale", adminLoc, "general")
-		// Sync browser cookie so the chosen locale takes effect immediately
-		http.SetCookie(w, &http.Cookie{
-			Name:     adminLocaleCookieName,
-			Value:    adminLoc,
-			Path:     cookiePath,
-			MaxAge:   86400 * 365,
-			HttpOnly: true,
-			Secure:   core.IsHTTPS(r),
-			SameSite: http.SameSiteLaxMode,
-		})
+	adminLoc := strings.TrimSpace(r.FormValue("admin_locale"))
+	setLocaleCookie := adminLoc == "auto" || isSupportedAdminLocale(adminLoc)
+	if setLocaleCookie {
+		opts = append(opts, content.Option{Key: "site.admin_locale", Value: adminLoc})
 	}
 	if tz := strings.TrimSpace(r.FormValue("site_timezone")); tz != "" {
 		if _, err := time.LoadLocation(tz); err == nil {
-			_ = h.Site.Set("site.timezone", tz, "general")
+			opts = append(opts, content.Option{Key: "site.timezone", Value: tz})
 		}
 	}
-	_ = h.Site.Set("site.home_mode", strings.TrimSpace(r.FormValue("home_mode")), "general")
-	_ = h.Site.Set("site.home_page_id", strings.TrimSpace(r.FormValue("home_page_id")), "general")
 	permalinkMode := content.NormalizePermalinkMode(r.FormValue("post_permalink_mode"))
-	_ = h.Site.Set("site.posts_archive_slug", archiveSlug, "general")
-	_ = h.Site.Set("site.posts_archive_label", strings.TrimSpace(r.FormValue("posts_archive_label")), "general")
-	_ = h.Site.Set("site.post_permalink_mode", permalinkMode, "general")
-	_ = h.Site.Set("site.posts_per_page", ppp, "general")
+	opts = append(opts,
+		content.Option{Key: "site.home_mode", Value: strings.TrimSpace(r.FormValue("home_mode"))},
+		content.Option{Key: "site.home_page_id", Value: strings.TrimSpace(r.FormValue("home_page_id"))},
+		content.Option{Key: "site.posts_archive_slug", Value: archiveSlug},
+		content.Option{Key: "site.posts_archive_label", Value: strings.TrimSpace(r.FormValue("posts_archive_label"))},
+		content.Option{Key: "site.post_permalink_mode", Value: permalinkMode},
+		content.Option{Key: "site.posts_per_page", Value: ppp},
+	)
 
 	if _, hasFavField := r.PostForm["favicon_media_id"]; hasFavField {
 		favMediaID := strings.TrimSpace(r.FormValue("favicon_media_id"))
 		if favMediaID == "" {
-			_ = h.Site.Set("site.favicon_media_id", "", "general")
-			_ = h.Site.Set("site.favicon_url", "", "general")
+			opts = append(opts,
+				content.Option{Key: "site.favicon_media_id", Value: ""},
+				content.Option{Key: "site.favicon_url", Value: ""},
+			)
 		} else if h.Media != nil {
 			if item, err := h.Media.GetByID(favMediaID, ""); err == nil && item != nil && strings.HasPrefix(item.MimeType, "image/") {
-				_ = h.Site.Set("site.favicon_media_id", item.ID, "general")
-				_ = h.Site.Set("site.favicon_url", item.URL, "general")
+				opts = append(opts,
+					content.Option{Key: "site.favicon_media_id", Value: item.ID},
+					content.Option{Key: "site.favicon_url", Value: item.URL},
+				)
 			}
 		}
 	}
 
+	if err := h.Site.SetMany("general", opts); err != nil {
+		setFlash(w, r, "error", "Failed to save general settings: "+err.Error())
+		http.Redirect(w, r, core.URL(r.Context(), "/admin/settings/general"), http.StatusFound)
+		return
+	}
+	if setLocaleCookie {
+		setAdminLocaleCookie(w, r, adminLoc)
+	}
 	setFlash(w, r, "success", "General settings saved.")
 	http.Redirect(w, r, core.URL(r.Context(), "/admin/settings/general"), http.StatusFound)
+}
+
+// setAdminLocaleCookie syncs the browser cookie with the saved admin locale so it takes effect
+// immediately; "auto" clears the cookie so Accept-Language detection applies.
+func setAdminLocaleCookie(w http.ResponseWriter, r *http.Request, adminLoc string) {
+	cookiePath := core.BasePath(r.Context())
+	if cookiePath == "" {
+		cookiePath = "/"
+	}
+	c := &http.Cookie{
+		Name:     adminLocaleCookieName,
+		Value:    adminLoc,
+		Path:     cookiePath,
+		MaxAge:   86400 * 365,
+		HttpOnly: true,
+		Secure:   core.IsHTTPS(r),
+		SameSite: http.SameSiteLaxMode,
+	}
+	if adminLoc == "auto" {
+		c.Value = ""
+		c.MaxAge = -1
+	}
+	http.SetCookie(w, c)
 }
 
 // --- Flash Cookies ---

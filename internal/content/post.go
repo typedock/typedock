@@ -367,8 +367,12 @@ func (s *PostService) Create(in PostInput) (*Post, error) {
 		return nil, err
 	}
 
-	_ = s.syncCategories(id, in.CategoryIDs)
-	_ = s.syncTags(id, in.TagIDs)
+	if err := s.syncCategories(id, in.CategoryIDs); err != nil {
+		return nil, err
+	}
+	if err := s.syncTags(id, in.TagIDs); err != nil {
+		return nil, err
+	}
 	_ = s.upsertSEOMeta(postType, id, in.OGImageID, in.SEOTitle, in.MetaDescription, in.CanonicalURL, in.Robots)
 	if in.SaveRevision {
 		_ = s.createRevision(id, in.Title, in.Body, in.BodyMarkdown, in.AuthorID)
@@ -454,10 +458,14 @@ func (s *PostService) Update(id string, in PostInput) (*Post, error) {
 	}
 
 	if in.CategoryIDs != nil {
-		_ = s.syncCategories(id, in.CategoryIDs)
+		if err := s.syncCategories(id, in.CategoryIDs); err != nil {
+			return nil, err
+		}
 	}
 	if in.TagIDs != nil {
-		_ = s.syncTags(id, in.TagIDs)
+		if err := s.syncTags(id, in.TagIDs); err != nil {
+			return nil, err
+		}
 	}
 	_ = s.upsertSEOMeta(postType, id, in.OGImageID, in.SEOTitle, in.MetaDescription, in.CanonicalURL, in.Robots)
 	if in.SaveRevision {
@@ -754,27 +762,38 @@ func (s *PostService) hydrateTaxonomies(posts []*Post) error {
 }
 
 func (s *PostService) syncCategories(postID string, ids []string) error {
-	_, _ = s.db.Exec(`DELETE FROM post_categories WHERE post_id = ?`, postID)
-	for _, cid := range ids {
-		cid = strings.TrimSpace(cid)
-		if cid == "" {
-			continue
-		}
-		_, _ = s.db.Exec(`INSERT OR IGNORE INTO post_categories (post_id, category_id) VALUES (?, ?)`, postID, cid)
-	}
-	return nil
+	return s.replaceTermLinks("post_categories", "category_id", postID, ids)
 }
 
 func (s *PostService) syncTags(postID string, ids []string) error {
-	_, _ = s.db.Exec(`DELETE FROM post_tags WHERE post_id = ?`, postID)
-	for _, tid := range ids {
-		tid = strings.TrimSpace(tid)
-		if tid == "" {
+	return s.replaceTermLinks("post_tags", "tag_id", postID, ids)
+}
+
+// replaceTermLinks swaps a post's category/tag links in one transaction so a failed
+// insert never leaves the post with its links deleted.
+func (s *PostService) replaceTermLinks(table, column, postID string, ids []string) (err error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if err != nil {
+			err = errors.Join(err, tx.Rollback())
+		}
+	}()
+	if _, err = tx.Exec(`DELETE FROM `+table+` WHERE post_id = ?`, postID); err != nil {
+		return fmt.Errorf("clear %s: %w", table, err)
+	}
+	for _, id := range ids {
+		id = strings.TrimSpace(id)
+		if id == "" {
 			continue
 		}
-		_, _ = s.db.Exec(`INSERT OR IGNORE INTO post_tags (post_id, tag_id) VALUES (?, ?)`, postID, tid)
+		if _, err = tx.Exec(`INSERT OR IGNORE INTO `+table+` (post_id, `+column+`) VALUES (?, ?)`, postID, id); err != nil {
+			return fmt.Errorf("link %s %s: %w", table, id, err)
+		}
 	}
-	return nil
+	return tx.Commit()
 }
 
 func (s *PostService) upsertSEOMeta(targetType, targetID, ogImageID, seoTitle, metaDesc, canonicalURL, robots string) error {
