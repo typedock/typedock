@@ -32,6 +32,95 @@ jobs:
           CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -o /tmp/typedock-linux-arm64 .
           CGO_ENABLED=0 GOOS=freebsd GOARCH=amd64 go build -trimpath -o /tmp/typedock-freebsd-amd64 .
 
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      # Strict: gofmt, govet, staticcheck, unused. Every finding fails.
+      - name: golangci-lint (strict)
+        uses: golangci/golangci-lint-action@v9
+        with:
+          version: v2.15.0
+
+      # Ratchet: errcheck (check-blank) and dupl fail only on lines this change adds.
+      - name: golangci-lint (new issues only)
+        uses: golangci/golangci-lint-action@v9
+        with:
+          version: v2.15.0
+          args: -c .golangci.new.yml
+          only-new-issues: true
+
+  # Real-database tests run only the DB-touching test (internal/db TestRealDB*), in parallel
+  # with the main test job, so they add little wall time.
+  test-mysql:
+    runs-on: ubuntu-latest
+    services:
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_DATABASE: typedock_test
+          MYSQL_USER: td
+          MYSQL_PASSWORD: td
+          MYSQL_ROOT_PASSWORD: root
+        ports: ["3306:3306"]
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -utd -ptd --silent"
+          --health-interval=2s --health-timeout=5s --health-retries=45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Real MySQL 8 tests
+        env:
+          TYPEDOCK_TEST_DB_DRIVER: mysql
+          TYPEDOCK_TEST_DB_HOST: 127.0.0.1
+          TYPEDOCK_TEST_DB_PORT: "3306"
+          TYPEDOCK_TEST_DB_NAME: typedock_test
+          TYPEDOCK_TEST_DB_USER: td
+          TYPEDOCK_TEST_DB_PASSWORD: td
+        run: go test -count=1 -run 'RealDB' -v ./internal/db/
+
+  test-postgres:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_DB: typedock_test
+          POSTGRES_USER: td
+          POSTGRES_PASSWORD: td
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd="pg_isready -U td -d typedock_test"
+          --health-interval=2s --health-timeout=5s --health-retries=30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Real PostgreSQL tests
+        env:
+          TYPEDOCK_TEST_DB_DRIVER: postgres
+          TYPEDOCK_TEST_DB_HOST: 127.0.0.1
+          TYPEDOCK_TEST_DB_PORT: "5432"
+          TYPEDOCK_TEST_DB_NAME: typedock_test
+          TYPEDOCK_TEST_DB_USER: td
+          TYPEDOCK_TEST_DB_PASSWORD: td
+        run: go test -count=1 -run 'RealDB' -v ./internal/db/
+
   test-js:
     runs-on: ubuntu-latest
     steps:
