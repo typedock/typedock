@@ -32,6 +32,7 @@ const (
 	defaultCacheTTLSecs = 600
 	defaultPageSize     = 24
 	maxQueryPageSize    = 100
+	maxWarmDetailItems  = 50
 )
 
 func sourceCacheNamespace(slug string) string {
@@ -142,10 +143,16 @@ type SourceInput struct {
 type parsedCacheEntry struct {
 	namespace  string
 	generation string
+	basePath   string
 	list       *ListResult
 	detail     *Item
 	sitemap    []SitemapEntry
 	expiresAt  time.Time
+}
+
+type registeredProvider struct {
+	owner    string
+	provider Provider
 }
 
 type mountedCacheState struct {
@@ -158,11 +165,12 @@ type mountedCacheState struct {
 type Service struct {
 	db         *db.DB
 	appKey     string
+	BasePath   string             // normalized APP_BASE_PATH (e.g. "/sub" or "") for public URL generation
 	HTTPClient *http.Client       // optional override (used by tests or custom transports)
 	Fetcher    *cache.HTTPFetcher // L1+L2 file-backed HTTP fetcher with singleflight, ETag(304), stale-if-error
 
 	provMu          sync.RWMutex
-	pluginProviders map[string]Provider
+	pluginProviders map[string]registeredProvider
 
 	mu         sync.RWMutex
 	cache      map[string]parsedCacheEntry
@@ -185,7 +193,7 @@ func NewServiceWithFetcher(database *db.DB, appKey string, fetcher *cache.HTTPFe
 		db:              database,
 		appKey:          appKey,
 		Fetcher:         fetcher,
-		pluginProviders: make(map[string]Provider),
+		pluginProviders: make(map[string]registeredProvider),
 		cache:           make(map[string]parsedCacheEntry),
 	}
 }
@@ -199,9 +207,19 @@ func (s *Service) fetcher() *cache.HTTPFetcher {
 
 // --- Dynamic Provider Registry ---
 
-// RegisterProvider registers a plugin-provided source provider.
-// Core providers ("rss", "generic_json") cannot be overridden.
+// RegisterProvider registers a source provider using its declared Info().PluginID as owner.
+// Duplicate provider keys and built-in core providers ("rss", "generic_json") are always rejected.
 func (s *Service) RegisterProvider(p Provider) error {
+	if p == nil {
+		return errors.New("provider is nil")
+	}
+	return s.RegisterPluginProvider(strings.TrimSpace(p.Info().PluginID), p)
+}
+
+// RegisterPluginProvider registers a plugin-owned source provider.
+// Core providers and already-registered keys are strictly rejected so one plugin cannot
+// hijack another plugin's provider key or receive decrypted credentials for its sources.
+func (s *Service) RegisterPluginProvider(owner string, p Provider) error {
 	if p == nil {
 		return errors.New("provider is nil")
 	}
@@ -213,26 +231,62 @@ func (s *Service) RegisterProvider(p Provider) error {
 	if _, isCore := coreProviders[key]; isCore {
 		return fmt.Errorf("cannot override built-in core provider %q", key)
 	}
-	s.provMu.Lock()
-	if s.pluginProviders == nil {
-		s.pluginProviders = make(map[string]Provider)
+	owner = strings.TrimSpace(owner)
+	declaredOwner := strings.TrimSpace(info.PluginID)
+	if owner != "" && declaredOwner != "" && declaredOwner != owner {
+		return fmt.Errorf("provider %q plugin_id %q does not match owning plugin %q", key, declaredOwner, owner)
 	}
-	s.pluginProviders[key] = p
-	s.provMu.Unlock()
+
+	s.provMu.Lock()
+	defer s.provMu.Unlock()
+	if s.pluginProviders == nil {
+		s.pluginProviders = make(map[string]registeredProvider)
+	}
+	if existing, exists := s.pluginProviders[key]; exists {
+		if existing.owner != "" {
+			return fmt.Errorf("source provider %q is already registered by plugin %q", key, existing.owner)
+		}
+		return fmt.Errorf("source provider %q is already registered", key)
+	}
+	s.pluginProviders[key] = registeredProvider{
+		owner:    owner,
+		provider: p,
+	}
 	return nil
 }
 
-// UnregisterProvider removes a previously registered plugin provider.
-func (s *Service) UnregisterProvider(key string) {
+// UnregisterProvider removes a previously registered plugin provider only if owner matches its registered owner.
+func (s *Service) UnregisterProvider(owner, key string) error {
+	key = strings.TrimSpace(key)
+	owner = strings.TrimSpace(owner)
 	s.provMu.Lock()
-	delete(s.pluginProviders, strings.TrimSpace(key))
-	s.provMu.Unlock()
+	defer s.provMu.Unlock()
+	existing, exists := s.pluginProviders[key]
+	if !exists {
+		return nil
+	}
+	if existing.owner != owner {
+		return fmt.Errorf("cannot unregister source provider %q: owned by %q, not %q", key, existing.owner, owner)
+	}
+	delete(s.pluginProviders, key)
+	return nil
+}
+
+// ProviderOwner returns the owning plugin slug for a plugin-registered provider key.
+func (s *Service) ProviderOwner(key string) (string, bool) {
+	s.provMu.RLock()
+	defer s.provMu.RUnlock()
+	ent, ok := s.pluginProviders[strings.TrimSpace(key)]
+	if !ok {
+		return "", false
+	}
+	return ent.owner, true
 }
 
 // ResetPluginProviders removes all plugin-registered providers (called before plugin reload).
 func (s *Service) ResetPluginProviders() {
 	s.provMu.Lock()
-	s.pluginProviders = make(map[string]Provider)
+	s.pluginProviders = make(map[string]registeredProvider)
 	s.provMu.Unlock()
 }
 
@@ -243,9 +297,12 @@ func (s *Service) GetProvider(key string) (Provider, bool) {
 		return p, true
 	}
 	s.provMu.RLock()
-	p, ok := s.pluginProviders[key]
+	ent, ok := s.pluginProviders[key]
 	s.provMu.RUnlock()
-	return p, ok
+	if !ok {
+		return nil, false
+	}
+	return ent.provider, true
 }
 
 // ProviderMode returns ModeQuery or ModeCollection for a given provider key.
@@ -273,7 +330,12 @@ func (s *Service) ProviderInfos() []ProviderInfo {
 	}
 	sort.Strings(keys)
 	for _, k := range keys {
-		out = append(out, s.pluginProviders[k].Info())
+		ent := s.pluginProviders[k]
+		info := ent.provider.Info()
+		if info.PluginID == "" && ent.owner != "" {
+			info.PluginID = ent.owner
+		}
+		out = append(out, info)
 	}
 	s.provMu.RUnlock()
 	return out
@@ -339,17 +401,29 @@ func (s *Service) makeFetchFunc(src *Source, bypassCache, forceRevalidate bool, 
 	}
 }
 
-func (s *Service) buildProviderContext(src *Source, creds map[string]string, bypassCache, forceRevalidate bool, servedStale *bool) *ProviderContext {
+func (s *Service) effectiveBasePath(ctx context.Context) string {
+	if ctx != nil {
+		if bp := core.BasePath(ctx); bp != "" {
+			return bp
+		}
+	}
+	return core.NormalizeBasePath(s.BasePath)
+}
+
+func (s *Service) buildProviderContext(ctx context.Context, src *Source, creds map[string]string, bypassCache, forceRevalidate bool, servedStale *bool) *ProviderContext {
 	cfgCopy := cloneStringMap(src.Config)
 	mapCopy := cloneStringMap(src.FieldMapping)
 	credsCopy := cloneStringMap(creds)
+	bp := s.effectiveBasePath(ctx)
 	return &ProviderContext{
-		Source:       src,
-		MountPath:    src.MountPath,
-		Config:       cfgCopy,
-		Credentials:  credsCopy,
-		FieldMapping: mapCopy,
-		Fetch:        s.makeFetchFunc(src, bypassCache, forceRevalidate, servedStale),
+		Source:          src,
+		BasePath:        bp,
+		MountPath:       src.MountPath,
+		PublicMountPath: JoinBasePath(bp, src.MountPath),
+		Config:          cfgCopy,
+		Credentials:     credsCopy,
+		FieldMapping:    mapCopy,
+		Fetch:           s.makeFetchFunc(src, bypassCache, forceRevalidate, servedStale),
 		UpdateCredentials: func(patch map[string]string) error {
 			if len(patch) == 0 {
 				return nil
@@ -889,6 +963,17 @@ func (s *Service) clearL1SourceCache(slug string) {
 	s.mu.Unlock()
 }
 
+// markSourceCacheStale clears this worker's L1 parsed cache and marks all cached HTTP responses
+// (both list and detail entries) in the source namespace as stale while bumping .generation so
+// other workers invalidate their L1 caches too (preserving ETag/304 & stale-if-error safety).
+func (s *Service) markSourceCacheStale(slug string) {
+	ns := sourceCacheNamespace(slug)
+	s.clearL1SourceCache(slug)
+	if f := s.fetcher(); f != nil && f.Store != nil {
+		_ = f.Store.MarkStale(ns)
+	}
+}
+
 // ClearSourceCache purges both L1 parsed items and L2 HTTP disk cache for a single external source slug.
 func (s *Service) ClearSourceCache(slug string) {
 	ns := sourceCacheNamespace(slug)
@@ -957,21 +1042,27 @@ func normalizeListResult(res *ListResult) *ListResult {
 // FetchCollection retrieves the full normalized collection for an active external source.
 // Cached as a single collection entry for navigation trees, group archives, and XML sitemaps.
 func (s *Service) FetchCollection(slug string) (*Source, *ListResult, error) {
+	return s.FetchCollectionContext(context.Background(), slug)
+}
+
+// FetchCollectionContext retrieves the full normalized collection using request context BasePath when present.
+func (s *Service) FetchCollectionContext(ctx context.Context, slug string) (*Source, *ListResult, error) {
 	src, err := s.GetBySlug(slug)
 	if err != nil || src == nil || src.Status != "active" {
 		return src, nil, err
 	}
-	return s.fetchCollectionForSource(src, false)
+	return s.fetchCollectionForSource(ctx, src, false)
 }
 
-func (s *Service) fetchCollectionForSource(src *Source, forceRevalidate bool) (*Source, *ListResult, error) {
+func (s *Service) fetchCollectionForSource(ctx context.Context, src *Source, forceRevalidate bool) (*Source, *ListResult, error) {
 	ns := sourceCacheNamespace(src.Slug)
-	cacheKey := fmt.Sprintf("collection:%s", src.Slug)
+	bp := s.effectiveBasePath(ctx)
+	cacheKey := fmt.Sprintf("collection:%s:%s", bp, src.Slug)
 	gen := s.currentGeneration(ns)
 
 	if !forceRevalidate {
 		s.mu.RLock()
-		if ent, ok := s.cache[cacheKey]; ok && ent.generation == gen && time.Now().Before(ent.expiresAt) && ent.list != nil {
+		if ent, ok := s.cache[cacheKey]; ok && ent.generation == gen && ent.basePath == bp && time.Now().Before(ent.expiresAt) && ent.list != nil {
 			res := ent.list
 			s.mu.RUnlock()
 			return src, res, nil
@@ -993,7 +1084,7 @@ func (s *Service) fetchCollectionForSource(src *Source, forceRevalidate bool) (*
 		curGen := s.currentGeneration(ns)
 		if !forceRevalidate {
 			s.mu.RLock()
-			if ent, ok := s.cache[cacheKey]; ok && ent.generation == curGen && time.Now().Before(ent.expiresAt) && ent.list != nil {
+			if ent, ok := s.cache[cacheKey]; ok && ent.generation == curGen && ent.basePath == bp && time.Now().Before(ent.expiresAt) && ent.list != nil {
 				res := ent.list
 				s.mu.RUnlock()
 				return res, nil
@@ -1006,7 +1097,7 @@ func (s *Service) fetchCollectionForSource(src *Source, forceRevalidate bool) (*
 			return nil, err
 		}
 		servedStale := false
-		pctx := s.buildProviderContext(src, creds, false, forceRevalidate, &servedStale)
+		pctx := s.buildProviderContext(ctx, src, creds, false, forceRevalidate, &servedStale)
 		rawRes, err := prov.FetchList(pctx, QueryParams{Page: 1, PerPage: 0})
 		if err != nil {
 			return nil, err
@@ -1023,6 +1114,7 @@ func (s *Service) fetchCollectionForSource(src *Source, forceRevalidate bool) (*
 			s.cache[cacheKey] = parsedCacheEntry{
 				namespace:  ns,
 				generation: curGen,
+				basePath:   bp,
 				list:       res,
 				expiresAt:  time.Now().Add(l1TTL),
 			}
@@ -1126,6 +1218,11 @@ func canonicalQueryKey(slug string, q QueryParams) string {
 // In collection mode, filtering and pagination are applied over the cached full collection.
 // In query mode, parameters are forwarded directly to the provider and cached per canonical query key.
 func (s *Service) FetchQuery(slug string, q QueryParams) (*Source, *ListResult, error) {
+	return s.FetchQueryContext(context.Background(), slug, q)
+}
+
+// FetchQueryContext retrieves a paginated and optionally filtered list using request context BasePath when present.
+func (s *Service) FetchQueryContext(ctx context.Context, slug string, q QueryParams) (*Source, *ListResult, error) {
 	src, err := s.GetBySlug(slug)
 	if err != nil || src == nil || src.Status != "active" {
 		return src, nil, err
@@ -1135,7 +1232,7 @@ func (s *Service) FetchQuery(slug string, q QueryParams) (*Source, *ListResult, 
 	}
 	mode := s.ProviderMode(src.Provider)
 	if mode == ModeCollection {
-		_, col, err := s.fetchCollectionForSource(src, false)
+		_, col, err := s.fetchCollectionForSource(ctx, src, false)
 		if err != nil {
 			return src, nil, err
 		}
@@ -1148,17 +1245,18 @@ func (s *Service) FetchQuery(slug string, q QueryParams) (*Source, *ListResult, 
 	} else if q.PerPage > maxQueryPageSize {
 		q.PerPage = maxQueryPageSize
 	}
-	return s.fetchQueryDirect(src, q, false)
+	return s.fetchQueryDirect(ctx, src, q, false)
 }
 
-func (s *Service) fetchQueryDirect(src *Source, q QueryParams, forceRevalidate bool) (*Source, *ListResult, error) {
+func (s *Service) fetchQueryDirect(ctx context.Context, src *Source, q QueryParams, forceRevalidate bool) (*Source, *ListResult, error) {
 	ns := sourceCacheNamespace(src.Slug)
-	cacheKey := canonicalQueryKey(src.Slug, q)
+	bp := s.effectiveBasePath(ctx)
+	cacheKey := bp + ":" + canonicalQueryKey(src.Slug, q)
 	gen := s.currentGeneration(ns)
 
 	if !forceRevalidate {
 		s.mu.RLock()
-		if ent, ok := s.cache[cacheKey]; ok && ent.generation == gen && time.Now().Before(ent.expiresAt) && ent.list != nil {
+		if ent, ok := s.cache[cacheKey]; ok && ent.generation == gen && ent.basePath == bp && time.Now().Before(ent.expiresAt) && ent.list != nil {
 			res := ent.list
 			s.mu.RUnlock()
 			return src, res, nil
@@ -1180,7 +1278,7 @@ func (s *Service) fetchQueryDirect(src *Source, q QueryParams, forceRevalidate b
 		curGen := s.currentGeneration(ns)
 		if !forceRevalidate {
 			s.mu.RLock()
-			if ent, ok := s.cache[cacheKey]; ok && ent.generation == curGen && time.Now().Before(ent.expiresAt) && ent.list != nil {
+			if ent, ok := s.cache[cacheKey]; ok && ent.generation == curGen && ent.basePath == bp && time.Now().Before(ent.expiresAt) && ent.list != nil {
 				res := ent.list
 				s.mu.RUnlock()
 				return res, nil
@@ -1193,7 +1291,7 @@ func (s *Service) fetchQueryDirect(src *Source, q QueryParams, forceRevalidate b
 			return nil, err
 		}
 		servedStale := false
-		pctx := s.buildProviderContext(src, creds, false, forceRevalidate, &servedStale)
+		pctx := s.buildProviderContext(ctx, src, creds, false, forceRevalidate, &servedStale)
 		rawRes, err := prov.FetchList(pctx, q)
 		if err != nil {
 			return nil, err
@@ -1210,6 +1308,7 @@ func (s *Service) fetchQueryDirect(src *Source, q QueryParams, forceRevalidate b
 			s.cache[cacheKey] = parsedCacheEntry{
 				namespace:  ns,
 				generation: curGen,
+				basePath:   bp,
 				list:       res,
 				expiresAt:  time.Now().Add(l1TTL),
 			}
@@ -1334,44 +1433,63 @@ func (s *Service) FetchList(slug string, limit int) (*Source, []Item, error) {
 
 // FetchDetail retrieves a single item from an active external source by item path or slug.
 func (s *Service) FetchDetail(slug, itemPath string) (*Source, *Item, error) {
+	return s.FetchDetailContext(context.Background(), slug, itemPath)
+}
+
+// FetchDetailContext retrieves a single item using request context BasePath when present.
+func (s *Service) FetchDetailContext(ctx context.Context, slug, itemPath string) (*Source, *Item, error) {
 	src, err := s.GetBySlug(slug)
 	if err != nil || src == nil || src.Status != "active" {
 		return src, nil, err
 	}
+	return s.fetchDetailForSource(ctx, src, itemPath, false)
+}
+
+func (s *Service) fetchDetailForSource(ctx context.Context, src *Source, itemPath string, forceRevalidate bool) (*Source, *Item, error) {
 	cleanPath := SanitizeItemPath(itemPath)
 	ns := sourceCacheNamespace(src.Slug)
-	cacheKey := fmt.Sprintf("detail:%s:%s", src.Slug, cleanPath)
+	bp := s.effectiveBasePath(ctx)
+	cacheKey := fmt.Sprintf("detail:%s:%s:%s", bp, src.Slug, cleanPath)
 	gen := s.currentGeneration(ns)
 
-	s.mu.RLock()
-	if ent, ok := s.cache[cacheKey]; ok && ent.generation == gen && time.Now().Before(ent.expiresAt) {
-		detail := ent.detail
+	if !forceRevalidate {
+		s.mu.RLock()
+		if ent, ok := s.cache[cacheKey]; ok && ent.generation == gen && ent.basePath == bp && time.Now().Before(ent.expiresAt) {
+			detail := ent.detail
+			s.mu.RUnlock()
+			return src, detail, nil
+		}
 		s.mu.RUnlock()
-		return src, detail, nil
 	}
-	s.mu.RUnlock()
 
 	prov, ok := s.GetProvider(src.Provider)
 	if !ok {
 		return src, nil, fmt.Errorf("unknown provider %q", src.Provider)
 	}
 
-	val, err, _ := s.sf.Do(cacheKey, func() (any, error) {
+	sfKey := cacheKey
+	if forceRevalidate {
+		sfKey += ":revalidate"
+	}
+
+	val, err, _ := s.sf.Do(sfKey, func() (any, error) {
 		curGen := s.currentGeneration(ns)
-		s.mu.RLock()
-		if ent, ok := s.cache[cacheKey]; ok && ent.generation == curGen && time.Now().Before(ent.expiresAt) {
-			detail := ent.detail
+		if !forceRevalidate {
+			s.mu.RLock()
+			if ent, ok := s.cache[cacheKey]; ok && ent.generation == curGen && ent.basePath == bp && time.Now().Before(ent.expiresAt) {
+				detail := ent.detail
+				s.mu.RUnlock()
+				return detail, nil
+			}
 			s.mu.RUnlock()
-			return detail, nil
 		}
-		s.mu.RUnlock()
 
 		creds, err := s.loadCredentials(src.ID)
 		if err != nil {
 			return nil, err
 		}
 		servedStale := false
-		pctx := s.buildProviderContext(src, creds, false, false, &servedStale)
+		pctx := s.buildProviderContext(ctx, src, creds, false, forceRevalidate, &servedStale)
 		item, err := prov.FetchDetail(pctx, cleanPath)
 		if err != nil {
 			return nil, err
@@ -1384,6 +1502,7 @@ func (s *Service) FetchDetail(slug, itemPath string) (*Source, *Item, error) {
 				s.cache[cacheKey] = parsedCacheEntry{
 					namespace:  ns,
 					generation: curGen,
+					basePath:   bp,
 					detail:     item,
 					expiresAt:  time.Now().Add(l1TTL),
 				}
@@ -1427,7 +1546,7 @@ func (s *Service) FetchSitemapEntries(slug string) (*Source, []SitemapEntry, err
 			return src, nil, err
 		}
 		servedStale := false
-		pctx := s.buildProviderContext(src, creds, false, false, &servedStale)
+		pctx := s.buildProviderContext(context.Background(), src, creds, false, false, &servedStale)
 		rawEntries, err := sp.FetchSitemap(pctx)
 		if err != nil {
 			return src, nil, err
@@ -1456,7 +1575,7 @@ func (s *Service) FetchSitemapEntries(slug string) (*Source, []SitemapEntry, err
 	}
 
 	if s.ProviderMode(src.Provider) == ModeCollection {
-		_, col, err := s.fetchCollectionForSource(src, false)
+		_, col, err := s.fetchCollectionForSource(context.Background(), src, false)
 		if err != nil {
 			return src, nil, err
 		}
@@ -1490,7 +1609,7 @@ func (s *Service) TestSource(id string) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	pctx := s.buildProviderContext(src, creds, true, false, nil)
+	pctx := s.buildProviderContext(context.Background(), src, creds, true, false, nil)
 	res, err := prov.FetchList(pctx, QueryParams{Page: 1, PerPage: 10})
 	if err != nil {
 		return 0, err
@@ -1502,8 +1621,13 @@ func (s *Service) TestSource(id string) (int, error) {
 }
 
 // WarmSource revalidates and warms the cache for a single active source using conditional requests
-// (preserving stale-if-error safety) and updates last_refreshed_at.
+// (preserving stale-if-error safety), invalidating all workers via generation bump, and updates last_refreshed_at.
 func (s *Service) WarmSource(slug string) (int, error) {
+	return s.WarmSourceContext(context.Background(), slug)
+}
+
+// WarmSourceContext performs WarmSource with optional request context (e.g. BasePath).
+func (s *Service) WarmSourceContext(ctx context.Context, slug string) (int, error) {
 	src, err := s.GetBySlug(slug)
 	if err != nil {
 		return 0, err
@@ -1515,12 +1639,13 @@ func (s *Service) WarmSource(slug string) (int, error) {
 		return 0, fmt.Errorf("external source %q is not active", src.Slug)
 	}
 
-	// Clear L1 parsed entries for this source while retaining L2 files for conditional ETag/304 & stale fallback.
-	s.clearL1SourceCache(src.Slug)
+	// Mark all cached HTTP responses (list + details) stale while retaining bodies/ETags for 304 & stale-if-error,
+	// and bump .generation so every worker invalidates its L1 parsed & HTTP caches.
+	s.markSourceCacheStale(src.Slug)
 
 	var count int
 	if s.ProviderMode(src.Provider) == ModeQuery {
-		_, res, err := s.fetchQueryDirect(src, QueryParams{Page: 1, PerPage: defaultPageSize}, true)
+		_, res, err := s.fetchQueryDirect(ctx, src, QueryParams{Page: 1, PerPage: defaultPageSize}, true)
 		if err != nil {
 			return 0, err
 		}
@@ -1528,12 +1653,36 @@ func (s *Service) WarmSource(slug string) (int, error) {
 			count = len(res.Items)
 		}
 	} else {
-		_, res, err := s.fetchCollectionForSource(src, true)
+		_, res, err := s.fetchCollectionForSource(ctx, src, true)
 		if err != nil {
 			return 0, err
 		}
 		if res != nil {
 			count = len(res.Items)
+			// Warm collection detail pages (up to maxWarmDetailItems). Because markSourceCacheStale
+			// already expired detail HTTP entries while fetchCollectionForSource refreshed the list URL,
+			// detail-specific endpoints (e.g. GitHub Docs markdown files) conditionally revalidate via
+			// ETag/304 while feed-based providers hit the freshly-warmed list cache with zero extra requests.
+			seenPaths := make(map[string]struct{}, min(len(res.Items), maxWarmDetailItems))
+			warmed := 0
+			for _, it := range res.Items {
+				if warmed >= maxWarmDetailItems {
+					break
+				}
+				if ctx != nil && ctx.Err() != nil {
+					break
+				}
+				p := it.EffectivePath()
+				if p == "" {
+					continue
+				}
+				if _, dup := seenPaths[p]; dup {
+					continue
+				}
+				seenPaths[p] = struct{}{}
+				_, _, _ = s.fetchDetailForSource(ctx, src, p, false)
+				warmed++
+			}
 		}
 	}
 	_ = s.TouchLastRefreshed(src.ID, time.Now().UTC())
@@ -1570,7 +1719,7 @@ func (s *Service) RefreshDueSources(ctx context.Context) (refreshed int, failed 
 		if !isSourceDueForRefresh(src, now) {
 			continue
 		}
-		if _, warmErr := s.WarmSource(src.Slug); warmErr != nil {
+		if _, warmErr := s.WarmSourceContext(ctx, src.Slug); warmErr != nil {
 			failed++
 			continue
 		}

@@ -12,6 +12,7 @@ import (
 	"github.com/yuin/goldmark"
 
 	"github.com/typedock/typedock/internal/content"
+	"github.com/typedock/typedock/internal/core"
 )
 
 const (
@@ -143,12 +144,40 @@ type SitemapEntry struct {
 // ProviderContext supplies source configuration, decrypted credentials, and safe helpers to a Provider.
 type ProviderContext struct {
 	Source            *Source
+	BasePath          string
 	MountPath         string
+	PublicMountPath   string
 	Config            map[string]string
 	Credentials       map[string]string
 	FieldMapping      map[string]string
 	Fetch             FetchFunc
 	UpdateCredentials func(patch map[string]string) error
+}
+
+// JoinBasePath prefixes a site-relative path (e.g. "/docs") with a normalized BasePath (e.g. "/sub").
+// Returns "" if siteRelPath is empty, and avoids double-prefixing if already prefixed.
+func JoinBasePath(basePath, siteRelPath string) string {
+	p := strings.TrimSpace(siteRelPath)
+	if p == "" {
+		return ""
+	}
+	if strings.HasPrefix(p, "http://") || strings.HasPrefix(p, "https://") {
+		return p
+	}
+	if !strings.HasPrefix(p, "/") {
+		p = "/" + p
+	}
+	bp := core.NormalizeBasePath(basePath)
+	if bp == "" {
+		return p
+	}
+	if p == "/" {
+		return bp + "/"
+	}
+	if p == bp || strings.HasPrefix(p, bp+"/") {
+		return p
+	}
+	return bp + p
 }
 
 // Provider fetches normalized lists and single detail items from an external API or feed.

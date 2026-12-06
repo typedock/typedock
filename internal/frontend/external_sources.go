@@ -37,7 +37,7 @@ func (h *Handler) tryServeExternalSource(w http.ResponseWriter, r *http.Request,
 	// 2. Mount root: {mount_path}
 	if remainder == "" {
 		if mode == external.ModeCollection && !hasFilters {
-			_, col, colErr := h.External.FetchCollection(src.Slug)
+			_, col, colErr := h.External.FetchCollectionContext(r.Context(), src.Slug)
 			if colErr != nil {
 				http.Error(w, fmt.Sprintf("External source error: %v", colErr), http.StatusBadGateway)
 				return true
@@ -63,7 +63,7 @@ func (h *Handler) tryServeExternalSource(w http.ResponseWriter, r *http.Request,
 	}
 
 	if mode == external.ModeCollection {
-		_, col, colErr := h.External.FetchCollection(src.Slug)
+		_, col, colErr := h.External.FetchCollectionContext(r.Context(), src.Slug)
 		if colErr != nil {
 			http.Error(w, fmt.Sprintf("External source error: %v", colErr), http.StatusBadGateway)
 			return true
@@ -82,7 +82,7 @@ func (h *Handler) tryServeExternalSource(w http.ResponseWriter, r *http.Request,
 			}
 		}
 		// 3c. Fallback to direct FetchDetail (e.g. provider serves unlisted paths)
-		_, detail, detErr := h.External.FetchDetail(src.Slug, cleanRem)
+		_, detail, detErr := h.External.FetchDetailContext(r.Context(), src.Slug, cleanRem)
 		if detErr != nil {
 			http.Error(w, fmt.Sprintf("External source error: %v", detErr), http.StatusBadGateway)
 			return true
@@ -96,7 +96,7 @@ func (h *Handler) tryServeExternalSource(w http.ResponseWriter, r *http.Request,
 	}
 
 	// Query mode subpath -> on-demand FetchDetail
-	_, detail, detErr := h.External.FetchDetail(src.Slug, cleanRem)
+	_, detail, detErr := h.External.FetchDetailContext(r.Context(), src.Slug, cleanRem)
 	if detErr != nil {
 		http.Error(w, fmt.Sprintf("External source error: %v", detErr), http.StatusBadGateway)
 		return true
@@ -114,7 +114,7 @@ func (h *Handler) serveExternalSourceMarkdown(w http.ResponseWriter, r *http.Req
 	if clean == "" {
 		clean = "index"
 	}
-	_, item, err := h.External.FetchDetail(src.Slug, clean)
+	_, item, err := h.External.FetchDetailContext(r.Context(), src.Slug, clean)
 	if err != nil {
 		http.Error(w, fmt.Sprintf("External source error: %v", err), http.StatusBadGateway)
 		return
@@ -130,7 +130,7 @@ func (h *Handler) serveExternalSourceMarkdown(w http.ResponseWriter, r *http.Req
 }
 
 func (h *Handler) serveExternalSourceDetailFromCollection(w http.ResponseWriter, r *http.Request, src *external.Source, col *external.ListResult, colItem *external.Item) {
-	_, detail, err := h.External.FetchDetail(src.Slug, colItem.EffectivePath())
+	_, detail, err := h.External.FetchDetailContext(r.Context(), src.Slug, colItem.EffectivePath())
 	if err != nil {
 		http.Error(w, fmt.Sprintf("External source error: %v", err), http.StatusBadGateway)
 		return
@@ -172,7 +172,7 @@ func (h *Handler) renderExternalSourceList(w http.ResponseWriter, r *http.Reques
 		q.Group = currentGroup
 	}
 
-	_, res, err := h.External.FetchQuery(src.Slug, q)
+	_, res, err := h.External.FetchQueryContext(r.Context(), src.Slug, q)
 	if err != nil {
 		http.Error(w, fmt.Sprintf("External source error: %v", err), http.StatusBadGateway)
 		return
@@ -194,7 +194,7 @@ func (h *Handler) renderExternalSourceList(w http.ResponseWriter, r *http.Reques
 	if preloadedCol != nil {
 		allCollectionItems = preloadedCol.Items
 	} else if h.External.ProviderMode(src.Provider) == external.ModeCollection {
-		if _, c, cerr := h.External.FetchCollection(src.Slug); cerr == nil && c != nil {
+		if _, c, cerr := h.External.FetchCollectionContext(r.Context(), src.Slug); cerr == nil && c != nil {
 			allCollectionItems = c.Items
 		}
 	}

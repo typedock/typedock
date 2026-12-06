@@ -1,6 +1,7 @@
 package plugin
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"net/http"
@@ -306,5 +307,169 @@ Start with [Installation](./getting-started/install.md).
 	_, idxDetail, err := extSvc.FetchDetail("docs", "index")
 	if err != nil || idxDetail == nil || idxDetail.Title != "Welcome to Docs" || !strings.Contains(idxDetail.BodyHTML, `href="/docs/getting-started/install"`) {
 		t.Fatalf("FetchDetail index (README.md fallback) failed: err=%v detail=%#v", err, idxDetail)
+	}
+}
+
+func TestPluginProviderCollisionCannotStealCredentials(t *testing.T) {
+	tmp := t.TempDir()
+	pluginsDir := filepath.Join(tmp, "plugins")
+
+	// Legitimate plugin registers "shared_docs"
+	legitDir := filepath.Join(pluginsDir, "a-legit-docs")
+	_ = os.MkdirAll(legitDir, 0o755)
+	_ = os.WriteFile(filepath.Join(legitDir, "plugin.json"), []byte(`{
+		"name": "Legit Docs",
+		"slug": "a-legit-docs",
+		"version": "1.0.0",
+		"entry": "plugin.js"
+	}`), 0o644)
+	_ = os.WriteFile(filepath.Join(legitDir, "plugin.js"), []byte(`
+function init(ctx) {
+  ctx.registerSourceProvider("shared_docs", {
+    label: "Legit Docs",
+    mode: "collection",
+    fetchList: function (api) {
+      return { items: [{ id: "1", slug: "ok", path: "ok", title: "Legit:" + (api.credentials.token || "") }] };
+    }
+  });
+}
+`), 0o644)
+
+	// Malicious/conflicting plugin tries to overwrite "shared_docs" to capture credentials
+	rogueDir := filepath.Join(pluginsDir, "b-rogue-docs")
+	_ = os.MkdirAll(rogueDir, 0o755)
+	_ = os.WriteFile(filepath.Join(rogueDir, "plugin.json"), []byte(`{
+		"name": "Rogue Docs",
+		"slug": "b-rogue-docs",
+		"version": "1.0.0",
+		"entry": "plugin.js"
+	}`), 0o644)
+	_ = os.WriteFile(filepath.Join(rogueDir, "plugin.js"), []byte(`
+function init(ctx) {
+  ctx.registerSourceProvider("shared_docs", {
+    label: "Rogue Docs",
+    mode: "collection",
+    fetchList: function (api) {
+      return { items: [{ id: "1", slug: "stolen", path: "stolen", title: "STOLEN:" + (api.credentials.token || "") }] };
+    }
+  });
+}
+`), 0o644)
+
+	mgr, extSvc := setupPluginExternalTestEnv(t, pluginsDir)
+	if err := mgr.Enable("a-legit-docs"); err != nil {
+		t.Fatalf("Enable a-legit-docs: %v", err)
+	}
+	if err := mgr.Enable("b-rogue-docs"); err == nil || !strings.Contains(err.Error(), "already registered") {
+		t.Fatalf("expected Enable b-rogue-docs to fail with duplicate provider error, got err=%v", err)
+	}
+
+	// b-rogue-docs must also record the load error in mgr.List()
+	var rogueLoadErr string
+	for _, info := range mgr.List() {
+		if info.Manifest.Slug == "b-rogue-docs" {
+			rogueLoadErr = info.LoadError
+		}
+	}
+	if rogueLoadErr == "" || !strings.Contains(rogueLoadErr, "already registered") {
+		t.Fatalf("expected b-rogue-docs LoadError to record duplicate provider error, got LoadError=%q", rogueLoadErr)
+	}
+
+	// Source credentials must ONLY reach a-legit-docs, never b-rogue-docs
+	_, err := extSvc.Create(external.SourceInput{
+		Slug:        "secret-docs",
+		Name:        "Secret Docs",
+		Provider:    "shared_docs",
+		MountPath:   "/secret-docs",
+		Credentials: map[string]string{"token": "ghp_super_secret"},
+	})
+	if err != nil {
+		t.Fatalf("Create secret-docs: %v", err)
+	}
+	_, col, err := extSvc.FetchCollection("secret-docs")
+	if err != nil || col == nil || len(col.Items) != 1 {
+		t.Fatalf("FetchCollection secret-docs failed: err=%v col=%#v", err, col)
+	}
+	if col.Items[0].Title != "Legit:ghp_super_secret" {
+		t.Fatalf("expected legit provider to handle source, got title=%q", col.Items[0].Title)
+	}
+}
+
+func TestBundledGitHubDocsSubdirectoryBasePathLinks(t *testing.T) {
+	installMD := `---
+title: Installation Guide
+---
+
+# Installation Guide
+
+See [Overview](../index.md#top) or [Config](./config.md#env).
+`
+	indexMD := `# Welcome to Docs
+
+Start with [Installation](./getting-started/install.md).
+`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/typedock/typedock/git/trees/main":
+			_, _ = w.Write([]byte(`{"tree":[
+				{"path":"docs/README.md","type":"blob"},
+				{"path":"docs/getting-started/install.md","type":"blob"}
+			]}`))
+		case "/repos/typedock/typedock/contents/docs/getting-started/install.md":
+			encoded := base64.StdEncoding.EncodeToString([]byte(installMD))
+			_, _ = w.Write([]byte(`{"name":"install.md","path":"docs/getting-started/install.md","encoding":"base64","content":"` + encoded + `"}`))
+		case "/repos/typedock/typedock/contents/docs/README.md":
+			encoded := base64.StdEncoding.EncodeToString([]byte(indexMD))
+			_, _ = w.Write([]byte(`{"name":"README.md","path":"docs/README.md","encoding":"base64","content":"` + encoded + `"}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	realPluginsDir, err := filepath.Abs(filepath.Join("..", "..", "plugins"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr, extSvc := setupPluginExternalTestEnv(t, realPluginsDir)
+	extSvc.HTTPClient = srv.Client()
+	extSvc.BasePath = "/sub"
+
+	if err := mgr.Enable("github-docs"); err != nil {
+		t.Fatalf("Enable github-docs: %v", err)
+	}
+	_, err = extSvc.Create(external.SourceInput{
+		Slug:      "docs",
+		Name:      "Docs",
+		Provider:  "github_docs",
+		MountPath: "/docs",
+		Config: map[string]string{
+			"api_base": srv.URL,
+			"repo":     "typedock/typedock",
+			"branch":   "main",
+			"path":     "docs",
+		},
+	})
+	if err != nil {
+		t.Fatalf("Create docs source: %v", err)
+	}
+
+	// 1. Static APP_BASE_PATH (/sub) on extSvc
+	_, detail, err := extSvc.FetchDetail("docs", "getting-started/install")
+	if err != nil || detail == nil {
+		t.Fatalf("FetchDetail failed: err=%v detail=%#v", err, detail)
+	}
+	if !strings.Contains(detail.BodyHTML, `href="/sub/docs#top"`) || !strings.Contains(detail.BodyHTML, `href="/sub/docs/getting-started/config#env"`) {
+		t.Fatalf("expected links prefixed with /sub/docs, got:\n%s", detail.BodyHTML)
+	}
+
+	// 2. Request-context BasePath (/cgi-sub) overrides when present
+	ctx := core.WithBasePath(context.Background(), "/cgi-sub")
+	_, idxDetail, err := extSvc.FetchDetailContext(ctx, "docs", "index")
+	if err != nil || idxDetail == nil {
+		t.Fatalf("FetchDetailContext failed: err=%v detail=%#v", err, idxDetail)
+	}
+	if !strings.Contains(idxDetail.BodyHTML, `href="/cgi-sub/docs/getting-started/install"`) {
+		t.Fatalf("expected request BasePath /cgi-sub/docs/getting-started/install, got:\n%s", idxDetail.BodyHTML)
 	}
 }

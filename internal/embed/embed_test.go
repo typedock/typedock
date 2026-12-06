@@ -67,15 +67,26 @@ func TestFrameAncestorsDirective(t *testing.T) {
 }
 
 func TestSanitizeCustomCSS(t *testing.T) {
-	raw := `.td-card { color: red; }</style><script>alert(1)</script><!--x-->`
-	got := SanitizeCustomCSS(raw)
-	for _, forbidden := range []string{"</style", "<script", "</script", "<!--", "-->"} {
-		if strings.Contains(strings.ToLower(got), forbidden) {
-			t.Fatalf("SanitizeCustomCSS failed to strip %q: %q", forbidden, got)
-		}
+	cases := []string{
+		`.td-card > .title { color: red; }</style><script>alert(1)</script><!--x-->`,
+		// Nested/recombining payloads must not reconstruct </style> or <script> after 1 or 2 passes
+		`.td-card > .title { color: red; }</st</style>yle><scr<script>ipt>alert(1)</scr</script>ipt><!---x--->`,
+		`.td-card > .title { color: red; }</st</st</style>yle>yle><scr<scr<script>ipt>ipt>alert(1)</scr</scr</script>ipt>ipt>`,
 	}
-	if !strings.Contains(got, ".td-card { color: red; }") {
-		t.Fatalf("valid CSS rule was unexpectedly altered: %q", got)
+	for _, raw := range cases {
+		pass1 := SanitizeCustomCSS(raw)
+		pass2 := SanitizeCustomCSS(pass1)
+		if pass1 != pass2 {
+			t.Fatalf("SanitizeCustomCSS not idempotent: pass1=%q pass2=%q", pass1, pass2)
+		}
+		for _, forbidden := range []string{"<", "</style", "<script", "</script", "<!--", "-->"} {
+			if strings.Contains(strings.ToLower(pass2), forbidden) {
+				t.Fatalf("SanitizeCustomCSS failed to neutralize %q in %q -> %q", forbidden, raw, pass2)
+			}
+		}
+		if !strings.Contains(pass2, ".td-card > .title { color: red; }") {
+			t.Fatalf("valid CSS rule with child combinator was unexpectedly altered: %q", pass2)
+		}
 	}
 }
 

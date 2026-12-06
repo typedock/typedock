@@ -310,6 +310,75 @@ func (s *Store) Delete(namespace, key string) error {
 	return err
 }
 
+// MarkStale expires all currently cached entries in a namespace (setting ExpiresAt in the past)
+// while keeping their bodies, ETags, Last-Modified headers, and StaleUntil windows intact for
+// conditional revalidation (304) and stale-if-error fallback. It also bumps the namespace
+// generation token so other workers sharing the filesystem invalidate their L1 caches automatically.
+func (s *Store) MarkStale(namespace string) error {
+	safeNS := sanitizeNamespace(namespace)
+	newGen := newGenerationToken()
+	past := s.now().Add(-time.Second)
+
+	if s.baseDir == "" {
+		s.mu.Lock()
+		if bucket, ok := s.l1[safeNS]; ok {
+			bucket.generation = newGen
+			for k, ent := range bucket.entries {
+				if ent == nil {
+					continue
+				}
+				if ent.ExpiresAt.IsZero() || ent.ExpiresAt.After(past) {
+					cp := ent.Clone()
+					cp.ExpiresAt = past
+					bucket.entries[k] = cp
+				}
+			}
+		} else {
+			s.l1[safeNS] = &l1Namespace{
+				generation: newGen,
+				entries:    make(map[string]*Entry),
+			}
+		}
+		s.mu.Unlock()
+		return nil
+	}
+
+	s.mu.Lock()
+	s.l1[safeNS] = &l1Namespace{
+		generation: newGen,
+		entries:    make(map[string]*Entry),
+	}
+	s.mu.Unlock()
+
+	dir := s.nsDir(safeNS)
+	if entries, err := os.ReadDir(dir); err == nil {
+		for _, e := range entries {
+			if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
+				continue
+			}
+			fullPath := filepath.Join(dir, e.Name())
+			raw, readErr := os.ReadFile(fullPath)
+			if readErr != nil {
+				continue
+			}
+			var ent Entry
+			if unmarshalErr := json.Unmarshal(raw, &ent); unmarshalErr != nil {
+				continue
+			}
+			if ent.ExpiresAt.IsZero() || ent.ExpiresAt.After(past) {
+				ent.ExpiresAt = past
+				if updated, marshalErr := json.Marshal(&ent); marshalErr == nil {
+					_ = atomicWriteFile(fullPath, updated, 0o600)
+				}
+			}
+		}
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	return atomicWriteFile(s.generationPath(safeNS), []byte(newGen+"\n"), 0o600)
+}
+
 // Clear removes all cached entries in a namespace (L1 + L2) and bumps the generation token
 // so other workers sharing the same filesystem invalidate their L1 caches automatically.
 func (s *Store) Clear(namespace string) error {

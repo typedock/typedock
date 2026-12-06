@@ -170,7 +170,8 @@ function boot(ctx) {
       var fileSlug = lastSegment(normalizedPath);
       var title = fm.title || extractFirstHeading(mdBody) || humanizeSegment(fileSlug === "index" ? (group || cfg.repo) : fileSlug);
       var excerpt = fm.description || fm.excerpt || extractFirstParagraph(mdBody);
-      var rewrittenMD = rewriteRelativeMarkdownLinks(mdBody, api.mountPath, normalizedPath);
+      var publicMount = api.publicMountPath || (api.mountPath ? ((api.basePath || "") + api.mountPath) : "");
+      var rewrittenMD = rewriteRelativeMarkdownLinks(mdBody, publicMount, normalizedPath);
 
       return {
         id: fileDTO.path || normalizedPath,

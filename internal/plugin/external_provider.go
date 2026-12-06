@@ -153,8 +153,13 @@ func (p *jsSourceProvider) buildAPI(pctx *external.ProviderContext) map[string]a
 	}
 
 	return map[string]any{
-		"source":       srcMap,
-		"mountPath":    pctx.MountPath,
+		"source":          srcMap,
+		"basePath":        pctx.BasePath,
+		"mountPath":       pctx.MountPath,
+		"publicMountPath": pctx.PublicMountPath,
+		"publicURL": func(path string) string {
+			return external.JoinBasePath(pctx.BasePath, path)
+		},
 		"config":       pctx.Config,
 		"credentials":  pctx.Credentials,
 		"fieldMapping": pctx.FieldMapping,

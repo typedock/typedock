@@ -331,6 +331,7 @@ func buildApp(
 	}
 	httpFetcher := cache.NewHTTPFetcher(cacheStore, extClient, logger)
 	extSvc := external.NewServiceWithFetcher(database, cfg.AppKey, httpFetcher)
+	extSvc.BasePath = cfg.AppBasePath
 
 	embedLoader := embedpkg.NewLoader(cfg.EmbedsDir)
 	embedSvc := embedpkg.NewService(database, embedLoader, cacheStore)
@@ -521,6 +522,7 @@ func runCLI(cmd string, cfg *core.Config, database *db.DB, email, pass string, d
 		cacheStore := cache.NewStore(filepath.Join(cfg.DataDir, "cache"))
 		httpFetcher := cache.NewHTTPFetcher(cacheStore, core.NewSafeHTTPClient(10*time.Second), slog.Default())
 		extSvc := external.NewServiceWithFetcher(database, cfg.AppKey, httpFetcher)
+		extSvc.BasePath = cfg.AppBasePath
 		pluginMgr := plugin.NewManager(cfg, database, siteSvc, postSvc, catSvc, tagSvc, mediaSvc, component.NewRegistry(), slog.Default())
 		pluginMgr.BindExternalService(extSvc)
 		native.RegisterAll(pluginMgr)

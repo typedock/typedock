@@ -284,6 +284,7 @@ func (m *Manager) BootAll() {
 			continue
 		}
 		if err := m.bootOne(man); err != nil {
+			m.unregisterPluginSourceProviders(slug)
 			m.setLoadError(slug, err.Error())
 			if m.Logger != nil {
 				m.Logger.Error("failed to boot plugin", "plugin", slug, "err", err)
@@ -302,9 +303,11 @@ func (m *Manager) resetRuntimeState() {
 	for _, keys := range m.pluginCompKeys {
 		compKeys = append(compKeys, keys...)
 	}
-	var sourceProviderKeys []string
-	for _, keys := range m.pluginSourceProviders {
-		sourceProviderKeys = append(sourceProviderKeys, keys...)
+	sourceProvidersByOwner := make(map[string][]string, len(m.pluginSourceProviders))
+	for slug, keys := range m.pluginSourceProviders {
+		cp := make([]string, len(keys))
+		copy(cp, keys)
+		sourceProvidersByOwner[slug] = cp
 	}
 	for _, np := range m.natives {
 		_ = np.Shutdown()
@@ -326,8 +329,10 @@ func (m *Manager) resetRuntimeState() {
 		}
 	}
 	if m.External != nil {
-		for _, k := range sourceProviderKeys {
-			m.External.UnregisterProvider(k)
+		for slug, keys := range sourceProvidersByOwner {
+			for _, k := range keys {
+				_ = m.External.UnregisterProvider(slug, k)
+			}
 		}
 	}
 }
@@ -525,11 +530,31 @@ func (m *Manager) BindExternalService(extSvc *external.Service) {
 }
 
 func (m *Manager) registerSourceProvider(pluginSlug string, p external.Provider) error {
+	pluginSlug = strings.TrimSpace(pluginSlug)
+	if pluginSlug == "" {
+		return errors.New("plugin slug is required to register a source provider")
+	}
 	if p == nil {
 		return errors.New("source provider is nil")
 	}
+	key := strings.TrimSpace(p.Info().Key)
+	if key == "" {
+		return errors.New("source provider key is required")
+	}
+
+	m.mu.Lock()
+	for owner, keys := range m.pluginSourceProviders {
+		for _, existingKey := range keys {
+			if existingKey == key {
+				m.mu.Unlock()
+				return fmt.Errorf("source provider %q is already registered by plugin %q", key, owner)
+			}
+		}
+	}
+	m.mu.Unlock()
+
 	if m.External != nil {
-		if err := m.External.RegisterProvider(p); err != nil {
+		if err := m.External.RegisterPluginProvider(pluginSlug, p); err != nil {
 			return err
 		}
 	}
@@ -537,9 +562,25 @@ func (m *Manager) registerSourceProvider(pluginSlug string, p external.Provider)
 	if m.pluginSourceProviders == nil {
 		m.pluginSourceProviders = make(map[string][]string)
 	}
-	m.pluginSourceProviders[pluginSlug] = append(m.pluginSourceProviders[pluginSlug], p.Info().Key)
+	m.pluginSourceProviders[pluginSlug] = append(m.pluginSourceProviders[pluginSlug], key)
 	m.mu.Unlock()
 	return nil
+}
+
+func (m *Manager) unregisterPluginSourceProviders(pluginSlug string) {
+	pluginSlug = strings.TrimSpace(pluginSlug)
+	if pluginSlug == "" {
+		return
+	}
+	m.mu.Lock()
+	keys := m.pluginSourceProviders[pluginSlug]
+	delete(m.pluginSourceProviders, pluginSlug)
+	m.mu.Unlock()
+	if m.External != nil {
+		for _, k := range keys {
+			_ = m.External.UnregisterProvider(pluginSlug, k)
+		}
+	}
 }
 
 // CallCapability invokes the registered handler for the named capability.

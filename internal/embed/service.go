@@ -246,16 +246,19 @@ func FrameAncestorsDirective(allowedOrigins string) string {
 	return strings.Join(tokens, " ")
 }
 
-var unsafeStyleBreakoutRe = regexp.MustCompile(`(?i)</\s*style|</\s*script|<\s*script|<\s*style|<!--|-->`)
-
 // SanitizeCustomCSS prevents breaking out of the <style> block in iframe HTML.
+// Removing all '<' characters guarantees that no HTML tag (e.g. </style> or <script>)
+// or HTML comment opener (<!--) can exist or be re-formed across repeated passes.
 func SanitizeCustomCSS(raw string) string {
 	s := strings.TrimSpace(raw)
 	if s == "" {
 		return ""
 	}
 	s = strings.ReplaceAll(s, "\x00", "")
-	s = unsafeStyleBreakoutRe.ReplaceAllString(s, "")
+	s = strings.ReplaceAll(s, "<", "")
+	for strings.Contains(s, "-->") {
+		s = strings.ReplaceAll(s, "-->", "")
+	}
 	return s
 }
 

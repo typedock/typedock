@@ -621,3 +621,208 @@ func TestLongestPrefixMatchQueryModeAndSecrets(t *testing.T) {
 		t.Fatalf("FetchSitemapEntries for SitemapProvider failed: err=%v entries=%#v", err, smEntries)
 	}
 }
+
+type ownedMockProvider struct {
+	key      string
+	pluginID string
+	tag      string
+}
+
+func (o *ownedMockProvider) Info() ProviderInfo {
+	return ProviderInfo{Key: o.key, Label: o.tag, Mode: ModeCollection, PluginID: o.pluginID}
+}
+
+func (o *ownedMockProvider) FetchList(ctx *ProviderContext, q QueryParams) (*ListResult, error) {
+	return &ListResult{Items: []Item{{ID: "1", Slug: "one", Path: "one", Title: o.tag}}}, nil
+}
+
+func (o *ownedMockProvider) FetchDetail(ctx *ProviderContext, itemPath string) (*Item, error) {
+	return &Item{ID: itemPath, Slug: itemPath, Path: itemPath, Title: o.tag}, nil
+}
+
+func TestProviderOwnershipAndDuplicateRejection(t *testing.T) {
+	svc := setupExternalTestService(t)
+
+	orig := &ownedMockProvider{key: "custom_docs", pluginID: "plugin-a", tag: "orig"}
+	if err := svc.RegisterPluginProvider("plugin-a", orig); err != nil {
+		t.Fatalf("RegisterPluginProvider plugin-a: %v", err)
+	}
+
+	// Another plugin attempting to overwrite the same provider key must be rejected
+	rogue := &ownedMockProvider{key: "custom_docs", pluginID: "plugin-b", tag: "rogue"}
+	if err := svc.RegisterPluginProvider("plugin-b", rogue); err == nil {
+		t.Fatal("expected duplicate provider key registration by plugin-b to fail")
+	}
+
+	// Same plugin re-registering without unregistering must also be rejected
+	if err := svc.RegisterPluginProvider("plugin-a", orig); err == nil {
+		t.Fatal("expected duplicate registration by same owner to fail")
+	}
+
+	// Mismatched declared PluginID vs owner must be rejected
+	spoofed := &ownedMockProvider{key: "spoofed_docs", pluginID: "plugin-a", tag: "spoofed"}
+	if err := svc.RegisterPluginProvider("plugin-b", spoofed); err == nil {
+		t.Fatal("expected mismatched plugin_id vs owner to fail")
+	}
+
+	// Verify original provider is still intact
+	got, ok := svc.GetProvider("custom_docs")
+	if !ok || got.Info().Label != "orig" {
+		t.Fatalf("expected original provider intact, got ok=%v info=%+v", ok, got)
+	}
+	if owner, ok := svc.ProviderOwner("custom_docs"); !ok || owner != "plugin-a" {
+		t.Fatalf("expected owner plugin-a, got ok=%v owner=%q", ok, owner)
+	}
+
+	// Non-owner cannot unregister another plugin's provider
+	if err := svc.UnregisterProvider("plugin-b", "custom_docs"); err == nil {
+		t.Fatal("expected unregister by non-owner plugin-b to fail")
+	}
+	if _, ok := svc.GetProvider("custom_docs"); !ok {
+		t.Fatal("provider should still be registered after rejected unregister")
+	}
+
+	// Owner can unregister cleanly
+	if err := svc.UnregisterProvider("plugin-a", "custom_docs"); err != nil {
+		t.Fatalf("UnregisterProvider by owner failed: %v", err)
+	}
+	if _, ok := svc.GetProvider("custom_docs"); ok {
+		t.Fatal("expected provider to be removed after owner unregister")
+	}
+}
+
+func TestWarmSourceRefreshesDetailsAndInvalidatesOtherWorkers(t *testing.T) {
+	var (
+		version       atomic.Int32
+		detailHits    atomic.Int32
+		notModHits    atomic.Int32
+		failUpstream  atomic.Bool
+	)
+	version.Store(1)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if failUpstream.Load() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		switch r.URL.Path {
+		case "/list":
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("ETag", `"list-v1"`)
+			if r.Header.Get("If-None-Match") == `"list-v1"` {
+				w.WriteHeader(http.StatusNotModified)
+				return
+			}
+			_, _ = w.Write([]byte(`{"items":[
+				{"id":"install","slug":"install","title":"Install Guide"},
+				{"id":"unchanged","slug":"unchanged","title":"Unchanged Guide"}
+			]}`))
+		case "/detail/install":
+			detailHits.Add(1)
+			v := version.Load()
+			etag := `"install-v1"`
+			body := `{"id":"install","slug":"install","title":"Install v1","content":"<p>Old Install Body</p>"}`
+			if v >= 2 {
+				etag = `"install-v2"`
+				body = `{"id":"install","slug":"install","title":"Install v2","content":"<p>Updated Install Body v2</p>"}`
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("ETag", etag)
+			if r.Header.Get("If-None-Match") == etag {
+				notModHits.Add(1)
+				w.WriteHeader(http.StatusNotModified)
+				return
+			}
+			_, _ = w.Write([]byte(body))
+		case "/detail/unchanged":
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("ETag", `"unchanged-v1"`)
+			if r.Header.Get("If-None-Match") == `"unchanged-v1"` {
+				notModHits.Add(1)
+				w.WriteHeader(http.StatusNotModified)
+				return
+			}
+			_, _ = w.Write([]byte(`{"id":"unchanged","slug":"unchanged","title":"Unchanged","content":"<p>Same Body</p>"}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	tmp := t.TempDir()
+	cfg := core.DefaultConfig(tmp)
+	cfg.DBSQLitePath = filepath.Join(tmp, "shared.db")
+	database, err := db.Open(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = database.Close() })
+	if _, err := database.Migrate(); err != nil {
+		t.Fatal(err)
+	}
+
+	cacheDir := filepath.Join(tmp, "cache")
+	// Simulate two separate FastCGI worker processes sharing the same L2 cache directory and DB
+	workerA := NewServiceWithFetcher(database, cfg.AppKey, cache.NewHTTPFetcher(cache.NewStore(cacheDir), srv.Client(), nil))
+	workerB := NewServiceWithFetcher(database, cfg.AppKey, cache.NewHTTPFetcher(cache.NewStore(cacheDir), srv.Client(), nil))
+
+	_, err = workerA.Create(SourceInput{
+		Slug:            "docs-sync",
+		Name:            "Docs Sync",
+		Provider:        "generic_json",
+		MountPath:       "/docs-sync",
+		CacheTTLSeconds: 600,
+		Config: map[string]string{
+			"endpoint":        srv.URL + "/list",
+			"detail_endpoint": srv.URL + "/detail/{path}",
+			"items_path":      "items",
+		},
+		FieldMapping: map[string]string{
+			"body": "content",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Both workers prime their own L1 parsed + L1/L2 HTTP caches with v1
+	if _, detA, err := workerA.FetchDetail("docs-sync", "install"); err != nil || detA == nil || !strings.Contains(detA.BodyHTML, "Old Install Body") {
+		t.Fatalf("workerA v1 detail failed: err=%v det=%#v", err, detA)
+	}
+	if _, _, err := workerA.FetchDetail("docs-sync", "unchanged"); err != nil {
+		t.Fatalf("workerA unchanged detail failed: %v", err)
+	}
+	if _, detB, err := workerB.FetchDetail("docs-sync", "install"); err != nil || detB == nil || !strings.Contains(detB.BodyHTML, "Old Install Body") {
+		t.Fatalf("workerB v1 detail failed: err=%v det=%#v", err, detB)
+	}
+
+	// Upstream updates install detail to v2; workerA runs WarmSource (e.g. webhook warm=1)
+	version.Store(2)
+	if count, err := workerA.WarmSource("docs-sync"); err != nil || count != 2 {
+		t.Fatalf("workerA WarmSource failed: count=%d err=%v", count, err)
+	}
+
+	// WorkerA must immediately serve updated v2 detail
+	if _, detA2, err := workerA.FetchDetail("docs-sync", "install"); err != nil || detA2 == nil || !strings.Contains(detA2.BodyHTML, "Updated Install Body v2") {
+		t.Fatalf("workerA expected updated v2 detail after WarmSource, got err=%v det=%#v", err, detA2)
+	}
+
+	// WorkerB (separate L1 cache) MUST also observe the .generation bump and immediately serve v2
+	if _, detB2, err := workerB.FetchDetail("docs-sync", "install"); err != nil || detB2 == nil || !strings.Contains(detB2.BodyHTML, "Updated Install Body v2") {
+		t.Fatalf("workerB expected updated v2 detail after workerA WarmSource, got err=%v det=%#v", err, detB2)
+	}
+
+	// Unchanged detail page should have been conditionally revalidated via 304 Not Modified
+	if notModHits.Load() < 1 {
+		t.Fatalf("expected at least 1 conditional 304 hit for unchanged detail, got %d", notModHits.Load())
+	}
+
+	// If upstream goes down, WarmSource/MarkStale must preserve stale-if-error fallback
+	failUpstream.Store(true)
+	if _, err := workerA.WarmSource("docs-sync"); err != nil {
+		t.Fatalf("expected WarmSource to survive upstream outage via stale-if-error, got %v", err)
+	}
+	if _, detStale, err := workerB.FetchDetail("docs-sync", "install"); err != nil || detStale == nil || !strings.Contains(detStale.BodyHTML, "Updated Install Body v2") {
+		t.Fatalf("expected stale-if-error fallback to serve v2 body during outage, got err=%v det=%#v", err, detStale)
+	}
+}

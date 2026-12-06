@@ -605,7 +605,7 @@ func (h *Handler) handleSourceRevalidate(w http.ResponseWriter, r *http.Request)
 	}
 
 	if warm {
-		count, warmErr := h.External.WarmSource(src.Slug)
+		count, warmErr := h.External.WarmSourceContext(r.Context(), src.Slug)
 		if warmErr != nil {
 			writeJSONError(w, http.StatusBadGateway, "Revalidate warm failed: "+warmErr.Error())
 			return
