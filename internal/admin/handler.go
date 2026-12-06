@@ -101,11 +101,11 @@ func (h *Handler) Register(mux *http.ServeMux) {
 	mux.Handle("GET /admin/posts/new", requirePerm("posts:create", h.handlePostNew))
 	mux.Handle("POST /admin/posts", requirePerm("posts:create", h.handlePostCreate))
 	mux.Handle("GET /admin/posts/{id}/edit", requirePerm("posts:read", h.handlePostEdit))
-	mux.Handle("POST /admin/posts/{id}", requirePerm("posts:read", h.handlePostUpdate))
-	mux.Handle("POST /admin/posts/{id}/trash", requirePerm("posts:read", h.handlePostTrash))
-	mux.Handle("POST /admin/posts/{id}/restore", requirePerm("posts:read", h.handlePostRestore))
-	mux.Handle("POST /admin/posts/{id}/delete", requirePerm("posts:read", h.handlePostDelete))
-	mux.Handle("POST /admin/posts/{id}/revisions/{rev_id}/restore", requirePerm("posts:read", h.handlePostRevisionRestore))
+	mux.Handle("POST /admin/posts/{id}", requirePerm("posts:edit_own", h.handlePostUpdate))
+	mux.Handle("POST /admin/posts/{id}/trash", requirePerm("posts:delete_own", h.handlePostTrash))
+	mux.Handle("POST /admin/posts/{id}/restore", requirePerm("posts:edit_own", h.handlePostRestore))
+	mux.Handle("POST /admin/posts/{id}/delete", requirePerm("posts:delete_own", h.handlePostDelete))
+	mux.Handle("POST /admin/posts/{id}/revisions/{rev_id}/restore", requirePerm("posts:edit_own", h.handlePostRevisionRestore))
 
 	mux.Handle("GET /admin/pages", requirePerm("pages:read", h.handlePagesIndex))
 	mux.Handle("GET /admin/pages/new", requirePerm("pages:create", h.handlePageNew))
@@ -160,7 +160,7 @@ func (h *Handler) Register(mux *http.ServeMux) {
 	// Editor & Media APIs
 	mux.Handle("POST /admin/api/media/upload", requirePerm("media:upload", h.handleAPIMediaUpload))
 	mux.Handle("GET /admin/api/media", requirePerm("media:read", h.handleAPIMediaList))
-	mux.Handle("POST /admin/api/posts/{id}/autosave", requirePerm("posts:read", h.handleAPIAutosave))
+	mux.Handle("POST /admin/api/posts/{id}/autosave", requirePerm("posts:edit_own", h.handleAPIAutosave))
 	mux.Handle("GET /admin/api/ogp", authed(h.handleAPIOGP))
 	mux.Handle("GET /admin/api/link-card", authed(h.handleAPIOGP))
 	mux.Handle("GET /admin/api/oembed", authed(h.handleAPIOEmbed))
@@ -284,14 +284,8 @@ func (h *Handler) handlePageNew(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handlePostEdit(w http.ResponseWriter, r *http.Request) {
-	p, err := h.Posts.GetByID(r.PathValue("id"))
-	if err != nil || p == nil {
-		http.NotFound(w, r)
-		return
-	}
-	u := auth.CurrentUser(r.Context())
-	if !auth.CanEditContent(u, p.PostType, p.AuthorID) {
-		http.Error(w, "403 Forbidden", http.StatusForbidden)
+	p, _ := h.loadPostFor(w, r, postActionEdit)
+	if p == nil {
 		return
 	}
 	h.renderPostEditor(w, r, p, p.PostType)
@@ -451,17 +445,11 @@ func (h *Handler) handlePostCreate(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handlePostUpdate(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("id")
-	existing, err := h.Posts.GetByID(id)
-	if err != nil || existing == nil {
-		http.NotFound(w, r)
+	existing, u := h.loadPostFor(w, r, postActionEdit)
+	if existing == nil {
 		return
 	}
-	u := auth.CurrentUser(r.Context())
-	if !auth.CanEditContent(u, existing.PostType, existing.AuthorID) {
-		http.Error(w, "403 Forbidden", http.StatusForbidden)
-		return
-	}
+	id := existing.ID
 
 	in, removed := h.parsePostForm(r, u, existing.PostType)
 	in.AuthorID = u.ID
@@ -569,18 +557,12 @@ func robotsFromForm(noindex string) string {
 }
 
 func (h *Handler) handlePostRevisionRestore(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("id")
 	revID := r.PathValue("rev_id")
-	p, err := h.Posts.GetByID(id)
-	if err != nil || p == nil {
-		http.NotFound(w, r)
+	p, u := h.loadPostFor(w, r, postActionEdit)
+	if p == nil {
 		return
 	}
-	u := auth.CurrentUser(r.Context())
-	if !auth.CanEditContent(u, p.PostType, p.AuthorID) {
-		http.Error(w, "403 Forbidden", http.StatusForbidden)
-		return
-	}
+	id := p.ID
 	var removed []string
 	filterFn := func(rawBody string) string {
 		if h.Components == nil {
@@ -605,51 +587,68 @@ func (h *Handler) handlePostRevisionRestore(w http.ResponseWriter, r *http.Reque
 }
 
 func (h *Handler) handlePostTrash(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("id")
-	p, _ := h.Posts.GetByID(id)
+	p, _ := h.loadPostFor(w, r, postActionDelete)
 	if p == nil {
-		http.NotFound(w, r)
 		return
 	}
-	if !auth.CanDeleteContent(auth.CurrentUser(r.Context()), p.PostType, p.AuthorID) {
-		http.Error(w, "403 Forbidden", http.StatusForbidden)
-		return
-	}
+	id := p.ID
 	_ = h.Posts.Trash(id)
 	setFlash(w, r, "success", "Moved to trash.")
 	http.Redirect(w, r, core.URL(r.Context(), listPathForType(p.PostType)), http.StatusFound)
 }
 
 func (h *Handler) handlePostRestore(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("id")
-	p, _ := h.Posts.GetByID(id)
+	p, _ := h.loadPostFor(w, r, postActionEdit)
 	if p == nil {
-		http.NotFound(w, r)
 		return
 	}
-	if !auth.CanEditContent(auth.CurrentUser(r.Context()), p.PostType, p.AuthorID) {
-		http.Error(w, "403 Forbidden", http.StatusForbidden)
-		return
-	}
+	id := p.ID
 	_ = h.Posts.Restore(id)
 	setFlash(w, r, "success", "Restored to draft.")
 	http.Redirect(w, r, core.URL(r.Context(), listPathForType(p.PostType)), http.StatusFound)
 }
 
 func (h *Handler) handlePostDelete(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("id")
-	p, _ := h.Posts.GetByID(id)
+	p, _ := h.loadPostFor(w, r, postActionDelete)
 	if p == nil {
-		http.NotFound(w, r)
 		return
 	}
-	if !auth.CanDeleteContent(auth.CurrentUser(r.Context()), p.PostType, p.AuthorID) {
-		http.Error(w, "403 Forbidden", http.StatusForbidden)
-		return
-	}
+	id := p.ID
 	_ = h.Posts.Delete(id)
 	setFlash(w, r, "success", "Permanently deleted.")
 	http.Redirect(w, r, core.URL(r.Context(), listPathForType(p.PostType)+"?status=trash"), http.StatusFound)
+}
+
+type postAction int
+
+const (
+	postActionEdit postAction = iota
+	postActionDelete
+)
+
+// loadPostFor loads the post named by the {id} path value and checks that the current user may
+// perform action on it (ownership included). On failure it writes 404 or 403 and returns nil.
+// Route-level permissions only say "may edit some posts"; every handler that touches one post
+// must go through this so the per-post check cannot be forgotten.
+func (h *Handler) loadPostFor(w http.ResponseWriter, r *http.Request, action postAction) (*content.Post, *auth.User) {
+	p, err := h.Posts.GetByID(r.PathValue("id"))
+	if err != nil || p == nil {
+		http.NotFound(w, r)
+		return nil, nil
+	}
+	u := auth.CurrentUser(r.Context())
+	allowed := false
+	switch action {
+	case postActionEdit:
+		allowed = auth.CanEditContent(u, p.PostType, p.AuthorID)
+	case postActionDelete:
+		allowed = auth.CanDeleteContent(u, p.PostType, p.AuthorID)
+	}
+	if !allowed {
+		http.Error(w, "403 Forbidden", http.StatusForbidden)
+		return nil, nil
+	}
+	return p, u
 }
 
 func listPathForType(postType string) string {
