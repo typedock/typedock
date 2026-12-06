@@ -126,8 +126,8 @@ func TestLibSQLWSTxCommitFailureRollsBackAndDiscardsConn(t *testing.T) {
 		t.Fatalf("open ws libsql: %v", err)
 	}
 	defer database.Close()
-	database.SetMaxOpenConns(1)
-	database.SetMaxIdleConns(1)
+	database.sqlDB.SetMaxOpenConns(1)
+	database.sqlDB.SetMaxIdleConns(1)
 
 	tx, err := database.Begin()
 	if err != nil {
@@ -265,8 +265,8 @@ func TestLibSQLWSTxMidTransactionDisconnectRefusesAutocommit(t *testing.T) {
 		t.Fatalf("open ws libsql: %v", err)
 	}
 	defer database.Close()
-	database.SetMaxOpenConns(1)
-	database.SetMaxIdleConns(1)
+	database.sqlDB.SetMaxOpenConns(1)
+	database.sqlDB.SetMaxIdleConns(1)
 
 	tx, err := database.Begin()
 	if err != nil {
