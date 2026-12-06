@@ -392,31 +392,31 @@ func (h *Handler) renderPostEditor(w http.ResponseWriter, r *http.Request, p *co
 	compJSONSafe := safeScriptJSON(compCatalog)
 
 	h.render(w, r, "posts_edit.html", nav, map[string]any{
-		"post":                p,
-		"post_type":           postType,
-		"post_type_label":     label,
-		"form_action":         formAction,
-		"published_at_input":  pubInput,
-		"public_path":         publicPath,
-		"public_url":          publicURL,
-		"preview_url":         previewURL,
-		"parent_pages":        parentPages,
-		"parent_prefix":       parentPrefix,
+		"post":                     p,
+		"post_type":                postType,
+		"post_type_label":          label,
+		"form_action":              formAction,
+		"published_at_input":       pubInput,
+		"public_path":              publicPath,
+		"public_url":               publicURL,
+		"preview_url":              previewURL,
+		"parent_pages":             parentPages,
+		"parent_prefix":            parentPrefix,
 		"slug_input_value":         slugInputValue,
 		"custom_templates":         customTemplates,
 		"inherited_template_label": inheritedTemplateLabel,
-		"route_warnings":      routeWarnings,
-		"permalink_mode":      siteInfo.PostPermalinkMode,
-		"site_timezone":       siteInfo.Timezone,
-		"seo_noindex":         strings.Contains(strings.ToLower(p.Robots), "noindex"),
-		"categories":            catRows,
-		"tags":                  tagRows,
-		"tags_json":             tagsJSONSafe,
-		"can_manage_categories": auth.Can(u, "categories:manage"),
-		"can_manage_tags":       auth.Can(u, "tags:manage"),
-		"revisions":             revisions,
-		"component_defs_json": compJSONSafe,
-		"ai_writing_enabled":  h.Plugins != nil && h.Plugins.IsEnabled("simple-ai-writing"),
+		"route_warnings":           routeWarnings,
+		"permalink_mode":           siteInfo.PostPermalinkMode,
+		"site_timezone":            siteInfo.Timezone,
+		"seo_noindex":              strings.Contains(strings.ToLower(p.Robots), "noindex"),
+		"categories":               catRows,
+		"tags":                     tagRows,
+		"tags_json":                tagsJSONSafe,
+		"can_manage_categories":    auth.Can(u, "categories:manage"),
+		"can_manage_tags":          auth.Can(u, "tags:manage"),
+		"revisions":                revisions,
+		"component_defs_json":      compJSONSafe,
+		"ai_writing_enabled":       h.Plugins != nil && h.Plugins.IsEnabled("simple-ai-writing"),
 	})
 }
 
@@ -1280,7 +1280,7 @@ func parseSlotParamsJSON(raw string) (map[string]any, error) {
 	}
 	var params map[string]any
 	if err := json.Unmarshal([]byte(raw), &params); err != nil {
-		return nil, fmt.Errorf("Params must be valid JSON object: %w", err)
+		return nil, fmt.Errorf("params must be valid JSON object: %w", err)
 	}
 	if params == nil {
 		params = map[string]any{}

@@ -283,15 +283,6 @@ func buildAppHandler(cfg *core.Config, database *db.DB, logger *slog.Logger) (ht
 	return h, err
 }
 
-func buildAppWithReload(
-	cfg *core.Config,
-	database *db.DB,
-	logger *slog.Logger,
-	onReload func() (*auth.Service, error),
-) (http.Handler, *queue.Queue, *auth.Service, error) {
-	return buildApp(cfg, database, logger, onReload, false)
-}
-
 func buildApp(
 	cfg *core.Config,
 	database *db.DB,

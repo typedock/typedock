@@ -693,10 +693,10 @@ func TestProviderOwnershipAndDuplicateRejection(t *testing.T) {
 
 func TestWarmSourceRefreshesDetailsAndInvalidatesOtherWorkers(t *testing.T) {
 	var (
-		version       atomic.Int32
-		detailHits    atomic.Int32
-		notModHits    atomic.Int32
-		failUpstream  atomic.Bool
+		version      atomic.Int32
+		detailHits   atomic.Int32
+		notModHits   atomic.Int32
+		failUpstream atomic.Bool
 	)
 	version.Store(1)
 

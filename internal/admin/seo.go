@@ -18,11 +18,11 @@ func (h *Handler) registerSEORoutes(
 
 func (h *Handler) handleSettingsSEOGet(w http.ResponseWriter, r *http.Request) {
 	h.render(w, r, "settings_seo.html", "seo", map[string]any{
-		"seo_default_robots":  h.Site.GetString("seo.default_robots", "index, follow"),
-		"seo_default_og":      h.Site.GetString("seo.default_og_image", ""),
-		"seo_twitter_handle":  h.Site.GetString("seo.twitter_handle", ""),
-		"seo_disallow_all":    h.Site.GetString("seo.robots_disallow_all", "0") == "1",
-		"seo_robots_txt":      h.Site.GetString("seo.robots_txt", ""),
+		"seo_default_robots": h.Site.GetString("seo.default_robots", "index, follow"),
+		"seo_default_og":     h.Site.GetString("seo.default_og_image", ""),
+		"seo_twitter_handle": h.Site.GetString("seo.twitter_handle", ""),
+		"seo_disallow_all":   h.Site.GetString("seo.robots_disallow_all", "0") == "1",
+		"seo_robots_txt":     h.Site.GetString("seo.robots_txt", ""),
 	})
 }
 
