@@ -3,6 +3,8 @@ package content
 import (
 	"database/sql"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"strconv"
 	"strings"
 	"sync"
@@ -210,22 +212,62 @@ func (s *SiteService) GetMap(key string) map[string]any {
 	return map[string]any{}
 }
 
+const upsertSiteOptionSQL = `
+		INSERT INTO site_options (key_name, value, group_name, updated_at)
+		VALUES (?, ?, ?, ?)
+		ON CONFLICT(key_name) DO UPDATE SET value = excluded.value, group_name = excluded.group_name, updated_at = excluded.updated_at
+	`
+
 func (s *SiteService) Set(key string, value any, group string) error {
 	raw, err := json.Marshal(value)
 	if err != nil {
 		return err
 	}
-	now := core.NowUTC()
-	_, err = s.db.Exec(`
-		INSERT INTO site_options (key_name, value, group_name, updated_at)
-		VALUES (?, ?, ?, ?)
-		ON CONFLICT(key_name) DO UPDATE SET value = excluded.value, group_name = excluded.group_name, updated_at = excluded.updated_at
-	`, key, string(raw), group, now)
+	_, err = s.db.Exec(upsertSiteOptionSQL, key, string(raw), group, core.NowUTC())
 	if err == nil {
 		s.db.BumpSiteOptionsGen()
 		s.InvalidateCache()
 	}
 	return err
+}
+
+// Option is one key/value pair written by SetMany.
+type Option struct {
+	Key   string
+	Value any
+}
+
+// SetMany saves every option in one transaction: either all of them are stored or none is.
+// Settings forms use it so a failed write is reported instead of a partial "saved".
+func (s *SiteService) SetMany(group string, opts []Option) (err error) {
+	if len(opts) == 0 {
+		return nil
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if err != nil {
+			err = errors.Join(err, tx.Rollback())
+		}
+	}()
+	now := core.NowUTC()
+	for _, o := range opts {
+		raw, mErr := json.Marshal(o.Value)
+		if mErr != nil {
+			return fmt.Errorf("encode %s: %w", o.Key, mErr)
+		}
+		if _, xErr := tx.Exec(upsertSiteOptionSQL, o.Key, string(raw), group, now); xErr != nil {
+			return fmt.Errorf("save %s: %w", o.Key, xErr)
+		}
+	}
+	if err = tx.Commit(); err != nil {
+		return err
+	}
+	s.db.BumpSiteOptionsGen()
+	s.InvalidateCache()
+	return nil
 }
 
 func (s *SiteService) All() map[string]any {

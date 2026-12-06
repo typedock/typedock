@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/typedock/typedock/internal/content"
 	"github.com/typedock/typedock/internal/core"
 )
 
@@ -26,16 +27,21 @@ func (h *Handler) handleSettingsSEOGet(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handleSettingsSEOPost(w http.ResponseWriter, r *http.Request) {
-	_ = h.Site.Set("seo.default_robots", strings.TrimSpace(r.FormValue("default_robots")), "seo")
-	_ = h.Site.Set("seo.default_og_image", strings.TrimSpace(r.FormValue("default_og_image")), "seo")
-	_ = h.Site.Set("seo.twitter_handle", strings.TrimSpace(r.FormValue("twitter_handle")), "seo")
 	disallow := "0"
 	if r.FormValue("robots_disallow_all") == "1" {
 		disallow = "1"
 	}
-	_ = h.Site.Set("seo.robots_disallow_all", disallow, "seo")
-	_ = h.Site.Set("seo.robots_txt", strings.TrimSpace(r.FormValue("robots_txt")), "seo")
-
-	setFlash(w, r, "success", "SEO settings saved.")
+	err := h.Site.SetMany("seo", []content.Option{
+		{Key: "seo.default_robots", Value: strings.TrimSpace(r.FormValue("default_robots"))},
+		{Key: "seo.default_og_image", Value: strings.TrimSpace(r.FormValue("default_og_image"))},
+		{Key: "seo.twitter_handle", Value: strings.TrimSpace(r.FormValue("twitter_handle"))},
+		{Key: "seo.robots_disallow_all", Value: disallow},
+		{Key: "seo.robots_txt", Value: strings.TrimSpace(r.FormValue("robots_txt"))},
+	})
+	if err != nil {
+		setFlash(w, r, "error", "Failed to save SEO settings: "+err.Error())
+	} else {
+		setFlash(w, r, "success", "SEO settings saved.")
+	}
 	http.Redirect(w, r, core.URL(r.Context(), "/admin/settings/seo"), http.StatusFound)
 }
