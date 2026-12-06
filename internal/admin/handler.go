@@ -556,20 +556,9 @@ func (h *Handler) parsePostForm(r *http.Request, u *auth.User, forcedPostType st
 		OGImageID:       strings.TrimSpace(r.FormValue("og_image_id")),
 		SEOTitle:        strings.TrimSpace(r.FormValue("seo_title")),
 		MetaDescription: strings.TrimSpace(r.FormValue("meta_description")),
-		CanonicalURL:    sanitizeCanonicalInput(r.FormValue("canonical_url")),
+		CanonicalURL:    core.SanitizeLinkURL(r.FormValue("canonical_url")),
 		Robots:          robotsFromForm(r.FormValue("seo_noindex")),
 	}, removed
-}
-
-func sanitizeCanonicalInput(raw string) string {
-	s := strings.TrimSpace(raw)
-	if s == "" {
-		return ""
-	}
-	if strings.HasPrefix(s, "https://") || strings.HasPrefix(s, "http://") || (strings.HasPrefix(s, "/") && !strings.HasPrefix(s, "//")) {
-		return s
-	}
-	return ""
 }
 
 func robotsFromForm(noindex string) string {

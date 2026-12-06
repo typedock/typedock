@@ -360,9 +360,9 @@ func (s *PostService) Create(in PostInput) (*Post, error) {
 			post_type, status, author_id, parent_id, template, layout,
 			locale, published_at, scheduled_at, created_at, updated_at
 		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-	`, id, slug, strings.TrimSpace(in.Title), nullStr(in.Body), nullStr(in.BodyMarkdown), nullStr(excerpt),
-		postType, status, nullStr(in.AuthorID), nullStr(parentID), nullStr(in.Template), nullStr(in.Layout),
-		locale, nullStr(publishedAt), nullStr(in.ScheduledAt), now, now)
+	`, id, slug, strings.TrimSpace(in.Title), core.NullIfBlank(in.Body), core.NullIfBlank(in.BodyMarkdown), core.NullIfBlank(excerpt),
+		postType, status, core.NullIfBlank(in.AuthorID), core.NullIfBlank(parentID), core.NullIfBlank(in.Template), core.NullIfBlank(in.Layout),
+		locale, core.NullIfBlank(publishedAt), core.NullIfBlank(in.ScheduledAt), now, now)
 	if err != nil {
 		return nil, err
 	}
@@ -443,9 +443,9 @@ func (s *PostService) Update(id string, in PostInput) (*Post, error) {
 			post_type = ?, status = ?, parent_id = ?, template = ?, layout = ?,
 			published_at = ?, scheduled_at = ?, updated_at = ?
 		WHERE id = ?
-	`, slug, title, nullStr(in.Body), nullStr(in.BodyMarkdown), nullStr(strings.TrimSpace(in.Excerpt)),
-		postType, status, nullStr(parentID), nullStr(in.Template), nullStr(in.Layout),
-		nullStr(publishedAt), nullStr(in.ScheduledAt), now, id)
+	`, slug, title, core.NullIfBlank(in.Body), core.NullIfBlank(in.BodyMarkdown), core.NullIfBlank(strings.TrimSpace(in.Excerpt)),
+		postType, status, core.NullIfBlank(parentID), core.NullIfBlank(in.Template), core.NullIfBlank(in.Layout),
+		core.NullIfBlank(publishedAt), core.NullIfBlank(in.ScheduledAt), now, id)
 	if err != nil {
 		return nil, err
 	}
@@ -472,7 +472,7 @@ func (s *PostService) Update(id string, in PostInput) (*Post, error) {
 func (s *PostService) Autosave(id, title, body, excerpt, authorID string) error {
 	now := core.NowUTC()
 	_, err := s.db.Exec(`UPDATE posts SET title = ?, body = ?, excerpt = ?, updated_at = ? WHERE id = ?`,
-		strings.TrimSpace(title), nullStr(body), nullStr(strings.TrimSpace(excerpt)), now, id)
+		strings.TrimSpace(title), core.NullIfBlank(body), core.NullIfBlank(strings.TrimSpace(excerpt)), now, id)
 	if err != nil {
 		return err
 	}
@@ -583,7 +583,7 @@ func (s *PostService) RestoreRevisionFiltered(postID, revID, authorID string, fi
 	now := core.NowUTC()
 	_, err = s.db.Exec(`
 		UPDATE posts SET title = ?, body = ?, body_markdown = ?, updated_at = ? WHERE id = ?
-	`, rev.Title, nullStr(restoredBody), nullStr(rev.BodyMarkdown), now, postID)
+	`, rev.Title, core.NullIfBlank(restoredBody), core.NullIfBlank(rev.BodyMarkdown), now, postID)
 	if err != nil {
 		return nil, err
 	}
@@ -793,7 +793,7 @@ func (s *PostService) upsertSEOMeta(targetType, targetID, ogImageID, seoTitle, m
 			og_image_id = excluded.og_image_id,
 			robots = excluded.robots,
 			updated_at = excluded.updated_at
-	`, core.NewID(), targetType, targetID, nullStr(seoTitle), nullStr(metaDesc), nullStr(canonicalURL), nullStr(ogImageID), nullStr(robots), now, now)
+	`, core.NewID(), targetType, targetID, core.NullIfBlank(seoTitle), core.NullIfBlank(metaDesc), core.NullIfBlank(canonicalURL), core.NullIfBlank(ogImageID), core.NullIfBlank(robots), now, now)
 	return err
 }
 
@@ -801,7 +801,7 @@ func (s *PostService) createRevision(postID, title, body, bodyMD, authorID strin
 	_, err := s.db.Exec(`
 		INSERT INTO post_revisions (id, post_id, title, body, body_markdown, author_id, created_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?)
-	`, core.NewID(), postID, title, nullStr(body), nullStr(bodyMD), nullStr(authorID), core.NowUTC())
+	`, core.NewID(), postID, title, core.NullIfBlank(body), core.NullIfBlank(bodyMD), core.NullIfBlank(authorID), core.NowUTC())
 	return err
 }
 

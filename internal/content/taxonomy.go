@@ -125,7 +125,7 @@ func (s *CategoryService) Create(name, slug, description, parentID string, sortO
 	_, err := s.db.Exec(`
 		INSERT INTO categories (id, slug, name, description, parent_id, locale, sort_order, created_at)
 		VALUES (?, ?, ?, ?, ?, 'ja', ?, ?)
-	`, id, slug, name, nullStr(description), parent, sortOrder, now)
+	`, id, slug, name, core.NullIfBlank(description), parent, sortOrder, now)
 	if err != nil {
 		return nil, err
 	}
@@ -152,7 +152,7 @@ func (s *CategoryService) Update(id, name, slug, description, parentID string, s
 	_, err := s.db.Exec(`
 		UPDATE categories SET name = ?, slug = ?, description = ?, parent_id = ?, sort_order = ?
 		WHERE id = ?
-	`, name, slug, nullStr(description), parent, sortOrder, id)
+	`, name, slug, core.NullIfBlank(description), parent, sortOrder, id)
 	return err
 }
 
@@ -297,11 +297,4 @@ func (s *TagService) Update(id, name, slug string) error {
 func (s *TagService) Delete(id string) error {
 	_, err := s.db.Exec(`DELETE FROM tags WHERE id = ?`, id)
 	return err
-}
-
-func nullStr(s string) any {
-	if strings.TrimSpace(s) == "" {
-		return nil
-	}
-	return s
 }
