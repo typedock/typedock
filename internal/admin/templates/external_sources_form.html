@@ -1,0 +1,301 @@
+{% extends "base.html" %}
+{% block title %}{% if is_edit %}Edit External Source{% else %}New External Source{% endif %}{% endblock %}
+{% block page_title %}{% if is_edit %}Edit External Source: {{ source.Name }}{% else %}Add External Source{% endif %}{% endblock %}
+
+{% block content %}
+<div class="mb-4">
+    <a href="{{ url('/admin/external-sources') }}" class="btn btn-sm btn-ghost">&larr; Back to External Sources</a>
+</div>
+
+<div class="card max-w-2xl">
+    <div class="card-header">
+        <h2 class="text-base font-semibold">{% if is_edit %}Source Configuration{% else %}New External Source{% endif %}</h2>
+    </div>
+    <div class="card-body">
+        <form method="post" action="{% if is_edit %}{{ url('/admin/external-sources/' + source.ID) }}{% else %}{{ url('/admin/external-sources') }}{% endif %}">
+            <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
+
+            <div class="form-group mb-4">
+                <label class="form-label" for="name">Name</label>
+                <input id="name" name="name" type="text" required class="form-input" placeholder="Product Docs" value="{% if source %}{{ source.Name }}{% endif %}">
+            </div>
+
+            <div class="form-group mb-4">
+                <label class="form-label" for="slug">Slug <span class="text-xs text-slate-500">(used in <code>external_source</code> component &amp; webhook URL)</span></label>
+                <input id="slug" name="slug" type="text" class="form-input" placeholder="docs" value="{% if source %}{{ source.Slug }}{% endif %}">
+            </div>
+
+            <div class="form-group mb-4">
+                <label class="form-label" for="description">Description</label>
+                <input id="description" name="description" type="text" class="form-input" placeholder="Documentation synced from GitHub" value="{% if source %}{{ source.Description }}{% endif %}">
+            </div>
+
+            <div style="display:grid;grid-template-columns:1fr 160px;gap:12px" class="mb-4">
+                <div class="form-group">
+                    <label class="form-label" for="provider">Provider</label>
+                    <select id="provider" name="provider" class="form-input">
+                        {% for p in providers %}
+                        <option value="{{ p.Key }}" {% if source and source.Provider == p.Key %}selected{% endif %}>
+                            {{ p.Label }} ({{ p.Key }} · {{ p.Mode }}){% if p.PluginID %} [{{ p.PluginID }}]{% endif %}
+                        </option>
+                        {% endfor %}
+                    </select>
+                </div>
+                <div class="form-group">
+                    <label class="form-label" for="status">Status</label>
+                    <select id="status" name="status" class="form-input">
+                        <option value="active" {% if not source or source.Status == "active" %}selected{% endif %}>Active</option>
+                        <option value="disabled" {% if source and source.Status == "disabled" %}selected{% endif %}>Disabled</option>
+                    </select>
+                </div>
+            </div>
+
+            <div id="provider-summary" class="text-xs text-slate-500 mb-4" style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:6px;padding:10px;display:none"></div>
+
+            <hr style="border:0;border-top:1px solid #e2e8f0;margin:20px 0">
+            <h3 class="text-sm font-semibold mb-3">Routing &amp; Publishing</h3>
+
+            <div class="form-group mb-4">
+                <label class="form-label" for="mount_path">Mount Path <span class="text-xs text-slate-500">(leave empty for component-only)</span></label>
+                <input id="mount_path" name="mount_path" type="text" class="form-input" placeholder="/docs or /shop (blank = component-only)" value="{% if source %}{{ source.MountPath }}{% endif %}">
+                <p class="text-xs text-slate-500 mt-1">Public URL prefix where this source is served (e.g. <code>/docs</code>, <code>/docs/v2</code>, <code>/shop</code>). Published static pages at the exact same path take precedence as custom Hub/LP pages.</p>
+            </div>
+
+            <div class="form-group mb-4">
+                <label class="form-label" for="detail_template">Detail Template Override <span class="text-xs text-slate-500">(optional)</span></label>
+                <input id="detail_template" name="detail_template" type="text" class="form-input" placeholder="e.g. source-docs-detail.html" value="{% if source %}{{ source.DetailTemplate }}{% endif %}">
+                <p class="text-xs text-slate-500 mt-1">Optional theme layout filename. Default chain: <code>source-{slug}-detail.html</code> &rarr; <code>source-{provider}-detail.html</code> &rarr; <code>source-detail.html</code> &rarr; <code>page.html</code>.</p>
+            </div>
+
+            <div class="form-group mb-4">
+                <input type="hidden" name="include_in_sitemap_present" value="1">
+                <label style="display:flex;align-items:center;gap:8px;cursor:pointer">
+                    <input id="include_in_sitemap" name="include_in_sitemap" type="checkbox" value="1" {% if source %}{% if source.IncludeInSitemap %}checked{% endif %}{% else %}checked{% endif %}>
+                    <span class="text-sm font-medium">Include mounted URLs in <code>/sitemap-sources.xml</code></span>
+                </label>
+                <p class="text-xs text-slate-500 mt-1">Applies when Mount Path is set. In <code>query</code> mode, only providers implementing <code>fetchSitemap</code> emit item URLs.</p>
+            </div>
+
+            <hr style="border:0;border-top:1px solid #e2e8f0;margin:20px 0">
+            <h3 class="text-sm font-semibold mb-3">Provider Settings</h3>
+
+            <div id="schema-config-fields"></div>
+            <div id="schema-credential-fields"></div>
+
+            {% if source and source.HasCredentials %}
+            <div class="form-group mb-4">
+                <label style="display:flex;align-items:center;gap:8px;cursor:pointer">
+                    <input name="clear_credentials" type="checkbox" value="1">
+                    <span class="text-xs text-slate-600">Clear currently stored encrypted credentials</span>
+                </label>
+            </div>
+            {% endif %}
+
+            <div id="field-mapping-wrapper" class="form-group mb-4" style="display:none">
+                <label class="form-label" for="mapping_json">Field Mapping JSON <span class="text-xs text-slate-500">(dot-path overrides)</span></label>
+                <textarea id="mapping_json" name="mapping_json" rows="3" class="form-input" placeholder='{"id":"id","slug":"slug","path":"path","title":"title","body":"content","group":"category","tags":"tags"}'>{% if source %}{{ source_mapping_json }}{% endif %}</textarea>
+            </div>
+
+            <details class="mb-4">
+                <summary class="text-xs text-slate-500" style="cursor:pointer">Advanced: Raw Config JSON (extra keys)</summary>
+                <div class="form-group mt-2">
+                    <textarea id="config_json" name="config_json" rows="3" class="form-input" placeholder='{}'>{% if source %}{{ source_config_json }}{% endif %}</textarea>
+                    <p class="text-xs text-slate-500 mt-1">Any schema fields above override matching keys in this JSON.</p>
+                </div>
+            </details>
+
+            <hr style="border:0;border-top:1px solid #e2e8f0;margin:20px 0">
+            <h3 class="text-sm font-semibold mb-3">Caching, Scheduled Refresh &amp; Webhook</h3>
+
+            <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px" class="mb-4">
+                <div class="form-group">
+                    <label class="form-label" for="cache_ttl_seconds">Cache TTL (seconds)</label>
+                    <input id="cache_ttl_seconds" name="cache_ttl_seconds" type="number" min="10" class="form-input" value="{% if source %}{{ source.CacheTTLSeconds }}{% else %}600{% endif %}">
+                </div>
+                <div class="form-group">
+                    <label class="form-label" for="refresh_interval_minutes">Background Refresh Interval (minutes)</label>
+                    <input id="refresh_interval_minutes" name="refresh_interval_minutes" type="number" min="0" class="form-input" value="{% if source %}{{ source.RefreshIntervalMinutes }}{% else %}0{% endif %}">
+                    <p class="text-xs text-slate-500 mt-1"><code>0</code> = on-demand only. Set e.g. <code>15</code> to pre-warm via TypeDock Queue / Cron.</p>
+                </div>
+            </div>
+
+            <div class="form-group mb-4">
+                <label class="form-label" for="revalidate_secret">Webhook Revalidate Secret <span class="text-xs text-slate-500">(optional)</span></label>
+                <div style="display:flex;gap:8px">
+                    <input id="revalidate_secret" name="revalidate_secret" type="password" class="form-input" autocomplete="new-password" placeholder="{% if source and source.RevalidateSecret %}•••••••• (configured — leave blank to keep){% else %}Leave blank to disable webhook endpoint{% endif %}">
+                    <button type="button" id="gen-secret-btn" class="btn btn-sm btn-secondary" style="white-space:nowrap">Generate</button>
+                </div>
+                {% if source and source.RevalidateSecret %}
+                <label style="display:flex;align-items:center;gap:8px;cursor:pointer" class="mt-2">
+                    <input name="clear_revalidate_secret" type="checkbox" value="1">
+                    <span class="text-xs text-slate-600">Clear webhook secret (disables revalidate endpoint)</span>
+                </label>
+                {% endif %}
+                {% if revalidate_url %}
+                <p class="text-xs text-slate-500 mt-2">Endpoint: <code>POST {{ revalidate_url }}</code> (send <code>Authorization: Bearer &lt;secret&gt;</code> or <code>X-Revalidate-Secret</code>; add <code>?warm=1</code> to pre-warm).</p>
+                {% else %}
+                <p class="text-xs text-slate-500 mt-1">Enables <code>POST /api/v1/sources/{slug}/revalidate</code> for instant cache invalidation from GitHub Actions or CMS webhooks.</p>
+                {% endif %}
+            </div>
+
+            <div class="flex gap-2 mt-6">
+                <button type="submit" class="btn btn-primary">{% if is_edit %}Save Changes{% else %}Create External Source{% endif %}</button>
+                <a href="{{ url('/admin/external-sources') }}" class="btn btn-ghost">Cancel</a>
+            </div>
+        </form>
+    </div>
+</div>
+
+<script id="td-providers-data" type="application/json">{{ providers_json|safe }}</script>
+<script id="td-source-config-data" type="application/json">{{ source_config_json|safe }}</script>
+<script>
+(function() {
+  var providers = [];
+  var currentConfig = {};
+  try { providers = JSON.parse(document.getElementById('td-providers-data').textContent || '[]'); } catch (e) {}
+  try { currentConfig = JSON.parse(document.getElementById('td-source-config-data').textContent || '{}'); } catch (e) {}
+
+  var isEdit = {% if is_edit %}true{% else %}false{% endif %};
+  var hasCreds = {% if source and source.HasCredentials %}true{% else %}false{% endif %};
+
+  var byKey = {};
+  for (var i = 0; i < providers.length; i++) {
+    byKey[providers[i].key] = providers[i];
+  }
+
+  var provEl = document.getElementById('provider');
+  var summaryEl = document.getElementById('provider-summary');
+  var cfgContainer = document.getElementById('schema-config-fields');
+  var credContainer = document.getElementById('schema-credential-fields');
+  var mappingWrap = document.getElementById('field-mapping-wrapper');
+  var sitemapEl = document.getElementById('include_in_sitemap');
+  var userTouchedSitemap = isEdit;
+  if (sitemapEl) {
+    sitemapEl.addEventListener('change', function() { userTouchedSitemap = true; });
+  }
+
+  function el(tag, attrs, text) {
+    var node = document.createElement(tag);
+    if (attrs) {
+      for (var k in attrs) {
+        if (attrs[k] !== undefined && attrs[k] !== null && attrs[k] !== false) {
+          if (k === 'className') node.className = attrs[k];
+          else if (k === 'required' && attrs[k]) node.required = true;
+          else node.setAttribute(k, String(attrs[k]));
+        }
+      }
+    }
+    if (text !== undefined && text !== null) node.textContent = text;
+    return node;
+  }
+
+  function renderSchemaField(schema, prefix, value, isCred) {
+    var group = el('div', { className: 'form-group mb-4' });
+    var inputId = prefix + '_' + schema.key;
+    var labelText = schema.label || schema.key;
+    var label = el('label', { className: 'form-label', 'for': inputId }, labelText);
+    if (schema.required && !isCred) {
+      label.appendChild(el('span', { style: 'color:#dc2626;margin-left:4px' }, '*'));
+    }
+    group.appendChild(label);
+
+    var name = prefix + '[' + schema.key + ']';
+    var input;
+    var fType = schema.type || 'text';
+    if (fType === 'select' && Array.isArray(schema.options)) {
+      input = el('select', { id: inputId, name: name, className: 'form-input', required: schema.required && !isCred });
+      for (var j = 0; j < schema.options.length; j++) {
+        var opt = schema.options[j];
+        var optEl = el('option', { value: opt.value }, opt.label || opt.value);
+        if ((value || schema.default || '') === opt.value) optEl.selected = true;
+        input.appendChild(optEl);
+      }
+    } else if (fType === 'textarea') {
+      input = el('textarea', {
+        id: inputId, name: name, rows: '3', className: 'form-input',
+        placeholder: schema.placeholder || '', required: schema.required && !isCred
+      }, value || schema.default || '');
+    } else {
+      var placeholder = schema.placeholder || '';
+      if (isCred && isEdit && hasCreds) {
+        placeholder = '•••••••• (leave blank to keep existing)';
+      }
+      input = el('input', {
+        id: inputId,
+        name: name,
+        type: fType === 'password' ? 'password' : (fType === 'url' ? 'url' : (fType === 'number' ? 'number' : 'text')),
+        className: 'form-input',
+        placeholder: placeholder,
+        value: isCred ? '' : (value !== undefined && value !== '' ? value : (schema.default || '')),
+        required: schema.required && !isCred,
+        autocomplete: isCred ? 'new-password' : 'off'
+      });
+    }
+    group.appendChild(input);
+    if (schema.help) {
+      group.appendChild(el('p', { className: 'text-xs text-slate-500 mt-1' }, schema.help));
+    }
+    return group;
+  }
+
+  function syncProvider() {
+    var key = provEl ? provEl.value : '';
+    var info = byKey[key];
+    cfgContainer.innerHTML = '';
+    credContainer.innerHTML = '';
+
+    if (!info) {
+      summaryEl.style.display = 'none';
+      mappingWrap.style.display = 'none';
+      return;
+    }
+
+    summaryEl.style.display = 'block';
+    summaryEl.textContent = (info.description || info.label) + ' — Mode: ' + (info.mode || 'collection') + (info.plugin_id ? (' (Plugin: ' + info.plugin_id + ')') : ' (Core)');
+
+    if (!userTouchedSitemap && sitemapEl) {
+      sitemapEl.checked = (info.mode !== 'query');
+    }
+
+    mappingWrap.style.display = info.supports_field_mapping ? 'block' : 'none';
+
+    if (Array.isArray(info.config_schema)) {
+      for (var i = 0; i < info.config_schema.length; i++) {
+        var s = info.config_schema[i];
+        cfgContainer.appendChild(renderSchemaField(s, 'config', currentConfig[s.key] || '', false));
+      }
+    }
+    if (Array.isArray(info.credential_schema) && info.credential_schema.length > 0) {
+      credContainer.appendChild(el('div', { className: 'text-xs font-semibold text-slate-600 mb-2' }, 'Encrypted Credentials (AES-256-GCM)'));
+      for (var j = 0; j < info.credential_schema.length; j++) {
+        credContainer.appendChild(renderSchemaField(info.credential_schema[j], 'cred', '', true));
+      }
+    }
+  }
+
+  if (provEl) {
+    provEl.addEventListener('change', syncProvider);
+    syncProvider();
+  }
+
+  var genBtn = document.getElementById('gen-secret-btn');
+  var secEl = document.getElementById('revalidate_secret');
+  if (genBtn && secEl) {
+    genBtn.addEventListener('click', function() {
+      var bytes = new Uint8Array(24);
+      if (window.crypto && window.crypto.getRandomValues) {
+        window.crypto.getRandomValues(bytes);
+      } else {
+        for (var i = 0; i < bytes.length; i++) bytes[i] = Math.floor(Math.random() * 256);
+      }
+      var hex = '';
+      for (var j = 0; j < bytes.length; j++) {
+        hex += ('0' + bytes[j].toString(16)).slice(-2);
+      }
+      secEl.type = 'text';
+      secEl.value = hex;
+    });
+  }
+})();
+</script>
+{% endblock %}

@@ -16,22 +16,235 @@ func (h *Handler) registerExternalSourceRoutes(
 	requirePerm func(string, http.HandlerFunc) http.Handler,
 ) {
 	mux.Handle("GET /admin/external-sources", requirePerm("external_sources:manage", h.handleExternalSourcesIndex))
+	mux.Handle("GET /admin/external-sources/new", requirePerm("external_sources:manage", h.handleExternalSourceNew))
 	mux.Handle("POST /admin/external-sources", requirePerm("external_sources:manage", h.handleExternalSourceCreate))
+	mux.Handle("GET /admin/external-sources/{id}/edit", requirePerm("external_sources:manage", h.handleExternalSourceEdit))
+	mux.Handle("POST /admin/external-sources/{id}", requirePerm("external_sources:manage", h.handleExternalSourceUpdate))
 	mux.Handle("POST /admin/external-sources/{id}/test", requirePerm("external_sources:manage", h.handleExternalSourceTest))
-	mux.Handle("POST /admin/external-sources/{id}/toggle-pages", requirePerm("external_sources:manage", h.handleExternalSourceTogglePages))
+	mux.Handle("POST /admin/external-sources/{id}/warm", requirePerm("external_sources:manage", h.handleExternalSourceWarm))
 	mux.Handle("POST /admin/external-sources/{id}/clear-cache", requirePerm("external_sources:manage", h.handleExternalSourceClearCache))
 	mux.Handle("POST /admin/external-sources/{id}/delete", requirePerm("external_sources:manage", h.handleExternalSourceDelete))
 }
 
 func (h *Handler) handleExternalSourcesIndex(w http.ResponseWriter, r *http.Request) {
-	var sources []*external.Source
-	if h.External != nil {
-		sources, _ = h.External.List()
+	type sourceRow struct {
+		Source            *external.Source
+		ProviderLabel     string
+		ProviderMode      string
+		ProviderPluginID  string
+		ProviderMissing   bool
+		HasRevalidateAuth bool
 	}
+
+	var (
+		rows      []sourceRow
+		providers []external.ProviderInfo
+	)
+	if h.External != nil {
+		providers = h.External.ProviderInfos()
+		infoByKey := make(map[string]external.ProviderInfo, len(providers))
+		for _, p := range providers {
+			infoByKey[p.Key] = p
+		}
+		sources, _ := h.External.List()
+		for _, src := range sources {
+			row := sourceRow{
+				Source:            src,
+				ProviderLabel:     src.Provider,
+				ProviderMode:      external.ModeCollection,
+				HasRevalidateAuth: src.HasRevalidateSecret(),
+			}
+			if info, ok := infoByKey[src.Provider]; ok {
+				row.ProviderLabel = info.Label
+				row.ProviderMode = info.Mode
+				row.ProviderPluginID = info.PluginID
+			} else {
+				row.ProviderMissing = true
+			}
+			rows = append(rows, row)
+		}
+	}
+
 	h.render(w, r, "external_sources_index.html", "external-sources", map[string]any{
-		"sources":   sources,
-		"providers": external.SupportedProviders(),
+		"source_rows": rows,
+		"providers":   providers,
 	})
+}
+
+func (h *Handler) renderExternalSourceForm(w http.ResponseWriter, r *http.Request, src *external.Source) {
+	var providers []external.ProviderInfo
+	if h.External != nil {
+		providers = h.External.ProviderInfos()
+	}
+	providersJSON, _ := json.Marshal(providers)
+
+	cfgJSON := "{}"
+	mapJSON := "{}"
+	if src != nil {
+		if b, err := json.Marshal(src.Config); err == nil {
+			cfgJSON = string(b)
+		}
+		if b, err := json.Marshal(src.FieldMapping); err == nil {
+			mapJSON = string(b)
+		}
+	}
+
+	revalidateURL := ""
+	if src != nil && src.Slug != "" {
+		revalidateURL = core.RequestOrigin(r) + core.URL(r.Context(), "/api/v1/sources/"+src.Slug+"/revalidate")
+	}
+
+	h.render(w, r, "external_sources_form.html", "external-sources", map[string]any{
+		"source":              src,
+		"is_edit":             src != nil,
+		"providers":           providers,
+		"providers_json":      string(providersJSON),
+		"source_config_json":  cfgJSON,
+		"source_mapping_json": mapJSON,
+		"revalidate_url":      revalidateURL,
+	})
+}
+
+func (h *Handler) handleExternalSourceNew(w http.ResponseWriter, r *http.Request) {
+	h.renderExternalSourceForm(w, r, nil)
+}
+
+func (h *Handler) handleExternalSourceEdit(w http.ResponseWriter, r *http.Request) {
+	if h.External == nil {
+		setFlash(w, r, "error", "External source service is not enabled.")
+		http.Redirect(w, r, core.URL(r.Context(), "/admin/external-sources"), http.StatusFound)
+		return
+	}
+	src, err := h.External.GetByID(r.PathValue("id"))
+	if err != nil || src == nil {
+		setFlash(w, r, "error", "External source not found.")
+		http.Redirect(w, r, core.URL(r.Context(), "/admin/external-sources"), http.StatusFound)
+		return
+	}
+	h.renderExternalSourceForm(w, r, src)
+}
+
+func (h *Handler) parseExternalSourceForm(r *http.Request, isEdit bool) (external.SourceInput, error) {
+	_ = r.ParseForm()
+	provider := strings.TrimSpace(r.FormValue("provider"))
+
+	// 1. Parse optional raw JSON config, then overlay schema-driven config[key] fields
+	cfgMap := map[string]string{}
+	if raw := strings.TrimSpace(r.FormValue("config_json")); raw != "" {
+		if err := json.Unmarshal([]byte(raw), &cfgMap); err != nil {
+			return external.SourceInput{}, fmt.Errorf("invalid config JSON: %w", err)
+		}
+	}
+	for k, vals := range r.Form {
+		if strings.HasPrefix(k, "config[") && strings.HasSuffix(k, "]") && len(vals) > 0 {
+			fieldKey := strings.TrimSpace(k[len("config[") : len(k)-1])
+			if fieldKey == "" {
+				continue
+			}
+			val := strings.TrimSpace(vals[0])
+			if val == "" {
+				delete(cfgMap, fieldKey)
+			} else {
+				cfgMap[fieldKey] = val
+			}
+		}
+	}
+	// Convenience fallback for legacy/simple form submissions
+	if ep := strings.TrimSpace(r.FormValue("endpoint_url")); ep != "" {
+		switch provider {
+		case "generic_json":
+			if cfgMap["endpoint"] == "" {
+				cfgMap["endpoint"] = ep
+			}
+		case "github_docs":
+			if cfgMap["repo"] == "" {
+				cfgMap["repo"] = ep
+			}
+		default:
+			if cfgMap["url"] == "" {
+				cfgMap["url"] = ep
+			}
+		}
+	}
+
+	// 2. Field mapping JSON
+	mapFields := map[string]string{}
+	if raw := strings.TrimSpace(r.FormValue("mapping_json")); raw != "" {
+		if err := json.Unmarshal([]byte(raw), &mapFields); err != nil {
+			return external.SourceInput{}, fmt.Errorf("invalid field mapping JSON: %w", err)
+		}
+	}
+
+	// 3. Schema-driven cred[key] inputs (+ legacy credential_token fallback)
+	creds := map[string]string{}
+	for k, vals := range r.Form {
+		if strings.HasPrefix(k, "cred[") && strings.HasSuffix(k, "]") && len(vals) > 0 {
+			fieldKey := strings.TrimSpace(k[len("cred[") : len(k)-1])
+			val := strings.TrimSpace(vals[0])
+			if fieldKey != "" && val != "" {
+				creds[fieldKey] = val
+			}
+		}
+	}
+	if tok := strings.TrimSpace(r.FormValue("credential_token")); tok != "" {
+		if creds["bearer_token"] == "" {
+			creds["bearer_token"] = tok
+		}
+		if creds["token"] == "" {
+			creds["token"] = tok
+		}
+	}
+
+	ttl, _ := strconv.Atoi(strings.TrimSpace(r.FormValue("cache_ttl_seconds")))
+	if ttl <= 0 {
+		ttl = 600
+	}
+	refreshInterval, _ := strconv.Atoi(strings.TrimSpace(r.FormValue("refresh_interval_minutes")))
+	if refreshInterval < 0 {
+		refreshInterval = 0
+	}
+
+	var includeSitemap *bool
+	if r.Form.Has("include_in_sitemap_present") || r.Form.Has("include_in_sitemap") {
+		rawSM := strings.ToLower(strings.TrimSpace(r.FormValue("include_in_sitemap")))
+		v := rawSM == "1" || rawSM == "true" || rawSM == "on" || rawSM == "yes"
+		includeSitemap = &v
+	}
+
+	status := strings.TrimSpace(r.FormValue("status"))
+	if status != "disabled" {
+		status = "active"
+	}
+
+	postsArchiveSlug := ""
+	if h.Site != nil {
+		postsArchiveSlug = h.Site.Info().PostsArchiveSlug
+	}
+
+	clearCreds := r.FormValue("clear_credentials") == "1"
+	clearSecret := r.FormValue("clear_revalidate_secret") == "1"
+
+	return external.SourceInput{
+		Name:                    strings.TrimSpace(r.FormValue("name")),
+		Slug:                    strings.TrimSpace(r.FormValue("slug")),
+		Description:             strings.TrimSpace(r.FormValue("description")),
+		Provider:                provider,
+		Status:                  status,
+		MountPath:               strings.TrimSpace(r.FormValue("mount_path")),
+		IncludeInSitemap:        includeSitemap,
+		RefreshIntervalMinutes:  refreshInterval,
+		RevalidateSecret:        strings.TrimSpace(r.FormValue("revalidate_secret")),
+		KeepRevalidateSecret:    isEdit && !clearSecret,
+		ClearRevalidateSecret:   clearSecret,
+		Config:                  cfgMap,
+		FieldMapping:            mapFields,
+		Credentials:             creds,
+		KeepExistingCredentials: isEdit && !clearCreds,
+		ClearCredentials:        clearCreds,
+		DetailTemplate:          strings.TrimSpace(r.FormValue("detail_template")),
+		CacheTTLSeconds:         ttl,
+		PostsArchiveSlug:        postsArchiveSlug,
+	}, nil
 }
 
 func (h *Handler) handleExternalSourceCreate(w http.ResponseWriter, r *http.Request) {
@@ -41,80 +254,50 @@ func (h *Handler) handleExternalSourceCreate(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
-	provider := strings.TrimSpace(r.FormValue("provider"))
-	cfgMap := map[string]string{}
-	if raw := strings.TrimSpace(r.FormValue("config_json")); raw != "" {
-		if err := json.Unmarshal([]byte(raw), &cfgMap); err != nil {
-			setFlash(w, r, "error", fmt.Sprintf("Invalid config JSON: %v", err))
-			http.Redirect(w, r, core.URL(r.Context(), "/admin/external-sources"), http.StatusFound)
-			return
-		}
-	}
-	// Convenience form inputs override/populate common keys
-	if ep := strings.TrimSpace(r.FormValue("endpoint_url")); ep != "" {
-		switch provider {
-		case "wordpress_rest":
-			cfgMap["base_url"] = ep
-		case "github_issues", "github_docs":
-			cfgMap["repo"] = ep
-		default:
-			cfgMap["url"] = ep
-		}
-	}
-
-	mapFields := map[string]string{}
-	if raw := strings.TrimSpace(r.FormValue("mapping_json")); raw != "" {
-		if err := json.Unmarshal([]byte(raw), &mapFields); err != nil {
-			setFlash(w, r, "error", fmt.Sprintf("Invalid field mapping JSON: %v", err))
-			http.Redirect(w, r, core.URL(r.Context(), "/admin/external-sources"), http.StatusFound)
-			return
-		}
-	}
-
-	creds := map[string]string{}
-	if tok := strings.TrimSpace(r.FormValue("credential_token")); tok != "" {
-		creds["token"] = tok
-		creds["api_key"] = tok
-	}
-
-	ttl, _ := strconv.Atoi(strings.TrimSpace(r.FormValue("cache_ttl_seconds")))
-	if ttl <= 0 {
-		ttl = 600
-	}
-
-	var exposePages *bool
-	switch strings.ToLower(strings.TrimSpace(r.FormValue("expose_pages"))) {
-	case "1", "true", "yes":
-		v := true
-		exposePages = &v
-	case "0", "false", "no":
-		v := false
-		exposePages = &v
-	}
-
-	src, err := h.External.Create(external.SourceInput{
-		Name:            strings.TrimSpace(r.FormValue("name")),
-		Slug:            strings.TrimSpace(r.FormValue("slug")),
-		Description:     strings.TrimSpace(r.FormValue("description")),
-		Provider:        provider,
-		Status:          "active",
-		Config:          cfgMap,
-		FieldMapping:    mapFields,
-		Credentials:     creds,
-		CacheTTLSeconds: ttl,
-		ExposePages:     exposePages,
-	})
+	in, err := h.parseExternalSourceForm(r, false)
 	if err != nil {
-		setFlash(w, r, "error", fmt.Sprintf("Failed to create external source: %v", err))
-		http.Redirect(w, r, core.URL(r.Context(), "/admin/external-sources"), http.StatusFound)
+		setFlash(w, r, "error", err.Error())
+		http.Redirect(w, r, core.URL(r.Context(), "/admin/external-sources/new"), http.StatusFound)
 		return
 	}
 
-	if src.ExposePages {
-		setFlash(w, r, "success", fmt.Sprintf("External source %q created (/sources/%s).", src.Name, src.Slug))
+	src, err := h.External.Create(in)
+	if err != nil {
+		setFlash(w, r, "error", fmt.Sprintf("Failed to create external source: %v", err))
+		http.Redirect(w, r, core.URL(r.Context(), "/admin/external-sources/new"), http.StatusFound)
+		return
+	}
+
+	if src.IsMounted() {
+		setFlash(w, r, "success", fmt.Sprintf("External source %q created (mounted at %s).", src.Name, src.MountPath))
 	} else {
 		setFlash(w, r, "success", fmt.Sprintf("External source %q created (component-only, slug: %s).", src.Name, src.Slug))
 	}
+	http.Redirect(w, r, core.URL(r.Context(), "/admin/external-sources"), http.StatusFound)
+}
+
+func (h *Handler) handleExternalSourceUpdate(w http.ResponseWriter, r *http.Request) {
+	if h.External == nil {
+		setFlash(w, r, "error", "External source service is not enabled.")
+		http.Redirect(w, r, core.URL(r.Context(), "/admin/external-sources"), http.StatusFound)
+		return
+	}
+	id := r.PathValue("id")
+	in, err := h.parseExternalSourceForm(r, true)
+	if err != nil {
+		setFlash(w, r, "error", err.Error())
+		http.Redirect(w, r, core.URL(r.Context(), "/admin/external-sources/"+id+"/edit"), http.StatusFound)
+		return
+	}
+
+	src, err := h.External.Update(id, in)
+	if err != nil {
+		setFlash(w, r, "error", fmt.Sprintf("Failed to update external source: %v", err))
+		http.Redirect(w, r, core.URL(r.Context(), "/admin/external-sources/"+id+"/edit"), http.StatusFound)
+		return
+	}
+
+	setFlash(w, r, "success", fmt.Sprintf("External source %q updated.", src.Name))
 	http.Redirect(w, r, core.URL(r.Context(), "/admin/external-sources"), http.StatusFound)
 }
 
@@ -129,25 +312,22 @@ func (h *Handler) handleExternalSourceTest(w http.ResponseWriter, r *http.Reques
 	http.Redirect(w, r, core.URL(r.Context(), "/admin/external-sources"), http.StatusFound)
 }
 
-func (h *Handler) handleExternalSourceTogglePages(w http.ResponseWriter, r *http.Request) {
+func (h *Handler) handleExternalSourceWarm(w http.ResponseWriter, r *http.Request) {
 	if h.External == nil {
 		http.Redirect(w, r, core.URL(r.Context(), "/admin/external-sources"), http.StatusFound)
 		return
 	}
-	id := r.PathValue("id")
-	src, err := h.External.GetByID(id)
+	src, err := h.External.GetByID(r.PathValue("id"))
 	if err != nil || src == nil {
 		setFlash(w, r, "error", "External source not found.")
 		http.Redirect(w, r, core.URL(r.Context(), "/admin/external-sources"), http.StatusFound)
 		return
 	}
-	next := !src.ExposePages
-	if err := h.External.SetExposePages(id, next); err != nil {
-		setFlash(w, r, "error", fmt.Sprintf("Update failed: %v", err))
-	} else if next {
-		setFlash(w, r, "success", fmt.Sprintf("Public pages enabled for %q (/sources/%s).", src.Name, src.Slug))
+	count, err := h.External.WarmSource(src.Slug)
+	if err != nil {
+		setFlash(w, r, "error", fmt.Sprintf("Cache refresh failed: %v", err))
 	} else {
-		setFlash(w, r, "success", fmt.Sprintf("Public pages disabled for %q (component-only, external links by default).", src.Name))
+		setFlash(w, r, "success", fmt.Sprintf("Refreshed %q (%d item(s) cached).", src.Name, count))
 	}
 	http.Redirect(w, r, core.URL(r.Context(), "/admin/external-sources"), http.StatusFound)
 }

@@ -572,6 +572,18 @@ func allMigrations() []Migration {
 				`CREATE INDEX ix_embeds_status_slug ON embeds (status, slug)`,
 			},
 		},
+		{
+			Version: "20240001000026",
+			Name:    "ExternalSourcesV2",
+			SQL: []string{
+				`ALTER TABLE external_sources ADD COLUMN mount_path VARCHAR(255) NOT NULL DEFAULT ''`,
+				`ALTER TABLE external_sources ADD COLUMN include_in_sitemap INTEGER NOT NULL DEFAULT 1`,
+				`ALTER TABLE external_sources ADD COLUMN refresh_interval_minutes INTEGER NOT NULL DEFAULT 0`,
+				`ALTER TABLE external_sources ADD COLUMN last_refreshed_at VARCHAR(64) NULL`,
+				`ALTER TABLE external_sources ADD COLUMN revalidate_secret VARCHAR(255) NOT NULL DEFAULT ''`,
+				`CREATE INDEX ix_external_sources_mount_path ON external_sources (mount_path)`,
+			},
+		},
 	}
 }
 

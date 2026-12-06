@@ -62,9 +62,10 @@ type JSRuntime struct {
 	timeout  time.Duration
 	logger   *slog.Logger
 
-	mu          sync.Mutex
-	vm          *goja.Runtime
-	activeTimer *time.Timer
+	mu            sync.Mutex
+	vm            *goja.Runtime
+	activeTimer   *time.Timer
+	activeTimeout time.Duration
 }
 
 func newJSRuntime(m *Manifest, mgr *Manager, timeout time.Duration) *JSRuntime {
@@ -81,18 +82,27 @@ func newJSRuntime(m *Manifest, mgr *Manager, timeout time.Duration) *JSRuntime {
 }
 
 func (rt *JSRuntime) withTimeout(fn func() error) (err error) {
+	return rt.withCustomTimeout(rt.timeout, fn)
+}
+
+func (rt *JSRuntime) withCustomTimeout(dur time.Duration, fn func() error) (err error) {
+	if dur <= 0 {
+		dur = rt.timeout
+	}
 	rt.mu.Lock()
 	defer rt.mu.Unlock()
 
+	rt.activeTimeout = dur
 	rt.vm.ClearInterrupt()
-	rt.activeTimer = time.AfterFunc(rt.timeout, func() {
-		rt.vm.Interrupt("plugin execution timeout (200ms)")
+	rt.activeTimer = time.AfterFunc(dur, func() {
+		rt.vm.Interrupt(fmt.Sprintf("plugin execution timeout (%s)", dur))
 	})
 	defer func() {
 		if rt.activeTimer != nil {
 			rt.activeTimer.Stop()
 			rt.activeTimer = nil
 		}
+		rt.activeTimeout = 0
 		rt.vm.ClearInterrupt()
 		if rec := recover(); rec != nil {
 			err = fmt.Errorf("plugin %q panic: %v", rt.manifest.Slug, rec)
@@ -101,14 +111,18 @@ func (rt *JSRuntime) withTimeout(fn func() error) (err error) {
 	return fn()
 }
 
-// pauseTimer pauses the CPU timeout during bounded Go network I/O (ctx.http()), then resumes it.
+// pauseTimer pauses the CPU timeout during bounded Go network I/O (ctx.http(), api.fetch()), then resumes it.
 func (rt *JSRuntime) pauseTimerDuring(fn func()) {
 	if rt.activeTimer != nil {
 		rt.activeTimer.Stop()
 	}
+	dur := rt.activeTimeout
+	if dur <= 0 {
+		dur = rt.timeout
+	}
 	defer func() {
-		rt.activeTimer = time.AfterFunc(rt.timeout, func() {
-			rt.vm.Interrupt("plugin execution timeout (200ms)")
+		rt.activeTimer = time.AfterFunc(dur, func() {
+			rt.vm.Interrupt(fmt.Sprintf("plugin execution timeout (%s)", dur))
 		})
 	}()
 	fn()
@@ -545,6 +559,18 @@ func (rt *JSRuntime) buildContextObject() *goja.Object {
 	}
 	_ = obj.Set("registerComponent", registerComp)
 	_ = obj.Set("registerBlock", registerComp)
+
+	// ctx.registerSourceProvider(key, spec) — registers an External Source v2 provider
+	_ = obj.Set("registerSourceProvider", func(call goja.FunctionCall) goja.Value {
+		if len(call.Arguments) < 2 {
+			panic(rt.vm.NewTypeError("registerSourceProvider requires (key, spec)"))
+		}
+		key := call.Arguments[0].String()
+		if err := rt.registerJSSourceProvider(key, call.Arguments[1]); err != nil {
+			panic(rt.vm.NewGoError(err))
+		}
+		return goja.Undefined()
+	})
 
 	// ctx.addRedirectResolver(fn)
 	_ = obj.Set("addRedirectResolver", func(fn goja.Callable) {

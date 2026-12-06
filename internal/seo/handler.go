@@ -16,6 +16,9 @@ func (s *Service) Register(mux *http.ServeMux) {
 	mux.HandleFunc("GET /sitemap-taxonomies.xml", func(w http.ResponseWriter, r *http.Request) {
 		s.writeXML(w, r, s.RenderTaxonomiesSitemap)
 	})
+	mux.HandleFunc("GET /sitemap-sources.xml", func(w http.ResponseWriter, r *http.Request) {
+		s.writeXML(w, r, s.RenderSourcesSitemap)
+	})
 
 	feedHandler := func(w http.ResponseWriter, r *http.Request) {
 		data, err := s.RenderRSS(r)

@@ -1,0 +1,8 @@
+{
+  "slug": "github-docs",
+  "name": "GitHub Docs Provider",
+  "version": "1.0.0",
+  "description": "External Source v2 provider that renders Markdown documentation trees from a GitHub repository with frontmatter, navigation groups, relative link rewriting, and .md endpoints.",
+  "author": "TypeDock",
+  "entry": "plugin.js"
+}

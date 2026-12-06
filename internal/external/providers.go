@@ -2,7 +2,6 @@ package external
 
 import (
 	"bytes"
-	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"html"
@@ -15,55 +14,187 @@ import (
 	"github.com/typedock/typedock/internal/content"
 )
 
+const (
+	// ModeCollection fetches a bounded collection (typically <= 500 items),
+	// cached as a whole for navigation trees, group archives, and XML sitemaps.
+	ModeCollection = "collection"
+	// ModeQuery fetches paginated/filtered lists and details on demand per request
+	// (suitable for large catalogs of 1,000–100,000+ items).
+	ModeQuery = "query"
+)
+
 // Item is a normalized read-only content item fetched from any external source provider.
 type Item struct {
 	ID          string         `json:"id"`
 	Slug        string         `json:"slug"`
+	Path        string         `json:"path,omitempty"`
 	Title       string         `json:"title"`
 	Excerpt     string         `json:"excerpt"`
 	BodyHTML    string         `json:"body_html"`
+	Markdown    string         `json:"markdown,omitempty"`
 	URL         string         `json:"url"`
 	Author      string         `json:"author"`
 	PublishedAt string         `json:"published_at"`
+	UpdatedAt   string         `json:"updated_at,omitempty"`
 	ImageURL    string         `json:"image_url"`
+	Group       string         `json:"group,omitempty"`
+	GroupLabel  string         `json:"group_label,omitempty"`
+	Order       int            `json:"order,omitempty"`
+	Tags        []string       `json:"tags,omitempty"`
+	Meta        map[string]any `json:"meta,omitempty"`
 	Raw         map[string]any `json:"raw,omitempty"`
 }
 
-// fetchFunc retrieves raw response bytes for a URL using the service's cached HTTP fetcher.
-type fetchFunc func(rawURL string, headers map[string]string) ([]byte, error)
+// EffectivePath returns the normalized relative path for this item within its source's mount_path.
+// Falls back to Slug if Path is empty.
+func (it Item) EffectivePath() string {
+	if p := SanitizeItemPath(it.Path); p != "" {
+		return p
+	}
+	return SanitizeItemPath(it.Slug)
+}
+
+// FieldOption defines an option for a select field in ProviderInfo schemas.
+type FieldOption struct {
+	Value string `json:"value"`
+	Label string `json:"label"`
+}
+
+// FieldSchema describes a single configuration or credential field rendered dynamically in Admin UI.
+type FieldSchema struct {
+	Key         string        `json:"key"`
+	Label       string        `json:"label"`
+	Type        string        `json:"type"` // "text" | "url" | "password" | "select" | "number" | "textarea"
+	Required    bool          `json:"required,omitempty"`
+	Placeholder string        `json:"placeholder,omitempty"`
+	Help        string        `json:"help,omitempty"`
+	Default     string        `json:"default,omitempty"`
+	Options     []FieldOption `json:"options,omitempty"`
+}
+
+// ProviderInfo describes a built-in or plugin-registered external source provider.
+type ProviderInfo struct {
+	Key                  string        `json:"key"`
+	Label                string        `json:"label"`
+	Description          string        `json:"description,omitempty"`
+	Mode                 string        `json:"mode"` // "collection" | "query"
+	SupportsFieldMapping bool          `json:"supports_field_mapping,omitempty"`
+	SupportsSitemap      bool          `json:"supports_sitemap,omitempty"`
+	PluginID             string        `json:"plugin_id,omitempty"`
+	ConfigSchema         []FieldSchema `json:"config_schema,omitempty"`
+	CredentialSchema     []FieldSchema `json:"credential_schema,omitempty"`
+}
+
+// FetchRequest specifies an outbound HTTP request executed via TypeDock's cached, SSRF-guarded fetcher.
+type FetchRequest struct {
+	Method  string
+	URL     string
+	Accept  string
+	Headers map[string]string
+	Body    []byte
+}
+
+// FetchResponse returns the HTTP response from the cached fetcher.
+type FetchResponse struct {
+	Status    int
+	Body      []byte
+	Headers   map[string]string
+	FromCache bool
+	Stale     bool
+}
+
+// FetchFunc executes an outbound HTTP request through the Service's L1+L2 cached fetcher.
+type FetchFunc func(req FetchRequest) (*FetchResponse, error)
+
+// QueryParams holds list pagination and filter parameters passed to Provider.FetchList.
+type QueryParams struct {
+	Page    int               `json:"page"`
+	PerPage int               `json:"per_page"`
+	Group   string            `json:"group,omitempty"`
+	Tag     string            `json:"tag,omitempty"`
+	Search  string            `json:"search,omitempty"`
+	Sort    string            `json:"sort,omitempty"`
+	Filters map[string]string `json:"filters,omitempty"`
+}
+
+// GroupSummary represents a single category/section/group summary returned by a provider.
+type GroupSummary struct {
+	Key   string `json:"key"`
+	Label string `json:"label"`
+	Count int    `json:"count,omitempty"`
+}
+
+// ListResult holds the normalized output of Provider.FetchList.
+type ListResult struct {
+	Items   []Item         `json:"items"`
+	Total   int            `json:"total"`
+	Page    int            `json:"page"`
+	PerPage int            `json:"per_page"`
+	HasMore bool           `json:"has_more"`
+	Groups  []GroupSummary `json:"groups,omitempty"`
+}
+
+// SitemapEntry represents a URL path and optional lastmod timestamp for /sitemap-sources.xml.
+type SitemapEntry struct {
+	Path    string `json:"path"`
+	LastMod string `json:"lastmod,omitempty"`
+}
+
+// ProviderContext supplies source configuration, decrypted credentials, and safe helpers to a Provider.
+type ProviderContext struct {
+	Source            *Source
+	MountPath         string
+	Config            map[string]string
+	Credentials       map[string]string
+	FieldMapping      map[string]string
+	Fetch             FetchFunc
+	UpdateCredentials func(patch map[string]string) error
+}
 
 // Provider fetches normalized lists and single detail items from an external API or feed.
 type Provider interface {
-	FetchList(get fetchFunc, cfg, creds, mapping map[string]string, limit int) ([]Item, error)
-	FetchDetail(get fetchFunc, cfg, creds, mapping map[string]string, itemSlug string) (*Item, error)
+	Info() ProviderInfo
+	FetchList(ctx *ProviderContext, q QueryParams) (*ListResult, error)
+	FetchDetail(ctx *ProviderContext, itemPath string) (*Item, error)
 }
 
-var builtinProviders = map[string]Provider{
-	"rss":            rssProvider{},
-	"generic_json":   genericJSONProvider{},
-	"wordpress_rest": wordpressRESTProvider{},
-	"github_issues":  githubIssuesProvider{},
-	"github_docs":    githubDocsProvider{},
-	"contentful":     contentfulProvider{},
+// SitemapProvider is an optional interface implemented by query-mode (or custom) providers
+// that supply an explicit list of indexable item paths for /sitemap-sources.xml.
+type SitemapProvider interface {
+	FetchSitemap(ctx *ProviderContext) ([]SitemapEntry, error)
 }
 
-// SupportedProviders returns the list of built-in external source provider keys.
-func SupportedProviders() []string {
-	return []string{"rss", "generic_json", "wordpress_rest", "github_issues", "github_docs", "contentful"}
+var coreProviders = map[string]Provider{
+	"rss":          rssProvider{},
+	"generic_json": genericJSONProvider{},
 }
 
-// DefaultExposePages returns whether a provider generates public CMS pages (/sources/{slug}) by default.
-// RSS/Atom/YouTube feeds default to component-only (external links); API/CMS sources default to generating pages.
-func DefaultExposePages(provider string) bool {
-	return strings.TrimSpace(provider) != "rss"
+// CoreProviderKeys returns the built-in Go core provider keys in display order.
+func CoreProviderKeys() []string {
+	return []string{"rss", "generic_json"}
 }
 
-func renderMarkdownHTML(md string) string {
+// RenderMarkdownHTML converts Markdown text into HTML using Goldmark.
+func RenderMarkdownHTML(md string) string {
 	var buf bytes.Buffer
 	if err := goldmark.Convert([]byte(md), &buf); err != nil {
 		return "<p>" + html.EscapeString(md) + "</p>"
 	}
 	return buf.String()
+}
+
+// NormalizeItem ensures Path and Slug are consistent on a normalized Item.
+func NormalizeItem(it Item) Item {
+	it.Path = SanitizeItemPath(it.Path)
+	it.Slug = strings.TrimSpace(it.Slug)
+	if it.Path == "" && it.Slug != "" {
+		it.Path = SanitizeItemPath(it.Slug)
+	}
+	if it.Slug == "" && it.Path != "" {
+		parts := strings.Split(it.Path, "/")
+		it.Slug = parts[len(parts)-1]
+	}
+	return it
 }
 
 func lookupDotPath(v any, dotPath string) any {
@@ -95,16 +226,127 @@ func strFromMap(m map[string]any, key, fallbackKey string) string {
 	return ""
 }
 
-// --- 1. Generic JSON Provider ---
+func intFromMap(m map[string]any, key, fallbackKey string) int {
+	raw := strFromMap(m, key, fallbackKey)
+	if raw == "" {
+		return 0
+	}
+	if n, err := strconv.Atoi(strings.TrimSpace(raw)); err == nil {
+		return n
+	}
+	if f, err := strconv.ParseFloat(strings.TrimSpace(raw), 64); err == nil {
+		return int(f)
+	}
+	return 0
+}
+
+func tagsFromMap(m map[string]any, key, fallbackKey string) []string {
+	var v any
+	if key != "" {
+		v = lookupDotPath(m, key)
+	}
+	if v == nil && fallbackKey != "" {
+		v = lookupDotPath(m, fallbackKey)
+	}
+	if v == nil {
+		return nil
+	}
+	switch t := v.(type) {
+	case []any:
+		out := make([]string, 0, len(t))
+		for _, el := range t {
+			s := strings.TrimSpace(fmt.Sprint(el))
+			if s != "" {
+				out = append(out, s)
+			}
+		}
+		return out
+	case []string:
+		out := make([]string, 0, len(t))
+		for _, el := range t {
+			if s := strings.TrimSpace(el); s != "" {
+				out = append(out, s)
+			}
+		}
+		return out
+	case string:
+		var out []string
+		for _, part := range strings.Split(t, ",") {
+			if s := strings.TrimSpace(part); s != "" {
+				out = append(out, s)
+			}
+		}
+		return out
+	}
+	return nil
+}
+
+// --- Core Provider: Generic JSON ---
 
 type genericJSONProvider struct{}
 
+func (p genericJSONProvider) Info() ProviderInfo {
+	return ProviderInfo{
+		Key:                  "generic_json",
+		Label:                "Generic JSON API",
+		Description:          "Fetches a JSON array from any HTTP endpoint with dot-path extraction and configurable field mapping.",
+		Mode:                 ModeCollection,
+		SupportsFieldMapping: true,
+		ConfigSchema: []FieldSchema{
+			{
+				Key:         "endpoint",
+				Label:       "Endpoint URL",
+				Type:        "url",
+				Required:    true,
+				Placeholder: "https://api.example.com/items",
+				Help:        "JSON API URL returning an array or an object containing an array.",
+			},
+			{
+				Key:         "items_path",
+				Label:       "Items JSON Path",
+				Type:        "text",
+				Placeholder: "data.items",
+				Help:        "Optional dot-separated path to the items array (leave blank if root is an array).",
+			},
+			{
+				Key:         "detail_endpoint",
+				Label:       "Detail Endpoint Template (Optional)",
+				Type:        "text",
+				Placeholder: "https://api.example.com/items/{path}",
+				Help:        "Optional URL template with {path} or {slug} for fetching full item details.",
+			},
+			{
+				Key:         "api_key_header",
+				Label:       "API Key Header Name",
+				Type:        "text",
+				Placeholder: "X-API-Key",
+				Default:     "X-API-Key",
+				Help:        "HTTP header used when the API Key credential is set.",
+			},
+		},
+		CredentialSchema: []FieldSchema{
+			{
+				Key:         "bearer_token",
+				Label:       "Bearer Token",
+				Type:        "password",
+				Placeholder: "Optional Bearer token",
+			},
+			{
+				Key:         "api_key",
+				Label:       "API Key",
+				Type:        "password",
+				Placeholder: "Optional API key header value",
+			},
+		},
+	}
+}
+
 func (p genericJSONProvider) authHeaders(cfg, creds map[string]string) map[string]string {
 	h := map[string]string{}
-	if tok := creds["bearer_token"]; tok != "" {
+	if tok := strings.TrimSpace(creds["bearer_token"]); tok != "" {
 		h["Authorization"] = "Bearer " + tok
-	} else if tok := creds["api_key"]; tok != "" {
-		hdrName := cfg["api_key_header"]
+	} else if tok := strings.TrimSpace(creds["api_key"]); tok != "" {
+		hdrName := strings.TrimSpace(cfg["api_key_header"])
 		if hdrName == "" {
 			hdrName = "X-API-Key"
 		}
@@ -113,397 +355,145 @@ func (p genericJSONProvider) authHeaders(cfg, creds map[string]string) map[strin
 	return h
 }
 
-func (p genericJSONProvider) FetchList(get fetchFunc, cfg, creds, mapping map[string]string, limit int) ([]Item, error) {
-	endpoint := strings.TrimSpace(cfg["endpoint"])
+func (p genericJSONProvider) mapObject(m map[string]any, mapping map[string]string, idx int) Item {
+	id := strFromMap(m, mapping["id"], "id")
+	if id == "" {
+		id = strconv.Itoa(idx + 1)
+	}
+	title := strFromMap(m, mapping["title"], "title")
+	slug := strFromMap(m, mapping["slug"], "slug")
+	itemPath := SanitizeItemPath(strFromMap(m, mapping["path"], "path"))
+	if slug == "" {
+		if itemPath != "" {
+			parts := strings.Split(itemPath, "/")
+			slug = parts[len(parts)-1]
+		} else {
+			slug = content.Slugify(title, id)
+		}
+	}
+	if itemPath == "" {
+		itemPath = SanitizeItemPath(slug)
+	}
+
+	rawMD := strFromMap(m, mapping["markdown"], "markdown")
+	body := strFromMap(m, mapping["body"], "body")
+	if body == "" && rawMD != "" {
+		body = RenderMarkdownHTML(rawMD)
+	} else if body != "" && !strings.Contains(body, "<p>") && !strings.Contains(body, "<div") && !strings.Contains(body, "<h1") {
+		if rawMD == "" {
+			rawMD = body
+		}
+		body = RenderMarkdownHTML(body)
+	}
+
+	var meta map[string]any
+	if mv, ok := lookupDotPath(m, mapping["meta"]).(map[string]any); ok && mapping["meta"] != "" {
+		meta = mv
+	} else if mv, ok := m["meta"].(map[string]any); ok {
+		meta = mv
+	}
+
+	return NormalizeItem(Item{
+		ID:          id,
+		Slug:        slug,
+		Path:        itemPath,
+		Title:       title,
+		Excerpt:     strFromMap(m, mapping["excerpt"], "excerpt"),
+		BodyHTML:    body,
+		Markdown:    rawMD,
+		URL:         strFromMap(m, mapping["url"], "url"),
+		Author:      strFromMap(m, mapping["author"], "author"),
+		PublishedAt: strFromMap(m, mapping["published_at"], "published_at"),
+		UpdatedAt:   strFromMap(m, mapping["updated_at"], "updated_at"),
+		ImageURL:    strFromMap(m, mapping["image_url"], "image_url"),
+		Group:       strFromMap(m, mapping["group"], "group"),
+		GroupLabel:  strFromMap(m, mapping["group_label"], "group_label"),
+		Order:       intFromMap(m, mapping["order"], "order"),
+		Tags:        tagsFromMap(m, mapping["tags"], "tags"),
+		Meta:        meta,
+		Raw:         m,
+	})
+}
+
+func (p genericJSONProvider) FetchList(ctx *ProviderContext, q QueryParams) (*ListResult, error) {
+	endpoint := strings.TrimSpace(ctx.Config["endpoint"])
 	if endpoint == "" {
-		endpoint = strings.TrimSpace(cfg["url"])
+		endpoint = strings.TrimSpace(ctx.Config["url"])
 	}
 	if endpoint == "" {
 		return nil, fmt.Errorf("generic_json requires config.endpoint")
 	}
-	raw, err := get(endpoint, p.authHeaders(cfg, creds))
+	resp, err := ctx.Fetch(FetchRequest{
+		URL:     endpoint,
+		Accept:  "application/json",
+		Headers: p.authHeaders(ctx.Config, ctx.Credentials),
+	})
 	if err != nil {
 		return nil, err
 	}
 	var parsed any
-	if err := json.Unmarshal(raw, &parsed); err != nil {
+	if err := json.Unmarshal(resp.Body, &parsed); err != nil {
 		return nil, fmt.Errorf("parse json: %w", err)
 	}
-	listAny := lookupDotPath(parsed, cfg["items_path"])
+	listAny := lookupDotPath(parsed, ctx.Config["items_path"])
 	arr, ok := listAny.([]any)
 	if !ok {
-		return nil, fmt.Errorf("json response at path %q is not an array", cfg["items_path"])
+		return nil, fmt.Errorf("json response at path %q is not an array", ctx.Config["items_path"])
 	}
 	items := make([]Item, 0, len(arr))
 	for i, el := range arr {
-		if limit > 0 && len(items) >= limit {
-			break
-		}
 		m, ok := el.(map[string]any)
 		if !ok {
 			continue
 		}
-		id := strFromMap(m, mapping["id"], "id")
-		if id == "" {
-			id = strconv.Itoa(i + 1)
-		}
-		title := strFromMap(m, mapping["title"], "title")
-		slug := strFromMap(m, mapping["slug"], "slug")
-		if slug == "" {
-			slug = content.Slugify(title, id)
-		}
-		body := strFromMap(m, mapping["body"], "body")
-		if body != "" && !strings.Contains(body, "<p>") && !strings.Contains(body, "<div") {
-			body = renderMarkdownHTML(body)
-		}
-		items = append(items, Item{
-			ID:          id,
-			Slug:        slug,
-			Title:       title,
-			Excerpt:     strFromMap(m, mapping["excerpt"], "excerpt"),
-			BodyHTML:    body,
-			URL:         strFromMap(m, mapping["url"], "url"),
-			Author:      strFromMap(m, mapping["author"], "author"),
-			PublishedAt: strFromMap(m, mapping["published_at"], "published_at"),
-			ImageURL:    strFromMap(m, mapping["image_url"], "image_url"),
-			Raw:         m,
-		})
+		items = append(items, p.mapObject(m, ctx.FieldMapping, i))
 	}
-	return items, nil
-}
-
-func (p genericJSONProvider) FetchDetail(get fetchFunc, cfg, creds, mapping map[string]string, itemSlug string) (*Item, error) {
-	items, err := p.FetchList(get, cfg, creds, mapping, 100)
-	if err != nil {
-		return nil, err
-	}
-	for i := range items {
-		if items[i].Slug == itemSlug || items[i].ID == itemSlug {
-			return &items[i], nil
-		}
-	}
-	return nil, nil
-}
-
-// --- 2. WordPress REST API Provider ---
-
-type wordpressRESTProvider struct{}
-
-type wpRendered struct {
-	Rendered string `json:"rendered"`
-}
-
-type wpPostDTO struct {
-	ID      int        `json:"id"`
-	Slug    string     `json:"slug"`
-	Link    string     `json:"link"`
-	DateGMT string     `json:"date_gmt"`
-	Title   wpRendered `json:"title"`
-	Excerpt wpRendered `json:"excerpt"`
-	Content wpRendered `json:"content"`
-}
-
-func (p wordpressRESTProvider) FetchList(get fetchFunc, cfg, creds, mapping map[string]string, limit int) ([]Item, error) {
-	base := strings.TrimRight(strings.TrimSpace(cfg["base_url"]), "/")
-	if base == "" {
-		return nil, fmt.Errorf("wordpress_rest requires config.base_url")
-	}
-	if limit <= 0 || limit > 100 {
-		limit = 20
-	}
-	u := fmt.Sprintf("%s/wp-json/wp/v2/posts?per_page=%d", base, limit)
-	raw, err := get(u, map[string]string{"Authorization": bearerIfSet(creds["bearer_token"])})
-	if err != nil {
-		return nil, err
-	}
-	var dtos []wpPostDTO
-	if err := json.Unmarshal(raw, &dtos); err != nil {
-		return nil, err
-	}
-	out := make([]Item, 0, len(dtos))
-	for _, d := range dtos {
-		out = append(out, Item{
-			ID:          strconv.Itoa(d.ID),
-			Slug:        d.Slug,
-			Title:       html.UnescapeString(d.Title.Rendered),
-			Excerpt:     stripBasicTags(d.Excerpt.Rendered),
-			BodyHTML:    d.Content.Rendered,
-			URL:         d.Link,
-			PublishedAt: d.DateGMT,
-		})
-	}
-	return out, nil
-}
-
-func (p wordpressRESTProvider) FetchDetail(get fetchFunc, cfg, creds, mapping map[string]string, itemSlug string) (*Item, error) {
-	base := strings.TrimRight(strings.TrimSpace(cfg["base_url"]), "/")
-	if base == "" {
-		return nil, fmt.Errorf("wordpress_rest requires config.base_url")
-	}
-	u := fmt.Sprintf("%s/wp-json/wp/v2/posts?slug=%s", base, url.QueryEscape(itemSlug))
-	raw, err := get(u, map[string]string{"Authorization": bearerIfSet(creds["bearer_token"])})
-	if err != nil {
-		return nil, err
-	}
-	var dtos []wpPostDTO
-	if err := json.Unmarshal(raw, &dtos); err != nil || len(dtos) == 0 {
-		return nil, err
-	}
-	d := dtos[0]
-	return &Item{
-		ID:          strconv.Itoa(d.ID),
-		Slug:        d.Slug,
-		Title:       html.UnescapeString(d.Title.Rendered),
-		Excerpt:     stripBasicTags(d.Excerpt.Rendered),
-		BodyHTML:    d.Content.Rendered,
-		URL:         d.Link,
-		PublishedAt: d.DateGMT,
+	return &ListResult{
+		Items:   items,
+		Total:   len(items),
+		Page:    1,
+		PerPage: len(items),
+		HasMore: false,
 	}, nil
 }
 
-// --- 3. GitHub Issues Provider ---
-
-type githubIssuesProvider struct{}
-
-func (p githubIssuesProvider) apiBase(cfg map[string]string) string {
-	if b := strings.TrimRight(strings.TrimSpace(cfg["api_base"]), "/"); b != "" {
-		return b
-	}
-	return "https://api.github.com"
-}
-
-func (p githubIssuesProvider) FetchList(get fetchFunc, cfg, creds, mapping map[string]string, limit int) ([]Item, error) {
-	repo := strings.Trim(strings.TrimSpace(cfg["repo"]), "/")
-	if repo == "" {
-		return nil, fmt.Errorf("github_issues requires config.repo (owner/repo)")
-	}
-	if limit <= 0 || limit > 100 {
-		limit = 20
-	}
-	q := url.Values{}
-	q.Set("per_page", strconv.Itoa(limit))
-	if st := cfg["state"]; st != "" {
-		q.Set("state", st)
-	}
-	if lbl := cfg["labels"]; lbl != "" {
-		q.Set("labels", lbl)
-	}
-	u := fmt.Sprintf("%s/repos/%s/issues?%s", p.apiBase(cfg), repo, q.Encode())
-	raw, err := get(u, map[string]string{"Authorization": bearerIfSet(creds["token"])})
-	if err != nil {
-		return nil, err
-	}
-	var issues []struct {
-		Number    int    `json:"number"`
-		Title     string `json:"title"`
-		Body      string `json:"body"`
-		HTMLURL   string `json:"html_url"`
-		CreatedAt string `json:"created_at"`
-		User      struct {
-			Login string `json:"login"`
-		} `json:"user"`
-		PullRequest any `json:"pull_request"`
-	}
-	if err := json.Unmarshal(raw, &issues); err != nil {
-		return nil, err
-	}
-	var out []Item
-	for _, iss := range issues {
-		if iss.PullRequest != nil {
-			continue
-		}
-		out = append(out, Item{
-			ID:          strconv.Itoa(iss.Number),
-			Slug:        strconv.Itoa(iss.Number),
-			Title:       iss.Title,
-			Excerpt:     truncateText(iss.Body, 160),
-			BodyHTML:    renderMarkdownHTML(iss.Body),
-			URL:         iss.HTMLURL,
-			Author:      iss.User.Login,
-			PublishedAt: iss.CreatedAt,
+func (p genericJSONProvider) FetchDetail(ctx *ProviderContext, itemPath string) (*Item, error) {
+	clean := SanitizeItemPath(itemPath)
+	if tmpl := strings.TrimSpace(ctx.Config["detail_endpoint"]); tmpl != "" && clean != "" {
+		encoded := url.PathEscape(clean)
+		// Preserve slashes inside nested paths
+		encoded = strings.ReplaceAll(encoded, "%2F", "/")
+		u := strings.ReplaceAll(tmpl, "{path}", encoded)
+		u = strings.ReplaceAll(u, "{slug}", encoded)
+		resp, err := ctx.Fetch(FetchRequest{
+			URL:     u,
+			Accept:  "application/json",
+			Headers: p.authHeaders(ctx.Config, ctx.Credentials),
 		})
+		if err != nil {
+			return nil, err
+		}
+		var parsed any
+		if err := json.Unmarshal(resp.Body, &parsed); err != nil {
+			return nil, fmt.Errorf("parse detail json: %w", err)
+		}
+		if m, ok := parsed.(map[string]any); ok {
+			it := p.mapObject(m, ctx.FieldMapping, 0)
+			if it.Path == "" {
+				it.Path = clean
+			}
+			return &it, nil
+		}
+		return nil, nil
 	}
-	return out, nil
-}
 
-func (p githubIssuesProvider) FetchDetail(get fetchFunc, cfg, creds, mapping map[string]string, itemSlug string) (*Item, error) {
-	items, err := p.FetchList(get, cfg, creds, mapping, 50)
+	res, err := p.FetchList(ctx, QueryParams{})
 	if err != nil {
 		return nil, err
 	}
-	for i := range items {
-		if items[i].Slug == itemSlug || items[i].ID == itemSlug {
-			return &items[i], nil
-		}
-	}
-	return nil, nil
-}
-
-// --- 4. GitHub Docs (Markdown files in a repo directory) ---
-
-type githubDocsProvider struct{}
-
-func (p githubDocsProvider) apiBase(cfg map[string]string) string {
-	if b := strings.TrimRight(strings.TrimSpace(cfg["api_base"]), "/"); b != "" {
-		return b
-	}
-	return "https://api.github.com"
-}
-
-func (p githubDocsProvider) FetchList(get fetchFunc, cfg, creds, mapping map[string]string, limit int) ([]Item, error) {
-	repo := strings.Trim(strings.TrimSpace(cfg["repo"]), "/")
-	if repo == "" {
-		return nil, fmt.Errorf("github_docs requires config.repo (owner/repo)")
-	}
-	dirPath := strings.Trim(strings.TrimSpace(cfg["path"]), "/")
-	if dirPath == "" {
-		dirPath = "docs"
-	}
-	u := fmt.Sprintf("%s/repos/%s/contents/%s", p.apiBase(cfg), repo, dirPath)
-	raw, err := get(u, map[string]string{"Authorization": bearerIfSet(creds["token"])})
-	if err != nil {
-		return nil, err
-	}
-	var entries []struct {
-		Name    string `json:"name"`
-		Path    string `json:"path"`
-		Type    string `json:"type"`
-		HTMLURL string `json:"html_url"`
-	}
-	if err := json.Unmarshal(raw, &entries); err != nil {
-		return nil, err
-	}
-	var out []Item
-	for _, e := range entries {
-		if e.Type != "file" || !strings.HasSuffix(strings.ToLower(e.Name), ".md") {
-			continue
-		}
-		slug := strings.TrimSuffix(e.Name, ".md")
-		title := strings.ReplaceAll(strings.ReplaceAll(slug, "-", " "), "_", " ")
-		out = append(out, Item{
-			ID:    e.Path,
-			Slug:  slug,
-			Title: title,
-			URL:   e.HTMLURL,
-		})
-		if limit > 0 && len(out) >= limit {
-			break
-		}
-	}
-	return out, nil
-}
-
-func (p githubDocsProvider) FetchDetail(get fetchFunc, cfg, creds, mapping map[string]string, itemSlug string) (*Item, error) {
-	repo := strings.Trim(strings.TrimSpace(cfg["repo"]), "/")
-	dirPath := strings.Trim(strings.TrimSpace(cfg["path"]), "/")
-	if dirPath == "" {
-		dirPath = "docs"
-	}
-	filePath := dirPath + "/" + strings.TrimSuffix(itemSlug, ".md") + ".md"
-	u := fmt.Sprintf("%s/repos/%s/contents/%s", p.apiBase(cfg), repo, filePath)
-	raw, err := get(u, map[string]string{"Authorization": bearerIfSet(creds["token"])})
-	if err != nil {
-		return nil, err
-	}
-	var fileDTO struct {
-		Name     string `json:"name"`
-		Path     string `json:"path"`
-		Content  string `json:"content"`
-		Encoding string `json:"encoding"`
-		HTMLURL  string `json:"html_url"`
-	}
-	if err := json.Unmarshal(raw, &fileDTO); err != nil {
-		return nil, err
-	}
-	mdText := fileDTO.Content
-	if fileDTO.Encoding == "base64" {
-		if dec, err := base64.StdEncoding.DecodeString(strings.ReplaceAll(fileDTO.Content, "\n", "")); err == nil {
-			mdText = string(dec)
-		}
-	}
-	slug := strings.TrimSuffix(fileDTO.Name, ".md")
-	return &Item{
-		ID:       fileDTO.Path,
-		Slug:     slug,
-		Title:    strings.ReplaceAll(slug, "-", " "),
-		BodyHTML: renderMarkdownHTML(mdText),
-		URL:      fileDTO.HTMLURL,
-	}, nil
-}
-
-// --- 5. Contentful Delivery API Provider ---
-
-type contentfulProvider struct{}
-
-func (p contentfulProvider) FetchList(get fetchFunc, cfg, creds, mapping map[string]string, limit int) ([]Item, error) {
-	spaceID := strings.TrimSpace(cfg["space_id"])
-	if spaceID == "" {
-		return nil, fmt.Errorf("contentful requires config.space_id")
-	}
-	env := strings.TrimSpace(cfg["environment"])
-	if env == "" {
-		env = "master"
-	}
-	base := strings.TrimRight(strings.TrimSpace(cfg["api_base"]), "/")
-	if base == "" {
-		base = "https://cdn.contentful.com"
-	}
-	q := url.Values{}
-	if ct := cfg["content_type"]; ct != "" {
-		q.Set("content_type", ct)
-	}
-	if limit > 0 {
-		q.Set("limit", strconv.Itoa(limit))
-	}
-	u := fmt.Sprintf("%s/spaces/%s/environments/%s/entries?%s", base, url.PathEscape(spaceID), url.PathEscape(env), q.Encode())
-	raw, err := get(u, map[string]string{"Authorization": bearerIfSet(creds["access_token"])})
-	if err != nil {
-		return nil, err
-	}
-	var resp struct {
-		Items []struct {
-			Sys struct {
-				ID        string `json:"id"`
-				CreatedAt string `json:"createdAt"`
-			} `json:"sys"`
-			Fields map[string]any `json:"fields"`
-		} `json:"items"`
-	}
-	if err := json.Unmarshal(raw, &resp); err != nil {
-		return nil, err
-	}
-	out := make([]Item, 0, len(resp.Items))
-	for _, entry := range resp.Items {
-		title := strFromMap(entry.Fields, mapping["title"], "title")
-		slug := strFromMap(entry.Fields, mapping["slug"], "slug")
-		if slug == "" {
-			slug = entry.Sys.ID
-		}
-		body := strFromMap(entry.Fields, mapping["body"], "body")
-		if body != "" && !strings.Contains(body, "<p>") {
-			body = renderMarkdownHTML(body)
-		}
-		out = append(out, Item{
-			ID:          entry.Sys.ID,
-			Slug:        slug,
-			Title:       title,
-			Excerpt:     strFromMap(entry.Fields, mapping["excerpt"], "summary"),
-			BodyHTML:    body,
-			PublishedAt: entry.Sys.CreatedAt,
-			Raw:         entry.Fields,
-		})
-	}
-	return out, nil
-}
-
-func (p contentfulProvider) FetchDetail(get fetchFunc, cfg, creds, mapping map[string]string, itemSlug string) (*Item, error) {
-	items, err := p.FetchList(get, cfg, creds, mapping, 100)
-	if err != nil {
-		return nil, err
-	}
-	for i := range items {
-		if items[i].Slug == itemSlug || items[i].ID == itemSlug {
-			return &items[i], nil
+	for i := range res.Items {
+		if res.Items[i].EffectivePath() == clean || res.Items[i].Slug == clean || res.Items[i].ID == clean {
+			return &res.Items[i], nil
 		}
 	}
 	return nil, nil

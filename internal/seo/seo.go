@@ -12,6 +12,7 @@ import (
 
 	"github.com/typedock/typedock/internal/content"
 	"github.com/typedock/typedock/internal/core"
+	"github.com/typedock/typedock/internal/external"
 )
 
 // Breadcrumb represents a single navigation breadcrumb item for HTML & JSON-LD.
@@ -47,6 +48,7 @@ type Service struct {
 	Posts      *content.PostService
 	Categories *content.CategoryService
 	Tags       *content.TagService
+	External   *external.Service
 }
 
 func NewService(cfg *core.Config, site *content.SiteService, posts *content.PostService, cats *content.CategoryService, tags *content.TagService) *Service {
@@ -353,17 +355,106 @@ type xmlURLEntry struct {
 
 const sitemapNS = "http://www.sitemaps.org/schemas/sitemap/0.9"
 
+func (s *Service) hasSitemapSources() bool {
+	if s.External == nil {
+		return false
+	}
+	sources, err := s.External.ListMounted()
+	if err != nil {
+		return false
+	}
+	for _, src := range sources {
+		if src.IncludeInSitemap {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Service) RenderSitemapIndex(r *http.Request) ([]byte, error) {
 	now := time.Now().UTC().Format(time.RFC3339)
+	sitemaps := []xmlSitemapEntry{
+		{Loc: s.AbsoluteURL(r, "/sitemap-pages.xml"), LastMod: now},
+		{Loc: s.AbsoluteURL(r, "/sitemap-posts.xml"), LastMod: now},
+		{Loc: s.AbsoluteURL(r, "/sitemap-taxonomies.xml"), LastMod: now},
+	}
+	if s.hasSitemapSources() {
+		sitemaps = append(sitemaps, xmlSitemapEntry{
+			Loc:     s.AbsoluteURL(r, "/sitemap-sources.xml"),
+			LastMod: now,
+		})
+	}
 	idx := xmlSitemapIndex{
-		Xmlns: sitemapNS,
-		Sitemaps: []xmlSitemapEntry{
-			{Loc: s.AbsoluteURL(r, "/sitemap-pages.xml"), LastMod: now},
-			{Loc: s.AbsoluteURL(r, "/sitemap-posts.xml"), LastMod: now},
-			{Loc: s.AbsoluteURL(r, "/sitemap-taxonomies.xml"), LastMod: now},
-		},
+		Xmlns:    sitemapNS,
+		Sitemaps: sitemaps,
 	}
 	return marshalXML(idx)
+}
+
+func (s *Service) RenderSourcesSitemap(r *http.Request) ([]byte, error) {
+	set := xmlURLSet{Xmlns: sitemapNS}
+	if s.External == nil {
+		return marshalXML(set)
+	}
+	sources, err := s.External.ListMounted()
+	if err != nil {
+		return nil, err
+	}
+
+	// Deduplicate mount roots already claimed by published static Hub/LP pages in sitemap-pages.xml
+	pagePaths := map[string]bool{}
+	if s.Posts != nil {
+		if pages, _, perr := s.Posts.List(content.PostFilter{PostType: "page", Status: "published", Limit: 1000}); perr == nil {
+			for _, pg := range pages {
+				pagePaths["/"+strings.Trim(pg.Slug, "/")] = true
+			}
+		}
+	}
+
+	const maxTotalURLs = 5000
+	seen := map[string]bool{}
+	addURL := func(sitePath, lastMod, changeFreq, priority string) {
+		if len(set.URLs) >= maxTotalURLs || sitePath == "" {
+			return
+		}
+		loc := s.AbsoluteURL(r, sitePath)
+		if seen[loc] {
+			return
+		}
+		seen[loc] = true
+		set.URLs = append(set.URLs, xmlURLEntry{
+			Loc:        loc,
+			LastMod:    toISO8601(lastMod, ""),
+			ChangeFreq: changeFreq,
+			Priority:   priority,
+		})
+	}
+
+	for _, src := range sources {
+		if !src.IncludeInSitemap || !src.IsMounted() {
+			continue
+		}
+		_, entries, ferr := s.External.FetchSitemapEntries(src.Slug)
+		if ferr != nil {
+			// Skip failing upstream gracefully so other sources remain indexable
+			continue
+		}
+		// Emit mount root unless a published static page already covers it
+		if !pagePaths[src.MountPath] {
+			addURL(src.MountPath, src.LastRefreshedAt, "daily", "0.7")
+		}
+		for _, ent := range entries {
+			if len(set.URLs) >= maxTotalURLs {
+				break
+			}
+			p := src.ItemPublicPath(external.Item{Path: ent.Path})
+			if p == "" || pagePaths[p] {
+				continue
+			}
+			addURL(p, ent.LastMod, "weekly", "0.6")
+		}
+	}
+	return marshalXML(set)
 }
 
 func (s *Service) RenderPostsSitemap(r *http.Request) ([]byte, error) {

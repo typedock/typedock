@@ -17,44 +17,86 @@ import (
 	"github.com/typedock/typedock/internal/content"
 )
 
-// --- 6. RSS 2.0 / Atom 1.0 / YouTube / Media RSS Provider ---
+// --- Core Provider: RSS 2.0 / Atom 1.0 / YouTube / Media RSS ---
 
 type rssProvider struct{}
 
-func (p rssProvider) FetchList(get fetchFunc, cfg, creds, mapping map[string]string, limit int) ([]Item, error) {
-	feedURL := strings.TrimSpace(cfg["url"])
+func (p rssProvider) Info() ProviderInfo {
+	return ProviderInfo{
+		Key:         "rss",
+		Label:       "RSS / Atom / YouTube Feed",
+		Description: "Fetches RSS 2.0, Atom 1.0, RDF, or YouTube channel feeds with thumbnail extraction and HTML sanitization.",
+		Mode:        ModeCollection,
+		ConfigSchema: []FieldSchema{
+			{
+				Key:         "url",
+				Label:       "Feed URL",
+				Type:        "url",
+				Required:    true,
+				Placeholder: "https://example.com/feed.xml",
+				Help:        "RSS 2.0, Atom 1.0, or YouTube feed URL.",
+			},
+		},
+		CredentialSchema: []FieldSchema{
+			{
+				Key:         "bearer_token",
+				Label:       "Bearer Token",
+				Type:        "password",
+				Placeholder: "Optional token for authenticated feeds",
+			},
+		},
+	}
+}
+
+func (p rssProvider) FetchList(ctx *ProviderContext, q QueryParams) (*ListResult, error) {
+	feedURL := strings.TrimSpace(ctx.Config["url"])
 	if feedURL == "" {
-		feedURL = strings.TrimSpace(cfg["feed_url"])
+		feedURL = strings.TrimSpace(ctx.Config["feed_url"])
 	}
 	if feedURL == "" {
-		feedURL = strings.TrimSpace(cfg["endpoint"])
+		feedURL = strings.TrimSpace(ctx.Config["endpoint"])
 	}
 	if feedURL == "" {
 		return nil, fmt.Errorf("rss requires config.url")
 	}
 
 	headers := map[string]string{}
-	if tok := creds["bearer_token"]; tok != "" {
+	if tok := ctx.Credentials["bearer_token"]; tok != "" {
 		headers["Authorization"] = bearerIfSet(tok)
-	} else if tok := creds["token"]; tok != "" {
+	} else if tok := ctx.Credentials["token"]; tok != "" {
 		headers["Authorization"] = bearerIfSet(tok)
 	}
 
-	raw, err := get(feedURL, headers)
+	resp, err := ctx.Fetch(FetchRequest{
+		URL:     feedURL,
+		Accept:  "application/rss+xml, application/atom+xml, application/xml, text/xml;q=0.9, */*;q=0.8",
+		Headers: headers,
+	})
 	if err != nil {
 		return nil, err
 	}
-	return parseFeedXML(raw, limit)
+	items, err := parseFeedXML(resp.Body, 0)
+	if err != nil {
+		return nil, err
+	}
+	return &ListResult{
+		Items:   items,
+		Total:   len(items),
+		Page:    1,
+		PerPage: len(items),
+		HasMore: false,
+	}, nil
 }
 
-func (p rssProvider) FetchDetail(get fetchFunc, cfg, creds, mapping map[string]string, itemSlug string) (*Item, error) {
-	items, err := p.FetchList(get, cfg, creds, mapping, 100)
+func (p rssProvider) FetchDetail(ctx *ProviderContext, itemPath string) (*Item, error) {
+	res, err := p.FetchList(ctx, QueryParams{})
 	if err != nil {
 		return nil, err
 	}
-	for i := range items {
-		if items[i].Slug == itemSlug || items[i].ID == itemSlug {
-			return &items[i], nil
+	clean := SanitizeItemPath(itemPath)
+	for i := range res.Items {
+		if res.Items[i].EffectivePath() == clean || res.Items[i].Slug == clean || res.Items[i].ID == clean {
+			return &res.Items[i], nil
 		}
 	}
 	return nil, nil
@@ -78,6 +120,7 @@ type rawFeedEntry struct {
 	mediaContentImg  string
 	enclosureImg     string
 	itunesImg        string
+	categories       []string
 }
 
 // parseFeedXML parses RSS 2.0, Atom 1.0 (including YouTube feeds), and RSS 1.0/RDF feeds
@@ -164,6 +207,10 @@ func parseFeedXML(raw []byte, limit int) ([]Item, error) {
 						cur.fallbackLink = href
 					}
 				}
+			case "category":
+				if term := attrVal(t.Attr, "term"); term != "" {
+					cur.categories = appendUniqueString(cur.categories, term)
+				}
 			case "thumbnail":
 				if u := safeHTTPURL(attrVal(t.Attr, "url")); u != "" {
 					if parent == "group" {
@@ -248,6 +295,19 @@ done:
 	return items, nil
 }
 
+func appendUniqueString(list []string, val string) []string {
+	val = strings.TrimSpace(val)
+	if val == "" {
+		return list
+	}
+	for _, existing := range list {
+		if strings.EqualFold(existing, val) {
+			return list
+		}
+	}
+	return append(list, val)
+}
+
 func assignFeedField(cur *rawFeedEntry, local, parent, space, val string) {
 	isMedia := parent == "group" || strings.Contains(strings.ToLower(space), "mrss") || strings.Contains(strings.ToLower(space), "media")
 	switch local {
@@ -303,6 +363,8 @@ func assignFeedField(cur *rawFeedEntry, local, parent, space, val string) {
 		if cur.contentHTML == "" {
 			cur.contentHTML = val
 		}
+	case "category":
+		cur.categories = appendUniqueString(cur.categories, val)
 	}
 }
 
@@ -342,8 +404,9 @@ func normalizeFeedEntry(e rawFeedEntry, idx int, usedSlugs map[string]int) Item 
 	usedSlugs[slugBase]++
 
 	published := normalizeFeedDate(e.published)
+	updated := normalizeFeedDate(e.updated)
 	if published == "" {
-		published = normalizeFeedDate(e.updated)
+		published = updated
 	}
 
 	// Choose best body source
@@ -387,13 +450,16 @@ func normalizeFeedEntry(e rawFeedEntry, idx int, usedSlugs map[string]int) Item 
 	return Item{
 		ID:          id,
 		Slug:        slug,
+		Path:        slug,
 		Title:       title,
 		Excerpt:     excerpt,
 		BodyHTML:    bodyHTML,
 		URL:         itemURL,
 		Author:      strings.TrimSpace(html.UnescapeString(e.author)),
 		PublishedAt: published,
+		UpdatedAt:   updated,
 		ImageURL:    imageURL,
+		Tags:        e.categories,
 	}
 }
 

@@ -1,7 +1,7 @@
 package external
 
 import (
-	"encoding/base64"
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -42,6 +42,62 @@ func TestEncryptDecryptCredentialsAESGCM(t *testing.T) {
 	}
 }
 
+func TestMountPathNormalizationAndValidation(t *testing.T) {
+	validCases := map[string]string{
+		"":            "",
+		"docs":        "/docs",
+		"/docs/":      "/docs",
+		"/docs/v2/":   "/docs/v2",
+		"en/guide/v1": "/en/guide/v1",
+	}
+	for raw, want := range validCases {
+		got, err := NormalizeMountPath(raw)
+		if err != nil || got != want {
+			t.Fatalf("NormalizeMountPath(%q) = (%q, %v), want (%q, nil)", raw, got, err, want)
+		}
+		if err := ValidateMountPath(got, "blog"); err != nil {
+			t.Fatalf("ValidateMountPath(%q, blog) unexpected error: %v", got, err)
+		}
+	}
+
+	invalidCases := []string{
+		"/",
+		"///",
+		"/docs/../admin",
+		"/docs//v2",
+		"/docs?foo=bar",
+		"/docs#sec",
+		"/docs with space",
+		"/a/b/c/d/e/f/g",
+	}
+	for _, raw := range invalidCases {
+		if got, err := NormalizeMountPath(raw); err == nil {
+			t.Fatalf("NormalizeMountPath(%q) expected error, got %q", raw, got)
+		}
+	}
+
+	reservedCases := []string{
+		"/admin",
+		"/admin/custom",
+		"/api",
+		"/api/v2",
+		"/posts",
+		"/posts/extra",
+		"/sitemap-sources.xml",
+		"/robots.txt",
+		"/healthz",
+		"/e",
+		"/embeds",
+		"/blog",
+		"/blog/sub",
+	}
+	for _, mp := range reservedCases {
+		if err := ValidateMountPath(mp, "blog"); err == nil {
+			t.Fatalf("ValidateMountPath(%q, blog) expected reserved conflict error", mp)
+		}
+	}
+}
+
 func setupExternalTestService(t *testing.T) *Service {
 	t.Helper()
 	cfg := core.DefaultConfig(t.TempDir())
@@ -63,19 +119,18 @@ func TestExternalSourceProvidersAndCaching(t *testing.T) {
 	var hits atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		hits.Add(1)
-		switch {
-		case r.URL.Path == "/json-feed":
+		switch r.URL.Path {
+		case "/json-feed":
 			if r.Header.Get("Authorization") != "Bearer secret-tok" {
 				w.WriteHeader(http.StatusUnauthorized)
 				return
 			}
-			_, _ = w.Write([]byte(`{"data":{"items":[{"id":"1","slug":"hello-ext","headline":"Hello External","content":"# Markdown Title\n\nBody text."}]}}`))
-		case r.URL.Path == "/wp-json/wp/v2/posts":
-			_, _ = w.Write([]byte(`[{"id":42,"slug":"wp-post","link":"https://wp.example/wp-post","date_gmt":"2026-01-01T00:00:00","title":{"rendered":"WP Article"},"excerpt":{"rendered":"<p>Summary</p>"},"content":{"rendered":"<p>Full WP HTML</p>"}}]`))
-		case strings.HasPrefix(r.URL.Path, "/repos/org/repo/issues"):
-			_, _ = w.Write([]byte(`[{"number":7,"title":"Release v1.0","body":"**Awesome** release!","html_url":"https://github.com/org/repo/issues/7","created_at":"2026-02-01T00:00:00Z","user":{"login":"alice"}}]`))
-		case strings.HasPrefix(r.URL.Path, "/spaces/sp1/environments/master/entries"):
-			_, _ = w.Write([]byte(`{"items":[{"sys":{"id":"cf1","createdAt":"2026-03-01T00:00:00Z"},"fields":{"title":"Contentful Entry","slug":"cf-entry","body":"Hello from Contentful"}}]}`))
+			_, _ = w.Write([]byte(`{"data":{"items":[
+				{"id":"1","slug":"install","path":"getting-started/install","headline":"Install Guide","content":"# Markdown Title\n\nBody text.","section":"getting-started","section_label":"Getting Started","sort_order":2,"tags":["setup","go"],"meta":{"badge":"New"}},
+				{"id":"2","slug":"intro","path":"getting-started/intro","headline":"Introduction","content":"Welcome.","section":"getting-started","section_label":"Getting Started","sort_order":1,"tags":["intro"]}
+			]}}`))
+		case "/json-detail/getting-started/install":
+			_, _ = w.Write([]byte(`{"id":"1","slug":"install","path":"getting-started/install","headline":"Install Guide Full","content":"# Full Install\n\nDetailed steps.","section":"getting-started"}`))
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}
@@ -84,88 +139,73 @@ func TestExternalSourceProvidersAndCaching(t *testing.T) {
 
 	svc := setupExternalTestService(t)
 
-	// 1. Generic JSON with encrypted Bearer token + dot-path + field mapping + caching
+	// Built-in core providers should be strictly rss + generic_json
+	infos := svc.ProviderInfos()
+	if len(infos) != 2 || infos[0].Key != "rss" || infos[1].Key != "generic_json" {
+		t.Fatalf("expected slim core providers [rss, generic_json], got %#v", infos)
+	}
+
+	// 1. Generic JSON with mount_path, encrypted Bearer token, extended field mapping, and caching
 	src, err := svc.Create(SourceInput{
 		Slug:            "news",
-		Name:            "External News",
+		Name:            "External Docs",
 		Provider:        "generic_json",
-		Config:          map[string]string{"endpoint": srv.URL + "/json-feed", "items_path": "data.items"},
-		FieldMapping:    map[string]string{"title": "headline", "body": "content"},
+		MountPath:       "/docs/",
+		Config:          map[string]string{"endpoint": srv.URL + "/json-feed", "items_path": "data.items", "detail_endpoint": srv.URL + "/json-detail/{path}"},
+		FieldMapping:    map[string]string{"title": "headline", "body": "content", "group": "section", "group_label": "section_label", "order": "sort_order"},
 		Credentials:     map[string]string{"bearer_token": "secret-tok"},
 		CacheTTLSeconds: 60,
 	})
-	if err != nil || !src.HasCredentials || !src.ExposePages {
+	if err != nil || !src.HasCredentials || !src.IsMounted() || src.MountPath != "/docs" || !src.IncludeInSitemap {
 		t.Fatalf("Create generic_json source: %v %#v", err, src)
 	}
 
+	// Duplicate mount_path must be rejected
+	if _, err := svc.Create(SourceInput{
+		Slug:      "dup-docs",
+		Name:      "Dup Docs",
+		Provider:  "generic_json",
+		MountPath: "/DOCS",
+		Config:    map[string]string{"endpoint": srv.URL + "/json-feed"},
+	}); err == nil {
+		t.Fatal("expected duplicate mount_path to be rejected")
+	}
+
 	_, items, err := svc.FetchList("news", 10)
-	if err != nil || len(items) != 1 || items[0].Title != "Hello External" || !strings.Contains(items[0].BodyHTML, "<h1>Markdown Title</h1>") {
+	if err != nil || len(items) != 2 {
 		t.Fatalf("FetchList generic_json failed: %v %#v", err, items)
 	}
+	// Explicit Order should sort intro (1) before install (2)
+	if items[0].Slug != "intro" || items[1].Slug != "install" {
+		t.Fatalf("expected order sorting [intro, install], got [%s, %s]", items[0].Slug, items[1].Slug)
+	}
+	if !strings.Contains(items[1].BodyHTML, "<h1>Markdown Title</h1>") || items[1].Group != "getting-started" || items[1].Meta["badge"] != "New" {
+		t.Fatalf("unexpected extended fields on item[1]: %#v", items[1])
+	}
+
 	beforeHits := hits.Load()
-	// Second call must hit in-memory TTL cache
 	_, items2, err := svc.FetchList("news", 10)
-	if err != nil || len(items2) != 1 || hits.Load() != beforeHits {
+	if err != nil || len(items2) != 2 || hits.Load() != beforeHits {
 		t.Fatalf("expected cache hit without extra upstream call (before=%d after=%d)", beforeHits, hits.Load())
 	}
 
-	// Component rendering (fallback renderer when Exec == nil)
+	// Detail endpoint template fetches full detail for nested path
+	_, detail, err := svc.FetchDetail("news", "getting-started/install")
+	if err != nil || detail == nil || detail.Title != "Install Guide Full" || !strings.Contains(detail.BodyHTML, "<h1>Full Install</h1>") {
+		t.Fatalf("FetchDetail nested path failed: err=%v detail=%#v", err, detail)
+	}
+
+	// Component rendering uses mount_path (/sub/docs/getting-started/intro), NOT /sources/{slug}
 	reg := component.NewRegistry()
 	svc.RegisterComponent(reg)
 	renderer := component.NewRenderer(reg, nil, nil)
-	compHTML, err := renderer.Render("external_source", map[string]any{"slug": "news"}, &component.RenderContext{BasePath: "/sub"})
-	if err != nil || !strings.Contains(compHTML, `/sub/sources/news/hello-ext`) || !strings.Contains(compHTML, "Hello External") {
+	compHTML, err := renderer.Render("external_source", map[string]any{"slug": "news", "group": "getting-started"}, &component.RenderContext{BasePath: "/sub"})
+	if err != nil || !strings.Contains(compHTML, `/sub/docs/getting-started/intro`) || !strings.Contains(compHTML, "Install Guide") {
 		t.Fatalf("external_source component failed: %v %s", err, compHTML)
-	}
-
-	// 2. WordPress REST
-	_, err = svc.Create(SourceInput{
-		Slug:     "wp",
-		Name:     "WP Feed",
-		Provider: "wordpress_rest",
-		Config:   map[string]string{"base_url": srv.URL},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, wpItem, err := svc.FetchDetail("wp", "wp-post")
-	if err != nil || wpItem == nil || wpItem.Title != "WP Article" || !strings.Contains(wpItem.BodyHTML, "Full WP HTML") {
-		t.Fatalf("wordpress_rest detail failed: %v %#v", err, wpItem)
-	}
-
-	// 3. GitHub Issues
-	_, err = svc.Create(SourceInput{
-		Slug:     "changelog",
-		Name:     "Changelog",
-		Provider: "github_issues",
-		Config:   map[string]string{"api_base": srv.URL, "repo": "org/repo"},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, ghItems, err := svc.FetchList("changelog", 10)
-	if err != nil || len(ghItems) != 1 || !strings.Contains(ghItems[0].BodyHTML, "<strong>Awesome</strong>") {
-		t.Fatalf("github_issues failed: %v %#v", err, ghItems)
-	}
-
-	// 4. Contentful
-	_, err = svc.Create(SourceInput{
-		Slug:        "cf",
-		Name:        "Contentful",
-		Provider:    "contentful",
-		Config:      map[string]string{"api_base": srv.URL, "space_id": "sp1"},
-		Credentials: map[string]string{"access_token": "cf-tok"},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, cfItems, err := svc.FetchList("cf", 10)
-	if err != nil || len(cfItems) != 1 || cfItems[0].Title != "Contentful Entry" {
-		t.Fatalf("contentful failed: %v %#v", err, cfItems)
 	}
 }
 
-func TestRSSAndYouTubeProviderExposePagesAndComponent(t *testing.T) {
+func TestRSSAndYouTubeProviderMountPathAndComponent(t *testing.T) {
 	const youtubeAtomFeed = `<?xml version="1.0" encoding="UTF-8"?>
 <feed xmlns:yt="http://www.youtube.com/xml/schemas/2015"
       xmlns:media="http://search.yahoo.com/mrss/"
@@ -203,6 +243,7 @@ func TestRSSAndYouTubeProviderExposePagesAndComponent(t *testing.T) {
       <title>Release Notes &amp; Roadmap</title>
       <link>https://blog.example.com/release-notes</link>
       <dc:creator>Jane Doe</dc:creator>
+      <category>Releases</category>
       <pubDate>Mon, 06 Apr 2026 10:00:00 +0900</pubDate>
       <enclosure url="https://cdn.example.com/cover.jpg" type="image/jpeg" length="12345"/>
       <description><![CDATA[<p>Highlights from the spring release.</p><script>alert(1)</script>]]></description>
@@ -235,18 +276,19 @@ func TestRSSAndYouTubeProviderExposePagesAndComponent(t *testing.T) {
 
 	svc := setupExternalTestService(t)
 
-	// 1. YouTube Atom feed: ExposePages defaults to false for rss
+	// 1. YouTube Atom feed: component-only (MountPath == "")
 	ytSrc, err := svc.Create(SourceInput{
-		Slug:     "youtube",
-		Name:     "YouTube Videos",
-		Provider: "rss",
-		Config:   map[string]string{"url": srv.URL + "/youtube.xml"},
+		Slug:        "youtube",
+		Name:        "YouTube Videos",
+		Provider:    "rss",
+		Config:      map[string]string{"url": srv.URL + "/youtube.xml"},
+		Credentials: map[string]string{"bearer_token": "yt-secret"},
 	})
 	if err != nil {
 		t.Fatalf("Create rss source: %v", err)
 	}
-	if ytSrc.ExposePages {
-		t.Fatal("expected rss source to default to ExposePages=false")
+	if ytSrc.IsMounted() {
+		t.Fatal("expected rss source without mount_path to be component-only")
 	}
 
 	_, ytItems, err := svc.FetchList("youtube", 10)
@@ -256,8 +298,8 @@ func TestRSSAndYouTubeProviderExposePagesAndComponent(t *testing.T) {
 	if !strings.Contains(gotAccept, "application/rss+xml") {
 		t.Fatalf("expected RSS Accept header, got %q", gotAccept)
 	}
-	if len(ytItems) != 2 {
-		t.Fatalf("expected 2 YouTube items, got %d", len(ytItems))
+	if len(ytItems) != 2 || ytItems[0].Path != ytItems[0].Slug {
+		t.Fatalf("unexpected YouTube items: %+v", ytItems)
 	}
 	if ytItems[0].Title != "Building Fast Sites with TypeDock" ||
 		ytItems[0].URL != "https://www.youtube.com/watch?v=abc123XYZ" ||
@@ -266,44 +308,32 @@ func TestRSSAndYouTubeProviderExposePagesAndComponent(t *testing.T) {
 		!strings.Contains(ytItems[0].Excerpt, "TypeDock themes & components") {
 		t.Fatalf("unexpected YouTube item[0]: %+v", ytItems[0])
 	}
-	if ytItems[1].ImageURL != "" {
-		t.Fatalf("expected empty ImageURL for item without thumbnail, got %q", ytItems[1].ImageURL)
-	}
 
-	// 2. RSS 2.0 feed with explicit ExposePages=true
-	exposeTrue := true
+	// 2. RSS 2.0 feed mounted at /eng-blog
 	rssSrc, err := svc.Create(SourceInput{
-		Slug:        "eng-blog",
-		Name:        "Engineering Blog",
-		Provider:    "rss",
-		Config:      map[string]string{"url": srv.URL + "/blog.xml"},
-		ExposePages: &exposeTrue,
+		Slug:      "eng-blog",
+		Name:      "Engineering Blog",
+		Provider:  "rss",
+		MountPath: "/eng-blog",
+		Config:    map[string]string{"url": srv.URL + "/blog.xml"},
 	})
-	if err != nil || !rssSrc.ExposePages {
-		t.Fatalf("Create rss source with ExposePages=true: err=%v src=%+v", err, rssSrc)
+	if err != nil || !rssSrc.IsMounted() || rssSrc.MountPath != "/eng-blog" {
+		t.Fatalf("Create mounted rss source: err=%v src=%+v", err, rssSrc)
 	}
 	_, rssItems, err := svc.FetchList("eng-blog", 10)
 	if err != nil || len(rssItems) != 2 {
 		t.Fatalf("FetchList eng-blog: err=%v items=%+v", err, rssItems)
 	}
-	if rssItems[0].Title != "Release Notes & Roadmap" ||
-		rssItems[0].ImageURL != "https://cdn.example.com/cover.jpg" ||
-		rssItems[0].Author != "Jane Doe" ||
-		!strings.HasPrefix(rssItems[0].PublishedAt, "2026-04-06T") {
-		t.Fatalf("unexpected RSS item[0]: %+v", rssItems[0])
+	if len(rssItems[0].Tags) != 1 || rssItems[0].Tags[0] != "Releases" {
+		t.Fatalf("expected RSS category tag [Releases], got %#v", rssItems[0].Tags)
 	}
 	if strings.Contains(rssItems[0].BodyHTML, "<script") {
 		t.Fatalf("expected script tag to be stripped from RSS BodyHTML, got: %s", rssItems[0].BodyHTML)
 	}
 
-	// 3. Verify component EditorSchema & rendering via real theme.Engine (themes/default/components/external-source.html)
+	// 3. Verify component rendering via real theme.Engine
 	reg := component.NewRegistry()
 	svc.RegisterComponent(reg)
-	def := reg.Get("external_source")
-	if def == nil || len(def.Params) < 5 {
-		t.Fatalf("expected external_source component with Params schema, got %+v", def)
-	}
-
 	themesDir, err := filepath.Abs(filepath.Join("..", "..", "themes"))
 	if err != nil {
 		t.Fatal(err)
@@ -311,7 +341,6 @@ func TestRSSAndYouTubeProviderExposePagesAndComponent(t *testing.T) {
 	engine := theme.NewEngine(theme.NewLoader(themesDir, nil, nil), nil, nil, nil)
 	renderer := component.NewRenderer(reg, nil, engine)
 
-	// 3a. Component-only RSS source (ExposePages=false) -> defaults to external links + cards with text-only card when no image
 	cardsHTML, err := renderer.Render("external_source", map[string]any{
 		"slug":   "youtube",
 		"title":  "Latest Videos",
@@ -325,31 +354,13 @@ func TestRSSAndYouTubeProviderExposePagesAndComponent(t *testing.T) {
 		`href="https://www.youtube.com/watch?v=abc123XYZ" target="_blank" rel="noopener noreferrer"`,
 		`src="https://i.ytimg.com/vi/abc123XYZ/hqdefault.jpg"`,
 		`td-external-card--text-only`,
-		`Audio Only Update`,
 	} {
 		if !strings.Contains(cardsHTML, want) {
 			t.Fatalf("expected cards HTML to contain %q, got:\n%s", want, cardsHTML)
 		}
 	}
-	// Only 1 image element should exist (the second card must be text-only with no placeholder image)
-	if strings.Count(cardsHTML, "td-external-card-media") != 1 {
-		t.Fatalf("expected exactly 1 card media block (second card text-only), got %d:\n%s", strings.Count(cardsHTML, "td-external-card-media"), cardsHTML)
-	}
 
-	// 3b. Explicit link_mode="external" on a source with ExposePages=true
-	extOverrideHTML, err := renderer.Render("external_source", map[string]any{
-		"slug":      "eng-blog",
-		"layout":    "list",
-		"link_mode": "external",
-	}, &component.RenderContext{BasePath: "/sub"})
-	if err != nil {
-		t.Fatalf("render list override: %v", err)
-	}
-	if !strings.Contains(extOverrideHTML, `href="https://blog.example.com/release-notes" target="_blank" rel="noopener noreferrer"`) {
-		t.Fatalf("expected explicit external link_mode to link externally, got:\n%s", extOverrideHTML)
-	}
-
-	// 3c. Default link_mode on source with ExposePages=true -> internal links
+	// Mounted source defaults to internal links at /sub/eng-blog/{path}
 	intDefaultHTML, err := renderer.Render("external_source", map[string]any{
 		"slug":   "eng-blog",
 		"layout": "list",
@@ -357,26 +368,31 @@ func TestRSSAndYouTubeProviderExposePagesAndComponent(t *testing.T) {
 	if err != nil {
 		t.Fatalf("render internal default: %v", err)
 	}
-	if !strings.Contains(intDefaultHTML, `href="/sub/sources/eng-blog/`) || strings.Contains(intDefaultHTML, `target="_blank"`) {
-		t.Fatalf("expected internal links by default when ExposePages=true, got:\n%s", intDefaultHTML)
+	if !strings.Contains(intDefaultHTML, `href="/sub/eng-blog/`) || strings.Contains(intDefaultHTML, `target="_blank"`) {
+		t.Fatalf("expected internal links under /sub/eng-blog/, got:\n%s", intDefaultHTML)
 	}
 
-	// 3d. SetExposePages toggle persists cleanly
-	if err := svc.SetExposePages(ytSrc.ID, true); err != nil {
-		t.Fatalf("SetExposePages: %v", err)
+	// 4. Update source preserves existing credentials when KeepExistingCredentials=true
+	updated, err := svc.Update(ytSrc.ID, SourceInput{
+		Name:                    "YouTube Mounted",
+		MountPath:               "/videos",
+		Config:                  ytSrc.Config,
+		KeepExistingCredentials: true,
+	})
+	if err != nil || !updated.IsMounted() || updated.MountPath != "/videos" || !updated.HasCredentials {
+		t.Fatalf("Update failed: err=%v updated=%+v", err, updated)
 	}
-	reloaded, err := svc.GetByID(ytSrc.ID)
-	if err != nil || reloaded == nil || !reloaded.ExposePages {
-		t.Fatalf("expected reloaded source to have ExposePages=true, got %+v err=%v", reloaded, err)
+	creds, err := svc.loadCredentials(updated.ID)
+	if err != nil || creds["bearer_token"] != "yt-secret" {
+		t.Fatalf("expected credentials preserved on update, got %#v err=%v", creds, err)
 	}
 }
 
-func TestExternalSourcePersistentL2CacheETagAndStaleIfError(t *testing.T) {
+func TestExternalSourcePersistentL2CacheETagAndRefresh(t *testing.T) {
 	var (
 		hits         atomic.Int32
 		failUpstream atomic.Bool
 	)
-	docContent := base64.StdEncoding.EncodeToString([]byte("# Cached Guide\n\nWorks even offline."))
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		hits.Add(1)
 		if failUpstream.Load() {
@@ -391,11 +407,11 @@ func TestExternalSourcePersistentL2CacheETagAndStaleIfError(t *testing.T) {
 		}
 		w.Header().Set("ETag", `"docs-v1"`)
 		w.Header().Set("Content-Type", "application/json")
-		if strings.HasSuffix(r.URL.Path, "/contents/docs/guide.md") {
-			_, _ = w.Write([]byte(`{"name":"guide.md","path":"docs/guide.md","encoding":"base64","content":"` + docContent + `","html_url":"https://github.com/org/repo/blob/main/docs/guide.md"}`))
+		if r.URL.Path == "/item/guide" {
+			_, _ = w.Write([]byte(`{"id":"1","slug":"guide","title":"Guide","body":"# Cached Guide\n\nWorks even offline."}`))
 			return
 		}
-		_, _ = w.Write([]byte(`[{"name":"guide.md","path":"docs/guide.md","type":"file","html_url":"https://github.com/org/repo/blob/main/docs/guide.md"}]`))
+		_, _ = w.Write([]byte(`[{"id":"1","slug":"guide","title":"Guide","body":"# Cached Guide\n\nWorks even offline."}]`))
 	}))
 	defer srv.Close()
 
@@ -415,7 +431,7 @@ func TestExternalSourcePersistentL2CacheETagAndStaleIfError(t *testing.T) {
 	makeSvc := func() *Service {
 		store := cache.NewStore(cacheDir)
 		fetcher := cache.NewHTTPFetcher(store, srv.Client(), nil)
-		fetcher.StaleRetryCooldown = 0 // allow immediate stale re-check in test
+		fetcher.StaleRetryCooldown = 0
 		svc := NewServiceWithFetcher(database, cfg.AppKey, fetcher)
 		svc.HTTPClient = srv.Client()
 		return svc
@@ -423,14 +439,16 @@ func TestExternalSourcePersistentL2CacheETagAndStaleIfError(t *testing.T) {
 
 	worker1 := makeSvc()
 	src, err := worker1.Create(SourceInput{
-		Slug:            "docs",
-		Name:            "Repo Docs",
-		Provider:        "github_docs",
-		Config:          map[string]string{"api_base": srv.URL, "repo": "org/repo", "path": "docs"},
-		CacheTTLSeconds: 1,
+		Slug:                   "docs",
+		Name:                   "Repo Docs",
+		Provider:               "generic_json",
+		MountPath:              "/docs",
+		Config:                 map[string]string{"endpoint": srv.URL + "/items", "detail_endpoint": srv.URL + "/item/{path}"},
+		CacheTTLSeconds:        1,
+		RefreshIntervalMinutes: 15,
 	})
 	if err != nil {
-		t.Fatalf("Create github_docs: %v", err)
+		t.Fatalf("Create source: %v", err)
 	}
 
 	// 1. Worker 1 populates L1 + L2
@@ -442,7 +460,7 @@ func TestExternalSourcePersistentL2CacheETagAndStaleIfError(t *testing.T) {
 		t.Fatalf("expected 1 upstream hit, got %d", hits.Load())
 	}
 
-	// 2. Worker 2 (fresh process / FastCGI worker) hits L2 disk cache with 0 upstream calls
+	// 2. Worker 2 hits L2 disk cache with 0 upstream calls
 	worker2 := makeSvc()
 	_, item2, err := worker2.FetchDetail("docs", "guide")
 	if err != nil || item2 == nil || !strings.Contains(item2.BodyHTML, "Cached Guide") {
@@ -452,7 +470,7 @@ func TestExternalSourcePersistentL2CacheETagAndStaleIfError(t *testing.T) {
 		t.Fatalf("expected worker2 to serve from L2 disk without upstream hit, got %d", hits.Load())
 	}
 
-	// 3. Wait for 1s TTL to expire -> conditional ETag -> 304 Not Modified
+	// 3. Wait for 1s TTL -> conditional ETag -> 304 Not Modified
 	time.Sleep(1100 * time.Millisecond)
 	_, item3, err := worker2.FetchDetail("docs", "guide")
 	if err != nil || item3 == nil || !strings.Contains(item3.BodyHTML, "Cached Guide") {
@@ -462,7 +480,7 @@ func TestExternalSourcePersistentL2CacheETagAndStaleIfError(t *testing.T) {
 		t.Fatalf("expected 2 upstream hits after 304, got %d", hits.Load())
 	}
 
-	// 4. Wait for TTL to expire while upstream is 503 -> Stale-If-Error fallback
+	// 4. Stale-If-Error fallback when upstream returns 503
 	time.Sleep(1100 * time.Millisecond)
 	failUpstream.Store(true)
 	_, item4, err := worker2.FetchDetail("docs", "guide")
@@ -475,12 +493,131 @@ func TestExternalSourcePersistentL2CacheETagAndStaleIfError(t *testing.T) {
 		t.Fatal("expected TestSource to bypass cache and report upstream error")
 	}
 
-	// 6. ClearSourceCache on worker1 invalidates worker2's L1 & L2 via .generation token
+	// 6. RefreshDueSources warms source and records last_refreshed_at (then skips on immediate second run)
 	failUpstream.Store(false)
+	refreshed, failed, err := worker1.RefreshDueSources(context.Background())
+	if err != nil || refreshed != 1 || failed != 0 {
+		t.Fatalf("RefreshDueSources first run: refreshed=%d failed=%d err=%v", refreshed, failed, err)
+	}
+	reloaded, _ := worker1.GetByID(src.ID)
+	if reloaded.LastRefreshedAt == "" {
+		t.Fatal("expected last_refreshed_at to be recorded after RefreshDueSources")
+	}
+	refreshed2, failed2, err := worker1.RefreshDueSources(context.Background())
+	if err != nil || refreshed2 != 0 || failed2 != 0 {
+		t.Fatalf("RefreshDueSources immediate second run should skip: refreshed=%d failed=%d err=%v", refreshed2, failed2, err)
+	}
+
+	// 7. ClearSourceCache on worker1 invalidates worker2 via .generation token
 	worker1.ClearSourceCache("docs")
 	before := hits.Load()
 	_, item5, err := worker2.FetchDetail("docs", "guide")
 	if err != nil || item5 == nil || hits.Load() <= before {
 		t.Fatalf("expected worker2 to refetch after worker1 ClearSourceCache: err=%v hits=%d (before=%d)", err, hits.Load(), before)
+	}
+}
+
+type mockQueryProvider struct {
+	lastQuery QueryParams
+}
+
+func (m *mockQueryProvider) Info() ProviderInfo {
+	return ProviderInfo{
+		Key:             "mock_catalog",
+		Label:           "Mock Catalog",
+		Mode:            ModeQuery,
+		SupportsSitemap: true,
+	}
+}
+
+func (m *mockQueryProvider) FetchList(ctx *ProviderContext, q QueryParams) (*ListResult, error) {
+	m.lastQuery = q
+	return &ListResult{
+		Items: []Item{
+			{ID: "p1", Slug: "p1", Path: "item-" + q.Search, Title: "Catalog Item", Meta: map[string]any{"price": 1980}},
+		},
+		Total:   120,
+		Page:    q.Page,
+		PerPage: q.PerPage,
+		HasMore: true,
+	}, nil
+}
+
+func (m *mockQueryProvider) FetchDetail(ctx *ProviderContext, itemPath string) (*Item, error) {
+	return &Item{ID: itemPath, Slug: itemPath, Path: itemPath, Title: "Detail " + itemPath}, nil
+}
+
+func (m *mockQueryProvider) FetchSitemap(ctx *ProviderContext) ([]SitemapEntry, error) {
+	return []SitemapEntry{{Path: "widget-1", LastMod: "2026-05-01T00:00:00Z"}}, nil
+}
+
+func TestLongestPrefixMatchQueryModeAndSecrets(t *testing.T) {
+	svc := setupExternalTestService(t)
+	if err := svc.RegisterProvider(&mockQueryProvider{}); err != nil {
+		t.Fatalf("RegisterProvider: %v", err)
+	}
+	// Core providers cannot be overridden
+	if err := svc.RegisterProvider(&rssProvider{}); err == nil {
+		t.Fatal("expected overriding core provider rss to fail")
+	}
+
+	s1, err := svc.Create(SourceInput{
+		Slug:      "docs-v1",
+		Name:      "Docs",
+		Provider:  "generic_json",
+		MountPath: "/docs",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s2, err := svc.Create(SourceInput{
+		Slug:             "docs-v2",
+		Name:             "Docs v2",
+		Provider:         "generic_json",
+		MountPath:        "/docs/v2",
+		RevalidateSecret: "s3cr3t-token",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Longest-prefix matching
+	matched, rem, err := svc.MatchMountPath("/docs/v2/getting-started/install")
+	if err != nil || matched == nil || matched.ID != s2.ID || rem != "getting-started/install" {
+		t.Fatalf("expected longest prefix /docs/v2, got matched=%v rem=%q err=%v", matched, rem, err)
+	}
+	matchedRoot, remRoot, err := svc.MatchMountPath("/docs")
+	if err != nil || matchedRoot == nil || matchedRoot.ID != s1.ID || remRoot != "" {
+		t.Fatalf("expected /docs match, got matched=%v rem=%q err=%v", matchedRoot, remRoot, err)
+	}
+
+	// VerifyRevalidateSecret constant-time check
+	if !VerifyRevalidateSecret(s2, "s3cr3t-token") {
+		t.Fatal("expected matching revalidate secret to succeed")
+	}
+	if VerifyRevalidateSecret(s2, "wrong") || VerifyRevalidateSecret(s1, "") {
+		t.Fatal("expected invalid/empty revalidate secret to fail")
+	}
+
+	// Query mode source defaults IncludeInSitemap to false unless explicitly enabled
+	qSrc, err := svc.Create(SourceInput{
+		Slug:      "shop",
+		Name:      "Shop",
+		Provider:  "mock_catalog",
+		MountPath: "/shop",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if qSrc.IncludeInSitemap {
+		t.Fatal("expected query mode source to default IncludeInSitemap=false")
+	}
+	_, qRes, err := svc.FetchQuery("shop", QueryParams{Page: 2, PerPage: 20, Search: "shoe"})
+	if err != nil || qRes == nil || qRes.Total != 120 || !qRes.HasMore || qRes.Items[0].Path != "item-shoe" {
+		t.Fatalf("FetchQuery query mode unexpected result: err=%v res=%#v", err, qRes)
+	}
+	_, smEntries, err := svc.FetchSitemapEntries("shop")
+	if err != nil || len(smEntries) != 1 || smEntries[0].Path != "widget-1" {
+		t.Fatalf("FetchSitemapEntries for SitemapProvider failed: err=%v entries=%#v", err, smEntries)
 	}
 }

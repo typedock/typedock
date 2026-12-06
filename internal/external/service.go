@@ -2,12 +2,15 @@ package external
 
 import (
 	"context"
+	"crypto/subtle"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"html"
 	"net/http"
+	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -22,7 +25,14 @@ import (
 	"github.com/typedock/typedock/internal/db"
 )
 
-const externalCachePrefix = "external-"
+const (
+	externalCachePrefix = "external-"
+	mountCacheNamespace = "external-mounts"
+	maxSitemapEntries   = 5000
+	defaultCacheTTLSecs = 600
+	defaultPageSize     = 24
+	maxQueryPageSize    = 100
+)
 
 func sourceCacheNamespace(slug string) string {
 	return externalCachePrefix + slug
@@ -30,55 +40,134 @@ func sourceCacheNamespace(slug string) string {
 
 // Source represents a configured external content source in `external_sources`.
 type Source struct {
-	ID              string            `json:"id"`
-	Slug            string            `json:"slug"`
-	Name            string            `json:"name"`
-	Description     string            `json:"description"`
-	Provider        string            `json:"provider"`
-	Status          string            `json:"status"`
-	Config          map[string]string `json:"config"`
-	FieldMapping    map[string]string `json:"field_mapping"`
-	DetailTemplate  string            `json:"detail_template"`
-	CacheTTLSeconds int               `json:"cache_ttl_seconds"`
-	ExposePages     bool              `json:"expose_pages"`
-	HasCredentials  bool              `json:"has_credentials"`
-	CreatedAt       string            `json:"created_at"`
-	UpdatedAt       string            `json:"updated_at"`
+	ID                     string            `json:"id"`
+	Slug                   string            `json:"slug"`
+	Name                   string            `json:"name"`
+	Description            string            `json:"description"`
+	Provider               string            `json:"provider"`
+	Status                 string            `json:"status"`
+	MountPath              string            `json:"mount_path"`
+	IncludeInSitemap       bool              `json:"include_in_sitemap"`
+	RefreshIntervalMinutes int               `json:"refresh_interval_minutes"`
+	LastRefreshedAt        string            `json:"last_refreshed_at,omitempty"`
+	RevalidateSecret       string            `json:"-"`
+	Config                 map[string]string `json:"config"`
+	FieldMapping           map[string]string `json:"field_mapping"`
+	DetailTemplate         string            `json:"detail_template"`
+	CacheTTLSeconds        int               `json:"cache_ttl_seconds"`
+	HasCredentials         bool              `json:"has_credentials"`
+	CreatedAt              string            `json:"created_at"`
+	UpdatedAt              string            `json:"updated_at"`
+}
+
+// IsMounted returns true when the source exposes public CMS pages under MountPath.
+func (s *Source) IsMounted() bool {
+	return s != nil && strings.TrimSpace(s.MountPath) != ""
+}
+
+// HasRevalidateSecret returns true when the source has a non-empty webhook revalidate secret.
+func (s *Source) HasRevalidateSecret() bool {
+	return s != nil && strings.TrimSpace(s.RevalidateSecret) != ""
+}
+
+// ItemPublicPath returns the site-relative URL path for an item within this mounted source.
+// Returns "" if the source is component-only (not mounted).
+func (s *Source) ItemPublicPath(it Item) string {
+	if !s.IsMounted() {
+		return ""
+	}
+	p := it.EffectivePath()
+	if p == "" || strings.EqualFold(p, "index") {
+		return s.MountPath
+	}
+	return s.MountPath + "/" + encodePathSegments(p)
+}
+
+// ItemMarkdownPath returns the site-relative raw Markdown URL path (e.g. /docs/guide.md)
+// when the source is mounted and the item provides raw Markdown.
+func (s *Source) ItemMarkdownPath(it Item) string {
+	if !s.IsMounted() || strings.TrimSpace(it.Markdown) == "" {
+		return ""
+	}
+	p := it.EffectivePath()
+	if p == "" || strings.EqualFold(p, "index") {
+		return s.MountPath + "/index.md"
+	}
+	return s.MountPath + "/" + encodePathSegments(p) + ".md"
+}
+
+// GroupPublicPath returns the site-relative URL path for a group archive within this mounted source.
+func (s *Source) GroupPublicPath(group string) string {
+	if !s.IsMounted() {
+		return ""
+	}
+	g := SanitizeItemPath(group)
+	if g == "" {
+		return s.MountPath
+	}
+	return s.MountPath + "/" + encodePathSegments(g)
+}
+
+func encodePathSegments(p string) string {
+	parts := strings.Split(strings.Trim(p, "/"), "/")
+	for i, seg := range parts {
+		parts[i] = url.PathEscape(seg)
+	}
+	return strings.Join(parts, "/")
 }
 
 // SourceInput carries creation/update parameters for an external source.
 type SourceInput struct {
-	Slug            string
-	Name            string
-	Description     string
-	Provider        string
-	Status          string
-	Config          map[string]string
-	FieldMapping    map[string]string
-	Credentials     map[string]string // encrypted via APP_KEY AES-GCM
-	DetailTemplate  string
-	CacheTTLSeconds int
-	ExposePages     *bool // nil uses DefaultExposePages(Provider) (false for rss, true for others)
+	Slug                    string
+	Name                    string
+	Description             string
+	Provider                string
+	Status                  string
+	MountPath               string
+	IncludeInSitemap        *bool // nil on Create: true for mounted collection sources, false otherwise
+	RefreshIntervalMinutes  int
+	RevalidateSecret        string
+	KeepRevalidateSecret    bool // on Update: preserve existing secret if RevalidateSecret == ""
+	ClearRevalidateSecret   bool // on Update: explicitly clear secret
+	Config                  map[string]string
+	FieldMapping            map[string]string
+	Credentials             map[string]string // encrypted via APP_KEY AES-GCM
+	KeepExistingCredentials bool              // on Update: merge non-empty keys onto existing credentials
+	ClearCredentials        bool              // on Update: delete stored credentials
+	DetailTemplate          string
+	CacheTTLSeconds         int
+	PostsArchiveSlug        string // optional site posts_archive_slug for mount_path conflict check
 }
 
 type parsedCacheEntry struct {
 	namespace  string
 	generation string
-	items      []Item
+	list       *ListResult
 	detail     *Item
+	sitemap    []SitemapEntry
 	expiresAt  time.Time
 }
 
-// Service manages external source definitions, encrypted credentials, and cached reads.
+type mountedCacheState struct {
+	generation string
+	sources    []*Source
+	loaded     bool
+}
+
+// Service manages external source definitions, provider registry, encrypted credentials, and cached reads.
 type Service struct {
 	db         *db.DB
 	appKey     string
 	HTTPClient *http.Client       // optional override (used by tests or custom transports)
 	Fetcher    *cache.HTTPFetcher // L1+L2 file-backed HTTP fetcher with singleflight, ETag(304), stale-if-error
 
-	mu    sync.RWMutex
-	cache map[string]parsedCacheEntry
-	sf    singleflight.Group
+	provMu          sync.RWMutex
+	pluginProviders map[string]Provider
+
+	mu         sync.RWMutex
+	cache      map[string]parsedCacheEntry
+	mountCache mountedCacheState
+	sf         singleflight.Group
 }
 
 // NewService creates an External Source service backed by an ephemeral in-memory HTTPFetcher.
@@ -93,10 +182,11 @@ func NewServiceWithFetcher(database *db.DB, appKey string, fetcher *cache.HTTPFe
 		fetcher = cache.NewHTTPFetcher(cache.NewStore(""), core.NewSafeHTTPClient(10*time.Second), nil)
 	}
 	return &Service{
-		db:      database,
-		appKey:  appKey,
-		Fetcher: fetcher,
-		cache:   make(map[string]parsedCacheEntry),
+		db:              database,
+		appKey:          appKey,
+		Fetcher:         fetcher,
+		pluginProviders: make(map[string]Provider),
+		cache:           make(map[string]parsedCacheEntry),
 	}
 }
 
@@ -107,6 +197,90 @@ func (s *Service) fetcher() *cache.HTTPFetcher {
 	return cache.NewHTTPFetcher(cache.NewStore(""), core.NewSafeHTTPClient(10*time.Second), nil)
 }
 
+// --- Dynamic Provider Registry ---
+
+// RegisterProvider registers a plugin-provided source provider.
+// Core providers ("rss", "generic_json") cannot be overridden.
+func (s *Service) RegisterProvider(p Provider) error {
+	if p == nil {
+		return errors.New("provider is nil")
+	}
+	info := p.Info()
+	key := strings.TrimSpace(info.Key)
+	if key == "" {
+		return errors.New("provider key is required")
+	}
+	if _, isCore := coreProviders[key]; isCore {
+		return fmt.Errorf("cannot override built-in core provider %q", key)
+	}
+	s.provMu.Lock()
+	if s.pluginProviders == nil {
+		s.pluginProviders = make(map[string]Provider)
+	}
+	s.pluginProviders[key] = p
+	s.provMu.Unlock()
+	return nil
+}
+
+// UnregisterProvider removes a previously registered plugin provider.
+func (s *Service) UnregisterProvider(key string) {
+	s.provMu.Lock()
+	delete(s.pluginProviders, strings.TrimSpace(key))
+	s.provMu.Unlock()
+}
+
+// ResetPluginProviders removes all plugin-registered providers (called before plugin reload).
+func (s *Service) ResetPluginProviders() {
+	s.provMu.Lock()
+	s.pluginProviders = make(map[string]Provider)
+	s.provMu.Unlock()
+}
+
+// GetProvider returns a core or plugin-registered provider by key.
+func (s *Service) GetProvider(key string) (Provider, bool) {
+	key = strings.TrimSpace(key)
+	if p, ok := coreProviders[key]; ok {
+		return p, true
+	}
+	s.provMu.RLock()
+	p, ok := s.pluginProviders[key]
+	s.provMu.RUnlock()
+	return p, ok
+}
+
+// ProviderMode returns ModeQuery or ModeCollection for a given provider key.
+func (s *Service) ProviderMode(key string) string {
+	if p, ok := s.GetProvider(key); ok {
+		if strings.EqualFold(strings.TrimSpace(p.Info().Mode), ModeQuery) {
+			return ModeQuery
+		}
+	}
+	return ModeCollection
+}
+
+// ProviderInfos returns metadata and schemas for all core and plugin providers.
+func (s *Service) ProviderInfos() []ProviderInfo {
+	out := make([]ProviderInfo, 0, len(coreProviders)+len(s.pluginProviders))
+	for _, k := range CoreProviderKeys() {
+		if p, ok := coreProviders[k]; ok {
+			out = append(out, p.Info())
+		}
+	}
+	s.provMu.RLock()
+	keys := make([]string, 0, len(s.pluginProviders))
+	for k := range s.pluginProviders {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		out = append(out, s.pluginProviders[k].Info())
+	}
+	s.provMu.RUnlock()
+	return out
+}
+
+// --- Fetcher & ProviderContext Construction ---
+
 func acceptHeaderForProvider(provider string) string {
 	if strings.TrimSpace(provider) == "rss" {
 		return "application/rss+xml, application/atom+xml, application/xml, text/xml;q=0.9, */*;q=0.8"
@@ -114,23 +288,30 @@ func acceptHeaderForProvider(provider string) string {
 	return "application/json"
 }
 
-func (s *Service) makeFetchFunc(src *Source, bypassCache bool, servedStale *bool) fetchFunc {
+func (s *Service) makeFetchFunc(src *Source, bypassCache, forceRevalidate bool, servedStale *bool) FetchFunc {
 	ttl := time.Duration(src.CacheTTLSeconds) * time.Second
 	if ttl <= 0 {
-		ttl = 10 * time.Minute
+		ttl = time.Duration(defaultCacheTTLSecs) * time.Second
 	}
 	ns := sourceCacheNamespace(src.Slug)
-	accept := acceptHeaderForProvider(src.Provider)
-	return func(rawURL string, headers map[string]string) ([]byte, error) {
-		res, err := s.fetcher().Get(context.Background(), cache.FetchOptions{
-			Namespace:   ns,
-			URL:         rawURL,
-			Accept:      accept,
-			UserAgent:   "TypeDock-ExternalSource/1.0",
-			Headers:     headers,
-			TTL:         ttl,
-			BypassCache: bypassCache,
-			Client:      s.HTTPClient,
+	defaultAccept := acceptHeaderForProvider(src.Provider)
+	return func(req FetchRequest) (*FetchResponse, error) {
+		accept := strings.TrimSpace(req.Accept)
+		if accept == "" {
+			accept = defaultAccept
+		}
+		res, err := s.fetcher().Do(context.Background(), cache.FetchOptions{
+			Namespace:       ns,
+			Method:          req.Method,
+			URL:             req.URL,
+			Accept:          accept,
+			UserAgent:       "TypeDock-ExternalSource/2.0",
+			Headers:         req.Headers,
+			Body:            req.Body,
+			TTL:             ttl,
+			BypassCache:     bypassCache,
+			ForceRevalidate: forceRevalidate,
+			Client:          s.HTTPClient,
 		})
 		if err != nil {
 			return nil, err
@@ -138,20 +319,105 @@ func (s *Service) makeFetchFunc(src *Source, bypassCache bool, servedStale *bool
 		if res.Stale && servedStale != nil {
 			*servedStale = true
 		}
-		return res.Body, nil
+		hdrs := map[string]string{}
+		if res.ContentType != "" {
+			hdrs["content-type"] = res.ContentType
+		}
+		if res.ETag != "" {
+			hdrs["etag"] = res.ETag
+		}
+		if res.LastModified != "" {
+			hdrs["last-modified"] = res.LastModified
+		}
+		return &FetchResponse{
+			Status:    res.StatusCode,
+			Body:      res.Body,
+			Headers:   hdrs,
+			FromCache: res.FromCache,
+			Stale:     res.Stale,
+		}, nil
 	}
 }
 
+func (s *Service) buildProviderContext(src *Source, creds map[string]string, bypassCache, forceRevalidate bool, servedStale *bool) *ProviderContext {
+	cfgCopy := cloneStringMap(src.Config)
+	mapCopy := cloneStringMap(src.FieldMapping)
+	credsCopy := cloneStringMap(creds)
+	return &ProviderContext{
+		Source:       src,
+		MountPath:    src.MountPath,
+		Config:       cfgCopy,
+		Credentials:  credsCopy,
+		FieldMapping: mapCopy,
+		Fetch:        s.makeFetchFunc(src, bypassCache, forceRevalidate, servedStale),
+		UpdateCredentials: func(patch map[string]string) error {
+			if len(patch) == 0 {
+				return nil
+			}
+			if err := s.UpdateCredentialsPatch(src.ID, patch); err != nil {
+				return err
+			}
+			for k, v := range patch {
+				if v == "" {
+					delete(credsCopy, k)
+				} else {
+					credsCopy[k] = v
+				}
+			}
+			return nil
+		},
+	}
+}
+
+func cloneStringMap(in map[string]string) map[string]string {
+	out := make(map[string]string, len(in))
+	for k, v := range in {
+		out[k] = v
+	}
+	return out
+}
+
+// --- Database Queries & CRUD ---
+
+const selectSourceColumns = `
+	SELECT es.id, es.slug, es.name, COALESCE(es.description, ''), es.provider, es.status,
+	       COALESCE(es.mount_path, ''), es.include_in_sitemap, es.refresh_interval_minutes,
+	       COALESCE(es.last_refreshed_at, ''), COALESCE(es.revalidate_secret, ''),
+	       COALESCE(es.config, '{}'), COALESCE(es.field_mapping, '{}'), COALESCE(es.detail_template, ''),
+	       es.cache_ttl_seconds, es.created_at, es.updated_at,
+	       CASE WHEN c.source_id IS NOT NULL THEN 1 ELSE 0 END AS has_creds
+	FROM external_sources es
+	LEFT JOIN external_source_credentials c ON c.source_id = es.id
+`
+
+func scanSource(scanner interface{ Scan(dest ...any) error }) (*Source, error) {
+	var (
+		src              Source
+		cfgRaw           string
+		mapRaw           string
+		includeSitemapIn int
+		hasCredInt       int
+	)
+	if err := scanner.Scan(
+		&src.ID, &src.Slug, &src.Name, &src.Description, &src.Provider, &src.Status,
+		&src.MountPath, &includeSitemapIn, &src.RefreshIntervalMinutes,
+		&src.LastRefreshedAt, &src.RevalidateSecret,
+		&cfgRaw, &mapRaw, &src.DetailTemplate,
+		&src.CacheTTLSeconds, &src.CreatedAt, &src.UpdatedAt, &hasCredInt,
+	); err != nil {
+		return nil, err
+	}
+	src.Config = map[string]string{}
+	src.FieldMapping = map[string]string{}
+	_ = json.Unmarshal([]byte(cfgRaw), &src.Config)
+	_ = json.Unmarshal([]byte(mapRaw), &src.FieldMapping)
+	src.IncludeInSitemap = includeSitemapIn != 0
+	src.HasCredentials = hasCredInt != 0
+	return &src, nil
+}
+
 func (s *Service) List() ([]*Source, error) {
-	rows, err := s.db.Query(`
-		SELECT es.id, es.slug, es.name, COALESCE(es.description, ''), es.provider, es.status,
-		       COALESCE(es.config, '{}'), COALESCE(es.field_mapping, '{}'), COALESCE(es.detail_template, ''),
-		       es.cache_ttl_seconds, es.expose_pages, es.created_at, es.updated_at,
-		       CASE WHEN c.source_id IS NOT NULL THEN 1 ELSE 0 END AS has_creds
-		FROM external_sources es
-		LEFT JOIN external_source_credentials c ON c.source_id = es.id
-		ORDER BY es.created_at DESC
-	`)
+	rows, err := s.db.Query(selectSourceColumns + ` ORDER BY es.created_at DESC`)
 	if err != nil {
 		return nil, err
 	}
@@ -169,15 +435,7 @@ func (s *Service) List() ([]*Source, error) {
 }
 
 func (s *Service) GetByID(id string) (*Source, error) {
-	row := s.db.QueryRow(`
-		SELECT es.id, es.slug, es.name, COALESCE(es.description, ''), es.provider, es.status,
-		       COALESCE(es.config, '{}'), COALESCE(es.field_mapping, '{}'), COALESCE(es.detail_template, ''),
-		       es.cache_ttl_seconds, es.expose_pages, es.created_at, es.updated_at,
-		       CASE WHEN c.source_id IS NOT NULL THEN 1 ELSE 0 END AS has_creds
-		FROM external_sources es
-		LEFT JOIN external_source_credentials c ON c.source_id = es.id
-		WHERE es.id = ? LIMIT 1
-	`, id)
+	row := s.db.QueryRow(selectSourceColumns+` WHERE es.id = ? LIMIT 1`, id)
 	src, err := scanSource(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
@@ -186,15 +444,7 @@ func (s *Service) GetByID(id string) (*Source, error) {
 }
 
 func (s *Service) GetBySlug(slug string) (*Source, error) {
-	row := s.db.QueryRow(`
-		SELECT es.id, es.slug, es.name, COALESCE(es.description, ''), es.provider, es.status,
-		       COALESCE(es.config, '{}'), COALESCE(es.field_mapping, '{}'), COALESCE(es.detail_template, ''),
-		       es.cache_ttl_seconds, es.expose_pages, es.created_at, es.updated_at,
-		       CASE WHEN c.source_id IS NOT NULL THEN 1 ELSE 0 END AS has_creds
-		FROM external_sources es
-		LEFT JOIN external_source_credentials c ON c.source_id = es.id
-		WHERE es.slug = ? LIMIT 1
-	`, slug)
+	row := s.db.QueryRow(selectSourceColumns+` WHERE es.slug = ? LIMIT 1`, slug)
 	src, err := scanSource(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
@@ -202,28 +452,123 @@ func (s *Service) GetBySlug(slug string) (*Source, error) {
 	return src, err
 }
 
-func scanSource(scanner interface{ Scan(dest ...any) error }) (*Source, error) {
-	var (
-		src            Source
-		cfgRaw         string
-		mapRaw         string
-		exposePagesInt int
-		hasCredInt     int
-	)
-	if err := scanner.Scan(
-		&src.ID, &src.Slug, &src.Name, &src.Description, &src.Provider, &src.Status,
-		&cfgRaw, &mapRaw, &src.DetailTemplate, &src.CacheTTLSeconds, &exposePagesInt,
-		&src.CreatedAt, &src.UpdatedAt, &hasCredInt,
-	); err != nil {
+func (s *Service) GetByMountPath(mountPath string) (*Source, error) {
+	norm, err := NormalizeMountPath(mountPath)
+	if err != nil || norm == "" {
 		return nil, err
 	}
-	src.Config = map[string]string{}
-	src.FieldMapping = map[string]string{}
-	_ = json.Unmarshal([]byte(cfgRaw), &src.Config)
-	_ = json.Unmarshal([]byte(mapRaw), &src.FieldMapping)
-	src.ExposePages = exposePagesInt != 0
-	src.HasCredentials = hasCredInt != 0
-	return &src, nil
+	row := s.db.QueryRow(selectSourceColumns+` WHERE LOWER(es.mount_path) = LOWER(?) LIMIT 1`, norm)
+	src, err := scanSource(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	return src, err
+}
+
+// ListMounted returns all active sources with a non-empty mount_path, sorted by longest prefix first.
+func (s *Service) ListMounted() ([]*Source, error) {
+	gen := s.currentGeneration(mountCacheNamespace)
+	s.mu.RLock()
+	if s.mountCache.loaded && s.mountCache.generation == gen {
+		out := s.mountCache.sources
+		s.mu.RUnlock()
+		return out, nil
+	}
+	s.mu.RUnlock()
+
+	rows, err := s.db.Query(selectSourceColumns + ` WHERE es.status = 'active' AND COALESCE(es.mount_path, '') <> ''`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []*Source
+	for rows.Next() {
+		src, err := scanSource(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, src)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if len(out[i].MountPath) != len(out[j].MountPath) {
+			return len(out[i].MountPath) > len(out[j].MountPath)
+		}
+		return out[i].Slug < out[j].Slug
+	})
+
+	s.mu.Lock()
+	s.mountCache = mountedCacheState{
+		generation: gen,
+		sources:    out,
+		loaded:     true,
+	}
+	s.mu.Unlock()
+	return out, nil
+}
+
+// MatchMountPath finds the active mounted source whose mount_path is the longest prefix of reqPath.
+// Returns (source, remainderPath, nil). remainderPath is "" when reqPath == mount_path,
+// or the relative path without leading slash (e.g. "getting-started/install").
+func (s *Service) MatchMountPath(reqPath string) (*Source, string, error) {
+	clean := "/" + strings.Trim(strings.TrimSpace(reqPath), "/")
+	if clean == "/" {
+		return nil, "", nil
+	}
+	mounted, err := s.ListMounted()
+	if err != nil {
+		return nil, "", err
+	}
+	for _, src := range mounted {
+		mp := src.MountPath
+		if mp == "" {
+			continue
+		}
+		if clean == mp {
+			return src, "", nil
+		}
+		if strings.HasPrefix(clean, mp+"/") {
+			return src, strings.TrimPrefix(clean, mp+"/"), nil
+		}
+	}
+	return nil, "", nil
+}
+
+func (s *Service) invalidateMountCache() {
+	s.mu.Lock()
+	s.mountCache = mountedCacheState{}
+	s.mu.Unlock()
+	if f := s.fetcher(); f != nil && f.Store != nil {
+		_ = f.Store.Clear(mountCacheNamespace)
+	}
+}
+
+func (s *Service) checkMountPathUnique(mountPath, excludeID string) error {
+	if mountPath == "" {
+		return nil
+	}
+	var existingID string
+	err := s.db.QueryRow(`SELECT id FROM external_sources WHERE LOWER(mount_path) = LOWER(?) LIMIT 1`, mountPath).Scan(&existingID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if excludeID != "" && existingID == excludeID {
+		return nil
+	}
+	return fmt.Errorf("mount path %q is already used by another external source", mountPath)
+}
+
+func boolToInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
 }
 
 func (s *Service) Create(in SourceInput) (*Source, error) {
@@ -233,56 +578,199 @@ func (s *Service) Create(in SourceInput) (*Source, error) {
 	}
 	slug := content.Slugify(in.Slug, content.Slugify(name, "source"))
 	provider := strings.TrimSpace(in.Provider)
-	if _, ok := builtinProviders[provider]; !ok {
+	if _, ok := s.GetProvider(provider); !ok {
 		return nil, fmt.Errorf("unsupported provider %q", provider)
 	}
-	status := in.Status
+	mountPath, err := NormalizeMountPath(in.MountPath)
+	if err != nil {
+		return nil, err
+	}
+	if err := ValidateMountPath(mountPath, in.PostsArchiveSlug); err != nil {
+		return nil, err
+	}
+	if err := s.checkMountPathUnique(mountPath, ""); err != nil {
+		return nil, err
+	}
+
+	status := strings.TrimSpace(in.Status)
 	if status == "" {
 		status = "active"
 	}
 	ttl := in.CacheTTLSeconds
 	if ttl <= 0 {
-		ttl = 600
+		ttl = defaultCacheTTLSecs
 	}
-	exposePages := DefaultExposePages(provider)
-	if in.ExposePages != nil {
-		exposePages = *in.ExposePages
-	}
-	exposePagesInt := 0
-	if exposePages {
-		exposePagesInt = 1
+	refreshInterval := in.RefreshIntervalMinutes
+	if refreshInterval < 0 {
+		refreshInterval = 0
 	}
 
-	cfgJSON, _ := json.Marshal(in.Config)
-	mapJSON, _ := json.Marshal(in.FieldMapping)
+	includeSitemap := mountPath != "" && s.ProviderMode(provider) == ModeCollection
+	if in.IncludeInSitemap != nil {
+		includeSitemap = *in.IncludeInSitemap
+	}
+
+	cfg := in.Config
+	if cfg == nil {
+		cfg = map[string]string{}
+	}
+	mapping := in.FieldMapping
+	if mapping == nil {
+		mapping = map[string]string{}
+	}
+	cfgJSON, _ := json.Marshal(cfg)
+	mapJSON, _ := json.Marshal(mapping)
 
 	id := core.NewID()
 	now := core.NowUTC()
-	_, err := s.db.Exec(`
-		INSERT INTO external_sources (id, slug, name, description, provider, status, config, field_mapping, detail_template, cache_ttl_seconds, expose_pages, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-	`, id, slug, name, in.Description, provider, status, string(cfgJSON), string(mapJSON), in.DetailTemplate, ttl, exposePagesInt, now, now)
+	_, err = s.db.Exec(`
+		INSERT INTO external_sources (
+			id, slug, name, description, provider, status,
+			mount_path, include_in_sitemap, refresh_interval_minutes, revalidate_secret,
+			config, field_mapping, detail_template, cache_ttl_seconds, expose_pages,
+			created_at, updated_at
+		)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`, id, slug, name, strings.TrimSpace(in.Description), provider, status,
+		mountPath, boolToInt(includeSitemap), refreshInterval, strings.TrimSpace(in.RevalidateSecret),
+		string(cfgJSON), string(mapJSON), strings.TrimSpace(in.DetailTemplate), ttl, boolToInt(mountPath != ""),
+		now, now)
 	if err != nil {
 		return nil, err
 	}
 
 	if len(in.Credentials) > 0 {
-		if err := s.saveCredentials(id, in.Credentials); err != nil {
-			return nil, err
+		cleanCreds := filterNonEmptyStrings(in.Credentials)
+		if len(cleanCreds) > 0 {
+			if err := s.saveCredentials(id, cleanCreds); err != nil {
+				return nil, err
+			}
 		}
 	}
 	s.ClearSourceCache(slug)
+	s.invalidateMountCache()
 	return s.GetByID(id)
 }
 
-// SetExposePages updates whether an external source generates public CMS pages (/sources/{slug}*).
-func (s *Service) SetExposePages(id string, expose bool) error {
-	val := 0
-	if expose {
-		val = 1
+// Update modifies an existing external source, preserving credentials/secrets when requested.
+func (s *Service) Update(id string, in SourceInput) (*Source, error) {
+	existing, err := s.GetByID(id)
+	if err != nil {
+		return nil, err
 	}
-	_, err := s.db.Exec(`UPDATE external_sources SET expose_pages = ?, updated_at = ? WHERE id = ?`, val, core.NowUTC(), id)
-	return err
+	if existing == nil {
+		return nil, errors.New("external source not found")
+	}
+
+	name := strings.TrimSpace(in.Name)
+	if name == "" {
+		return nil, errors.New("external source name is required")
+	}
+	slug := existing.Slug
+	if strings.TrimSpace(in.Slug) != "" {
+		slug = content.Slugify(in.Slug, existing.Slug)
+	}
+	provider := strings.TrimSpace(in.Provider)
+	if provider == "" {
+		provider = existing.Provider
+	}
+	if provider != existing.Provider {
+		if _, ok := s.GetProvider(provider); !ok {
+			return nil, fmt.Errorf("unsupported provider %q", provider)
+		}
+	}
+
+	mountPath, err := NormalizeMountPath(in.MountPath)
+	if err != nil {
+		return nil, err
+	}
+	if err := ValidateMountPath(mountPath, in.PostsArchiveSlug); err != nil {
+		return nil, err
+	}
+	if err := s.checkMountPathUnique(mountPath, existing.ID); err != nil {
+		return nil, err
+	}
+
+	status := strings.TrimSpace(in.Status)
+	if status == "" {
+		status = existing.Status
+	}
+	ttl := in.CacheTTLSeconds
+	if ttl <= 0 {
+		ttl = existing.CacheTTLSeconds
+		if ttl <= 0 {
+			ttl = defaultCacheTTLSecs
+		}
+	}
+	refreshInterval := in.RefreshIntervalMinutes
+	if refreshInterval < 0 {
+		refreshInterval = 0
+	}
+
+	includeSitemap := existing.IncludeInSitemap
+	if in.IncludeInSitemap != nil {
+		includeSitemap = *in.IncludeInSitemap
+	}
+
+	revalSecret := strings.TrimSpace(in.RevalidateSecret)
+	if in.ClearRevalidateSecret {
+		revalSecret = ""
+	} else if revalSecret == "" && in.KeepRevalidateSecret {
+		revalSecret = existing.RevalidateSecret
+	}
+
+	cfg := in.Config
+	if cfg == nil {
+		cfg = map[string]string{}
+	}
+	mapping := in.FieldMapping
+	if mapping == nil {
+		mapping = map[string]string{}
+	}
+	cfgJSON, _ := json.Marshal(cfg)
+	mapJSON, _ := json.Marshal(mapping)
+
+	now := core.NowUTC()
+	_, err = s.db.Exec(`
+		UPDATE external_sources
+		SET slug = ?, name = ?, description = ?, provider = ?, status = ?,
+		    mount_path = ?, include_in_sitemap = ?, refresh_interval_minutes = ?, revalidate_secret = ?,
+		    config = ?, field_mapping = ?, detail_template = ?, cache_ttl_seconds = ?, expose_pages = ?,
+		    updated_at = ?
+		WHERE id = ?
+	`, slug, name, strings.TrimSpace(in.Description), provider, status,
+		mountPath, boolToInt(includeSitemap), refreshInterval, revalSecret,
+		string(cfgJSON), string(mapJSON), strings.TrimSpace(in.DetailTemplate), ttl, boolToInt(mountPath != ""),
+		now, existing.ID)
+	if err != nil {
+		return nil, err
+	}
+
+	if in.ClearCredentials {
+		if err := s.ClearCredentials(existing.ID); err != nil {
+			return nil, err
+		}
+	} else if len(in.Credentials) > 0 {
+		clean := filterNonEmptyStrings(in.Credentials)
+		if len(clean) > 0 {
+			if in.KeepExistingCredentials {
+				if err := s.UpdateCredentialsPatch(existing.ID, clean); err != nil {
+					return nil, err
+				}
+			} else {
+				if err := s.saveCredentials(existing.ID, clean); err != nil {
+					return nil, err
+				}
+			}
+		}
+	}
+
+	s.ClearSourceCache(existing.Slug)
+	if slug != existing.Slug {
+		s.ClearSourceCache(slug)
+	}
+	s.invalidateMountCache()
+	return s.GetByID(existing.ID)
 }
 
 func (s *Service) Delete(id string) error {
@@ -293,7 +781,20 @@ func (s *Service) Delete(id string) error {
 	} else {
 		s.ClearCache()
 	}
+	s.invalidateMountCache()
 	return err
+}
+
+func filterNonEmptyStrings(m map[string]string) map[string]string {
+	out := make(map[string]string, len(m))
+	for k, v := range m {
+		k = strings.TrimSpace(k)
+		v = strings.TrimSpace(v)
+		if k != "" && v != "" {
+			out[k] = v
+		}
+	}
+	return out
 }
 
 func (s *Service) saveCredentials(sourceID string, creds map[string]string) error {
@@ -310,6 +811,39 @@ func (s *Service) saveCredentials(sourceID string, creds map[string]string) erro
 	return err
 }
 
+// UpdateCredentialsPatch merges patch into a source's stored encrypted credentials (e.g. OAuth2 token refresh).
+// Keys with an empty string value are removed.
+func (s *Service) UpdateCredentialsPatch(sourceID string, patch map[string]string) error {
+	if len(patch) == 0 {
+		return nil
+	}
+	cur, err := s.loadCredentials(sourceID)
+	if err != nil {
+		return err
+	}
+	for k, v := range patch {
+		k = strings.TrimSpace(k)
+		if k == "" {
+			continue
+		}
+		if v == "" {
+			delete(cur, k)
+		} else {
+			cur[k] = v
+		}
+	}
+	if len(cur) == 0 {
+		return s.ClearCredentials(sourceID)
+	}
+	return s.saveCredentials(sourceID, cur)
+}
+
+// ClearCredentials deletes stored encrypted credentials for a source.
+func (s *Service) ClearCredentials(sourceID string) error {
+	_, err := s.db.Exec(`DELETE FROM external_source_credentials WHERE source_id = ?`, sourceID)
+	return err
+}
+
 func (s *Service) loadCredentials(sourceID string) (map[string]string, error) {
 	var payload string
 	err := s.db.QueryRow(`SELECT payload FROM external_source_credentials WHERE source_id = ? LIMIT 1`, sourceID).Scan(&payload)
@@ -322,8 +856,29 @@ func (s *Service) loadCredentials(sourceID string) (map[string]string, error) {
 	return DecryptCredentials(s.appKey, payload)
 }
 
-// ClearSourceCache purges both L1 parsed items and L2 HTTP disk cache for a single external source slug.
-func (s *Service) ClearSourceCache(slug string) {
+// TouchLastRefreshed records the timestamp of the most recent successful refresh for a source.
+func (s *Service) TouchLastRefreshed(sourceID string, at time.Time) error {
+	ts := at.UTC().Format(time.RFC3339)
+	_, err := s.db.Exec(`UPDATE external_sources SET last_refreshed_at = ? WHERE id = ?`, ts, sourceID)
+	return err
+}
+
+// VerifyRevalidateSecret compares a caller-supplied webhook secret against src.RevalidateSecret in constant time.
+func VerifyRevalidateSecret(src *Source, provided string) bool {
+	if src == nil {
+		return false
+	}
+	expected := strings.TrimSpace(src.RevalidateSecret)
+	provided = strings.TrimSpace(provided)
+	if expected == "" || provided == "" {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(expected), []byte(provided)) == 1
+}
+
+// --- Cache Management ---
+
+func (s *Service) clearL1SourceCache(slug string) {
 	ns := sourceCacheNamespace(slug)
 	s.mu.Lock()
 	for k, ent := range s.cache {
@@ -332,6 +887,12 @@ func (s *Service) ClearSourceCache(slug string) {
 		}
 	}
 	s.mu.Unlock()
+}
+
+// ClearSourceCache purges both L1 parsed items and L2 HTTP disk cache for a single external source slug.
+func (s *Service) ClearSourceCache(slug string) {
+	ns := sourceCacheNamespace(slug)
+	s.clearL1SourceCache(slug)
 	if f := s.fetcher(); f != nil && f.Store != nil {
 		_ = f.Store.Clear(ns)
 	}
@@ -341,6 +902,7 @@ func (s *Service) ClearSourceCache(slug string) {
 func (s *Service) ClearCache() {
 	s.mu.Lock()
 	s.cache = make(map[string]parsedCacheEntry)
+	s.mountCache = mountedCacheState{}
 	s.mu.Unlock()
 	if f := s.fetcher(); f != nil && f.Store != nil {
 		_ = f.Store.ClearPrefix(externalCachePrefix)
@@ -357,7 +919,7 @@ func (s *Service) currentGeneration(ns string) string {
 func (s *Service) parsedTTL(src *Source, servedStale bool) time.Duration {
 	ttl := time.Duration(src.CacheTTLSeconds) * time.Second
 	if ttl <= 0 {
-		ttl = 10 * time.Minute
+		ttl = time.Duration(defaultCacheTTLSecs) * time.Second
 	}
 	if servedStale {
 		cooldown := s.fetcher().StaleRetryCooldown
@@ -371,76 +933,414 @@ func (s *Service) parsedTTL(src *Source, servedStale bool) time.Duration {
 	return ttl
 }
 
-// FetchList retrieves items for an active external source slug with L1+L2 caching,
-// singleflight coalescing, ETag/Last-Modified 304 revalidation, and stale-if-error fallback.
-func (s *Service) FetchList(slug string, limit int) (*Source, []Item, error) {
+// --- Data Fetching (Collection & Query Modes) ---
+
+func normalizeListResult(res *ListResult) *ListResult {
+	if res == nil {
+		return &ListResult{Items: []Item{}, Page: 1}
+	}
+	items := make([]Item, len(res.Items))
+	for i, it := range res.Items {
+		items[i] = NormalizeItem(it)
+	}
+	out := *res
+	out.Items = items
+	if out.Total < len(items) {
+		out.Total = len(items)
+	}
+	if out.Page <= 0 {
+		out.Page = 1
+	}
+	return &out
+}
+
+// FetchCollection retrieves the full normalized collection for an active external source.
+// Cached as a single collection entry for navigation trees, group archives, and XML sitemaps.
+func (s *Service) FetchCollection(slug string) (*Source, *ListResult, error) {
 	src, err := s.GetBySlug(slug)
 	if err != nil || src == nil || src.Status != "active" {
 		return src, nil, err
 	}
+	return s.fetchCollectionForSource(src, false)
+}
+
+func (s *Service) fetchCollectionForSource(src *Source, forceRevalidate bool) (*Source, *ListResult, error) {
 	ns := sourceCacheNamespace(src.Slug)
-	cacheKey := fmt.Sprintf("list:%s:%d", src.Slug, limit)
+	cacheKey := fmt.Sprintf("collection:%s", src.Slug)
 	gen := s.currentGeneration(ns)
 
-	s.mu.RLock()
-	if ent, ok := s.cache[cacheKey]; ok && ent.generation == gen && time.Now().Before(ent.expiresAt) {
-		items := ent.items
+	if !forceRevalidate {
+		s.mu.RLock()
+		if ent, ok := s.cache[cacheKey]; ok && ent.generation == gen && time.Now().Before(ent.expiresAt) && ent.list != nil {
+			res := ent.list
+			s.mu.RUnlock()
+			return src, res, nil
+		}
 		s.mu.RUnlock()
-		return src, items, nil
 	}
-	s.mu.RUnlock()
 
-	prov, ok := builtinProviders[src.Provider]
+	prov, ok := s.GetProvider(src.Provider)
 	if !ok {
 		return src, nil, fmt.Errorf("unknown provider %q", src.Provider)
 	}
 
-	val, err, _ := s.sf.Do(cacheKey, func() (any, error) {
+	sfKey := cacheKey
+	if forceRevalidate {
+		sfKey += ":revalidate"
+	}
+
+	val, err, _ := s.sf.Do(sfKey, func() (any, error) {
 		curGen := s.currentGeneration(ns)
-		s.mu.RLock()
-		if ent, ok := s.cache[cacheKey]; ok && ent.generation == curGen && time.Now().Before(ent.expiresAt) {
-			items := ent.items
+		if !forceRevalidate {
+			s.mu.RLock()
+			if ent, ok := s.cache[cacheKey]; ok && ent.generation == curGen && time.Now().Before(ent.expiresAt) && ent.list != nil {
+				res := ent.list
+				s.mu.RUnlock()
+				return res, nil
+			}
 			s.mu.RUnlock()
-			return items, nil
 		}
-		s.mu.RUnlock()
 
 		creds, err := s.loadCredentials(src.ID)
 		if err != nil {
 			return nil, err
 		}
 		servedStale := false
-		items, err := prov.FetchList(s.makeFetchFunc(src, false, &servedStale), src.Config, creds, src.FieldMapping, limit)
+		pctx := s.buildProviderContext(src, creds, false, forceRevalidate, &servedStale)
+		rawRes, err := prov.FetchList(pctx, QueryParams{Page: 1, PerPage: 0})
 		if err != nil {
 			return nil, err
+		}
+		res := normalizeListResult(rawRes)
+		// Sort collection items if explicit Order values are present
+		sortCollectionItems(res.Items)
+		if len(res.Groups) == 0 {
+			res.Groups = BuildGroupSummaries(res.Items)
+		}
+
+		if l1TTL := s.parsedTTL(src, servedStale); l1TTL > 0 {
+			s.mu.Lock()
+			s.cache[cacheKey] = parsedCacheEntry{
+				namespace:  ns,
+				generation: curGen,
+				list:       res,
+				expiresAt:  time.Now().Add(l1TTL),
+			}
+			s.mu.Unlock()
+		}
+		return res, nil
+	})
+	if err != nil {
+		return src, nil, err
+	}
+	return src, val.(*ListResult), nil
+}
+
+func sortCollectionItems(items []Item) {
+	hasOrder := false
+	for _, it := range items {
+		if it.Order != 0 {
+			hasOrder = true
+			break
+		}
+	}
+	if !hasOrder {
+		return
+	}
+	sort.SliceStable(items, func(i, j int) bool {
+		oi, oj := items[i].Order, items[j].Order
+		if oi == 0 && oj != 0 {
+			return false
+		}
+		if oi != 0 && oj == 0 {
+			return true
+		}
+		if oi != oj {
+			return oi < oj
+		}
+		return false
+	})
+}
+
+// BuildGroupSummaries computes distinct ordered groups with counts from a slice of items.
+func BuildGroupSummaries(items []Item) []GroupSummary {
+	order := make([]string, 0)
+	byKey := make(map[string]*GroupSummary)
+	for _, it := range items {
+		g := SanitizeItemPath(it.Group)
+		if g == "" {
+			continue
+		}
+		gs, ok := byKey[g]
+		if !ok {
+			lbl := strings.TrimSpace(it.GroupLabel)
+			if lbl == "" {
+				lbl = humanizeGroupKey(g)
+			}
+			gs = &GroupSummary{Key: g, Label: lbl}
+			byKey[g] = gs
+			order = append(order, g)
+		} else if gs.Label == humanizeGroupKey(g) && strings.TrimSpace(it.GroupLabel) != "" {
+			gs.Label = strings.TrimSpace(it.GroupLabel)
+		}
+		gs.Count++
+	}
+	out := make([]GroupSummary, 0, len(order))
+	for _, k := range order {
+		out = append(out, *byKey[k])
+	}
+	return out
+}
+
+func humanizeGroupKey(g string) string {
+	parts := strings.Split(strings.Trim(g, "/"), "/")
+	last := parts[len(parts)-1]
+	last = strings.ReplaceAll(strings.ReplaceAll(last, "-", " "), "_", " ")
+	words := strings.Fields(last)
+	for i, w := range words {
+		if len(w) > 0 {
+			words[i] = strings.ToUpper(w[:1]) + w[1:]
+		}
+	}
+	return strings.Join(words, " ")
+}
+
+func canonicalQueryKey(slug string, q QueryParams) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "query:%s:p=%d:pp=%d:g=%s:t=%s:q=%s:s=%s",
+		slug, q.Page, q.PerPage, q.Group, q.Tag, q.Search, q.Sort)
+	if len(q.Filters) > 0 {
+		keys := make([]string, 0, len(q.Filters))
+		for k := range q.Filters {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			fmt.Fprintf(&b, ":f.%s=%s", k, q.Filters[k])
+		}
+	}
+	return b.String()
+}
+
+// FetchQuery retrieves a paginated and optionally filtered list of items for an active source.
+// In collection mode, filtering and pagination are applied over the cached full collection.
+// In query mode, parameters are forwarded directly to the provider and cached per canonical query key.
+func (s *Service) FetchQuery(slug string, q QueryParams) (*Source, *ListResult, error) {
+	src, err := s.GetBySlug(slug)
+	if err != nil || src == nil || src.Status != "active" {
+		return src, nil, err
+	}
+	if q.Page <= 0 {
+		q.Page = 1
+	}
+	mode := s.ProviderMode(src.Provider)
+	if mode == ModeCollection {
+		_, col, err := s.fetchCollectionForSource(src, false)
+		if err != nil {
+			return src, nil, err
+		}
+		return src, filterAndPaginateCollection(col, q), nil
+	}
+
+	// Query mode: forward QueryParams directly to the provider with per-query caching.
+	if q.PerPage <= 0 {
+		q.PerPage = defaultPageSize
+	} else if q.PerPage > maxQueryPageSize {
+		q.PerPage = maxQueryPageSize
+	}
+	return s.fetchQueryDirect(src, q, false)
+}
+
+func (s *Service) fetchQueryDirect(src *Source, q QueryParams, forceRevalidate bool) (*Source, *ListResult, error) {
+	ns := sourceCacheNamespace(src.Slug)
+	cacheKey := canonicalQueryKey(src.Slug, q)
+	gen := s.currentGeneration(ns)
+
+	if !forceRevalidate {
+		s.mu.RLock()
+		if ent, ok := s.cache[cacheKey]; ok && ent.generation == gen && time.Now().Before(ent.expiresAt) && ent.list != nil {
+			res := ent.list
+			s.mu.RUnlock()
+			return src, res, nil
+		}
+		s.mu.RUnlock()
+	}
+
+	prov, ok := s.GetProvider(src.Provider)
+	if !ok {
+		return src, nil, fmt.Errorf("unknown provider %q", src.Provider)
+	}
+
+	sfKey := cacheKey
+	if forceRevalidate {
+		sfKey += ":revalidate"
+	}
+
+	val, err, _ := s.sf.Do(sfKey, func() (any, error) {
+		curGen := s.currentGeneration(ns)
+		if !forceRevalidate {
+			s.mu.RLock()
+			if ent, ok := s.cache[cacheKey]; ok && ent.generation == curGen && time.Now().Before(ent.expiresAt) && ent.list != nil {
+				res := ent.list
+				s.mu.RUnlock()
+				return res, nil
+			}
+			s.mu.RUnlock()
+		}
+
+		creds, err := s.loadCredentials(src.ID)
+		if err != nil {
+			return nil, err
+		}
+		servedStale := false
+		pctx := s.buildProviderContext(src, creds, false, forceRevalidate, &servedStale)
+		rawRes, err := prov.FetchList(pctx, q)
+		if err != nil {
+			return nil, err
+		}
+		res := normalizeListResult(rawRes)
+		if res.Page <= 0 {
+			res.Page = q.Page
+		}
+		if res.PerPage <= 0 {
+			res.PerPage = q.PerPage
 		}
 		if l1TTL := s.parsedTTL(src, servedStale); l1TTL > 0 {
 			s.mu.Lock()
 			s.cache[cacheKey] = parsedCacheEntry{
 				namespace:  ns,
 				generation: curGen,
-				items:      items,
+				list:       res,
 				expiresAt:  time.Now().Add(l1TTL),
 			}
 			s.mu.Unlock()
 		}
-		return items, nil
+		return res, nil
 	})
 	if err != nil {
 		return src, nil, err
 	}
-	return src, val.([]Item), nil
+	return src, val.(*ListResult), nil
 }
 
-// FetchDetail retrieves a single item from an active external source with L1+L2 caching,
-// singleflight coalescing, ETag/Last-Modified 304 revalidation, and stale-if-error fallback.
-func (s *Service) FetchDetail(slug, itemSlug string) (*Source, *Item, error) {
+func filterAndPaginateCollection(col *ListResult, q QueryParams) *ListResult {
+	if col == nil {
+		return &ListResult{Items: []Item{}, Page: 1}
+	}
+	groupFilter := SanitizeItemPath(q.Group)
+	tagFilter := strings.ToLower(strings.TrimSpace(q.Tag))
+	searchFilter := strings.ToLower(strings.TrimSpace(q.Search))
+
+	filtered := make([]Item, 0, len(col.Items))
+	for _, it := range col.Items {
+		if groupFilter != "" {
+			ig := SanitizeItemPath(it.Group)
+			if ig != groupFilter && !strings.HasPrefix(ig, groupFilter+"/") {
+				continue
+			}
+		}
+		if tagFilter != "" {
+			matched := false
+			for _, t := range it.Tags {
+				if strings.EqualFold(strings.TrimSpace(t), tagFilter) {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				continue
+			}
+		}
+		if searchFilter != "" {
+			haystack := strings.ToLower(it.Title + " " + it.Excerpt + " " + it.Author + " " + strings.Join(it.Tags, " "))
+			if !strings.Contains(haystack, searchFilter) {
+				continue
+			}
+		}
+		filtered = append(filtered, it)
+	}
+
+	if q.Sort != "" {
+		switch strings.ToLower(strings.TrimSpace(q.Sort)) {
+		case "title", "title_asc":
+			sort.SliceStable(filtered, func(i, j int) bool {
+				return strings.ToLower(filtered[i].Title) < strings.ToLower(filtered[j].Title)
+			})
+		case "title_desc":
+			sort.SliceStable(filtered, func(i, j int) bool {
+				return strings.ToLower(filtered[i].Title) > strings.ToLower(filtered[j].Title)
+			})
+		case "date_asc", "oldest":
+			sort.SliceStable(filtered, func(i, j int) bool {
+				return filtered[i].PublishedAt < filtered[j].PublishedAt
+			})
+		case "date_desc", "newest":
+			sort.SliceStable(filtered, func(i, j int) bool {
+				return filtered[i].PublishedAt > filtered[j].PublishedAt
+			})
+		}
+	}
+
+	total := len(filtered)
+	page := q.Page
+	if page <= 0 {
+		page = 1
+	}
+	perPage := q.PerPage
+	if perPage <= 0 {
+		return &ListResult{
+			Items:   filtered,
+			Total:   total,
+			Page:    1,
+			PerPage: total,
+			HasMore: false,
+			Groups:  col.Groups,
+		}
+	}
+
+	start := (page - 1) * perPage
+	if start >= total {
+		return &ListResult{
+			Items:   []Item{},
+			Total:   total,
+			Page:    page,
+			PerPage: perPage,
+			HasMore: false,
+			Groups:  col.Groups,
+		}
+	}
+	end := start + perPage
+	if end > total {
+		end = total
+	}
+	return &ListResult{
+		Items:   filtered[start:end],
+		Total:   total,
+		Page:    page,
+		PerPage: perPage,
+		HasMore: end < total,
+		Groups:  col.Groups,
+	}
+}
+
+// FetchList retrieves up to `limit` items for an active external source slug.
+func (s *Service) FetchList(slug string, limit int) (*Source, []Item, error) {
+	src, res, err := s.FetchQuery(slug, QueryParams{Page: 1, PerPage: limit})
+	if err != nil || res == nil {
+		return src, nil, err
+	}
+	return src, res.Items, nil
+}
+
+// FetchDetail retrieves a single item from an active external source by item path or slug.
+func (s *Service) FetchDetail(slug, itemPath string) (*Source, *Item, error) {
 	src, err := s.GetBySlug(slug)
 	if err != nil || src == nil || src.Status != "active" {
 		return src, nil, err
 	}
+	cleanPath := SanitizeItemPath(itemPath)
 	ns := sourceCacheNamespace(src.Slug)
-	cacheKey := fmt.Sprintf("detail:%s:%s", src.Slug, itemSlug)
+	cacheKey := fmt.Sprintf("detail:%s:%s", src.Slug, cleanPath)
 	gen := s.currentGeneration(ns)
 
 	s.mu.RLock()
@@ -451,7 +1351,7 @@ func (s *Service) FetchDetail(slug, itemSlug string) (*Source, *Item, error) {
 	}
 	s.mu.RUnlock()
 
-	prov, ok := builtinProviders[src.Provider]
+	prov, ok := s.GetProvider(src.Provider)
 	if !ok {
 		return src, nil, fmt.Errorf("unknown provider %q", src.Provider)
 	}
@@ -471,11 +1371,14 @@ func (s *Service) FetchDetail(slug, itemSlug string) (*Source, *Item, error) {
 			return nil, err
 		}
 		servedStale := false
-		item, err := prov.FetchDetail(s.makeFetchFunc(src, false, &servedStale), src.Config, creds, src.FieldMapping, itemSlug)
+		pctx := s.buildProviderContext(src, creds, false, false, &servedStale)
+		item, err := prov.FetchDetail(pctx, cleanPath)
 		if err != nil {
 			return nil, err
 		}
 		if item != nil {
+			norm := NormalizeItem(*item)
+			item = &norm
 			if l1TTL := s.parsedTTL(src, servedStale); l1TTL > 0 {
 				s.mu.Lock()
 				s.cache[cacheKey] = parsedCacheEntry{
@@ -495,13 +1398,91 @@ func (s *Service) FetchDetail(slug, itemSlug string) (*Source, *Item, error) {
 	return src, val.(*Item), nil
 }
 
+// FetchSitemapEntries returns indexable item paths and lastmod values for an active mounted source.
+func (s *Service) FetchSitemapEntries(slug string) (*Source, []SitemapEntry, error) {
+	src, err := s.GetBySlug(slug)
+	if err != nil || src == nil || src.Status != "active" || !src.IsMounted() {
+		return src, nil, err
+	}
+	prov, ok := s.GetProvider(src.Provider)
+	if !ok {
+		return src, nil, fmt.Errorf("unknown provider %q", src.Provider)
+	}
+
+	if sp, ok := prov.(SitemapProvider); ok {
+		ns := sourceCacheNamespace(src.Slug)
+		cacheKey := fmt.Sprintf("sitemap:%s", src.Slug)
+		gen := s.currentGeneration(ns)
+
+		s.mu.RLock()
+		if ent, ok := s.cache[cacheKey]; ok && ent.generation == gen && time.Now().Before(ent.expiresAt) && ent.sitemap != nil {
+			entries := ent.sitemap
+			s.mu.RUnlock()
+			return src, entries, nil
+		}
+		s.mu.RUnlock()
+
+		creds, err := s.loadCredentials(src.ID)
+		if err != nil {
+			return src, nil, err
+		}
+		servedStale := false
+		pctx := s.buildProviderContext(src, creds, false, false, &servedStale)
+		rawEntries, err := sp.FetchSitemap(pctx)
+		if err != nil {
+			return src, nil, err
+		}
+		entries := make([]SitemapEntry, 0, min(len(rawEntries), maxSitemapEntries))
+		for _, e := range rawEntries {
+			if len(entries) >= maxSitemapEntries {
+				break
+			}
+			entries = append(entries, SitemapEntry{
+				Path:    SanitizeItemPath(e.Path),
+				LastMod: strings.TrimSpace(e.LastMod),
+			})
+		}
+		if l1TTL := s.parsedTTL(src, servedStale); l1TTL > 0 {
+			s.mu.Lock()
+			s.cache[cacheKey] = parsedCacheEntry{
+				namespace:  ns,
+				generation: gen,
+				sitemap:    entries,
+				expiresAt:  time.Now().Add(l1TTL),
+			}
+			s.mu.Unlock()
+		}
+		return src, entries, nil
+	}
+
+	if s.ProviderMode(src.Provider) == ModeCollection {
+		_, col, err := s.fetchCollectionForSource(src, false)
+		if err != nil {
+			return src, nil, err
+		}
+		entries := make([]SitemapEntry, 0, min(len(col.Items), maxSitemapEntries))
+		for _, it := range col.Items {
+			if len(entries) >= maxSitemapEntries {
+				break
+			}
+			entries = append(entries, SitemapEntry{
+				Path:    it.EffectivePath(),
+				LastMod: firstNonEmpty(it.UpdatedAt, it.PublishedAt),
+			})
+		}
+		return src, entries, nil
+	}
+
+	return src, nil, nil
+}
+
 // TestSource bypasses cache and verifies live connectivity to an external source by ID.
 func (s *Service) TestSource(id string) (int, error) {
 	src, err := s.GetByID(id)
 	if err != nil || src == nil {
 		return 0, errors.New("external source not found")
 	}
-	prov, ok := builtinProviders[src.Provider]
+	prov, ok := s.GetProvider(src.Provider)
 	if !ok {
 		return 0, fmt.Errorf("unknown provider %q", src.Provider)
 	}
@@ -509,12 +1490,111 @@ func (s *Service) TestSource(id string) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	items, err := prov.FetchList(s.makeFetchFunc(src, true, nil), src.Config, creds, src.FieldMapping, 10)
+	pctx := s.buildProviderContext(src, creds, true, false, nil)
+	res, err := prov.FetchList(pctx, QueryParams{Page: 1, PerPage: 10})
 	if err != nil {
 		return 0, err
 	}
-	return len(items), nil
+	if res == nil {
+		return 0, nil
+	}
+	return len(res.Items), nil
 }
+
+// WarmSource revalidates and warms the cache for a single active source using conditional requests
+// (preserving stale-if-error safety) and updates last_refreshed_at.
+func (s *Service) WarmSource(slug string) (int, error) {
+	src, err := s.GetBySlug(slug)
+	if err != nil {
+		return 0, err
+	}
+	if src == nil {
+		return 0, errors.New("external source not found")
+	}
+	if src.Status != "active" {
+		return 0, fmt.Errorf("external source %q is not active", src.Slug)
+	}
+
+	// Clear L1 parsed entries for this source while retaining L2 files for conditional ETag/304 & stale fallback.
+	s.clearL1SourceCache(src.Slug)
+
+	var count int
+	if s.ProviderMode(src.Provider) == ModeQuery {
+		_, res, err := s.fetchQueryDirect(src, QueryParams{Page: 1, PerPage: defaultPageSize}, true)
+		if err != nil {
+			return 0, err
+		}
+		if res != nil {
+			count = len(res.Items)
+		}
+	} else {
+		_, res, err := s.fetchCollectionForSource(src, true)
+		if err != nil {
+			return 0, err
+		}
+		if res != nil {
+			count = len(res.Items)
+		}
+	}
+	_ = s.TouchLastRefreshed(src.ID, time.Now().UTC())
+	return count, nil
+}
+
+// RefreshDueSources checks all active sources with refresh_interval_minutes > 0
+// and warms any source whose last_refreshed_at is due.
+func (s *Service) RefreshDueSources(ctx context.Context) (refreshed int, failed int, err error) {
+	rows, err := s.db.Query(selectSourceColumns + ` WHERE es.status = 'active' AND es.refresh_interval_minutes > 0`)
+	if err != nil {
+		return 0, 0, err
+	}
+	var sources []*Source
+	for rows.Next() {
+		src, scanErr := scanSource(rows)
+		if scanErr != nil {
+			rows.Close()
+			return 0, 0, scanErr
+		}
+		sources = append(sources, src)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return 0, 0, err
+	}
+	rows.Close()
+
+	now := time.Now().UTC()
+	for _, src := range sources {
+		if ctx != nil && ctx.Err() != nil {
+			return refreshed, failed, ctx.Err()
+		}
+		if !isSourceDueForRefresh(src, now) {
+			continue
+		}
+		if _, warmErr := s.WarmSource(src.Slug); warmErr != nil {
+			failed++
+			continue
+		}
+		refreshed++
+	}
+	return refreshed, failed, nil
+}
+
+func isSourceDueForRefresh(src *Source, now time.Time) bool {
+	if src == nil || src.RefreshIntervalMinutes <= 0 {
+		return false
+	}
+	if strings.TrimSpace(src.LastRefreshedAt) == "" {
+		return true
+	}
+	last, err := time.Parse(time.RFC3339, src.LastRefreshedAt)
+	if err != nil {
+		return true
+	}
+	interval := time.Duration(src.RefreshIntervalMinutes) * time.Minute
+	return now.Sub(last) >= interval
+}
+
+// --- Declarative Component Registration ---
 
 // RegisterComponent registers the `external_source` declarative component in reg.
 func (s *Service) RegisterComponent(reg *component.Registry) {
@@ -525,11 +1605,12 @@ func (s *Service) RegisterComponent(reg *component.Registry) {
 		Type:        "external_source",
 		Label:       "External Source",
 		Icon:        "📡",
-		Description: "Displays cached items from a configured External Source (RSS, YouTube, JSON API, WordPress, GitHub, Contentful).",
+		Description: "Displays cached items from a configured External Source (RSS, YouTube, JSON API, or plugin providers).",
 		Template:    "external-source.html",
 		Params: []component.ParamSpec{
 			{Name: "slug", Label: "Source slug", Type: "text", Default: "", Hint: "Slug of the External Source configured in Admin → External Sources."},
 			{Name: "title", Label: "Heading", Type: "text", Default: "", Hint: "Optional heading shown above the items."},
+			{Name: "group", Label: "Group / Section filter", Type: "text", Default: "", Hint: "Optional group key to filter items."},
 			{Name: "limit", Label: "Number of items", Type: "number", Default: 6, Hint: "Maximum items to display (1–50)."},
 			{
 				Name:    "layout",
@@ -546,11 +1627,11 @@ func (s *Service) RegisterComponent(reg *component.Registry) {
 				Label:   "Link destination",
 				Type:    "select",
 				Default: "",
-				Hint:    "Leave blank to follow the source's public-page setting (internal when pages are enabled, external when component-only).",
+				Hint:    "Leave blank to follow the source's mount_path setting (internal when mounted, external when component-only).",
 				Options: []component.ParamOption{
 					{Value: "", Label: "Source default"},
 					{Value: "external", Label: "External URL (original link)"},
-					{Value: "internal", Label: "Internal page (/sources/{slug}/{item})"},
+					{Value: "internal", Label: "Internal page ({mount_path}/{path})"},
 				},
 			},
 			{Name: "show_image", Label: "Show thumbnail images", Type: "boolean", Default: true},
@@ -560,6 +1641,7 @@ func (s *Service) RegisterComponent(reg *component.Registry) {
 		Provider: func(rc *component.RenderContext, params map[string]any) (map[string]any, error) {
 			slug := strings.TrimSpace(compParamString(params, "slug", ""))
 			title := strings.TrimSpace(compParamString(params, "title", ""))
+			group := strings.TrimSpace(compParamString(params, "group", ""))
 			layout := strings.ToLower(strings.TrimSpace(compParamString(params, "layout", "cards")))
 			if layout != "list" {
 				layout = "cards"
@@ -589,14 +1671,15 @@ func (s *Service) RegisterComponent(reg *component.Registry) {
 				limit = 50
 			}
 
-			src, items, err := s.FetchList(slug, limit)
-			if err != nil || src == nil || len(items) == 0 {
+			src, res, err := s.FetchQuery(slug, QueryParams{Page: 1, PerPage: limit, Group: group})
+			if err != nil || src == nil || res == nil || len(res.Items) == 0 {
 				return empty, nil
 			}
+			items := res.Items
 
 			linkMode := strings.ToLower(strings.TrimSpace(compParamString(params, "link_mode", "")))
 			if linkMode != "internal" && linkMode != "external" {
-				if src.ExposePages {
+				if src.IsMounted() {
 					linkMode = "internal"
 				} else {
 					linkMode = "external"
@@ -604,24 +1687,32 @@ func (s *Service) RegisterComponent(reg *component.Registry) {
 			}
 
 			sourceURL := ""
-			if src.ExposePages {
-				sourceURL = rc.URL("/sources/" + content.EncodeSlugPath(src.Slug))
+			if src.IsMounted() {
+				sourceURL = rc.URL(src.MountPath)
 			}
 
 			viewItems := make([]map[string]any, 0, len(items))
 			for _, it := range items {
-				internalURL := rc.URL("/sources/" + content.EncodeSlugPath(src.Slug) + "/" + content.EncodeSlugPath(it.Slug))
+				internalURL := ""
+				if pubPath := src.ItemPublicPath(it); pubPath != "" {
+					internalURL = rc.URL(pubPath)
+				}
 				externalURL := safeHTTPURL(it.URL)
 
 				href := ""
 				isExternal := false
 				if linkMode == "internal" {
-					href = internalURL
+					if internalURL != "" {
+						href = internalURL
+					} else if externalURL != "" {
+						href = externalURL
+						isExternal = true
+					}
 				} else {
 					if externalURL != "" {
 						href = externalURL
 						isExternal = true
-					} else if src.ExposePages {
+					} else if internalURL != "" {
 						href = internalURL
 					}
 				}
@@ -636,6 +1727,7 @@ func (s *Service) RegisterComponent(reg *component.Registry) {
 				viewItems = append(viewItems, map[string]any{
 					"id":           it.ID,
 					"slug":         it.Slug,
+					"path":         it.EffectivePath(),
 					"title":        it.Title,
 					"excerpt":      it.Excerpt,
 					"url":          href,
@@ -644,9 +1736,15 @@ func (s *Service) RegisterComponent(reg *component.Registry) {
 					"is_external":  isExternal,
 					"author":       it.Author,
 					"published_at": it.PublishedAt,
+					"updated_at":   it.UpdatedAt,
 					"date":         shortDate,
 					"image_url":    imgURL,
 					"has_image":    hasImage,
+					"group":        it.Group,
+					"group_label":  it.GroupLabel,
+					"order":        it.Order,
+					"tags":         it.Tags,
+					"meta":         it.Meta,
 				})
 			}
 
@@ -661,7 +1759,9 @@ func (s *Service) RegisterComponent(reg *component.Registry) {
 					"name":         src.Name,
 					"slug":         src.Slug,
 					"provider":     src.Provider,
-					"expose_pages": src.ExposePages,
+					"mount_path":   src.MountPath,
+					"is_mounted":   src.IsMounted(),
+					"expose_pages": src.IsMounted(),
 					"url":          sourceURL,
 				},
 				"items": viewItems,
