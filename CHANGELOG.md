@@ -6,6 +6,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-06
+
+### Added
+- **Embeds (Phase 1)** (`internal/embed/`, `embeds/`): Cross-origin JS + iframe embeds for posts and pages with theme-independent file-based templates (`embeds/text-list/`, `embeds/card-grid/`, `TYPEDOCK_EMBEDS_DIR`), DB migration `20240001000025_CreateEmbeds`, `embeds:manage` RBAC permission, 4-layer CSS cascade, public endpoints (`GET /embeds/typedock-embed.js` and `GET /embeds/{slug}/iframe` with dynamic `CSP: frame-ancestors`), L1+L2 caching (`ETag`/`304`) with automatic purge on content/theme updates, and Admin UI (`/admin/embeds`) featuring one-click snippet copy and responsive live preview.
+- **External Source v2 — Flexible `mount_path` Routing & Sitemap** (#5, `internal/external/`, `internal/frontend/external_sources.go`, `internal/seo/`): DB migration `20240001000026_ExternalSourcesV2`, longest-prefix `mount_path` routing with reserved-path validation and exact-match static Hub/LP page precedence, nested paths, group archives, raw Markdown `.md` (`text/markdown`) delivery, template fallback chains (`source-{slug}-*` -> `source-{provider}-*` -> `source-*` -> `archive.html`/`page.html`), and `GET /sitemap-sources.xml` with static-page deduplication and 5,000-URL cap.
+- **Plugin-Based Source Provider API & Bundled `github-docs` Plugin** (`internal/plugin/external_provider.go`, `plugins/github-docs/`): Added `ctx.registerSourceProvider(key, spec)` in the JS sandbox and `NativeContext.RegisterSourceProvider` in Go with `api.fetch`, `api.updateCredentials`, `api.renderMarkdown`, `api.publicMountPath`/`api.publicURL`, optional `fetchSitemap`, and automatic cleanup on plugin disable/reload. Shipped `plugins/github-docs/` (`github_docs` provider supporting Trees/Contents API, frontmatter extraction, and `APP_BASE_PATH`-aware relative `.md` link rewriting).
+- **External Source Scale Modes, Scheduled Refresh & Webhook Revalidate** (`internal/cache/`, `internal/queue/`, `internal/api/`, `internal/admin/`): Dual `collection` and `query` scale modes, `HTTPFetcher.Do` (`Method`, `Body`, `ForceRevalidate`), cross-worker `Store.MarkStale` preserving ETag/304 & `stale-if-error` fallback, periodic source warming in `queue.Tick()` (including `-cli queue-work`), per-source webhook endpoint `POST /api/v1/sources/{slug}/revalidate` (`?warm=1` / `{"warm": true}`), and schema-driven Admin UI (`/admin/external-sources/new`, `/admin/external-sources/{id}/edit`, on-demand warm).
+
+### Changed
+- **Breaking**: Replaced fixed `/sources/{slug}` public external source routes with configurable `mount_path` routing. Existing external sources retain an empty `mount_path` (component-only) until configured in Admin UI.
+- **Breaking**: Slimmed built-in Go core External Source providers to `rss` and `generic_json` (enhanced with `detail_endpoint` templates and extended field mappings), moving `github_docs` to the bundled `plugins/github-docs/` plugin.
+- Bundled `embeds/**/*` and `plugins/github-docs/**/*` in `.goreleaser.yaml` and `Dockerfile`. (Note: self-updater automatic sync for `embeds/` templates is deferred to v0.3.1+; upgrading instances using Embeds should copy `embeds/` from the release archive.)
+
+### Security
+- Enforced plugin ownership on External Source provider registration and unregistration (`RegisterPluginProvider` / `UnregisterProvider`) and rejected duplicate provider keys so another plugin cannot override an existing provider to receive decrypted `api.credentials`.
+- Hardened `embed.SanitizeCustomCSS` by stripping `<` and repeated `-->` sequences so nested payloads cannot reconstruct `</style>` or `<script>` tags inside embed iframes.
+
 ## [0.2.6] - 2026-12-05
 
 ### Added
