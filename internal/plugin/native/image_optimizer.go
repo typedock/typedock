@@ -239,9 +239,12 @@ func (p *ImageOptimizerPlugin) handleIndex(w http.ResponseWriter, r *http.Reques
 	base := core.URL(r.Context(), "/admin/plugins/image-optimizer/_frame")
 	csrf := html.EscapeString(auth.CSRFToken(r.Context()))
 	msg := html.EscapeString(r.URL.Query().Get("msg"))
+	errMsg := html.EscapeString(r.URL.Query().Get("err"))
 	banner := ""
 	if msg != "" {
 		banner = `<div class="ok">` + msg + `</div>`
+	} else if errMsg != "" {
+		banner = `<div class="err">` + errMsg + `</div>`
 	}
 
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -251,6 +254,7 @@ h2{margin:0 0 14px;font-size:18px}label{display:block;font-size:13px;font-weight
 input{padding:8px 10px;border:1px solid #cbd5e1;border-radius:6px;font-size:14px;width:180px}
 button{margin-top:14px;background:#0f172a;color:#fff;border:0;padding:9px 16px;border-radius:6px;cursor:pointer;font-size:13px}
 .ok{background:#dcfce7;color:#166534;padding:10px 12px;border-radius:6px;margin-bottom:14px;font-size:13px}
+.err{background:#fee2e2;color:#991b1b;padding:10px 12px;border-radius:6px;margin-bottom:14px;font-size:13px}
 .sec{border-top:1px solid #e2e8f0;margin-top:24px;padding-top:18px}
 .note{font-size:12px;color:#475569;margin:0 0 14px}
 </style></head><body><h2>Image Optimizer Settings</h2><p class="note">Active: newly uploaded JPEG/PNG images are automatically resized and compressed on upload.</p>%s
