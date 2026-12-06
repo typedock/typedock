@@ -58,6 +58,11 @@
                 <span>{{ t('nav.menus_and_slots') }}</span>
             </a>
             {% endif %}
+            {% if current_user.Role == "admin" or current_user.Role == "editor" %}
+            <a href="{{ url('/admin/embeds') }}" class="menu-item {% if active_nav == 'embeds' %}is-active{% endif %}">
+                <span>{{ t('nav.embeds') }}</span>
+            </a>
+            {% endif %}
 
             {% if current_user.Role == "admin" %}
             <div class="admin-menu-section">{{ t('nav.section.site') }}</div>

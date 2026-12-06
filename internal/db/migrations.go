@@ -548,6 +548,42 @@ func allMigrations() []Migration {
 				`CREATE INDEX ix_media_uploaded_created ON media (uploaded_by, created_at)`,
 			},
 		},
+		{
+			Version: "20240001000025",
+			Name:    "CreateEmbeds",
+			SQL: []string{
+				`CREATE TABLE embeds (
+					id VARCHAR(36) PRIMARY KEY,
+					name VARCHAR(255) NOT NULL,
+					slug VARCHAR(120) NOT NULL,
+					template VARCHAR(120) NOT NULL,
+					source_type VARCHAR(50) NOT NULL DEFAULT 'posts',
+					source_config TEXT NULL,
+					style_config TEXT NULL,
+					custom_css TEXT NULL,
+					inherit_theme_css INTEGER NOT NULL DEFAULT 1,
+					allowed_origins TEXT NULL,
+					cache_ttl_seconds INTEGER NOT NULL DEFAULT 3600,
+					status VARCHAR(20) NOT NULL DEFAULT 'active',
+					created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+					updated_at DATETIME NOT NULL
+				)`,
+				`CREATE UNIQUE INDEX ux_embeds_slug ON embeds (slug)`,
+				`CREATE INDEX ix_embeds_status_slug ON embeds (status, slug)`,
+			},
+		},
+		{
+			Version: "20240001000026",
+			Name:    "ExternalSourcesV2",
+			SQL: []string{
+				`ALTER TABLE external_sources ADD COLUMN mount_path VARCHAR(255) NOT NULL DEFAULT ''`,
+				`ALTER TABLE external_sources ADD COLUMN include_in_sitemap INTEGER NOT NULL DEFAULT 1`,
+				`ALTER TABLE external_sources ADD COLUMN refresh_interval_minutes INTEGER NOT NULL DEFAULT 0`,
+				`ALTER TABLE external_sources ADD COLUMN last_refreshed_at VARCHAR(64) NULL`,
+				`ALTER TABLE external_sources ADD COLUMN revalidate_secret VARCHAR(255) NOT NULL DEFAULT ''`,
+				`CREATE INDEX ix_external_sources_mount_path ON external_sources (mount_path)`,
+			},
+		},
 	}
 }
 

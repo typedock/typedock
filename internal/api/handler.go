@@ -10,6 +10,7 @@ import (
 	"github.com/typedock/typedock/internal/component"
 	"github.com/typedock/typedock/internal/content"
 	"github.com/typedock/typedock/internal/core"
+	"github.com/typedock/typedock/internal/external"
 	"github.com/typedock/typedock/internal/media"
 	"github.com/typedock/typedock/internal/theme"
 )
@@ -24,6 +25,7 @@ type Handler struct {
 	Media       *media.Service
 	ThemeLoader *theme.Loader
 	Components  *component.Registry
+	External    *external.Service
 }
 
 // Register mounts all /api/v1/* endpoints onto mux.
@@ -76,6 +78,9 @@ func (h *Handler) Register(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/v1/media", h.withAPIKey("media:upload", h.handleMediaUpload))
 	mux.HandleFunc("GET /api/v1/media/{id}", h.withAPIKey("media:read", h.handleMediaGet))
 	mux.HandleFunc("DELETE /api/v1/media/{id}", h.withAPIKey("", h.handleMediaDelete))
+
+	// External Sources on-demand webhook revalidate (authenticated via per-source revalidate_secret)
+	mux.HandleFunc("POST /api/v1/sources/{slug}/revalidate", h.handleSourceRevalidate)
 }
 
 type authedHandler func(w http.ResponseWriter, r *http.Request, u *auth.User, k *auth.APIKey)
@@ -558,4 +563,81 @@ func coalescePtr(p *string, fallback string) string {
 		return fallback
 	}
 	return *p
+}
+
+// handleSourceRevalidate invalidates (and optionally warms) a single external source cache.
+// Authenticated by the per-source revalidate_secret via Authorization: Bearer, X-Revalidate-Secret,
+// X-Webhook-Secret, or ?secret=.
+func (h *Handler) handleSourceRevalidate(w http.ResponseWriter, r *http.Request) {
+	if h.External == nil {
+		writeJSONError(w, http.StatusNotFound, "External sources service unavailable")
+		return
+	}
+	slug := strings.TrimSpace(r.PathValue("slug"))
+	src, err := h.External.GetBySlug(slug)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "Failed to load external source")
+		return
+	}
+	if src == nil {
+		writeJSONError(w, http.StatusNotFound, "External source not found")
+		return
+	}
+	if !src.HasRevalidateSecret() {
+		writeJSONError(w, http.StatusForbidden, "Webhook revalidation is not enabled for this source")
+		return
+	}
+
+	provided := extractRevalidateSecret(r)
+	if !external.VerifyRevalidateSecret(src, provided) {
+		writeJSONError(w, http.StatusUnauthorized, "Invalid revalidate secret")
+		return
+	}
+
+	warm := strings.EqualFold(r.URL.Query().Get("warm"), "1") || strings.EqualFold(r.URL.Query().Get("warm"), "true")
+	if !warm && r.Body != nil {
+		var body struct {
+			Warm bool `json:"warm"`
+		}
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&body); err == nil && body.Warm {
+			warm = true
+		}
+	}
+
+	if warm {
+		count, warmErr := h.External.WarmSourceContext(r.Context(), src.Slug)
+		if warmErr != nil {
+			writeJSONError(w, http.StatusBadGateway, "Revalidate warm failed: "+warmErr.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":     true,
+			"slug":   src.Slug,
+			"warmed": true,
+			"items":  count,
+		})
+		return
+	}
+
+	h.External.ClearSourceCache(src.Slug)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":     true,
+		"slug":   src.Slug,
+		"warmed": false,
+	})
+}
+
+func extractRevalidateSecret(r *http.Request) string {
+	if authz := strings.TrimSpace(r.Header.Get("Authorization")); authz != "" {
+		if len(authz) > 7 && strings.EqualFold(authz[:7], "Bearer ") {
+			return strings.TrimSpace(authz[7:])
+		}
+	}
+	if v := strings.TrimSpace(r.Header.Get("X-Revalidate-Secret")); v != "" {
+		return v
+	}
+	if v := strings.TrimSpace(r.Header.Get("X-Webhook-Secret")); v != "" {
+		return v
+	}
+	return strings.TrimSpace(r.URL.Query().Get("secret"))
 }

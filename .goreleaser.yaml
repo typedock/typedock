@@ -70,6 +70,7 @@ archives:
       - src: storage/.htaccess
       - src: themes/**/*
       - src: plugins/**/*
+      - src: embeds/**/*
 
   - id: fcgi
     ids:
@@ -108,6 +109,7 @@ archives:
         strip_parent: true
       - src: themes/**/*
       - src: plugins/**/*
+      - src: embeds/**/*
 
 checksum:
   name_template: "checksums.txt"

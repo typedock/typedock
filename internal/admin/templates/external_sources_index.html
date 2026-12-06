@@ -4,49 +4,87 @@
 
 {% block content %}
 <div class="card mb-6">
-    <div class="card-header">
-        <h2 class="text-base font-semibold">Configured Sources</h2>
+    <div class="card-header" style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
+        <div>
+            <h2 class="text-base font-semibold">Configured Sources</h2>
+            <p class="text-xs text-slate-500 mt-1">Mount external APIs, RSS/YouTube feeds, or plugin providers at custom URLs (e.g. <code>/docs</code>, <code>/shop</code>) or use them as components.</p>
+        </div>
+        <a href="{{ url('/admin/external-sources/new') }}" class="btn btn-primary">+ Add External Source</a>
     </div>
     <div class="card-body">
-        {% if sources %}
+        {% if source_rows %}
         <table class="data-table">
             <thead>
                 <tr>
                     <th>Name</th>
                     <th>Provider</th>
-                    <th>Pages / Component Slug</th>
-                    <th>Cache TTL</th>
+                    <th>Mount Path / Component Slug</th>
+                    <th>Cache &amp; Refresh</th>
                     <th>Credentials</th>
                     <th>Actions</th>
                 </tr>
             </thead>
             <tbody>
-                {% for src in sources %}
+                {% for row in source_rows %}
+                {% with src=row.Source %}
                 <tr>
                     <td>
-                        <strong>{{ src.Name }}</strong>
+                        <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+                            <strong><a href="{{ url('/admin/external-sources/' + src.ID + '/edit') }}">{{ src.Name }}</a></strong>
+                            {% if src.Status != "active" %}
+                            <span class="badge" style="background:#fee2e2;color:#991b1b">Disabled</span>
+                            {% endif %}
+                        </div>
                         {% if src.Description %}<div class="text-xs text-slate-500">{{ src.Description }}</div>{% endif %}
                     </td>
-                    <td><code>{{ src.Provider }}</code></td>
                     <td>
-                        {% if src.ExposePages %}
-                            <a href="{{ url('/sources/' + src.Slug) }}" target="_blank" rel="noopener"><code>/sources/{{ src.Slug }}</code></a>
-                            <div class="text-xs text-slate-500">Default link: internal</div>
+                        <div><code>{{ src.Provider }}</code></div>
+                        <div class="text-xs text-slate-500 mt-1" style="display:flex;gap:4px;flex-wrap:wrap">
+                            <span class="badge" style="background:#f1f5f9;color:#475569">{{ row.ProviderMode }}</span>
+                            {% if row.ProviderPluginID %}
+                            <span class="badge" style="background:#eff6ff;color:#1d4ed8">plugin: {{ row.ProviderPluginID }}</span>
+                            {% endif %}
+                            {% if row.ProviderMissing %}
+                            <span class="badge" style="background:#fef3c7;color:#92400e">provider unavailable</span>
+                            {% endif %}
+                        </div>
+                    </td>
+                    <td>
+                        {% if src.MountPath %}
+                            <a href="{{ url(src.MountPath) }}" target="_blank" rel="noopener"><code>{{ src.MountPath }}</code></a>
+                            <div class="text-xs text-slate-500 mt-1">
+                                slug: <code>{{ src.Slug }}</code>
+                                {% if src.IncludeInSitemap %} · <span style="color:#0f766e">sitemap</span>{% endif %}
+                            </div>
                         {% else %}
                             <span class="badge" style="background:#f1f5f9;color:#475569">Component only</span>
-                            <div class="text-xs text-slate-500 mt-1">slug: <code>{{ src.Slug }}</code> · Default link: external</div>
+                            <div class="text-xs text-slate-500 mt-1">slug: <code>{{ src.Slug }}</code></div>
                         {% endif %}
                     </td>
-                    <td>{{ src.CacheTTLSeconds }}s</td>
-                    <td>{% if src.HasCredentials %}Encrypted (AES-GCM){% else %}None{% endif %}</td>
+                    <td>
+                        <div class="text-sm">TTL: {{ src.CacheTTLSeconds }}s</div>
+                        <div class="text-xs text-slate-500 mt-1">
+                            {% if src.RefreshIntervalMinutes > 0 %}
+                                Auto: every {{ src.RefreshIntervalMinutes }}m
+                            {% else %}
+                                Auto: on-demand
+                            {% endif %}
+                            {% if row.HasRevalidateAuth %} · Webhook{% endif %}
+                        </div>
+                        {% if src.LastRefreshedAt %}
+                        <div class="text-xs text-slate-500">Last: {{ src.LastRefreshedAt }}</div>
+                        {% endif %}
+                    </td>
+                    <td>{% if src.HasCredentials %}Encrypted (AES-GCM){% else %}<span class="text-slate-500">None</span>{% endif %}</td>
                     <td class="flex gap-2" style="flex-wrap:wrap">
+                        <a href="{{ url('/admin/external-sources/' + src.ID + '/edit') }}" class="btn btn-sm btn-secondary">Edit</a>
                         <form method="post" action="{{ url('/admin/external-sources/' + src.ID + '/test') }}">
                             <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
-                            <button type="submit" class="btn btn-sm btn-secondary">Test</button>
+                            <button type="submit" class="btn btn-sm btn-ghost">Test</button>
                         </form>
-                        <form method="post" action="{{ url('/admin/external-sources/' + src.ID + '/toggle-pages') }}">
+                        <form method="post" action="{{ url('/admin/external-sources/' + src.ID + '/warm') }}">
                             <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
-                            <button type="submit" class="btn btn-sm btn-ghost">{% if src.ExposePages %}Disable Pages{% else %}Enable Pages{% endif %}</button>
+                            <button type="submit" class="btn btn-sm btn-ghost">Refresh</button>
                         </form>
                         <form method="post" action="{{ url('/admin/external-sources/' + src.ID + '/clear-cache') }}">
                             <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
@@ -58,113 +96,36 @@
                         </form>
                     </td>
                 </tr>
+                {% endwith %}
                 {% endfor %}
             </tbody>
         </table>
         {% else %}
-        <p class="text-sm text-slate-500">No external sources configured yet. Add an RSS/Atom/YouTube feed, JSON API, WordPress REST API, GitHub Issues/Docs, or Contentful source below.</p>
+        <div style="padding:16px 0">
+            <p class="text-sm text-slate-500 mb-3">No external sources configured yet. Add an RSS/Atom/YouTube feed, a Generic JSON API, or enable a provider plugin (such as <code>github-docs</code>) in <a href="{{ url('/admin/plugins') }}">Plugins</a>.</p>
+            <a href="{{ url('/admin/external-sources/new') }}" class="btn btn-primary">+ Add External Source</a>
+        </div>
         {% endif %}
     </div>
 </div>
 
-<div class="card max-w-2xl">
+<div class="card">
     <div class="card-header">
-        <h2 class="text-base font-semibold">Add External Source</h2>
+        <h3 class="text-sm font-semibold">Available Providers ({{ providers|length }})</h3>
     </div>
     <div class="card-body">
-        <form method="post" action="{{ url('/admin/external-sources') }}">
-            <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
-
-            <div class="form-group mb-4">
-                <label class="form-label" for="name">Name</label>
-                <input id="name" name="name" type="text" required class="form-input" placeholder="YouTube Videos">
+        <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:12px">
+            {% for p in providers %}
+            <div style="border:1px solid #e2e8f0;border-radius:8px;padding:12px">
+                <div style="display:flex;align-items:center;justify-content:space-between;gap:6px">
+                    <strong class="text-sm">{{ p.Label }}</strong>
+                    <span class="badge" style="background:#f1f5f9;color:#475569">{{ p.Mode }}</span>
+                </div>
+                <div class="text-xs text-slate-500 mt-1"><code>{{ p.Key }}</code>{% if p.PluginID %} · plugin <code>{{ p.PluginID }}</code>{% endif %}</div>
+                {% if p.Description %}<p class="text-xs text-slate-500 mt-2">{{ p.Description }}</p>{% endif %}
             </div>
-
-            <div class="form-group mb-4">
-                <label class="form-label" for="slug">Slug (optional — used in <code>external_source</code> component &amp; routes)</label>
-                <input id="slug" name="slug" type="text" class="form-input" placeholder="youtube">
-            </div>
-
-            <div class="form-group mb-4">
-                <label class="form-label" for="description">Description</label>
-                <input id="description" name="description" type="text" class="form-input" placeholder="Latest videos or posts from external feed">
-            </div>
-
-            <div class="form-group mb-4">
-                <label class="form-label" for="provider">Provider</label>
-                <select id="provider" name="provider" class="form-input">
-                    {% for p in providers %}
-                    <option value="{{ p }}">{{ p }}</option>
-                    {% endfor %}
-                </select>
-            </div>
-
-            <div class="form-group mb-4">
-                <label class="form-label" for="expose_pages">Public Pages &amp; Default Component Link</label>
-                <select id="expose_pages" name="expose_pages" class="form-input">
-                    <option value="0">Component only (no /sources/{slug} pages — default link: external)</option>
-                    <option value="1">Generate CMS pages (/sources/{slug} — default link: internal)</option>
-                </select>
-                <p class="text-xs text-slate-500 mt-1">RSS/Atom/YouTube feeds default to component-only (external links). You can still override <code>link_mode</code> per component placement.</p>
-            </div>
-
-            <div class="form-group mb-4">
-                <label class="form-label" for="endpoint_url">Feed / Endpoint URL or Repo (e.g. YouTube/RSS feed URL, <code>https://api.example.com/items</code>, or <code>owner/repo</code>)</label>
-                <input id="endpoint_url" name="endpoint_url" type="text" class="form-input" placeholder="https://www.youtube.com/feeds/videos.xml?channel_id=UC...">
-            </div>
-
-            <div class="form-group mb-4">
-                <label class="form-label" for="config_json">Additional Config JSON (optional)</label>
-                <textarea id="config_json" name="config_json" rows="3" class="form-input" placeholder='{"items_path":"data.items","branch":"main","path":"docs"}'></textarea>
-            </div>
-
-            <div class="form-group mb-4">
-                <label class="form-label" for="mapping_json">Field Mapping JSON (optional, for generic_json)</label>
-                <textarea id="mapping_json" name="mapping_json" rows="2" class="form-input" placeholder='{"id":"id","slug":"slug","title":"title","body":"content"}'></textarea>
-            </div>
-
-            <div class="form-group mb-4">
-                <label class="form-label" for="credential_token">API Token / Bearer Credential (optional, stored AES-256-GCM encrypted)</label>
-                <input id="credential_token" name="credential_token" type="password" class="form-input" autocomplete="new-password">
-            </div>
-
-            <div class="form-group mb-4">
-                <label class="form-label" for="cache_ttl_seconds">Cache TTL (seconds)</label>
-                <input id="cache_ttl_seconds" name="cache_ttl_seconds" type="number" min="10" value="600" class="form-input">
-            </div>
-
-            <button type="submit" class="btn btn-primary">Create External Source</button>
-        </form>
+            {% endfor %}
+        </div>
     </div>
 </div>
-
-<script>
-(function(){
-  var provEl = document.getElementById('provider');
-  var exposeEl = document.getElementById('expose_pages');
-  var urlEl = document.getElementById('endpoint_url');
-  if (!provEl || !exposeEl) return;
-  var userTouchedExpose = false;
-  exposeEl.addEventListener('change', function() { userTouchedExpose = true; });
-  var placeholders = {
-    rss: 'https://www.youtube.com/feeds/videos.xml?channel_id=UC... or https://example.com/feed.xml',
-    generic_json: 'https://api.example.com/items',
-    wordpress_rest: 'https://blog.example.com',
-    github_issues: 'owner/repo',
-    github_docs: 'owner/repo',
-    contentful: ''
-  };
-  function syncProvider() {
-    var p = provEl.value;
-    if (!userTouchedExpose) {
-      exposeEl.value = (p === 'rss') ? '0' : '1';
-    }
-    if (urlEl && placeholders[p] !== undefined) {
-      urlEl.placeholder = placeholders[p];
-    }
-  }
-  provEl.addEventListener('change', syncProvider);
-  syncProvider();
-})();
-</script>
 {% endblock %}

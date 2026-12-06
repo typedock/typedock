@@ -19,6 +19,7 @@ import (
 	"github.com/typedock/typedock/internal/content"
 	"github.com/typedock/typedock/internal/core"
 	"github.com/typedock/typedock/internal/db"
+	"github.com/typedock/typedock/internal/external"
 	"github.com/typedock/typedock/internal/mail"
 	"github.com/typedock/typedock/internal/media"
 )
@@ -86,6 +87,10 @@ func (nc *NativeContext) RegisterCapabilityHandler(capability string, fn Capabil
 	nc.Manager.RegisterCapabilityHandler(nc.Slug, capability, fn)
 }
 
+func (nc *NativeContext) RegisterSourceProvider(p external.Provider) error {
+	return nc.Manager.registerSourceProvider(nc.Slug, p)
+}
+
 // ThemeSlotOption describes a slot declared by the currently active theme.
 type ThemeSlotOption struct {
 	Key   string
@@ -105,6 +110,7 @@ type Manager struct {
 	Components     *component.Registry
 	Slots          *component.SlotService
 	Mail           *mail.Service
+	External       *external.Service
 	ListThemeSlots func() []ThemeSlotOption
 	Cache          *Cache
 	Logger         *slog.Logger
@@ -117,7 +123,8 @@ type Manager struct {
 	adminRoutes    []registeredRoute
 	adminMenus     []AdminMenuItem
 	redirects      []registeredRedirect
-	pluginCompKeys map[string][]string
+	pluginCompKeys        map[string][]string
+	pluginSourceProviders map[string][]string
 	capabilities   map[string]registeredCapability
 }
 
@@ -141,7 +148,8 @@ func NewManager(cfg *core.Config, database *db.DB, site *content.SiteService, po
 		natives:        make(map[string]NativePlugin),
 		activeJS:       make(map[string]*JSRuntime),
 		loadErrors:     make(map[string]string),
-		pluginCompKeys: make(map[string][]string),
+		pluginCompKeys:        make(map[string][]string),
+		pluginSourceProviders: make(map[string][]string),
 		capabilities:   make(map[string]registeredCapability),
 	}
 }
@@ -276,6 +284,7 @@ func (m *Manager) BootAll() {
 			continue
 		}
 		if err := m.bootOne(man); err != nil {
+			m.unregisterPluginSourceProviders(slug)
 			m.setLoadError(slug, err.Error())
 			if m.Logger != nil {
 				m.Logger.Error("failed to boot plugin", "plugin", slug, "err", err)
@@ -294,6 +303,12 @@ func (m *Manager) resetRuntimeState() {
 	for _, keys := range m.pluginCompKeys {
 		compKeys = append(compKeys, keys...)
 	}
+	sourceProvidersByOwner := make(map[string][]string, len(m.pluginSourceProviders))
+	for slug, keys := range m.pluginSourceProviders {
+		cp := make([]string, len(keys))
+		copy(cp, keys)
+		sourceProvidersByOwner[slug] = cp
+	}
 	for _, np := range m.natives {
 		_ = np.Shutdown()
 	}
@@ -304,12 +319,20 @@ func (m *Manager) resetRuntimeState() {
 	m.adminMenus = nil
 	m.redirects = nil
 	m.pluginCompKeys = make(map[string][]string)
+	m.pluginSourceProviders = make(map[string][]string)
 	m.capabilities = make(map[string]registeredCapability)
 	m.mu.Unlock()
 
 	if m.Components != nil {
 		for _, k := range compKeys {
 			m.Components.Unregister(k)
+		}
+	}
+	if m.External != nil {
+		for slug, keys := range sourceProvidersByOwner {
+			for _, k := range keys {
+				_ = m.External.UnregisterProvider(slug, k)
+			}
 		}
 	}
 }
@@ -494,6 +517,69 @@ func (m *Manager) BindMailProvider(mailSvc *mail.Service) {
 			}
 		}
 		return nil
+	}
+}
+
+// BindExternalService wires external.Service into the plugin manager so plugins
+// can register custom External Source providers via ctx.registerSourceProvider().
+func (m *Manager) BindExternalService(extSvc *external.Service) {
+	if m == nil {
+		return
+	}
+	m.External = extSvc
+}
+
+func (m *Manager) registerSourceProvider(pluginSlug string, p external.Provider) error {
+	pluginSlug = strings.TrimSpace(pluginSlug)
+	if pluginSlug == "" {
+		return errors.New("plugin slug is required to register a source provider")
+	}
+	if p == nil {
+		return errors.New("source provider is nil")
+	}
+	key := strings.TrimSpace(p.Info().Key)
+	if key == "" {
+		return errors.New("source provider key is required")
+	}
+
+	m.mu.Lock()
+	for owner, keys := range m.pluginSourceProviders {
+		for _, existingKey := range keys {
+			if existingKey == key {
+				m.mu.Unlock()
+				return fmt.Errorf("source provider %q is already registered by plugin %q", key, owner)
+			}
+		}
+	}
+	m.mu.Unlock()
+
+	if m.External != nil {
+		if err := m.External.RegisterPluginProvider(pluginSlug, p); err != nil {
+			return err
+		}
+	}
+	m.mu.Lock()
+	if m.pluginSourceProviders == nil {
+		m.pluginSourceProviders = make(map[string][]string)
+	}
+	m.pluginSourceProviders[pluginSlug] = append(m.pluginSourceProviders[pluginSlug], key)
+	m.mu.Unlock()
+	return nil
+}
+
+func (m *Manager) unregisterPluginSourceProviders(pluginSlug string) {
+	pluginSlug = strings.TrimSpace(pluginSlug)
+	if pluginSlug == "" {
+		return
+	}
+	m.mu.Lock()
+	keys := m.pluginSourceProviders[pluginSlug]
+	delete(m.pluginSourceProviders, pluginSlug)
+	m.mu.Unlock()
+	if m.External != nil {
+		for _, k := range keys {
+			_ = m.External.UnregisterProvider(pluginSlug, k)
+		}
 	}
 }
 

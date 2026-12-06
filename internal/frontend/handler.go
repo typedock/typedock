@@ -52,10 +52,8 @@ func (h *Handler) Register(mux *http.ServeMux) {
 	mux.HandleFunc("GET /tag/{slug}", h.handleTag)
 	mux.HandleFunc("GET /author/{slug}", h.handleAuthor)
 	mux.HandleFunc("GET /page/{page}", h.handleHomePaged)
-	mux.HandleFunc("GET /sources/{slug}", h.handleExternalSourceList)
-	mux.HandleFunc("GET /sources/{slug}/{item}", h.handleExternalSourceDetail)
 
-	// Catch-all dispatcher for /, /{postsSlug}, /{postsSlug}/{slug}, /{postsSlug}/{slug}.md, and /{pageSlug}
+	// Catch-all dispatcher for /, /{postsSlug}, /{postsSlug}/{slug}, /{postsSlug}/{slug}.md, /{pageSlug}, and mounted external sources
 	mux.HandleFunc("GET /", h.handleCatchAll)
 }
 
@@ -150,6 +148,11 @@ func (h *Handler) handleCatchAll(w http.ResponseWriter, r *http.Request) {
 
 	// Static pages (including nested /parent/child paths)
 	if h.tryServeStaticPage(w, r, p) {
+		return
+	}
+
+	// Mounted External Sources (longest-prefix match; published static pages take exact-match precedence)
+	if h.tryServeExternalSource(w, r, "/"+p) {
 		return
 	}
 

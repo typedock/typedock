@@ -1,6 +1,7 @@
 package cache
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -24,18 +25,21 @@ const (
 	defaultStaleRetryWindow = 30 * time.Second
 )
 
-// FetchOptions configures a cached HTTP GET request.
+// FetchOptions configures a cached HTTP request (GET by default; POST supported for read-only GraphQL/query APIs).
 type FetchOptions struct {
-	Namespace   string
-	URL         string
-	Accept      string
-	UserAgent   string
-	Headers     map[string]string
-	TTL         time.Duration
-	StaleGrace  time.Duration // Additional window past TTL to keep stale data for ETag & stale-if-error
-	MaxBytes    int64
-	BypassCache bool         // Skip reading/writing cache (e.g. connectivity tests)
-	Client      *http.Client // Optional per-request client override
+	Namespace       string
+	Method          string // Defaults to http.MethodGet
+	URL             string
+	Accept          string
+	UserAgent       string
+	Headers         map[string]string
+	Body            []byte
+	TTL             time.Duration
+	StaleGrace      time.Duration // Additional window past TTL to keep stale data for ETag & stale-if-error
+	MaxBytes        int64
+	BypassCache     bool         // Skip reading/writing cache (e.g. connectivity tests or OAuth token refresh)
+	ForceRevalidate bool         // Skip TTL fast-path, revalidate upstream with ETag/Last-Modified, persist fresh entry, keep stale-if-error
+	Client          *http.Client // Optional per-request client override
 }
 
 // FetchResult holds the response body and cache diagnostic flags.
@@ -50,7 +54,7 @@ type FetchResult struct {
 	Stale        bool // Served stale cached body because upstream request failed (stale-if-error)
 }
 
-// HTTPFetcher performs cached HTTP GET requests backed by L1+L2 Store, singleflight
+// HTTPFetcher performs cached HTTP requests backed by L1+L2 Store, singleflight
 // request coalescing, conditional ETag/Last-Modified validation (304), and stale-if-error fallback.
 type HTTPFetcher struct {
 	Store              *Store
@@ -114,10 +118,20 @@ func (f *HTTPFetcher) resolveStaleGrace(ttl, grace time.Duration) time.Duration 
 	return computed
 }
 
-// buildCacheKey hashes URL, Accept header, and sorted request headers (without ever storing raw credentials).
+func resolveMethod(method string) string {
+	m := strings.ToUpper(strings.TrimSpace(method))
+	if m == "" {
+		return http.MethodGet
+	}
+	return m
+}
+
+// buildCacheKey hashes method, URL, Accept header, sorted request headers, and body
+// (without ever storing raw credentials on disk).
 func buildCacheKey(opts FetchOptions) string {
 	h := sha256.New()
-	_, _ = h.Write([]byte("GET\n"))
+	_, _ = h.Write([]byte(resolveMethod(opts.Method)))
+	_, _ = h.Write([]byte("\n"))
 	_, _ = h.Write([]byte(opts.URL))
 	_, _ = h.Write([]byte("\naccept:"))
 	_, _ = h.Write([]byte(opts.Accept))
@@ -146,7 +160,16 @@ func buildCacheKey(opts FetchOptions) string {
 			_, _ = h.Write([]byte(normVals[k]))
 		}
 	}
+	if len(opts.Body) > 0 {
+		_, _ = h.Write([]byte("\nbody:"))
+		_, _ = h.Write(opts.Body)
+	}
 	return "http:" + hex.EncodeToString(h.Sum(nil))
+}
+
+// Do executes a cached HTTP request according to opts (alias of Get for clarity with POST/GraphQL requests).
+func (f *HTTPFetcher) Do(ctx context.Context, opts FetchOptions) (*FetchResult, error) {
+	return f.Get(ctx, opts)
 }
 
 // Get retrieves the target URL with L1+L2 caching, singleflight coalescing, ETag/Last-Modified
@@ -169,22 +192,26 @@ func (f *HTTPFetcher) Get(ctx context.Context, opts FetchOptions) (*FetchResult,
 	ttl := f.resolveTTL(opts.TTL)
 	grace := f.resolveStaleGrace(ttl, opts.StaleGrace)
 
-	// Fast path: L1/L2 fresh hit
-	if ent, state := f.Store.Get(ns, cacheKey); state == LookupFresh {
-		return entryToResult(ent, true, false, false), nil
+	// Fast path: L1/L2 fresh hit (skipped when ForceRevalidate is set)
+	if !opts.ForceRevalidate {
+		if ent, state := f.Store.Get(ns, cacheKey); state == LookupFresh {
+			return entryToResult(ent, true, false, false), nil
+		}
 	}
 
 	// Coalesce concurrent upstream fetches for the exact same (namespace, key)
 	sfKey := ns + ":" + cacheKey
+	if opts.ForceRevalidate {
+		sfKey += ":reval"
+	}
 	val, err, _ := f.sf.Do(sfKey, func() (any, error) {
-		// Double-check after entering singleflight in case another caller just refreshed it
 		ent, state := f.Store.Get(ns, cacheKey)
-		if state == LookupFresh {
+		if !opts.ForceRevalidate && state == LookupFresh {
 			return entryToResult(ent, true, false, false), nil
 		}
 
 		var staleEnt *Entry
-		if state == LookupStale {
+		if state == LookupStale || (opts.ForceRevalidate && state == LookupFresh) {
 			staleEnt = ent
 		}
 
@@ -241,7 +268,12 @@ func (f *HTTPFetcher) Get(ctx context.Context, opts FetchOptions) (*FetchResult,
 }
 
 func (f *HTTPFetcher) doUpstream(ctx context.Context, opts FetchOptions, staleEnt *Entry, maxBytes int64) (*FetchResult, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, opts.URL, nil)
+	method := resolveMethod(opts.Method)
+	var bodyReader io.Reader
+	if len(opts.Body) > 0 {
+		bodyReader = bytes.NewReader(opts.Body)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, opts.URL, bodyReader)
 	if err != nil {
 		return nil, err
 	}
@@ -256,7 +288,7 @@ func (f *HTTPFetcher) doUpstream(ctx context.Context, opts FetchOptions, staleEn
 			req.Header.Set(k, v)
 		}
 	}
-	if staleEnt != nil {
+	if staleEnt != nil && method == http.MethodGet {
 		if staleEnt.ETag != "" && req.Header.Get("If-None-Match") == "" {
 			req.Header.Set("If-None-Match", staleEnt.ETag)
 		}

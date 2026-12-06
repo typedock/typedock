@@ -26,6 +26,7 @@ import (
 	"github.com/typedock/typedock/internal/content"
 	"github.com/typedock/typedock/internal/core"
 	"github.com/typedock/typedock/internal/db"
+	embedpkg "github.com/typedock/typedock/internal/embed"
 	"github.com/typedock/typedock/internal/external"
 	"github.com/typedock/typedock/internal/frontend"
 	"github.com/typedock/typedock/internal/mail"
@@ -324,14 +325,37 @@ func buildApp(
 		Site:       siteSvc,
 	})
 	cacheStore := cache.NewStore(filepath.Join(cfg.DataDir, "cache"))
-	httpFetcher := cache.NewHTTPFetcher(cacheStore, core.NewSafeHTTPClient(10*time.Second), logger)
+	extClient := core.NewSafeHTTPClient(10 * time.Second)
+	if externalHTTPClientOverride != nil {
+		extClient = externalHTTPClientOverride
+	}
+	httpFetcher := cache.NewHTTPFetcher(cacheStore, extClient, logger)
 	extSvc := external.NewServiceWithFetcher(database, cfg.AppKey, httpFetcher)
+	extSvc.BasePath = cfg.AppBasePath
+
+	embedLoader := embedpkg.NewLoader(cfg.EmbedsDir)
+	embedSvc := embedpkg.NewService(database, embedLoader, cacheStore)
+	embedRenderer := &embedpkg.Renderer{
+		Loader:        embedLoader,
+		Cache:         cacheStore,
+		Site:          siteSvc,
+		Posts:         postSvc,
+		Categories:    catSvc,
+		Tags:          tagSvc,
+		ThemeLoader:   themeLoader,
+		ThemeSettings: themeSettings,
+	}
+	postSvc.OnChange = func() {
+		embedSvc.ClearCache()
+	}
 	extSvc.RegisterComponent(compRegistry)
 	compRenderer := component.NewRenderer(compRegistry, slotSvc, themeEngine)
 
 	mailSvc := mail.NewService(siteSvc, cfg.AppKey)
 	pluginMgr := plugin.NewManager(cfg, database, siteSvc, postSvc, catSvc, tagSvc, mediaSvc, compRegistry, logger)
 	pluginMgr.BindMailProvider(mailSvc)
+	pluginMgr.BindExternalService(extSvc)
+	queueSvc.ExternalRefresh = extSvc.RefreshDueSources
 	pluginMgr.ListThemeSlots = func() []plugin.ThemeSlotOption {
 		m, err := themeLoader.Active()
 		if err != nil || m == nil {
@@ -367,6 +391,8 @@ func buildApp(
 		Slots:          slotSvc,
 		Plugins:        pluginMgr,
 		External:       extSvc,
+		Embeds:         embedSvc,
+		EmbedLoader:    embedLoader,
 		HTTPFetcher:    httpFetcher,
 		Queue:          queueSvc,
 		Mail:           mailSvc,
@@ -377,6 +403,7 @@ func buildApp(
 	}
 
 	seoSvc := seo.NewService(cfg, siteSvc, postSvc, catSvc, tagSvc)
+	seoSvc.External = extSvc
 
 	frontendHandler := &frontend.Handler{
 		Config:     cfg,
@@ -413,10 +440,19 @@ func buildApp(
 		Media:       mediaSvc,
 		ThemeLoader: themeLoader,
 		Components:  compRegistry,
+		External:    extSvc,
 	}
+	embedHandler := &embedpkg.Handler{
+		Config:   cfg,
+		Service:  embedSvc,
+		Renderer: embedRenderer,
+		Auth:     authSvc,
+	}
+
 	apiHandler.Register(mux)
 	adminHandler.Register(mux)
 	seoSvc.Register(mux)
+	embedHandler.Register(mux)
 	frontendHandler.Register(mux)
 
 	var handler http.Handler = mux
@@ -476,10 +512,25 @@ func runCLI(cmd string, cfg *core.Config, database *db.DB, email, pass string, d
 		if _, err := database.Migrate(); err != nil {
 			return err
 		}
+		siteSvc := content.NewSiteService(database)
 		postSvc := content.NewPostService(database)
+		catSvc := content.NewCategoryService(database)
+		tagSvc := content.NewTagService(database)
 		authSvc := auth.NewService(database, cfg.SessionSecret)
+		mediaSvc := media.NewService(database, cfg.UploadsDir(), cfg.UploadMaxBytes)
+
+		cacheStore := cache.NewStore(filepath.Join(cfg.DataDir, "cache"))
+		httpFetcher := cache.NewHTTPFetcher(cacheStore, core.NewSafeHTTPClient(10*time.Second), slog.Default())
+		extSvc := external.NewServiceWithFetcher(database, cfg.AppKey, httpFetcher)
+		extSvc.BasePath = cfg.AppBasePath
+		pluginMgr := plugin.NewManager(cfg, database, siteSvc, postSvc, catSvc, tagSvc, mediaSvc, component.NewRegistry(), slog.Default())
+		pluginMgr.BindExternalService(extSvc)
+		native.RegisterAll(pluginMgr)
+		pluginMgr.BootAll()
+
 		q := queue.New(database, slog.Default())
 		q.RegisterDefaults(postSvc, authSvc)
+		q.ExternalRefresh = extSvc.RefreshDueSources
 
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 		defer cancel()
@@ -488,8 +539,8 @@ func runCLI(cmd string, cfg *core.Config, database *db.DB, email, pass string, d
 			return err
 		}
 		_ = authSvc.PruneExpiredSessions()
-		fmt.Printf("Queue work complete: published_scheduled=%d processed=%d succeeded=%d failed=%d\n",
-			res.PublishedScheduled, res.Processed, res.Succeeded, res.Failed)
+		fmt.Printf("Queue work complete: published_scheduled=%d processed=%d succeeded=%d failed=%d external_refreshed=%d external_refresh_failed=%d\n",
+			res.PublishedScheduled, res.Processed, res.Succeeded, res.Failed, res.ExternalRefreshed, res.ExternalRefreshFailed)
 		return nil
 	case "check-update":
 		if _, err := database.Migrate(); err != nil {
@@ -568,3 +619,5 @@ func resolveRootDir(explicit string) string {
 	}
 	return "."
 }
+
+var externalHTTPClientOverride *http.Client

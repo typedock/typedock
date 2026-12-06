@@ -42,10 +42,12 @@ type HandlerFunc func(ctx context.Context, payload []byte) error
 
 // TickResult summarizes a single worker tick run.
 type TickResult struct {
-	Processed          int   `json:"processed"`
-	Succeeded          int   `json:"succeeded"`
-	Failed             int   `json:"failed"`
-	PublishedScheduled int64 `json:"published_scheduled"`
+	Processed             int   `json:"processed"`
+	Succeeded             int   `json:"succeeded"`
+	Failed                int   `json:"failed"`
+	PublishedScheduled    int64 `json:"published_scheduled"`
+	ExternalRefreshed     int   `json:"external_refreshed"`
+	ExternalRefreshFailed int   `json:"external_refresh_failed"`
 }
 
 // Stats reports queue depth by job status.
@@ -65,7 +67,8 @@ type Queue struct {
 	MaxAttempts int
 	LeaseTime   time.Duration
 	BackoffBase time.Duration
-	HTTPClient  *http.Client
+	HTTPClient      *http.Client
+	ExternalRefresh func(ctx context.Context) (refreshed int, failed int, err error)
 
 	posts *content.PostService
 	auth  *auth.Service
@@ -350,6 +353,17 @@ func (q *Queue) Tick(ctx context.Context, maxJobs int) (TickResult, error) {
 			}
 		} else {
 			q.logger.Warn("scheduled publish check failed", "err", err)
+		}
+	}
+
+	if q.ExternalRefresh != nil && ctx.Err() == nil {
+		refreshed, failed, err := q.ExternalRefresh(ctx)
+		res.ExternalRefreshed = refreshed
+		res.ExternalRefreshFailed = failed
+		if err != nil {
+			q.logger.Warn("external source refresh check failed", "err", err)
+		} else if refreshed > 0 || failed > 0 {
+			q.logger.Info("external source scheduled refresh", "refreshed", refreshed, "failed", failed)
 		}
 	}
 

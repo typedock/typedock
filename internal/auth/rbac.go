@@ -46,12 +46,13 @@ var permissions = map[string][]string{
 	"media:manage_own": {"admin", "editor", "author", "contributor"},
 	"media:delete_own": {"admin", "editor", "author", "contributor"},
 
-	// Menus, Categories, Tags, Redirects, Slots
+	// Menus, Categories, Tags, Redirects, Slots, Embeds
 	"menus:manage":      {"admin", "editor"},
 	"categories:manage": {"admin", "editor"},
 	"tags:manage":       {"admin", "editor", "author"},
 	"redirects:manage":  {"admin", "editor"},
 	"slots:manage":      {"admin", "editor"},
+	"embeds:manage":     {"admin", "editor"},
 
 	// Content capabilities
 	"content:unfiltered_html": {"admin", "editor"},

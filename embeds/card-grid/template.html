@@ -1,0 +1,39 @@
+<div class="td-embed td-embed-card-grid">
+  {% if items %}
+  <div class="td-card-grid">
+    {% for item in items %}
+    <article class="td-card">
+      <a class="td-card-link" href="{{ item.url }}" target="_blank" rel="noopener noreferrer">
+        <div class="td-card-media">
+          {% if item.thumbnail %}
+          <img class="td-card-img" src="{{ item.thumbnail }}" alt="{{ item.title }}" loading="lazy" decoding="async">
+          {% else %}
+          <div class="td-card-placeholder" aria-hidden="true">
+            <span>{{ site.name|default:"News" }}</span>
+          </div>
+          {% endif %}
+        </div>
+        <div class="td-card-body">
+          {% if style.show_date or style.show_category %}
+          <div class="td-card-meta">
+            {% if style.show_category and item.primary_category %}
+            <span class="td-card-badge">{{ item.primary_category }}</span>
+            {% endif %}
+            {% if style.show_date and item.date %}
+            <time class="td-card-date" datetime="{{ item.date }}">{{ item.date }}</time>
+            {% endif %}
+          </div>
+          {% endif %}
+          <h3 class="td-card-title">{{ item.title }}</h3>
+          {% if style.show_excerpt and item.excerpt %}
+          <p class="td-card-excerpt">{{ item.excerpt }}</p>
+          {% endif %}
+        </div>
+      </a>
+    </article>
+    {% endfor %}
+  </div>
+  {% else %}
+  <p class="td-embed-empty">No items to display.</p>
+  {% endif %}
+</div>
