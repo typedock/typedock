@@ -3,6 +3,7 @@ package native
 import (
 	"encoding/json"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"html"
 	"io"
@@ -142,15 +143,21 @@ func (p *WordPressImportPlugin) ImportWXR(r io.Reader, authorID string) (*WordPr
 			CategoryIDs: catIDs,
 			TagIDs:      tagIDs,
 		})
+		var postID string
 		if err != nil {
 			report.Errors = append(report.Errors, fmt.Sprintf("%q: %v", item.Title, err))
-			continue
+			var partial *content.PartialPostSaveError
+			if !errors.As(err, &partial) {
+				continue
+			}
+			postID = partial.PostID
+		} else {
+			postID = post.ID
 		}
-
 		if item.PostID != "" {
 			_, _ = p.ctx.DB.Exec(
 				`UPDATE posts SET external_source = 'wordpress', external_id = ?, import_batch_id = ? WHERE id = ?`,
-				item.PostID, report.BatchID, post.ID,
+				item.PostID, report.BatchID, postID,
 			)
 		}
 		report.Imported++

@@ -2,6 +2,7 @@ package api
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strconv"
 	"strings"
@@ -273,11 +274,7 @@ func (h *Handler) handleContentCreate(w http.ResponseWriter, r *http.Request, u 
 		Robots:          strings.TrimSpace(strVal(payload.Robots)),
 		SaveRevision:    true,
 	})
-	if err != nil {
-		writeJSONError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	writeJSON(w, http.StatusCreated, map[string]any{"data": created})
+	writePostSaveResponse(w, http.StatusCreated, created, err)
 }
 
 func (h *Handler) handleContentUpdate(w http.ResponseWriter, r *http.Request, u *auth.User, k *auth.APIKey, postType string) {
@@ -401,11 +398,23 @@ func (h *Handler) handleContentUpdate(w http.ResponseWriter, r *http.Request, u 
 		Robots:          robots,
 		SaveRevision:    true,
 	})
-	if err != nil {
+	writePostSaveResponse(w, http.StatusOK, updated, err)
+}
+
+// A partial save is a persisted resource, not a failed creation to retry. Keep
+// its ID available even when the final reload could not populate data.
+func writePostSaveResponse(w http.ResponseWriter, status int, post *content.Post, err error) {
+	var partial *content.PartialPostSaveError
+	if err != nil && !errors.As(err, &partial) {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"data": updated})
+	response := map[string]any{"data": post}
+	if partial != nil {
+		response["saved_id"] = partial.PostID
+		response["warnings"] = []string{partial.Error()}
+	}
+	writeJSON(w, status, response)
 }
 
 func (h *Handler) handleContentDelete(w http.ResponseWriter, r *http.Request, u *auth.User, k *auth.APIKey, postType string) {

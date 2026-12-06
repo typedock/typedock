@@ -2,6 +2,7 @@ package admin
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -429,6 +430,11 @@ func (h *Handler) handlePostCreate(w http.ResponseWriter, r *http.Request) {
 	p, err := h.Posts.Create(in)
 	if err != nil {
 		setFlash(w, r, "error", err.Error())
+		var partial *content.PartialPostSaveError
+		if errors.As(err, &partial) {
+			http.Redirect(w, r, core.URL(r.Context(), "/admin/posts/"+partial.PostID+"/edit"), http.StatusFound)
+			return
+		}
 		newPath := "/admin/posts/new"
 		if in.PostType == "page" {
 			newPath = "/admin/pages/new"

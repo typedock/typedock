@@ -96,6 +96,20 @@ type PostInput struct {
 	SaveRevision    bool
 }
 
+// PartialPostSaveError means the post itself was saved, but related writes or the
+// final reload failed. Callers must retain PostID instead of retrying Create.
+// The returned *Post may be nil if the reload failed.
+type PartialPostSaveError struct {
+	PostID string
+	Err    error
+}
+
+func (e *PartialPostSaveError) Error() string {
+	return fmt.Sprintf("Content saved (ID: %s), but some related data could not be saved or loaded: %v", e.PostID, e.Err)
+}
+
+func (e *PartialPostSaveError) Unwrap() error { return e.Err }
+
 type PostService struct {
 	db       *db.DB
 	OnChange func()
@@ -367,19 +381,7 @@ func (s *PostService) Create(in PostInput) (*Post, error) {
 		return nil, err
 	}
 
-	if err := s.syncCategories(id, in.CategoryIDs); err != nil {
-		return nil, err
-	}
-	if err := s.syncTags(id, in.TagIDs); err != nil {
-		return nil, err
-	}
-	_ = s.upsertSEOMeta(postType, id, in.OGImageID, in.SEOTitle, in.MetaDescription, in.CanonicalURL, in.Robots)
-	if in.SaveRevision {
-		_ = s.createRevision(id, in.Title, in.Body, in.BodyMarkdown, in.AuthorID)
-	}
-	s.notifyChange()
-
-	return s.GetByID(id)
+	return s.finishPostSave(id, postType, in)
 }
 
 // Update updates an existing post or page and optionally appends a revision.
@@ -457,23 +459,44 @@ func (s *PostService) Update(id string, in PostInput) (*Post, error) {
 		s.cascadeChildPageSlugs(id, existing.Slug, slug)
 	}
 
+	in.Title = title
+	return s.finishPostSave(id, postType, in)
+}
+
+// finishPostSave runs independent follow-up writes even if one fails. The post
+// has already been persisted, so revisions and cache invalidation must still run.
+func (s *PostService) finishPostSave(id, postType string, in PostInput) (*Post, error) {
+	var failures []error
 	if in.CategoryIDs != nil {
 		if err := s.syncCategories(id, in.CategoryIDs); err != nil {
-			return nil, err
+			failures = append(failures, fmt.Errorf("save categories: %w", err))
 		}
 	}
 	if in.TagIDs != nil {
 		if err := s.syncTags(id, in.TagIDs); err != nil {
-			return nil, err
+			failures = append(failures, fmt.Errorf("save tags: %w", err))
 		}
 	}
-	_ = s.upsertSEOMeta(postType, id, in.OGImageID, in.SEOTitle, in.MetaDescription, in.CanonicalURL, in.Robots)
+	if err := s.upsertSEOMeta(postType, id, in.OGImageID, in.SEOTitle, in.MetaDescription, in.CanonicalURL, in.Robots); err != nil {
+		failures = append(failures, fmt.Errorf("save SEO metadata: %w", err))
+	}
 	if in.SaveRevision {
-		_ = s.createRevision(id, title, in.Body, in.BodyMarkdown, in.AuthorID)
+		if err := s.createRevision(id, in.Title, in.Body, in.BodyMarkdown, in.AuthorID); err != nil {
+			failures = append(failures, fmt.Errorf("save revision: %w", err))
+		}
 	}
 	s.notifyChange()
 
-	return s.GetByID(id)
+	p, err := s.GetByID(id)
+	if err != nil {
+		failures = append(failures, fmt.Errorf("reload saved content: %w", err))
+	} else if p == nil {
+		failures = append(failures, errors.New("saved content no longer exists"))
+	}
+	if err := errors.Join(failures...); err != nil {
+		return p, &PartialPostSaveError{PostID: id, Err: err}
+	}
+	return p, nil
 }
 
 // Autosave updates title, body, and excerpt for the given post and records a revision.
