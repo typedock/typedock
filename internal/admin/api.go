@@ -152,9 +152,9 @@ func (h *Handler) handleAPIOGP(w http.ResponseWriter, r *http.Request) {
 	}
 	doc := string(bodyBytes)
 
-	title := firstNonEmpty(extractMeta(doc, "property", "og:title"), extractMeta(doc, "name", "twitter:title"), extractHTMLTitle(doc), parsed.Host)
-	desc := firstNonEmpty(extractMeta(doc, "property", "og:description"), extractMeta(doc, "name", "description"))
-	image := resolveRelURL(parsed, firstNonEmpty(extractMeta(doc, "property", "og:image"), extractMeta(doc, "name", "twitter:image")))
+	title := core.FirstNonEmpty(extractMeta(doc, "property", "og:title"), extractMeta(doc, "name", "twitter:title"), extractHTMLTitle(doc), parsed.Host)
+	desc := core.FirstNonEmpty(extractMeta(doc, "property", "og:description"), extractMeta(doc, "name", "description"))
+	image := resolveRelURL(parsed, core.FirstNonEmpty(extractMeta(doc, "property", "og:image"), extractMeta(doc, "name", "twitter:image")))
 	favicon := parsed.Scheme + "://" + parsed.Host + "/favicon.ico"
 
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -258,13 +258,4 @@ func resolveRelURL(base *url.URL, raw string) string {
 		return ""
 	}
 	return resolved.String()
-}
-
-func firstNonEmpty(vals ...string) string {
-	for _, v := range vals {
-		if strings.TrimSpace(v) != "" {
-			return v
-		}
-	}
-	return ""
 }

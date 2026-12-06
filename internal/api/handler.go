@@ -169,17 +169,6 @@ type contentPayload struct {
 	Robots          *string  `json:"robots"`
 }
 
-func sanitizeCanonicalURL(raw string) string {
-	s := strings.TrimSpace(raw)
-	if s == "" {
-		return ""
-	}
-	if strings.HasPrefix(s, "https://") || strings.HasPrefix(s, "http://") || (strings.HasPrefix(s, "/") && !strings.HasPrefix(s, "//")) {
-		return s
-	}
-	return ""
-}
-
 func (h *Handler) handleContentList(w http.ResponseWriter, r *http.Request, postType string) {
 	q := r.URL.Query()
 	limit, _ := strconv.Atoi(q.Get("limit"))
@@ -280,7 +269,7 @@ func (h *Handler) handleContentCreate(w http.ResponseWriter, r *http.Request, u 
 		OGImageID:       strVal(payload.OGImageID),
 		SEOTitle:        strVal(payload.SEOTitle),
 		MetaDescription: strVal(payload.MetaDescription),
-		CanonicalURL:    sanitizeCanonicalURL(strVal(payload.CanonicalURL)),
+		CanonicalURL:    core.SanitizeLinkURL(strVal(payload.CanonicalURL)),
 		Robots:          strings.TrimSpace(strVal(payload.Robots)),
 		SaveRevision:    true,
 	})
@@ -360,7 +349,7 @@ func (h *Handler) handleContentUpdate(w http.ResponseWriter, r *http.Request, u 
 	}
 	canonicalURL := existing.CanonicalURL
 	if payload.CanonicalURL != nil {
-		canonicalURL = sanitizeCanonicalURL(*payload.CanonicalURL)
+		canonicalURL = core.SanitizeLinkURL(*payload.CanonicalURL)
 	}
 	robots := existing.Robots
 	if payload.Robots != nil {

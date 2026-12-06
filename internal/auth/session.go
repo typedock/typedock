@@ -398,13 +398,13 @@ func (s *Service) UpdateUser(id string, name, displayName, email, slug, role, bi
 		_, err = s.db.Exec(`
 			UPDATE users SET name = ?, display_name = ?, email = ?, slug = ?, role = ?, bio = ?, website_url = ?, password_hash = ?, updated_at = ?
 			WHERE id = ?
-		`, name, nullIfEmpty(displayName), strings.ToLower(strings.TrimSpace(email)), nullIfEmpty(slug), role, nullIfEmpty(bio), nullIfEmpty(websiteURL), hash, now, id)
+		`, name, core.NullIfBlank(displayName), strings.ToLower(strings.TrimSpace(email)), core.NullIfBlank(slug), role, core.NullIfBlank(bio), core.NullIfBlank(websiteURL), hash, now, id)
 		return err
 	}
 	_, err := s.db.Exec(`
 		UPDATE users SET name = ?, display_name = ?, email = ?, slug = ?, role = ?, bio = ?, website_url = ?, updated_at = ?
 		WHERE id = ?
-	`, name, nullIfEmpty(displayName), strings.ToLower(strings.TrimSpace(email)), nullIfEmpty(slug), role, nullIfEmpty(bio), nullIfEmpty(websiteURL), now, id)
+	`, name, core.NullIfBlank(displayName), strings.ToLower(strings.TrimSpace(email)), core.NullIfBlank(slug), role, core.NullIfBlank(bio), core.NullIfBlank(websiteURL), now, id)
 	return err
 }
 
@@ -425,13 +425,6 @@ func randomHex(nBytes int) (string, error) {
 		return "", err
 	}
 	return hex.EncodeToString(b), nil
-}
-
-func nullIfEmpty(s string) any {
-	if strings.TrimSpace(s) == "" {
-		return nil
-	}
-	return s
 }
 
 func slugifyBasic(s string) string {

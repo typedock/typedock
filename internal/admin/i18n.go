@@ -976,7 +976,7 @@ func (h *Handler) handleSetLocale(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 	ref := r.FormValue("redirect")
-	if ref == "" || !strings.HasPrefix(ref, "/") || strings.HasPrefix(ref, "//") {
+	if !core.IsLocalPath(ref) {
 		ref = core.URL(r.Context(), "/admin/dashboard")
 	}
 	http.Redirect(w, r, ref, http.StatusFound)
