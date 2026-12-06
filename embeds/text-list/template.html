@@ -1,0 +1,22 @@
+<div class="td-embed td-embed-text-list">
+  {% if items %}
+  <ul class="td-text-list" role="list">
+    {% for item in items %}
+    <li class="td-text-list-item">
+      <a class="td-text-list-link" href="{{ item.url }}" target="_blank" rel="noopener noreferrer">
+        {% if style.show_date and item.date %}
+        <time class="td-text-list-date" datetime="{{ item.date }}">{{ item.date }}</time>
+        {% endif %}
+        {% if style.show_category and item.primary_category %}
+        <span class="td-text-list-badge">{{ item.primary_category }}</span>
+        {% endif %}
+        <span class="td-text-list-title">{{ item.title }}</span>
+        <span class="td-text-list-arrow" aria-hidden="true">↗</span>
+      </a>
+    </li>
+    {% endfor %}
+  </ul>
+  {% else %}
+  <p class="td-embed-empty">No items to display.</p>
+  {% endif %}
+</div>

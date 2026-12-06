@@ -1,0 +1,331 @@
+{% extends "base.html" %}
+{% block title %}{% if is_new %}{{ t('embeds.new_title') }}{% else %}{{ t('embeds.edit_title') }} — {{ embed.Name }}{% endif %}{% endblock %}
+{% block page_title %}{% if is_new %}{{ t('embeds.new_title') }}{% else %}{{ t('embeds.edit_title') }}: {{ embed.Name }}{% endif %}{% endblock %}
+
+{% block content %}
+<div class="mb-4" style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
+    <a href="{{ url('/admin/embeds') }}" class="btn btn-ghost btn-sm">← {{ t('embeds.back_to_list') }}</a>
+    {% if not is_new %}
+    <div style="display:flex;gap:8px;align-items:center">
+        <form method="post" action="{{ url('/admin/embeds/' + embed.ID + '/clear-cache') }}" style="margin:0">
+            <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
+            <input type="hidden" name="redirect" value="/admin/embeds/{{ embed.ID }}/edit">
+            <button type="submit" class="btn btn-ghost btn-sm">{{ t('embeds.clear_cache') }}</button>
+        </form>
+        <form method="post" action="{{ url('/admin/embeds/' + embed.ID + '/delete') }}" onsubmit="return confirm('{{ t('embeds.delete_confirm') }}')" style="margin:0">
+            <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
+            <button type="submit" class="btn btn-danger btn-sm">{{ t('embeds.btn_delete') }}</button>
+        </form>
+    </div>
+    {% endif %}
+</div>
+
+<div style="display:grid;grid-template-columns:minmax(0,1.15fr) minmax(0,1fr);gap:20px;align-items:start">
+    <div>
+        <form method="post" action="{% if is_new %}{{ url('/admin/embeds') }}{% else %}{{ url('/admin/embeds/' + embed.ID) }}{% endif %}">
+            <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
+
+            <div class="card mb-6">
+                <div class="card-header">
+                    <h2 class="text-base font-semibold">{{ t('embeds.section_basic') }}</h2>
+                </div>
+                <div class="card-body">
+                    <div class="form-group mb-4">
+                        <label class="form-label" for="name">{{ t('embeds.field_name') }}</label>
+                        <input id="name" name="name" type="text" required class="form-input" value="{{ embed.Name }}" placeholder="Top Page News">
+                    </div>
+
+                    <div style="display:grid;grid-template-columns:2fr 1fr;gap:12px">
+                        <div class="form-group mb-4">
+                            <label class="form-label" for="slug">{{ t('embeds.field_slug') }}</label>
+                            <input id="slug" name="slug" type="text" class="form-input" value="{{ embed.Slug }}" placeholder="top-news">
+                            <p class="text-xs text-slate-500 mt-1">{{ t('embeds.field_slug_hint') }}</p>
+                        </div>
+                        <div class="form-group mb-4">
+                            <label class="form-label" for="status">{{ t('embeds.field_status') }}</label>
+                            <select id="status" name="status" class="form-input">
+                                <option value="active" {% if embed.Status == "active" %}selected{% endif %}>{{ t('embeds.status_active') }}</option>
+                                <option value="disabled" {% if embed.Status == "disabled" %}selected{% endif %}>{{ t('embeds.status_disabled') }}</option>
+                            </select>
+                        </div>
+                    </div>
+
+                    <div class="form-group">
+                        <label class="form-label" for="template">{{ t('embeds.field_template') }}</label>
+                        <select id="template" name="template" class="form-input">
+                            {% for tpl in templates %}
+                            <option value="{{ tpl.Slug }}" {% if embed.Template == tpl.Slug %}selected{% endif %}>{{ tpl.Name }} ({{ tpl.Slug }}){% if tpl.Description %} — {{ tpl.Description }}{% endif %}</option>
+                            {% endfor %}
+                        </select>
+                    </div>
+                </div>
+            </div>
+
+            <div class="card mb-6">
+                <div class="card-header">
+                    <h2 class="text-base font-semibold">{{ t('embeds.section_source') }}</h2>
+                </div>
+                <div class="card-body">
+                    <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px">
+                        <div class="form-group mb-4">
+                            <label class="form-label" for="source_type">{{ t('embeds.field_source_type') }}</label>
+                            <select id="source_type" name="source_type" class="form-input">
+                                <option value="posts" {% if embed.SourceType == "posts" %}selected{% endif %}>{{ t('embeds.source_posts') }}</option>
+                                <option value="pages" {% if embed.SourceType == "pages" %}selected{% endif %}>{{ t('embeds.source_pages') }}</option>
+                            </select>
+                        </div>
+                        <div class="form-group mb-4">
+                            <label class="form-label" for="count">{{ t('embeds.field_count') }}</label>
+                            <input id="count" name="count" type="number" min="1" max="50" class="form-input" value="{{ embed.SourceConfig.Count }}">
+                        </div>
+                    </div>
+
+                    <div id="embed-source-posts-opts">
+                        <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px">
+                            <div class="form-group mb-2">
+                                <label class="form-label" for="category_slug">{{ t('embeds.field_category') }}</label>
+                                <select id="category_slug" name="category_slug" class="form-input">
+                                    <option value="">{{ t('embeds.option_all') }}</option>
+                                    {% for cat in categories %}
+                                    <option value="{{ cat.Slug }}" {% if embed.SourceConfig.CategorySlug == cat.Slug %}selected{% endif %}>{{ cat.Name }} ({{ cat.Slug }})</option>
+                                    {% endfor %}
+                                </select>
+                            </div>
+                            <div class="form-group mb-2">
+                                <label class="form-label" for="tag_slug">{{ t('embeds.field_tag') }}</label>
+                                <select id="tag_slug" name="tag_slug" class="form-input">
+                                    <option value="">{{ t('embeds.option_all') }}</option>
+                                    {% for tag in tags %}
+                                    <option value="{{ tag.Slug }}" {% if embed.SourceConfig.TagSlug == tag.Slug %}selected{% endif %}>{{ tag.Name }} ({{ tag.Slug }})</option>
+                                    {% endfor %}
+                                </select>
+                            </div>
+                        </div>
+                    </div>
+
+                    <div id="embed-source-pages-opts" style="display:none">
+                        <div class="form-group mb-2">
+                            <label class="form-label" for="parent_id">{{ t('embeds.field_parent_page') }}</label>
+                            <select id="parent_id" name="parent_id" class="form-input">
+                                <option value="">{{ t('embeds.option_all_pages') }}</option>
+                                {% for pg in pages %}
+                                <option value="{{ pg.ID }}" {% if embed.SourceConfig.ParentID == pg.ID %}selected{% endif %}>{{ pg.Title }} (/{{ pg.Slug }})</option>
+                                {% endfor %}
+                            </select>
+                        </div>
+                    </div>
+                </div>
+            </div>
+
+            <div class="card mb-6">
+                <div class="card-header">
+                    <h2 class="text-base font-semibold">{{ t('embeds.section_style') }}</h2>
+                </div>
+                <div class="card-body">
+                    <div class="form-group mb-4">
+                        <label style="display:flex;align-items:center;gap:8px;cursor:pointer;font-size:14px;font-weight:500">
+                            <input type="checkbox" name="inherit_theme_css" value="1" {% if embed.InheritThemeCSS %}checked{% endif %}>
+                            <span>{{ t('embeds.field_inherit_theme') }}</span>
+                        </label>
+                        <p class="text-xs text-slate-500 mt-1">
+                            {{ t('embeds.field_inherit_theme_hint') }}
+                            {% if active_theme_name %}
+                                ({{ active_theme_name }}: {% if theme_has_embeds_css %}<code>assets/embeds.css</code> detected{% else %}tokens only{% endif %})
+                            {% endif %}
+                        </p>
+                    </div>
+
+                    <div class="form-group mb-4" style="display:flex;gap:16px;flex-wrap:wrap">
+                        <label style="display:flex;align-items:center;gap:6px;cursor:pointer;font-size:13px">
+                            <input type="checkbox" name="show_date" value="1" {% if show_date %}checked{% endif %}>
+                            <span>{{ t('embeds.field_show_date') }}</span>
+                        </label>
+                        <label style="display:flex;align-items:center;gap:6px;cursor:pointer;font-size:13px">
+                            <input type="checkbox" name="show_category" value="1" {% if show_category %}checked{% endif %}>
+                            <span>{{ t('embeds.field_show_category') }}</span>
+                        </label>
+                        <label style="display:flex;align-items:center;gap:6px;cursor:pointer;font-size:13px">
+                            <input type="checkbox" name="show_excerpt" value="1" {% if show_excerpt %}checked{% endif %}>
+                            <span>{{ t('embeds.field_show_excerpt') }}</span>
+                        </label>
+                    </div>
+
+                    <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px">
+                        <div class="form-group mb-3">
+                            <label class="form-label" for="accent_color">{{ t('embeds.field_accent_color') }}</label>
+                            <input id="accent_color" name="accent_color" type="text" class="form-input" value="{{ embed.StyleConfig.AccentColor }}" placeholder="#2563eb">
+                        </div>
+                        <div class="form-group mb-3">
+                            <label class="form-label" for="text_color">{{ t('embeds.field_text_color') }}</label>
+                            <input id="text_color" name="text_color" type="text" class="form-input" value="{{ embed.StyleConfig.TextColor }}" placeholder="#0f172a">
+                        </div>
+                        <div class="form-group mb-3">
+                            <label class="form-label" for="bg_color">{{ t('embeds.field_bg_color') }}</label>
+                            <input id="bg_color" name="bg_color" type="text" class="form-input" value="{{ embed.StyleConfig.BgColor }}" placeholder="transparent">
+                        </div>
+                        <div class="form-group mb-3">
+                            <label class="form-label" for="card_bg_color">{{ t('embeds.field_card_bg_color') }}</label>
+                            <input id="card_bg_color" name="card_bg_color" type="text" class="form-input" value="{{ embed.StyleConfig.CardBgColor }}" placeholder="#ffffff">
+                        </div>
+                        <div class="form-group mb-3">
+                            <label class="form-label" for="border_color">{{ t('embeds.field_border_color') }}</label>
+                            <input id="border_color" name="border_color" type="text" class="form-input" value="{{ embed.StyleConfig.BorderColor }}" placeholder="rgba(15, 23, 42, 0.12)">
+                        </div>
+                        <div class="form-group mb-3">
+                            <label class="form-label" for="border_radius">{{ t('embeds.field_border_radius') }}</label>
+                            <input id="border_radius" name="border_radius" type="text" class="form-input" value="{{ embed.StyleConfig.BorderRadius }}" placeholder="10px">
+                        </div>
+                    </div>
+
+                    <div class="form-group mb-4">
+                        <label class="form-label" for="font_family">{{ t('embeds.field_font_family') }}</label>
+                        <input id="font_family" name="font_family" type="text" class="form-input" value="{{ embed.StyleConfig.FontFamily }}" placeholder="Inter, 'Noto Sans JP', sans-serif">
+                    </div>
+
+                    <div class="form-group">
+                        <label class="form-label" for="custom_css">{{ t('embeds.field_custom_css') }}</label>
+                        <textarea id="custom_css" name="custom_css" rows="5" class="form-input" style="font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12.5px" placeholder=".td-text-list-title { font-weight: 600; }">{{ embed.CustomCSS }}</textarea>
+                        <p class="text-xs text-slate-500 mt-1">{{ t('embeds.field_custom_css_hint') }}</p>
+                    </div>
+                </div>
+            </div>
+
+            <div class="card mb-6">
+                <div class="card-header">
+                    <h2 class="text-base font-semibold">{{ t('embeds.section_delivery') }}</h2>
+                </div>
+                <div class="card-body">
+                    <div class="form-group mb-4">
+                        <label class="form-label" for="allowed_origins">{{ t('embeds.field_allowed_origins') }}</label>
+                        <input id="allowed_origins" name="allowed_origins" type="text" class="form-input" value="{{ embed.AllowedOrigins }}" placeholder="*">
+                        <p class="text-xs text-slate-500 mt-1">{{ t('embeds.field_allowed_origins_hint') }}</p>
+                    </div>
+
+                    <div class="form-group">
+                        <label class="form-label" for="cache_ttl_seconds">{{ t('embeds.field_cache_ttl') }}</label>
+                        <input id="cache_ttl_seconds" name="cache_ttl_seconds" type="number" min="0" max="604800" class="form-input" value="{{ embed.CacheTTLSeconds }}">
+                        <p class="text-xs text-slate-500 mt-1">{{ t('embeds.field_cache_ttl_hint') }}</p>
+                    </div>
+                </div>
+            </div>
+
+            <div style="display:flex;gap:10px">
+                <button type="submit" class="btn btn-primary">{% if is_new %}{{ t('embeds.create_btn') }}{% else %}{{ t('embeds.save_btn') }}{% endif %}</button>
+                <a href="{{ url('/admin/embeds') }}" class="btn btn-ghost">{{ t('embeds.btn_cancel') }}</a>
+            </div>
+        </form>
+    </div>
+
+    <div>
+        {% if not is_new %}
+        <div class="card mb-6">
+            <div class="card-header" style="display:flex;align-items:center;justify-content:space-between;gap:8px">
+                <h2 class="text-base font-semibold" style="margin:0">{{ t('embeds.snippet_heading') }}</h2>
+                <button type="button" id="js-copy-embed-code" class="btn btn-sm btn-secondary">{{ t('embeds.copy_code') }}</button>
+            </div>
+            <div class="card-body">
+                <p class="text-xs text-slate-500 mb-2">{{ t('embeds.snippet_hint') }}</p>
+                <pre id="embed-snippet-code" style="margin:0;padding:12px;border-radius:8px;background:#0f172a;color:#e2e8f0;font-size:12px;line-height:1.6;overflow-x:auto"><code>{{ snippet }}</code></pre>
+                <div class="text-xs text-slate-500 mt-3">
+                    iframe URL: <a href="{{ iframe_url }}" target="_blank" rel="noopener"><code>{{ iframe_url }}</code></a>
+                </div>
+            </div>
+        </div>
+
+        <div class="card">
+            <div class="card-header" style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+                <h2 class="text-base font-semibold" style="margin:0">{{ t('embeds.preview_heading') }}</h2>
+                <div style="display:flex;gap:4px">
+                    <button type="button" class="btn btn-sm btn-ghost js-preview-width" data-width="100%">100%</button>
+                    <button type="button" class="btn btn-sm btn-ghost js-preview-width" data-width="580px">580px</button>
+                    <button type="button" class="btn btn-sm btn-ghost js-preview-width" data-width="320px">320px</button>
+                </div>
+            </div>
+            <div class="card-body" style="background:repeating-conic-gradient(#f8fafc 0% 25%, #f1f5f9 0% 50%) 50% / 16px 16px">
+                <div id="embed-preview-shell" style="width:100%;max-width:100%;margin:0 auto;background:#ffffff;border:1px dashed #cbd5e1;border-radius:10px;padding:12px;transition:width 0.2s ease">
+                    <iframe
+                        id="embed-preview-iframe"
+                        src="{{ preview_url }}"
+                        title="Embed Preview"
+                        scrolling="no"
+                        style="width:100%;height:240px;border:0;display:block;overflow:hidden;background:transparent"></iframe>
+                </div>
+            </div>
+        </div>
+        {% else %}
+        <div class="card">
+            <div class="card-header">
+                <h2 class="text-base font-semibold">{{ t('embeds.preview_heading') }}</h2>
+            </div>
+            <div class="card-body">
+                <p class="text-sm text-slate-500" style="margin:0">{{ t('embeds.preview_after_create') }}</p>
+            </div>
+        </div>
+        {% endif %}
+    </div>
+</div>
+
+<script>
+(function(){
+  var srcEl = document.getElementById('source_type');
+  var postsOpts = document.getElementById('embed-source-posts-opts');
+  var pagesOpts = document.getElementById('embed-source-pages-opts');
+  function syncSource() {
+    if (!srcEl || !postsOpts || !pagesOpts) return;
+    var isPages = srcEl.value === 'pages';
+    postsOpts.style.display = isPages ? 'none' : '';
+    pagesOpts.style.display = isPages ? '' : 'none';
+  }
+  if (srcEl) {
+    srcEl.addEventListener('change', syncSource);
+    syncSource();
+  }
+
+  var copyBtn = document.getElementById('js-copy-embed-code');
+  var codeEl = document.getElementById('embed-snippet-code');
+  if (copyBtn && codeEl) {
+    copyBtn.addEventListener('click', function() {
+      var text = codeEl.textContent || '';
+      var orig = copyBtn.textContent;
+      function done() {
+        copyBtn.textContent = '{{ t("embeds.copied") }}';
+        setTimeout(function(){ copyBtn.textContent = orig; }, 1600);
+      }
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text).then(done);
+      } else {
+        var ta = document.createElement('textarea');
+        ta.value = text;
+        document.body.appendChild(ta);
+        ta.select();
+        try { document.execCommand('copy'); } catch (e) {}
+        document.body.removeChild(ta);
+        done();
+      }
+    });
+  }
+
+  var previewIframe = document.getElementById('embed-preview-iframe');
+  var previewShell = document.getElementById('embed-preview-shell');
+  if (previewIframe) {
+    window.addEventListener('message', function(event) {
+      if (event.origin !== window.location.origin) return;
+      if (event.source !== previewIframe.contentWindow) return;
+      var d = event.data;
+      if (!d || d.type !== 'typedock:embed:resize') return;
+      var h = Number(d.height);
+      if (isFinite(h) && h > 0) {
+        previewIframe.style.height = Math.min(20000, Math.ceil(h)) + 'px';
+      }
+    });
+  }
+  var widthBtns = document.querySelectorAll('.js-preview-width');
+  for (var i = 0; i < widthBtns.length; i++) {
+    widthBtns[i].addEventListener('click', function() {
+      if (!previewShell) return;
+      previewShell.style.width = this.getAttribute('data-width') || '100%';
+    });
+  }
+})();
+</script>
+{% endblock %}

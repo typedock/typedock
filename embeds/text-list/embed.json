@@ -1,0 +1,7 @@
+{
+  "name": "Text List",
+  "version": "1.0.0",
+  "description": "Compact single-line news & updates list with date, optional category badge, and title.",
+  "author": "TypeDock",
+  "source_types": ["posts", "pages"]
+}

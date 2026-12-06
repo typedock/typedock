@@ -26,6 +26,7 @@ import (
 	"github.com/typedock/typedock/internal/content"
 	"github.com/typedock/typedock/internal/core"
 	"github.com/typedock/typedock/internal/db"
+	embedpkg "github.com/typedock/typedock/internal/embed"
 	"github.com/typedock/typedock/internal/external"
 	"github.com/typedock/typedock/internal/frontend"
 	"github.com/typedock/typedock/internal/mail"
@@ -326,6 +327,22 @@ func buildApp(
 	cacheStore := cache.NewStore(filepath.Join(cfg.DataDir, "cache"))
 	httpFetcher := cache.NewHTTPFetcher(cacheStore, core.NewSafeHTTPClient(10*time.Second), logger)
 	extSvc := external.NewServiceWithFetcher(database, cfg.AppKey, httpFetcher)
+
+	embedLoader := embedpkg.NewLoader(cfg.EmbedsDir)
+	embedSvc := embedpkg.NewService(database, embedLoader, cacheStore)
+	embedRenderer := &embedpkg.Renderer{
+		Loader:        embedLoader,
+		Cache:         cacheStore,
+		Site:          siteSvc,
+		Posts:         postSvc,
+		Categories:    catSvc,
+		Tags:          tagSvc,
+		ThemeLoader:   themeLoader,
+		ThemeSettings: themeSettings,
+	}
+	postSvc.OnChange = func() {
+		embedSvc.ClearCache()
+	}
 	extSvc.RegisterComponent(compRegistry)
 	compRenderer := component.NewRenderer(compRegistry, slotSvc, themeEngine)
 
@@ -367,6 +384,8 @@ func buildApp(
 		Slots:          slotSvc,
 		Plugins:        pluginMgr,
 		External:       extSvc,
+		Embeds:         embedSvc,
+		EmbedLoader:    embedLoader,
 		HTTPFetcher:    httpFetcher,
 		Queue:          queueSvc,
 		Mail:           mailSvc,
@@ -414,9 +433,17 @@ func buildApp(
 		ThemeLoader: themeLoader,
 		Components:  compRegistry,
 	}
+	embedHandler := &embedpkg.Handler{
+		Config:   cfg,
+		Service:  embedSvc,
+		Renderer: embedRenderer,
+		Auth:     authSvc,
+	}
+
 	apiHandler.Register(mux)
 	adminHandler.Register(mux)
 	seoSvc.Register(mux)
+	embedHandler.Register(mux)
 	frontendHandler.Register(mux)
 
 	var handler http.Handler = mux

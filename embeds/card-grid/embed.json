@@ -1,0 +1,7 @@
+{
+  "name": "Card Grid",
+  "version": "1.0.0",
+  "description": "Responsive card grid with 16:9 thumbnails, date, category badge, title, and optional excerpt.",
+  "author": "TypeDock",
+  "source_types": ["posts", "pages"]
+}

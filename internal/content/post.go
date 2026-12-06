@@ -62,6 +62,7 @@ type PostFilter struct {
 	PostType   string
 	Status     string // "" means all non-trash; "all" means everything including trash
 	AuthorID   string
+	ParentID   string
 	CategoryID string
 	TagID      string
 	Query      string
@@ -96,7 +97,14 @@ type PostInput struct {
 }
 
 type PostService struct {
-	db *db.DB
+	db       *db.DB
+	OnChange func()
+}
+
+func (s *PostService) notifyChange() {
+	if s != nil && s.OnChange != nil {
+		s.OnChange()
+	}
 }
 
 func NewPostService(database *db.DB) *PostService {
@@ -279,6 +287,10 @@ func buildPostWhere(f PostFilter) (string, []any) {
 		conds = append(conds, `p.author_id = ?`)
 		args = append(args, f.AuthorID)
 	}
+	if f.ParentID != "" {
+		conds = append(conds, `p.parent_id = ?`)
+		args = append(args, f.ParentID)
+	}
 	if f.YearMonth != "" {
 		conds = append(conds, `substr(COALESCE(p.published_at, p.created_at), 1, 7) = ?`)
 		args = append(args, f.YearMonth)
@@ -361,6 +373,7 @@ func (s *PostService) Create(in PostInput) (*Post, error) {
 	if in.SaveRevision {
 		_ = s.createRevision(id, in.Title, in.Body, in.BodyMarkdown, in.AuthorID)
 	}
+	s.notifyChange()
 
 	return s.GetByID(id)
 }
@@ -450,6 +463,7 @@ func (s *PostService) Update(id string, in PostInput) (*Post, error) {
 	if in.SaveRevision {
 		_ = s.createRevision(id, title, in.Body, in.BodyMarkdown, in.AuthorID)
 	}
+	s.notifyChange()
 
 	return s.GetByID(id)
 }
@@ -467,17 +481,26 @@ func (s *PostService) Autosave(id, title, body, excerpt, authorID string) error 
 
 func (s *PostService) Trash(id string) error {
 	_, err := s.db.Exec(`UPDATE posts SET status = 'trash', updated_at = ? WHERE id = ?`, core.NowUTC(), id)
+	if err == nil {
+		s.notifyChange()
+	}
 	return err
 }
 
 func (s *PostService) Restore(id string) error {
 	_, err := s.db.Exec(`UPDATE posts SET status = 'draft', updated_at = ? WHERE id = ?`, core.NowUTC(), id)
+	if err == nil {
+		s.notifyChange()
+	}
 	return err
 }
 
 func (s *PostService) Delete(id string) error {
 	_, _ = s.db.Exec(`DELETE FROM seo_meta WHERE target_id = ?`, id)
 	_, err := s.db.Exec(`DELETE FROM posts WHERE id = ?`, id)
+	if err == nil {
+		s.notifyChange()
+	}
 	return err
 }
 
@@ -651,7 +674,11 @@ func (s *PostService) PublishDueScheduled() (int64, error) {
 	if err != nil {
 		return 0, err
 	}
-	return res.RowsAffected()
+	n, err := res.RowsAffected()
+	if err == nil && n > 0 {
+		s.notifyChange()
+	}
+	return n, err
 }
 
 // CountByTypeStatus returns dashboard counts.

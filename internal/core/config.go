@@ -37,6 +37,7 @@ type Config struct {
 	PublicDir         string `json:"public_dir"`
 	ThemesDir         string `json:"themes_dir"`
 	PluginsDir        string `json:"plugins_dir"`
+	EmbedsDir         string `json:"embeds_dir"`
 	UploadMaxBytes    int64  `json:"upload_max_bytes"`
 	SkipStartupInit   bool   `json:"skip_startup_init"`
 }
@@ -72,6 +73,7 @@ func DefaultConfig(rootDir string) *Config {
 		PublicDir:      publicDir,
 		ThemesDir:      filepath.Join(absRoot, "themes"),
 		PluginsDir:     filepath.Join(absRoot, "plugins"),
+		EmbedsDir:      filepath.Join(absRoot, "embeds"),
 		UploadMaxBytes: 16 << 20, // 16 MiB
 	}
 }
@@ -171,6 +173,9 @@ func LoadConfig(rootDir, dataDirOverride string) (*Config, error) {
 	if v := os.Getenv("TYPEDOCK_PLUGINS_DIR"); v != "" {
 		cfg.PluginsDir = v
 	}
+	if v := os.Getenv("TYPEDOCK_EMBEDS_DIR"); v != "" {
+		cfg.EmbedsDir = v
+	}
 	if v := strings.TrimSpace(os.Getenv("TYPEDOCK_SKIP_STARTUP_INIT")); v != "" {
 		cfg.SkipStartupInit = v == "1" || strings.EqualFold(v, "true") || strings.EqualFold(v, "yes")
 	}
@@ -187,6 +192,11 @@ func LoadConfig(rootDir, dataDirOverride string) (*Config, error) {
 	}
 	if !filepath.IsAbs(cfg.PluginsDir) {
 		cfg.PluginsDir = filepath.Join(cfg.RootDir, cfg.PluginsDir)
+	}
+	if cfg.EmbedsDir == "" {
+		cfg.EmbedsDir = filepath.Join(cfg.RootDir, "embeds")
+	} else if !filepath.IsAbs(cfg.EmbedsDir) {
+		cfg.EmbedsDir = filepath.Join(cfg.RootDir, cfg.EmbedsDir)
 	}
 	if cfg.DBSQLitePath == "" {
 		cfg.DBSQLitePath = filepath.Join(cfg.DataDir, "cms.db")

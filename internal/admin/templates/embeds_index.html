@@ -1,0 +1,152 @@
+{% extends "base.html" %}
+{% block title %}{{ t('embeds.title') }}{% endblock %}
+{% block page_title %}{{ t('embeds.title') }}{% endblock %}
+
+{% block content %}
+<div class="flex items-center justify-between mb-4" style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
+    <p class="text-sm text-slate-500" style="margin:0">{{ t('embeds.subtitle') }}</p>
+    <div style="display:flex;gap:8px;align-items:center">
+        <form method="post" action="{{ url('/admin/embeds/clear-cache') }}" style="margin:0">
+            <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
+            <button type="submit" class="btn btn-ghost btn-sm">{{ t('embeds.clear_all_cache') }}</button>
+        </form>
+        <a href="{{ url('/admin/embeds/new') }}" class="btn btn-primary btn-sm">{{ t('embeds.new') }}</a>
+    </div>
+</div>
+
+<div class="card mb-6">
+    <div class="card-header">
+        <h2 class="text-base font-semibold">{{ t('embeds.list_heading') }}</h2>
+    </div>
+    <div class="card-body">
+        {% if embed_rows %}
+        <table class="data-table">
+            <thead>
+                <tr>
+                    <th>{{ t('embeds.col_name') }}</th>
+                    <th>{{ t('embeds.col_template') }}</th>
+                    <th>{{ t('embeds.col_source') }}</th>
+                    <th>{{ t('embeds.col_origins') }}</th>
+                    <th>{{ t('embeds.col_cache') }}</th>
+                    <th>{{ t('embeds.col_status') }}</th>
+                    <th>{{ t('embeds.col_actions') }}</th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for row in embed_rows %}
+                <tr>
+                    <td>
+                        <a href="{{ url('/admin/embeds/' + row.Embed.ID + '/edit') }}" style="font-weight:600;text-decoration:none;color:inherit">{{ row.Embed.Name }}</a>
+                        <div class="text-xs text-slate-500"><code>/embeds/{{ row.Embed.Slug }}/iframe</code></div>
+                    </td>
+                    <td>
+                        <span>{{ row.TemplateLabel }}</span>
+                        <div class="text-xs text-slate-500"><code>{{ row.Embed.Template }}</code></div>
+                    </td>
+                    <td>
+                        <code>{{ row.Embed.SourceType }}</code>
+                        <div class="text-xs text-slate-500">
+                            {{ row.Embed.SourceConfig.Count }} items{% if row.Embed.SourceConfig.CategorySlug %} · cat: <code>{{ row.Embed.SourceConfig.CategorySlug }}</code>{% endif %}{% if row.Embed.SourceConfig.TagSlug %} · tag: <code>{{ row.Embed.SourceConfig.TagSlug }}</code>{% endif %}
+                        </div>
+                    </td>
+                    <td>
+                        <code style="font-size:12px;word-break:break-all">{{ row.Embed.AllowedOrigins }}</code>
+                    </td>
+                    <td>
+                        {% if row.Embed.CacheTTLSeconds > 0 %}
+                            {{ row.Embed.CacheTTLSeconds }}s
+                            {% if row.CacheMinutes > 0 %}<span class="text-xs text-slate-500">({{ row.CacheMinutes }}m)</span>{% endif %}
+                        {% else %}
+                            <span class="text-xs text-slate-500">Off</span>
+                        {% endif %}
+                    </td>
+                    <td>
+                        {% if row.Embed.Status == "active" %}
+                            <span class="badge" style="background:#dcfce7;color:#166534">{{ t('embeds.status_active') }}</span>
+                        {% else %}
+                            <span class="badge" style="background:#f1f5f9;color:#475569">{{ t('embeds.status_disabled') }}</span>
+                        {% endif %}
+                    </td>
+                    <td>
+                        <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">
+                            <button type="button" class="btn btn-sm btn-secondary js-copy-snippet" data-snippet="{{ row.Snippet }}">{{ t('embeds.copy_code') }}</button>
+                            <a href="{{ url('/admin/embeds/' + row.Embed.ID + '/edit') }}" class="btn btn-sm btn-ghost">{{ t('embeds.btn_edit') }}</a>
+                            <form method="post" action="{{ url('/admin/embeds/' + row.Embed.ID + '/delete') }}" onsubmit="return confirm('{{ t('embeds.delete_confirm') }}')" style="margin:0">
+                                <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
+                                <button type="submit" class="btn btn-sm btn-danger">{{ t('embeds.btn_delete') }}</button>
+                            </form>
+                        </div>
+                    </td>
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+        {% else %}
+        <div style="padding:24px 8px;text-align:center">
+            <p class="text-sm text-slate-500 mb-4">{{ t('embeds.empty') }}</p>
+            <a href="{{ url('/admin/embeds/new') }}" class="btn btn-primary btn-sm">{{ t('embeds.new') }}</a>
+        </div>
+        {% endif %}
+    </div>
+</div>
+
+<div class="card">
+    <div class="card-header">
+        <h2 class="text-base font-semibold">{{ t('embeds.templates_heading') }}</h2>
+    </div>
+    <div class="card-body">
+        {% if templates %}
+        <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:12px">
+            {% for tpl in templates %}
+            <div style="border:1px solid #e2e8f0;border-radius:8px;padding:12px 14px;background:#f8fafc">
+                <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
+                    <strong style="font-size:14px">{{ tpl.Name }}</strong>
+                    <code style="font-size:11px;color:#475569">{{ tpl.Slug }}</code>
+                </div>
+                {% if tpl.Description %}
+                <p class="text-xs text-slate-500" style="margin:6px 0 0">{{ tpl.Description }}</p>
+                {% endif %}
+                {% if tpl.Version or tpl.Author %}
+                <div class="text-xs text-slate-500" style="margin-top:8px;opacity:.8">
+                    {% if tpl.Version %}v{{ tpl.Version }}{% endif %}{% if tpl.Author %} · {{ tpl.Author }}{% endif %}
+                </div>
+                {% endif %}
+            </div>
+            {% endfor %}
+        </div>
+        {% else %}
+        <p class="text-sm text-slate-500">{{ t('embeds.no_templates') }}</p>
+        {% endif %}
+        <p class="text-xs text-slate-500" style="margin-top:12px;margin-bottom:0">{{ t('embeds.templates_hint') }}</p>
+    </div>
+</div>
+
+<script>
+(function(){
+  var buttons = document.querySelectorAll('.js-copy-snippet');
+  for (var i = 0; i < buttons.length; i++) {
+    buttons[i].addEventListener('click', function() {
+      var btn = this;
+      var text = btn.getAttribute('data-snippet') || '';
+      if (!text) return;
+      var orig = btn.textContent;
+      function done() {
+        btn.textContent = '{{ t("embeds.copied") }}';
+        setTimeout(function(){ btn.textContent = orig; }, 1600);
+      }
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text).then(done);
+      } else {
+        var ta = document.createElement('textarea');
+        ta.value = text;
+        document.body.appendChild(ta);
+        ta.select();
+        try { document.execCommand('copy'); } catch (e) {}
+        document.body.removeChild(ta);
+        done();
+      }
+    });
+  }
+})();
+</script>
+{% endblock %}

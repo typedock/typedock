@@ -26,6 +26,7 @@ COPY --from=builder /out/typedock /app/typedock
 COPY --chown=typedock:typedock public/admin /app/public/admin
 COPY --chown=typedock:typedock themes /app/themes
 COPY --chown=typedock:typedock plugins /app/plugins
+COPY --chown=typedock:typedock embeds /app/embeds
 
 RUN mkdir -p /app/storage/backups /app/storage/cache /app/storage/logs /app/storage/sessions /app/public/uploads \
     && chown -R typedock:typedock /app
@@ -36,7 +37,8 @@ ENV TYPEDOCK_HTTP_ADDR=":8080" \
     TYPEDOCK_DATA_DIR="/app/storage" \
     TYPEDOCK_PUBLIC_DIR="/app/public" \
     TYPEDOCK_THEMES_DIR="/app/themes" \
-    TYPEDOCK_PLUGINS_DIR="/app/plugins"
+    TYPEDOCK_PLUGINS_DIR="/app/plugins" \
+    TYPEDOCK_EMBEDS_DIR="/app/embeds"
 
 EXPOSE 8080
 

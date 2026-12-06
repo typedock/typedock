@@ -16,6 +16,7 @@ import (
 	"github.com/typedock/typedock/internal/content"
 	"github.com/typedock/typedock/internal/core"
 	"github.com/typedock/typedock/internal/db"
+	"github.com/typedock/typedock/internal/embed"
 	"github.com/typedock/typedock/internal/external"
 	"github.com/typedock/typedock/internal/mail"
 	"github.com/typedock/typedock/internal/media"
@@ -41,6 +42,8 @@ type Handler struct {
 	Slots          *component.SlotService
 	Plugins        *plugin.Manager
 	External       *external.Service
+	Embeds         *embed.Service
+	EmbedLoader    *embed.Loader
 	HTTPFetcher    *cache.HTTPFetcher
 	Queue          *queue.Queue
 	Mail           *mail.Service
@@ -170,6 +173,7 @@ func (h *Handler) Register(mux *http.ServeMux) {
 	h.registerSEORoutes(mux, requirePerm)
 	h.registerMailRoutes(mux, requirePerm)
 	h.registerExternalSourceRoutes(mux, requirePerm)
+	h.registerEmbedRoutes(mux, requirePerm)
 	h.registerQueueRoutes(mux, authed, requirePerm)
 	h.registerUpdateRoutes(mux, requirePerm)
 }
@@ -837,6 +841,9 @@ func (h *Handler) handleCategoryCreate(w http.ResponseWriter, r *http.Request) {
 	if _, err := h.Categories.Create(r.FormValue("name"), r.FormValue("slug"), r.FormValue("description"), "", 0); err != nil {
 		setFlash(w, r, "error", err.Error())
 	} else {
+		if h.Embeds != nil {
+			h.Embeds.ClearCache()
+		}
 		setFlash(w, r, "success", "Category created.")
 	}
 	http.Redirect(w, r, core.URL(r.Context(), "/admin/categories"), http.StatusFound)
@@ -849,12 +856,18 @@ func (h *Handler) handleCategoryUpdate(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, core.URL(r.Context(), "/admin/categories?edit="+id), http.StatusFound)
 		return
 	}
+	if h.Embeds != nil {
+		h.Embeds.ClearCache()
+	}
 	setFlash(w, r, "success", "Category updated.")
 	http.Redirect(w, r, core.URL(r.Context(), "/admin/categories"), http.StatusFound)
 }
 
 func (h *Handler) handleCategoryDelete(w http.ResponseWriter, r *http.Request) {
 	_ = h.Categories.Delete(r.PathValue("id"))
+	if h.Embeds != nil {
+		h.Embeds.ClearCache()
+	}
 	setFlash(w, r, "success", "Category deleted.")
 	http.Redirect(w, r, core.URL(r.Context(), "/admin/categories"), http.StatusFound)
 }
@@ -868,6 +881,9 @@ func (h *Handler) handleTagCreate(w http.ResponseWriter, r *http.Request) {
 	if _, err := h.Tags.Create(r.FormValue("name"), r.FormValue("slug")); err != nil {
 		setFlash(w, r, "error", err.Error())
 	} else {
+		if h.Embeds != nil {
+			h.Embeds.ClearCache()
+		}
 		setFlash(w, r, "success", "Tag created.")
 	}
 	http.Redirect(w, r, core.URL(r.Context(), "/admin/tags"), http.StatusFound)
@@ -875,6 +891,9 @@ func (h *Handler) handleTagCreate(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) handleTagDelete(w http.ResponseWriter, r *http.Request) {
 	_ = h.Tags.Delete(r.PathValue("id"))
+	if h.Embeds != nil {
+		h.Embeds.ClearCache()
+	}
 	setFlash(w, r, "success", "Tag deleted.")
 	http.Redirect(w, r, core.URL(r.Context(), "/admin/tags"), http.StatusFound)
 }
@@ -1038,6 +1057,9 @@ func (h *Handler) handleThemeActivate(w http.ResponseWriter, r *http.Request) {
 	if _, err := h.ThemeLoader.Activate(slug, false); err != nil {
 		setFlash(w, r, "error", err.Error())
 	} else {
+		if h.Embeds != nil {
+			h.Embeds.ClearCache()
+		}
 		setFlash(w, r, "success", "Activated theme: "+slug)
 	}
 	http.Redirect(w, r, core.URL(r.Context(), "/admin/themes"), http.StatusFound)
@@ -1137,6 +1159,9 @@ func (h *Handler) handleThemeSettingsPost(w http.ResponseWriter, r *http.Request
 	if err := h.ThemeSettings.Save(m.Slug, out); err != nil {
 		setFlash(w, r, "error", err.Error())
 	} else {
+		if h.Embeds != nil {
+			h.Embeds.ClearCache()
+		}
 		setFlash(w, r, "success", "Theme settings saved.")
 	}
 	http.Redirect(w, r, core.URL(r.Context(), "/admin/theme-settings"), http.StatusFound)
