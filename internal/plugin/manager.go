@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/typedock/typedock/internal/component"
 	"github.com/typedock/typedock/internal/content"
@@ -22,6 +23,7 @@ import (
 	"github.com/typedock/typedock/internal/external"
 	"github.com/typedock/typedock/internal/mail"
 	"github.com/typedock/typedock/internal/media"
+	"github.com/typedock/typedock/internal/queue"
 )
 
 const enabledPluginsOptionKey = "plugins.enabled"
@@ -111,6 +113,7 @@ type Manager struct {
 	Slots          *component.SlotService
 	Mail           *mail.Service
 	External       *external.Service
+	Queue          *queue.Queue
 	ListThemeSlots func() []ThemeSlotOption
 	Cache          *Cache
 	Logger         *slog.Logger
@@ -126,6 +129,11 @@ type Manager struct {
 	pluginCompKeys        map[string][]string
 	pluginSourceProviders map[string][]string
 	capabilities          map[string]registeredCapability
+	eventListeners        map[string][]registeredEventListener
+
+	// Optional test hooks for deterministic sandbox HTTP/SSRF testing.
+	httpClientFactory func(timeout time.Duration) *http.Client
+	urlValidator      func(rawURL string) error
 }
 
 func NewManager(cfg *core.Config, database *db.DB, site *content.SiteService, posts *content.PostService, cats *content.CategoryService, tags *content.TagService, med *media.Service, comps *component.Registry, logger *slog.Logger) *Manager {
@@ -151,6 +159,7 @@ func NewManager(cfg *core.Config, database *db.DB, site *content.SiteService, po
 		pluginCompKeys:        make(map[string][]string),
 		pluginSourceProviders: make(map[string][]string),
 		capabilities:          make(map[string]registeredCapability),
+		eventListeners:        make(map[string][]registeredEventListener),
 	}
 }
 
@@ -321,6 +330,7 @@ func (m *Manager) resetRuntimeState() {
 	m.pluginCompKeys = make(map[string][]string)
 	m.pluginSourceProviders = make(map[string][]string)
 	m.capabilities = make(map[string]registeredCapability)
+	m.eventListeners = make(map[string][]registeredEventListener)
 	m.mu.Unlock()
 
 	if m.Components != nil {

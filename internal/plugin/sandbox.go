@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/dop251/goja"
@@ -25,8 +26,11 @@ import (
 )
 
 const (
-	DefaultJSTimeout     = 200 * time.Millisecond
-	maxPluginJSONLDBytes = 64 * 1024
+	DefaultJSTimeout         = 200 * time.Millisecond
+	defaultPluginHTTPTimeout = 10 * time.Second
+	minPluginHTTPTimeout     = 1 * time.Second
+	maxPluginHTTPTimeout     = 30 * time.Second
+	maxPluginJSONLDBytes     = 64 * 1024
 )
 
 // allowedPluginSiteOptions enumerates non-sensitive public site options readable by JS plugins via ctx.getSiteOption.
@@ -62,10 +66,16 @@ type JSRuntime struct {
 	timeout  time.Duration
 	logger   *slog.Logger
 
-	mu            sync.Mutex
-	vm            *goja.Runtime
-	activeTimer   *time.Timer
-	activeTimeout time.Duration
+	mu             sync.Mutex
+	vm             *goja.Runtime
+	timerMu        sync.Mutex
+	activeTimer    *time.Timer
+	activeCancel   *atomic.Bool
+	activeTimeout  time.Duration
+	remaining      time.Duration
+	timerStartedAt time.Time
+	pauseDepth     int
+	interrupted    atomic.Bool
 }
 
 func newJSRuntime(m *Manifest, mgr *Manager, timeout time.Duration) *JSRuntime {
@@ -93,17 +103,23 @@ func (rt *JSRuntime) withCustomTimeout(dur time.Duration, fn func() error) (err 
 	defer rt.mu.Unlock()
 
 	rt.activeTimeout = dur
+	rt.remaining = dur
+	rt.pauseDepth = 0
+	rt.timerMu.Lock()
+	rt.interrupted.Store(false)
 	rt.vm.ClearInterrupt()
-	rt.activeTimer = time.AfterFunc(dur, func() {
-		rt.vm.Interrupt(fmt.Sprintf("plugin execution timeout (%s)", dur))
-	})
+	rt.timerMu.Unlock()
+	rt.startTimerLocked(dur)
+
 	defer func() {
-		if rt.activeTimer != nil {
-			rt.activeTimer.Stop()
-			rt.activeTimer = nil
-		}
+		rt.stopTimerLocked()
 		rt.activeTimeout = 0
+		rt.remaining = 0
+		rt.pauseDepth = 0
+		rt.timerMu.Lock()
+		rt.interrupted.Store(false)
 		rt.vm.ClearInterrupt()
+		rt.timerMu.Unlock()
 		if rec := recover(); rec != nil {
 			err = fmt.Errorf("plugin %q panic: %v", rt.manifest.Slug, rec)
 		}
@@ -111,19 +127,89 @@ func (rt *JSRuntime) withCustomTimeout(dur time.Duration, fn func() error) (err 
 	return fn()
 }
 
-// pauseTimer pauses the CPU timeout during bounded Go network I/O (ctx.http(), api.fetch()), then resumes it.
-func (rt *JSRuntime) pauseTimerDuring(fn func()) {
+func (rt *JSRuntime) startTimerLocked(d time.Duration) {
+	rt.stopTimerLocked()
+	budget := rt.activeTimeout
+	if budget <= 0 {
+		budget = rt.timeout
+	}
+	if d <= 0 {
+		rt.timerMu.Lock()
+		rt.interrupted.Store(true)
+		rt.vm.Interrupt(fmt.Sprintf("plugin execution timeout (%s)", budget))
+		rt.timerMu.Unlock()
+		return
+	}
+	token := &atomic.Bool{}
+	rt.timerMu.Lock()
+	rt.activeCancel = token
+	rt.timerStartedAt = time.Now()
+	rt.activeTimer = time.AfterFunc(d, func() {
+		rt.timerMu.Lock()
+		defer rt.timerMu.Unlock()
+		if token.Load() {
+			return
+		}
+		rt.interrupted.Store(true)
+		rt.vm.Interrupt(fmt.Sprintf("plugin execution timeout (%s)", budget))
+	})
+	rt.timerMu.Unlock()
+}
+
+func (rt *JSRuntime) stopTimerLocked() {
+	rt.timerMu.Lock()
+	if rt.activeCancel != nil {
+		rt.activeCancel.Store(true)
+		rt.activeCancel = nil
+	}
 	if rt.activeTimer != nil {
 		rt.activeTimer.Stop()
+		rt.activeTimer = nil
 	}
-	dur := rt.activeTimeout
-	if dur <= 0 {
-		dur = rt.timeout
+	rt.timerMu.Unlock()
+}
+
+// pauseTimerDuring pauses the JS CPU timeout during bounded Go I/O (ctx.http(),
+// ctx.db(), option lookups, api.fetch(), event dispatch), charging only elapsed
+// JS CPU time against the remaining budget, then resumes with the remaining budget.
+// If the VM was already interrupted, fn is skipped so no stale side-effecting I/O runs.
+func (rt *JSRuntime) pauseTimerDuring(fn func()) {
+	if rt.activeTimeout <= 0 {
+		fn()
+		return
+	}
+	if rt.interrupted.Load() {
+		return
+	}
+	rt.pauseDepth++
+	if rt.pauseDepth == 1 {
+		elapsed := time.Since(rt.timerStartedAt)
+		const minCharge = 10 * time.Microsecond
+		if elapsed < minCharge {
+			elapsed = minCharge
+		}
+		rt.stopTimerLocked()
+		if rt.interrupted.Load() {
+			rt.pauseDepth--
+			return
+		}
+		rt.remaining -= elapsed
+		if rt.remaining <= 0 {
+			rt.remaining = 0
+			budget := rt.activeTimeout
+			rt.timerMu.Lock()
+			rt.interrupted.Store(true)
+			rt.vm.Interrupt(fmt.Sprintf("plugin execution timeout (%s)", budget))
+			rt.timerMu.Unlock()
+			rt.pauseDepth--
+			return
+		}
 	}
 	defer func() {
-		rt.activeTimer = time.AfterFunc(dur, func() {
-			rt.vm.Interrupt(fmt.Sprintf("plugin execution timeout (%s)", dur))
-		})
+		rt.pauseDepth--
+		if rt.pauseDepth == 0 && !rt.interrupted.Load() {
+			rt.startTimerLocked(rt.remaining)
+		}
 	}()
 	fn()
 }
@@ -228,7 +314,7 @@ func (rt *JSRuntime) buildContextObject() *goja.Object {
 	_ = obj.Set("escapeHtml", func(s string) string { return html.EscapeString(s) })
 	_ = obj.Set("renderMarkdown", RenderSafeMarkdown)
 
-	// ctx.db()
+	// ctx.db() (pauses CPU timeout during DB I/O)
 	_ = obj.Set("db", func() map[string]any {
 		return map[string]any{
 			"prefix": rt.scopedDB.Prefix(),
@@ -236,7 +322,11 @@ func (rt *JSRuntime) buildContextObject() *goja.Object {
 				return rt.scopedDB.Table(name)
 			},
 			"query": func(query string, args ...any) []map[string]any {
-				rows, err := rt.scopedDB.Query(query, args...)
+				var rows []map[string]any
+				var err error
+				rt.pauseTimerDuring(func() {
+					rows, err = rt.scopedDB.Query(query, args...)
+				})
 				if err != nil {
 					panic(rt.vm.NewGoError(err))
 				}
@@ -246,7 +336,11 @@ func (rt *JSRuntime) buildContextObject() *goja.Object {
 				return rows
 			},
 			"exec": func(query string, args ...any) int64 {
-				n, err := rt.scopedDB.Exec(query, args...)
+				var n int64
+				var err error
+				rt.pauseTimerDuring(func() {
+					n, err = rt.scopedDB.Exec(query, args...)
+				})
 				if err != nil {
 					panic(rt.vm.NewGoError(err))
 				}
@@ -255,16 +349,24 @@ func (rt *JSRuntime) buildContextObject() *goja.Object {
 		}
 	})
 
-	// ctx.http() — SSRF-guarded via core.NewSafeHTTPClient
+	// ctx.http() — SSRF-guarded via core.NewSafeHTTPClient (URL DNS check + HTTP I/O both run with CPU timer paused)
 	_ = obj.Set("http", func() map[string]any {
-		doReq := func(method, rawURL, body string, headers map[string]any) map[string]any {
-			if _, err := core.ValidateExternalURL(rawURL); err != nil {
-				panic(rt.vm.NewGoError(err))
+		doReq := func(method, rawURL, body string, headers map[string]any, timeout time.Duration) map[string]any {
+			if timeout <= 0 {
+				timeout = defaultPluginHTTPTimeout
+			} else if timeout < minPluginHTTPTimeout {
+				timeout = minPluginHTTPTimeout
+			} else if timeout > maxPluginHTTPTimeout {
+				timeout = maxPluginHTTPTimeout
 			}
 			var respMap map[string]any
 			var reqErr error
 			rt.pauseTimerDuring(func() {
-				client := core.NewSafeHTTPClient(10 * time.Second)
+				if err := rt.manager.validateExternalURL(rawURL); err != nil {
+					reqErr = err
+					return
+				}
+				client := rt.manager.newHTTPClient(timeout)
 				var bodyReader io.Reader
 				if body != "" {
 					bodyReader = strings.NewReader(body)
@@ -283,8 +385,16 @@ func (rt *JSRuntime) buildContextObject() *goja.Object {
 					reqErr = err
 					return
 				}
-				defer resp.Body.Close()
-				b, _ := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+				defer func() {
+					if closeErr := resp.Body.Close(); closeErr != nil && rt.logger != nil {
+						rt.logger.Debug("plugin http body close failed", "plugin", slug, "err", closeErr)
+					}
+				}()
+				b, readErr := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+				if readErr != nil {
+					reqErr = readErr
+					return
+				}
 				respHeaders := map[string]string{}
 				for k, vals := range resp.Header {
 					if len(vals) > 0 {
@@ -309,14 +419,14 @@ func (rt *JSRuntime) buildContextObject() *goja.Object {
 				if len(headers) > 0 {
 					h = headers[0]
 				}
-				return doReq(http.MethodGet, rawURL, "", h)
+				return doReq(http.MethodGet, rawURL, "", h, 0)
 			},
 			"post": func(rawURL, body string, headers ...map[string]any) map[string]any {
 				var h map[string]any
 				if len(headers) > 0 {
 					h = headers[0]
 				}
-				return doReq(http.MethodPost, rawURL, body, h)
+				return doReq(http.MethodPost, rawURL, body, h, 0)
 			},
 			"request": func(opts map[string]any) map[string]any {
 				method, _ := opts["method"].(string)
@@ -326,7 +436,11 @@ func (rt *JSRuntime) buildContextObject() *goja.Object {
 				rawURL, _ := opts["url"].(string)
 				body, _ := opts["body"].(string)
 				headers, _ := opts["headers"].(map[string]any)
-				return doReq(method, rawURL, body, headers)
+				var timeout time.Duration
+				if ms, ok := toInt(opts["timeoutMs"]); ok && ms > 0 {
+					timeout = time.Duration(ms) * time.Millisecond
+				}
+				return doReq(method, rawURL, body, headers, timeout)
 			},
 		}
 	})
@@ -380,7 +494,12 @@ func (rt *JSRuntime) buildContextObject() *goja.Object {
 		if !isPluginAllowedSiteOption(slug, key) {
 			panic(rt.vm.NewGoError(fmt.Errorf("plugin %q is not allowed to read site option %q", slug, key)))
 		}
-		if v, ok := rt.manager.Site.Get(key); ok && v != nil {
+		var v any
+		var ok bool
+		rt.pauseTimerDuring(func() {
+			v, ok = rt.manager.Site.Get(key)
+		})
+		if ok && v != nil {
 			return v
 		}
 		if len(def) > 0 {
@@ -395,13 +514,22 @@ func (rt *JSRuntime) buildContextObject() *goja.Object {
 		if !strings.HasPrefix(optKey, prefix) {
 			optKey = prefix + strings.TrimPrefix(optKey, ".")
 		}
-		if err := rt.manager.Site.Set(optKey, val, "plugin:"+slug); err != nil {
+		var err error
+		rt.pauseTimerDuring(func() {
+			err = rt.manager.Site.Set(optKey, val, "plugin:"+slug)
+		})
+		if err != nil {
 			panic(rt.vm.NewGoError(err))
 		}
 	})
 	_ = obj.Set("getOption", func(key string, def ...any) any {
 		optKey := "plugin." + slug + "." + strings.TrimPrefix(key, ".")
-		if v, ok := rt.manager.Site.Get(optKey); ok && v != nil {
+		var v any
+		var ok bool
+		rt.pauseTimerDuring(func() {
+			v, ok = rt.manager.Site.Get(optKey)
+		})
+		if ok && v != nil {
 			return v
 		}
 		if len(def) > 0 {
@@ -411,7 +539,11 @@ func (rt *JSRuntime) buildContextObject() *goja.Object {
 	})
 	_ = obj.Set("setOption", func(key string, val any) {
 		optKey := "plugin." + slug + "." + strings.TrimPrefix(key, ".")
-		if err := rt.manager.Site.Set(optKey, val, "plugin:"+slug); err != nil {
+		var err error
+		rt.pauseTimerDuring(func() {
+			err = rt.manager.Site.Set(optKey, val, "plugin:"+slug)
+		})
+		if err != nil {
 			panic(rt.vm.NewGoError(err))
 		}
 	})
@@ -741,6 +873,114 @@ func (rt *JSRuntime) buildContextObject() *goja.Object {
 			return map[string]any{"ok": false, "error": sendErr.Error()}
 		}
 		return map[string]any{"ok": true}
+	})
+
+	// Multi-subscriber event bus (non-exclusive 1-to-N hooks such as "form.submitted")
+	setCtxProp := func(name string, val any) {
+		if err := obj.Set(name, val); err != nil && rt.logger != nil {
+			rt.logger.Warn("failed to bind plugin ctx property", "plugin", slug, "prop", name, "err", err)
+		}
+	}
+	setCtxProp("on", func(event string, fn goja.Callable) {
+		rt.manager.RegisterEventListener(slug, event, func(payload map[string]any) (any, error) {
+			var result any
+			err := rt.withTimeout(func() error {
+				val, callErr := fn(goja.Undefined(), rt.vm.ToValue(payload))
+				if callErr != nil {
+					return callErr
+				}
+				if val != nil && !goja.IsUndefined(val) && !goja.IsNull(val) {
+					result = val.Export()
+				}
+				return nil
+			})
+			return result, err
+		})
+	})
+	setCtxProp("emit", func(event string, payload ...map[string]any) []map[string]any {
+		var p map[string]any
+		if len(payload) > 0 {
+			p = payload[0]
+		}
+		var results []EventResult
+		rt.pauseTimerDuring(func() {
+			results = rt.manager.emitEventFrom(slug, event, p)
+		})
+		out := make([]map[string]any, 0, len(results))
+		for _, r := range results {
+			entry := map[string]any{
+				"plugin": r.Plugin,
+				"ok":     r.OK,
+			}
+			if r.Result != nil {
+				entry["result"] = r.Result
+			}
+			if r.Error != "" {
+				entry["error"] = r.Error
+			}
+			out = append(out, entry)
+		}
+		return out
+	})
+	setCtxProp("listListeners", func(event string) []map[string]any {
+		infos := rt.manager.EventListeners(event)
+		out := make([]map[string]any, 0, len(infos))
+		for _, info := range infos {
+			out = append(out, map[string]any{
+				"slug": info.Slug,
+				"name": info.Name,
+			})
+		}
+		return out
+	})
+
+	// Persistent queue webhook helper (backed by internal/queue "webhook:dispatch" with retries)
+	setCtxProp("queueAvailable", func() bool {
+		return rt.manager != nil && rt.manager.Queue != nil
+	})
+	setCtxProp("enqueueWebhook", func(opts map[string]any) map[string]any {
+		if opts == nil {
+			return map[string]any{"ok": false, "error": "webhook options are required"}
+		}
+		rawURL, _ := opts["url"].(string)
+		hdrs := map[string]string{}
+		if hm, ok := opts["headers"].(map[string]any); ok {
+			for k, v := range hm {
+				if v != nil {
+					hdrs[k] = fmt.Sprint(v)
+				}
+			}
+		}
+		var bodyBytes json.RawMessage
+		if bodyVal, exists := opts["body"]; exists && bodyVal != nil {
+			switch bv := bodyVal.(type) {
+			case string:
+				if json.Valid([]byte(bv)) {
+					bodyBytes = json.RawMessage(bv)
+				} else {
+					encoded, err := json.Marshal(bv)
+					if err != nil {
+						return map[string]any{"ok": false, "error": err.Error()}
+					}
+					bodyBytes = encoded
+				}
+			default:
+				encoded, err := json.Marshal(bv)
+				if err != nil {
+					return map[string]any{"ok": false, "error": err.Error()}
+				}
+				bodyBytes = encoded
+			}
+		}
+		var jobID string
+		var err error
+		rt.pauseTimerDuring(func() {
+			jobID, err = rt.manager.enqueueWebhookFrom(slug, rawURL, hdrs, bodyBytes)
+		})
+		if err != nil {
+			return map[string]any{"ok": false, "error": err.Error()}
+		}
+		return map[string]any{"ok": true, "id": jobID}
 	})
 
 	return obj
