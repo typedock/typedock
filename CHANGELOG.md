@@ -6,6 +6,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-09
+
+### Added
+- **Multi-Subscriber Plugin Event Bus & Webhook Queue API** (`internal/plugin/events.go`, `internal/plugin/sandbox.go`, `main.go`): Added non-exclusive 1-to-N event hooks (`ctx.on(event, fn)`, `ctx.emit(event, payload)`, `ctx.listListeners(event)`) with per-listener payload/fault isolation and self-recursion guards, plus `ctx.queueAvailable()` and `ctx.enqueueWebhook({ url, headers, body })` backed by the persistent `webhook:dispatch` queue.
+- **Form Block Built-in Webhooks & `form.submitted` Event Hook** (`plugins/form/` bumped to `1.1.0`): Added per-form Webhook URL configuration with a **Send Test Webhook** button, selectable **Immediate (Sync)** (default, CGI-friendly) or **Background Queue** (async with 3x retry) delivery mode, `webhook_status` tracking in the submissions inbox and CSV export, active listener status banner, and `form.submitted` event emission so external notification/integration plugins (Google Apps Script, Slack, CRM, etc.) work side-by-side without forking `plugins/form`.
+- **CI Lint & Real MySQL/PostgreSQL Verification** (#13, `.golangci.yml`, `.golangci.new.yml`, `.github/workflows/ci.yml`, `internal/repolint/`, `internal/db/`): Added strict (`gofmt`, `govet`, `staticcheck`, `unused`) and new-issues-only (`errcheck` with `check-blank`, `dupl`) lint configs, repo-level duplicate-helper / test-naming / flash-redirect / SQL-literal rebind checks, and parallel MySQL 8.4 and PostgreSQL 16 CI test jobs.
+
+### Changed
+- Consolidated duplicated text/URL helpers into `internal/core/text.go`, stopped embedding `*sql.DB`/`*sql.Tx` on `db.DB`/`db.Tx` so dialect rebinding cannot be bypassed, renamed phase-named test files/functions after the behavior they protect, and routed native plugin flash redirects through query-escaped `redirectWithMsg`.
+
+### Fixed
+- **JS Plugin Sandbox False 200ms Timeout & Hard Wall-Clock Ceiling** (`internal/core/urlguard.go`, `internal/plugin/db_guard.go`, `internal/plugin/sandbox.go`, `internal/plugin/external_provider.go`): Moved `ValidateExternalURLContext` (DNS lookup) inside `pauseTimerDuring`, paused the JS CPU timer (200ms) across plugin DB/option/HTTP I/O with race-free remaining-budget tracking, and added a **hard total wall-clock ceiling** (`DefaultMaxWallTime = 15s`, `SourceProviderMaxWallTime = 60s`) plus per-query SQL (5s) and per-request HTTP (10s default, 1s–15s `timeoutMs`) context deadlines so slow or chained SQL/HTTP/DNS calls cannot run unboundedly.
+- **Write Error Propagation & Ownership Guards** (#13, `internal/admin/`, `internal/api/`, `internal/content/`, `internal/plugin/native/`): Reported failed settings saves and category/tag sync errors instead of discarding them, retained saved post IDs when related writes fail, registered post write routes with action permissions (`posts:edit_own` / `posts:delete_own`) and centralized `loadPostFor`, and displayed error flash messages on the Image Optimizer settings page.
+
 ## [0.3.0] - 2026-12-06
 
 ### Added

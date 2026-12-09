@@ -346,6 +346,7 @@ func buildApp(
 	pluginMgr := plugin.NewManager(cfg, database, siteSvc, postSvc, catSvc, tagSvc, mediaSvc, compRegistry, logger)
 	pluginMgr.BindMailProvider(mailSvc)
 	pluginMgr.BindExternalService(extSvc)
+	pluginMgr.BindQueue(queueSvc)
 	queueSvc.ExternalRefresh = extSvc.RefreshDueSources
 	pluginMgr.ListThemeSlots = func() []plugin.ThemeSlotOption {
 		m, err := themeLoader.Active()
@@ -514,14 +515,15 @@ func runCLI(cmd string, cfg *core.Config, database *db.DB, email, pass string, d
 		httpFetcher := cache.NewHTTPFetcher(cacheStore, core.NewSafeHTTPClient(10*time.Second), slog.Default())
 		extSvc := external.NewServiceWithFetcher(database, cfg.AppKey, httpFetcher)
 		extSvc.BasePath = cfg.AppBasePath
-		pluginMgr := plugin.NewManager(cfg, database, siteSvc, postSvc, catSvc, tagSvc, mediaSvc, component.NewRegistry(), slog.Default())
-		pluginMgr.BindExternalService(extSvc)
-		native.RegisterAll(pluginMgr)
-		pluginMgr.BootAll()
-
 		q := queue.New(database, slog.Default())
 		q.RegisterDefaults(postSvc, authSvc)
 		q.ExternalRefresh = extSvc.RefreshDueSources
+
+		pluginMgr := plugin.NewManager(cfg, database, siteSvc, postSvc, catSvc, tagSvc, mediaSvc, component.NewRegistry(), slog.Default())
+		pluginMgr.BindExternalService(extSvc)
+		pluginMgr.BindQueue(q)
+		native.RegisterAll(pluginMgr)
+		pluginMgr.BootAll()
 
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 		defer cancel()

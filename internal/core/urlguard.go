@@ -18,6 +18,15 @@ var (
 
 // ValidateExternalURL enforces SSRF protections: only http/https schemes and non-private IPs.
 func ValidateExternalURL(rawURL string) (*url.URL, error) {
+	return ValidateExternalURLContext(context.Background(), rawURL)
+}
+
+// ValidateExternalURLContext enforces SSRF protections while honoring ctx cancellation/deadlines
+// during DNS resolution (still capped at 3 seconds).
+func ValidateExternalURLContext(ctx context.Context, rawURL string) (*url.URL, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	u, err := url.Parse(strings.TrimSpace(rawURL))
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrInvalidURL, err)
@@ -41,10 +50,13 @@ func ValidateExternalURL(rawURL string) (*url.URL, error) {
 		return u, nil
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	lookupCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
-	ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+	ips, err := net.DefaultResolver.LookupIPAddr(lookupCtx, host)
 	if err != nil || len(ips) == 0 {
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+			return nil, fmt.Errorf("%w: %v", ErrInvalidURL, err)
+		}
 		return nil, fmt.Errorf("%w: failed to resolve host", ErrInvalidURL)
 	}
 	for _, ipAddr := range ips {
@@ -105,7 +117,7 @@ func NewSafeHTTPClient(timeout time.Duration) *http.Client {
 			if len(via) >= 5 {
 				return errors.New("too many redirects")
 			}
-			_, err := ValidateExternalURL(req.URL.String())
+			_, err := ValidateExternalURLContext(req.Context(), req.URL.String())
 			return err
 		},
 	}

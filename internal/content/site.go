@@ -1,6 +1,7 @@
 package content
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -45,6 +46,13 @@ func (s *SiteService) InvalidateCache() {
 }
 
 func (s *SiteService) loadSnapshot() (map[string]string, error) {
+	return s.loadSnapshotContext(context.Background())
+}
+
+func (s *SiteService) loadSnapshotContext(ctx context.Context) (snap map[string]string, err error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if s == nil || s.db == nil {
 		return map[string]string{}, nil
 	}
@@ -56,23 +64,27 @@ func (s *SiteService) loadSnapshot() (map[string]string, error) {
 
 	s.mu.RLock()
 	if s.cacheValid && s.cacheGen == curGen && time.Since(s.loadedAt) < ttl {
-		snap := s.rawCache
+		cached := s.rawCache
 		s.mu.RUnlock()
-		return snap, nil
+		return cached, nil
 	}
 	s.mu.RUnlock()
 
-	rows, err := s.db.Query(`SELECT key_name, value FROM site_options`)
+	rows, err := s.db.QueryContext(ctx, `SELECT key_name, value FROM site_options`)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil && err == nil {
+			err = closeErr
+		}
+	}()
 
-	snap := make(map[string]string)
+	snap = make(map[string]string)
 	for rows.Next() {
 		var k string
 		var raw sql.NullString
-		if err := rows.Scan(&k, &raw); err != nil {
+		if err = rows.Scan(&k, &raw); err != nil {
 			return nil, err
 		}
 		if raw.Valid {
@@ -81,7 +93,7 @@ func (s *SiteService) loadSnapshot() (map[string]string, error) {
 			snap[k] = ""
 		}
 	}
-	if err := rows.Err(); err != nil {
+	if err = rows.Err(); err != nil {
 		return nil, err
 	}
 
@@ -98,7 +110,11 @@ func (s *SiteService) loadSnapshot() (map[string]string, error) {
 }
 
 func (s *SiteService) GetRaw(key string) (string, bool, error) {
-	snap, err := s.loadSnapshot()
+	return s.GetRawContext(context.Background(), key)
+}
+
+func (s *SiteService) GetRawContext(ctx context.Context, key string) (string, bool, error) {
+	snap, err := s.loadSnapshotContext(ctx)
 	if err != nil {
 		return "", false, err
 	}
@@ -118,7 +134,11 @@ func decodeOptionValue(raw string) any {
 }
 
 func (s *SiteService) Get(key string) (any, bool) {
-	raw, ok, err := s.GetRaw(key)
+	return s.GetContext(context.Background(), key)
+}
+
+func (s *SiteService) GetContext(ctx context.Context, key string) (any, bool) {
+	raw, ok, err := s.GetRawContext(ctx, key)
 	if err != nil || !ok || raw == "" {
 		return nil, false
 	}
@@ -219,11 +239,18 @@ const upsertSiteOptionSQL = `
 	`
 
 func (s *SiteService) Set(key string, value any, group string) error {
+	return s.SetContext(context.Background(), key, value, group)
+}
+
+func (s *SiteService) SetContext(ctx context.Context, key string, value any, group string) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	raw, err := json.Marshal(value)
 	if err != nil {
 		return err
 	}
-	_, err = s.db.Exec(upsertSiteOptionSQL, key, string(raw), group, core.NowUTC())
+	_, err = s.db.ExecContext(ctx, upsertSiteOptionSQL, key, string(raw), group, core.NowUTC())
 	if err == nil {
 		s.db.BumpSiteOptionsGen()
 		s.InvalidateCache()

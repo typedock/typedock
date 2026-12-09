@@ -1,6 +1,7 @@
 package plugin
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"regexp"
@@ -503,27 +504,38 @@ func extractSQLTableRefs(sqlStr string) ([]string, error) {
 
 // Query executes a validated SELECT statement and returns rows as []map[string]any.
 func (s *ScopedDB) Query(query string, args ...any) ([]map[string]any, error) {
-	if err := s.ValidateSQL(query); err != nil {
+	return s.QueryContext(context.Background(), query, args...)
+}
+
+// QueryContext executes a validated SELECT statement honoring ctx cancellation/deadlines.
+func (s *ScopedDB) QueryContext(ctx context.Context, query string, args ...any) (out []map[string]any, err error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err = s.ValidateSQL(query); err != nil {
 		return nil, err
 	}
-	rows, err := s.db.Query(query, args...)
+	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil && err == nil {
+			err = closeErr
+		}
+	}()
 
 	cols, err := rows.Columns()
 	if err != nil {
 		return nil, err
 	}
-	var out []map[string]any
 	for rows.Next() {
 		vals := make([]any, len(cols))
 		ptrs := make([]any, len(cols))
 		for i := range vals {
 			ptrs[i] = &vals[i]
 		}
-		if err := rows.Scan(ptrs...); err != nil {
+		if err = rows.Scan(ptrs...); err != nil {
 			return nil, err
 		}
 		row := make(map[string]any, len(cols))
@@ -541,6 +553,14 @@ func (s *ScopedDB) Query(query string, args ...any) ([]map[string]any, error) {
 
 // Exec executes a validated DDL/DML statement and returns affected rows count.
 func (s *ScopedDB) Exec(query string, args ...any) (int64, error) {
+	return s.ExecContext(context.Background(), query, args...)
+}
+
+// ExecContext executes a validated DDL/DML statement honoring ctx cancellation/deadlines.
+func (s *ScopedDB) ExecContext(ctx context.Context, query string, args ...any) (int64, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if err := s.ValidateSQL(query); err != nil {
 		return 0, err
 	}
@@ -551,10 +571,13 @@ func (s *ScopedDB) Exec(query string, args ...any) (int64, error) {
 		strings.HasPrefix(upper, "CREATE UNIQUE INDEX") {
 		query = db.TranslateDDL(s.db.Driver, query)
 	}
-	res, err := s.db.Exec(query, args...)
+	res, err := s.db.ExecContext(ctx, query, args...)
 	if err != nil {
 		return 0, err
 	}
-	n, _ := res.RowsAffected()
+	n, rowsErr := res.RowsAffected()
+	if rowsErr != nil {
+		return 0, nil
+	}
 	return n, nil
 }
