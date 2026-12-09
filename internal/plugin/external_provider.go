@@ -16,9 +16,13 @@ import (
 	"github.com/typedock/typedock/internal/external"
 )
 
-// SourceProviderJSTimeout is the CPU execution budget for JS source provider callbacks
-// (network I/O in api.fetch and DB writes in api.updateCredentials pause this timer).
-const SourceProviderJSTimeout = 2 * time.Second
+const (
+	// SourceProviderJSTimeout is the CPU execution budget for JS source provider callbacks
+	// (network I/O in api.fetch and DB writes in api.updateCredentials pause this timer).
+	SourceProviderJSTimeout = 2 * time.Second
+	// SourceProviderMaxWallTime is the hard total wall-clock ceiling for JS source provider callbacks.
+	SourceProviderMaxWallTime = 60 * time.Second
+)
 
 type jsSourceProvider struct {
 	rt            *JSRuntime
@@ -38,7 +42,7 @@ func (p *jsSourceProvider) Info() external.ProviderInfo {
 
 func (p *jsSourceProvider) FetchList(pctx *external.ProviderContext, q external.QueryParams) (*external.ListResult, error) {
 	var result *external.ListResult
-	err := p.rt.withCustomTimeout(SourceProviderJSTimeout, func() error {
+	err := p.rt.withBudgets(SourceProviderJSTimeout, SourceProviderMaxWallTime, func() error {
 		apiObj := p.buildAPI(pctx)
 		queryArg := map[string]any{
 			"page":     q.Page,
@@ -84,7 +88,7 @@ func (p *jsSourceProvider) FetchDetail(pctx *external.ProviderContext, itemPath 
 	}
 
 	var item *external.Item
-	err := p.rt.withCustomTimeout(SourceProviderJSTimeout, func() error {
+	err := p.rt.withBudgets(SourceProviderJSTimeout, SourceProviderMaxWallTime, func() error {
 		apiObj := p.buildAPI(pctx)
 		val, callErr := p.fetchDetailFn(goja.Undefined(), p.rt.vm.ToValue(apiObj), p.rt.vm.ToValue(itemPath))
 		if callErr != nil {
@@ -107,7 +111,7 @@ func (p *jsSourceProvider) FetchDetail(pctx *external.ProviderContext, itemPath 
 
 func (p *jsSourceProviderWithSitemap) FetchSitemap(pctx *external.ProviderContext) ([]external.SitemapEntry, error) {
 	var entries []external.SitemapEntry
-	err := p.rt.withCustomTimeout(SourceProviderJSTimeout, func() error {
+	err := p.rt.withBudgets(SourceProviderJSTimeout, SourceProviderMaxWallTime, func() error {
 		apiObj := p.buildAPI(pctx)
 		val, callErr := p.fetchSitemapFn(goja.Undefined(), p.rt.vm.ToValue(apiObj))
 		if callErr != nil {

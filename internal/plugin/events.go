@@ -1,6 +1,7 @@
 package plugin
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -194,11 +195,14 @@ func extractListenerError(res any) string {
 	return ""
 }
 
-func (m *Manager) validateExternalURL(rawURL string) error {
-	if m != nil && m.urlValidator != nil {
-		return m.urlValidator(rawURL)
+func (m *Manager) validateExternalURLContext(ctx context.Context, rawURL string) error {
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	_, err := core.ValidateExternalURL(rawURL)
+	if m != nil && m.urlValidator != nil {
+		return m.urlValidator(ctx, rawURL)
+	}
+	_, err := core.ValidateExternalURLContext(ctx, rawURL)
 	return err
 }
 
@@ -209,7 +213,7 @@ func (m *Manager) newHTTPClient(timeout time.Duration) *http.Client {
 	return core.NewSafeHTTPClient(timeout)
 }
 
-func (m *Manager) enqueueWebhookFrom(pluginSlug, rawURL string, headers map[string]string, body json.RawMessage) (string, error) {
+func (m *Manager) enqueueWebhookFrom(ctx context.Context, pluginSlug, rawURL string, headers map[string]string, body json.RawMessage) (string, error) {
 	if m == nil || m.Queue == nil {
 		return "", errors.New("queue service is not available")
 	}
@@ -217,7 +221,7 @@ func (m *Manager) enqueueWebhookFrom(pluginSlug, rawURL string, headers map[stri
 	if rawURL == "" {
 		return "", errors.New("webhook url is required")
 	}
-	if err := m.validateExternalURL(rawURL); err != nil {
+	if err := m.validateExternalURLContext(ctx, rawURL); err != nil {
 		return "", err
 	}
 	if len(body) == 0 {

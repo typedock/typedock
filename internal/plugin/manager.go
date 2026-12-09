@@ -2,6 +2,7 @@ package plugin
 
 import (
 	"archive/zip"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -133,7 +134,7 @@ type Manager struct {
 
 	// Optional test hooks for deterministic sandbox HTTP/SSRF testing.
 	httpClientFactory func(timeout time.Duration) *http.Client
-	urlValidator      func(rawURL string) error
+	urlValidator      func(ctx context.Context, rawURL string) error
 }
 
 func NewManager(cfg *core.Config, database *db.DB, site *content.SiteService, posts *content.PostService, cats *content.CategoryService, tags *content.TagService, med *media.Service, comps *component.Registry, logger *slog.Logger) *Manager {

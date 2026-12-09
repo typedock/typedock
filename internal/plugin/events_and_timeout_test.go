@@ -41,7 +41,7 @@ func TestSandboxHTTPTimeoutPausedDuringDNSAndSlowIO(t *testing.T) {
 	t.Cleanup(srv.Close)
 
 	// Simulate slow DNS lookup (> DefaultJSTimeout 200ms) inside ValidateExternalURL.
-	mgr.urlValidator = func(rawURL string) error {
+	mgr.urlValidator = func(ctx context.Context, rawURL string) error {
 		time.Sleep(300 * time.Millisecond)
 		return nil
 	}
@@ -97,7 +97,7 @@ func TestSandboxTimeoutStillCatchesInfiniteLoopAfterIO(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 
-	mgr.urlValidator = func(string) error { return nil }
+	mgr.urlValidator = func(context.Context, string) error { return nil }
 	mgr.httpClientFactory = func(time.Duration) *http.Client { return srv.Client() }
 
 	writeJSPlugin(t, cfg.PluginsDir, "loop-after-io", `{
@@ -292,7 +292,7 @@ func TestFormPluginWebhookSyncQueueTestButtonAndSubmittedEvent(t *testing.T) {
 	q.RegisterDefaults(nil, nil)
 	q.HTTPClient = srv.Client()
 	mgr.BindQueue(q)
-	mgr.urlValidator = func(string) error { return nil }
+	mgr.urlValidator = func(context.Context, string) error { return nil }
 	mgr.httpClientFactory = func(time.Duration) *http.Client { return srv.Client() }
 
 	// Add two independent plugins subscribing to "form.submitted"
@@ -443,5 +443,148 @@ func TestFormPluginWebhookSyncQueueTestButtonAndSubmittedEvent(t *testing.T) {
 	mgr.HandleAdminFrame(rec, httptest.NewRequest(http.MethodGet, "/admin/plugins/form/_frame/submissions/export.csv?name=contact", nil))
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "Webhook Status") || !strings.Contains(rec.Body.String(), "queued") || !strings.Contains(rec.Body.String(), "sent") {
 		t.Fatalf("CSV export missing webhook status: %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestSandboxWallClockCeilingBoundsHTTPAndDNS(t *testing.T) {
+	mgr, cfg, _ := setupPluginTestEnv(t)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/slow-step":
+			select {
+			case <-time.After(180 * time.Millisecond):
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte("step"))
+			case <-r.Context().Done():
+			}
+		case "/hang":
+			select {
+			case <-time.After(5 * time.Second):
+				w.WriteHeader(http.StatusOK)
+			case <-r.Context().Done():
+			}
+		default:
+			w.WriteHeader(http.StatusOK)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	mgr.urlValidator = func(ctx context.Context, rawURL string) error {
+		if strings.Contains(rawURL, "/hang-dns") {
+			select {
+			case <-time.After(5 * time.Second):
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		return nil
+	}
+	mgr.httpClientFactory = func(timeout time.Duration) *http.Client {
+		c := srv.Client()
+		cp := *c
+		cp.Timeout = timeout
+		return &cp
+	}
+
+	writeJSPlugin(t, cfg.PluginsDir, "wall-cap-http", `{
+		"slug": "wall-cap-http",
+		"name": "Wall Cap HTTP",
+		"version": "1.0.0",
+		"entry": "plugin.js"
+	}`, `
+		function boot(ctx) {
+			ctx.registerRoute("GET", "/chain", function(req) {
+				for (var i = 0; i < 10; i++) {
+					try {
+						ctx.http().get("`+srv.URL+`/slow-step");
+					} catch (e) {}
+				}
+				return { status: 200, body: "finished" };
+			});
+			ctx.registerRoute("GET", "/hang", function(req) {
+				ctx.http().get("`+srv.URL+`/hang");
+				return { status: 200, body: "finished" };
+			});
+			ctx.registerRoute("GET", "/hang-dns", function(req) {
+				ctx.http().get("`+srv.URL+`/hang-dns");
+				return { status: 200, body: "finished" };
+			});
+		}
+	`)
+
+	if err := mgr.Enable("wall-cap-http"); err != nil {
+		t.Fatalf("Enable wall-cap-http: %v", err)
+	}
+	mgr.mu.Lock()
+	mgr.activeJS["wall-cap-http"].maxWall = 350 * time.Millisecond
+	mgr.mu.Unlock()
+
+	for _, path := range []string{
+		"/plugins/wall-cap-http/chain",
+		"/plugins/wall-cap-http/hang",
+		"/plugins/wall-cap-http/hang-dns",
+	} {
+		start := time.Now()
+		rec := httptest.NewRecorder()
+		mgr.HandlePublicRoute(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		elapsed := time.Since(start)
+		if rec.Code != http.StatusInternalServerError || !strings.Contains(rec.Body.String(), "wall-clock timeout") {
+			t.Fatalf("path %s: expected 500 wall-clock timeout, got %d: %s", path, rec.Code, rec.Body.String())
+		}
+		if elapsed > 2*time.Second {
+			t.Fatalf("path %s: wall-clock cap took too long to fire: %v", path, elapsed)
+		}
+	}
+}
+
+func TestSandboxWallClockCeilingBoundsRepeatedDBQueries(t *testing.T) {
+	mgr, cfg, _ := setupPluginTestEnv(t)
+
+	writeJSPlugin(t, cfg.PluginsDir, "wall-cap-db", `{
+		"slug": "wall-cap-db",
+		"name": "Wall Cap DB",
+		"version": "1.0.0",
+		"entry": "plugin.js"
+	}`, `
+		function boot(ctx) {
+			var tbl = ctx.db().table("items");
+			ctx.db().exec("CREATE TABLE IF NOT EXISTS " + tbl + " (id TEXT PRIMARY KEY, val TEXT)");
+			ctx.db().exec("INSERT INTO " + tbl + " (id, val) VALUES (?, ?)", "1", "ok");
+			ctx.registerRoute("GET", "/spin-db", function(req) {
+				while (true) {
+					ctx.db().query("SELECT id, val FROM " + tbl + " WHERE id = ?", "1");
+				}
+			});
+		}
+	`)
+
+	if err := mgr.Enable("wall-cap-db"); err != nil {
+		t.Fatalf("Enable wall-cap-db: %v", err)
+	}
+	// Give generous CPU timeout so only the wall-clock ceiling triggers.
+	mgr.mu.Lock()
+	mgr.activeJS["wall-cap-db"].timeout = 5 * time.Second
+	mgr.activeJS["wall-cap-db"].maxWall = 200 * time.Millisecond
+	mgr.mu.Unlock()
+
+	start := time.Now()
+	rec := httptest.NewRecorder()
+	mgr.HandlePublicRoute(rec, httptest.NewRequest(http.MethodGet, "/plugins/wall-cap-db/spin-db", nil))
+	elapsed := time.Since(start)
+	if rec.Code != http.StatusInternalServerError || !strings.Contains(rec.Body.String(), "wall-clock timeout") {
+		t.Fatalf("expected 500 wall-clock timeout for DB loop, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("DB loop took too long to hit wall-clock cap: %v", elapsed)
+	}
+
+	// Verify ScopedDB.QueryContext respects already-canceled contexts directly.
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	scoped := NewScopedDB(mgr.DB, "wall-cap-db")
+	if _, err := scoped.QueryContext(canceledCtx, "SELECT id FROM "+scoped.Table("items")); err == nil {
+		t.Fatalf("expected error from canceled QueryContext, got nil")
 	}
 }

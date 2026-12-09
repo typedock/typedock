@@ -2,6 +2,7 @@ package plugin
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -27,9 +28,11 @@ import (
 
 const (
 	DefaultJSTimeout         = 200 * time.Millisecond
+	DefaultMaxWallTime       = 15 * time.Second
+	defaultPluginDBTimeout   = 5 * time.Second
 	defaultPluginHTTPTimeout = 10 * time.Second
 	minPluginHTTPTimeout     = 1 * time.Second
-	maxPluginHTTPTimeout     = 30 * time.Second
+	maxPluginHTTPTimeout     = 15 * time.Second
 	maxPluginJSONLDBytes     = 64 * 1024
 )
 
@@ -64,6 +67,7 @@ type JSRuntime struct {
 	manager  *Manager
 	scopedDB *ScopedDB
 	timeout  time.Duration
+	maxWall  time.Duration
 	logger   *slog.Logger
 
 	mu             sync.Mutex
@@ -72,10 +76,13 @@ type JSRuntime struct {
 	activeTimer    *time.Timer
 	activeCancel   *atomic.Bool
 	activeTimeout  time.Duration
+	activeMaxWall  time.Duration
+	wallDeadline   time.Time
 	remaining      time.Duration
 	timerStartedAt time.Time
 	pauseDepth     int
 	interrupted    atomic.Bool
+	interruptMsg   string
 }
 
 func newJSRuntime(m *Manifest, mgr *Manager, timeout time.Duration) *JSRuntime {
@@ -87,57 +94,120 @@ func newJSRuntime(m *Manifest, mgr *Manager, timeout time.Duration) *JSRuntime {
 		manager:  mgr,
 		scopedDB: NewScopedDB(mgr.DB, m.Slug),
 		timeout:  timeout,
+		maxWall:  DefaultMaxWallTime,
 		logger:   mgr.Logger,
 	}
 }
 
-func (rt *JSRuntime) withTimeout(fn func() error) (err error) {
-	return rt.withCustomTimeout(rt.timeout, fn)
+func (rt *JSRuntime) withTimeout(fn func() error) error {
+	return rt.withBudgets(rt.timeout, rt.maxWall, fn)
 }
 
-func (rt *JSRuntime) withCustomTimeout(dur time.Duration, fn func() error) (err error) {
-	if dur <= 0 {
-		dur = rt.timeout
+func (rt *JSRuntime) withBudgets(cpuDur, wallDur time.Duration, fn func() error) (err error) {
+	if cpuDur <= 0 {
+		cpuDur = rt.timeout
+	}
+	if cpuDur <= 0 {
+		cpuDur = DefaultJSTimeout
+	}
+	if wallDur <= 0 {
+		wallDur = rt.maxWall
+	}
+	if wallDur <= 0 {
+		wallDur = DefaultMaxWallTime
 	}
 	rt.mu.Lock()
 	defer rt.mu.Unlock()
 
-	rt.activeTimeout = dur
-	rt.remaining = dur
+	rt.activeTimeout = cpuDur
+	rt.activeMaxWall = wallDur
+	rt.wallDeadline = time.Now().Add(wallDur)
+	rt.remaining = cpuDur
 	rt.pauseDepth = 0
 	rt.timerMu.Lock()
 	rt.interrupted.Store(false)
+	rt.interruptMsg = ""
 	rt.vm.ClearInterrupt()
 	rt.timerMu.Unlock()
-	rt.startTimerLocked(dur)
+	rt.startTimerLocked(cpuDur)
 
 	defer func() {
 		rt.stopTimerLocked()
-		rt.activeTimeout = 0
-		rt.remaining = 0
-		rt.pauseDepth = 0
 		rt.timerMu.Lock()
+		wasInterrupted := rt.interrupted.Load()
+		intMsg := rt.interruptMsg
 		rt.interrupted.Store(false)
+		rt.interruptMsg = ""
 		rt.vm.ClearInterrupt()
 		rt.timerMu.Unlock()
+
+		rt.activeTimeout = 0
+		rt.activeMaxWall = 0
+		rt.wallDeadline = time.Time{}
+		rt.remaining = 0
+		rt.pauseDepth = 0
+
 		if rec := recover(); rec != nil {
 			err = fmt.Errorf("plugin %q panic: %v", rt.manifest.Slug, rec)
+			return
+		}
+		if err == nil && wasInterrupted && intMsg != "" {
+			err = errors.New(intMsg)
 		}
 	}()
-	return fn()
+	err = fn()
+	return err
 }
 
-func (rt *JSRuntime) startTimerLocked(d time.Duration) {
-	rt.stopTimerLocked()
+func (rt *JSRuntime) cpuTimeoutMessage() string {
 	budget := rt.activeTimeout
 	if budget <= 0 {
 		budget = rt.timeout
 	}
+	if budget <= 0 {
+		budget = DefaultJSTimeout
+	}
+	return fmt.Sprintf("plugin execution timeout (%s)", budget)
+}
+
+func (rt *JSRuntime) wallTimeoutMessage() string {
+	wall := rt.activeMaxWall
+	if wall <= 0 {
+		wall = rt.maxWall
+	}
+	if wall <= 0 {
+		wall = DefaultMaxWallTime
+	}
+	return fmt.Sprintf("plugin wall-clock timeout (%s)", wall)
+}
+
+func (rt *JSRuntime) triggerInterrupt(msg string) {
+	rt.timerMu.Lock()
+	defer rt.timerMu.Unlock()
+	if rt.interrupted.Load() {
+		return
+	}
+	rt.interrupted.Store(true)
+	rt.interruptMsg = msg
+	rt.vm.Interrupt(msg)
+}
+
+func (rt *JSRuntime) startTimerLocked(d time.Duration) {
+	rt.stopTimerLocked()
+	msg := rt.cpuTimeoutMessage()
+	if !rt.wallDeadline.IsZero() {
+		wallLeft := time.Until(rt.wallDeadline)
+		if wallLeft <= 0 {
+			rt.triggerInterrupt(rt.wallTimeoutMessage())
+			return
+		}
+		if d <= 0 || wallLeft < d {
+			d = wallLeft
+			msg = rt.wallTimeoutMessage()
+		}
+	}
 	if d <= 0 {
-		rt.timerMu.Lock()
-		rt.interrupted.Store(true)
-		rt.vm.Interrupt(fmt.Sprintf("plugin execution timeout (%s)", budget))
-		rt.timerMu.Unlock()
+		rt.triggerInterrupt(msg)
 		return
 	}
 	token := &atomic.Bool{}
@@ -147,11 +217,12 @@ func (rt *JSRuntime) startTimerLocked(d time.Duration) {
 	rt.activeTimer = time.AfterFunc(d, func() {
 		rt.timerMu.Lock()
 		defer rt.timerMu.Unlock()
-		if token.Load() {
+		if token.Load() || rt.interrupted.Load() {
 			return
 		}
 		rt.interrupted.Store(true)
-		rt.vm.Interrupt(fmt.Sprintf("plugin execution timeout (%s)", budget))
+		rt.interruptMsg = msg
+		rt.vm.Interrupt(msg)
 	})
 	rt.timerMu.Unlock()
 }
@@ -169,10 +240,44 @@ func (rt *JSRuntime) stopTimerLocked() {
 	rt.timerMu.Unlock()
 }
 
+// ioContext returns a context bounded by min(capDur, remaining wall-clock budget)
+// along with the effective duration. Returns ok=false if the VM is already interrupted
+// or the total wall-clock ceiling has been reached.
+func (rt *JSRuntime) ioContext(capDur time.Duration) (context.Context, context.CancelFunc, time.Duration, bool) {
+	if rt.interrupted.Load() {
+		return nil, nil, 0, false
+	}
+	now := time.Now()
+	var deadline time.Time
+	if capDur > 0 {
+		deadline = now.Add(capDur)
+	}
+	if !rt.wallDeadline.IsZero() {
+		if !rt.wallDeadline.After(now) {
+			rt.triggerInterrupt(rt.wallTimeoutMessage())
+			return nil, nil, 0, false
+		}
+		if deadline.IsZero() || rt.wallDeadline.Before(deadline) {
+			deadline = rt.wallDeadline
+		}
+	}
+	if deadline.IsZero() {
+		ctx, cancel := context.WithCancel(context.Background())
+		return ctx, cancel, 0, true
+	}
+	eff := time.Until(deadline)
+	if eff <= 0 {
+		eff = time.Millisecond
+	}
+	ctx, cancel := context.WithDeadline(context.Background(), deadline)
+	return ctx, cancel, eff, true
+}
+
 // pauseTimerDuring pauses the JS CPU timeout during bounded Go I/O (ctx.http(),
 // ctx.db(), option lookups, api.fetch(), event dispatch), charging only elapsed
-// JS CPU time against the remaining budget, then resumes with the remaining budget.
-// If the VM was already interrupted, fn is skipped so no stale side-effecting I/O runs.
+// JS CPU time against the remaining CPU budget while still enforcing the hard
+// wall-clock ceiling (rt.wallDeadline). If the VM was already interrupted or the
+// wall-clock ceiling has expired, fn is skipped so no stale side-effecting I/O runs.
 func (rt *JSRuntime) pauseTimerDuring(fn func()) {
 	if rt.activeTimeout <= 0 {
 		fn()
@@ -196,11 +301,12 @@ func (rt *JSRuntime) pauseTimerDuring(fn func()) {
 		rt.remaining -= elapsed
 		if rt.remaining <= 0 {
 			rt.remaining = 0
-			budget := rt.activeTimeout
-			rt.timerMu.Lock()
-			rt.interrupted.Store(true)
-			rt.vm.Interrupt(fmt.Sprintf("plugin execution timeout (%s)", budget))
-			rt.timerMu.Unlock()
+			rt.triggerInterrupt(rt.cpuTimeoutMessage())
+			rt.pauseDepth--
+			return
+		}
+		if !rt.wallDeadline.IsZero() && time.Until(rt.wallDeadline) <= 0 {
+			rt.triggerInterrupt(rt.wallTimeoutMessage())
 			rt.pauseDepth--
 			return
 		}
@@ -208,6 +314,10 @@ func (rt *JSRuntime) pauseTimerDuring(fn func()) {
 	defer func() {
 		rt.pauseDepth--
 		if rt.pauseDepth == 0 && !rt.interrupted.Load() {
+			if !rt.wallDeadline.IsZero() && time.Until(rt.wallDeadline) <= 0 {
+				rt.triggerInterrupt(rt.wallTimeoutMessage())
+				return
+			}
 			rt.startTimerLocked(rt.remaining)
 		}
 	}()
@@ -325,8 +435,16 @@ func (rt *JSRuntime) buildContextObject() *goja.Object {
 				var rows []map[string]any
 				var err error
 				rt.pauseTimerDuring(func() {
-					rows, err = rt.scopedDB.Query(query, args...)
+					dbCtx, cancel, _, ok := rt.ioContext(defaultPluginDBTimeout)
+					if !ok {
+						return
+					}
+					defer cancel()
+					rows, err = rt.scopedDB.QueryContext(dbCtx, query, args...)
 				})
+				if rt.interrupted.Load() {
+					return []map[string]any{}
+				}
 				if err != nil {
 					panic(rt.vm.NewGoError(err))
 				}
@@ -339,8 +457,16 @@ func (rt *JSRuntime) buildContextObject() *goja.Object {
 				var n int64
 				var err error
 				rt.pauseTimerDuring(func() {
-					n, err = rt.scopedDB.Exec(query, args...)
+					dbCtx, cancel, _, ok := rt.ioContext(defaultPluginDBTimeout)
+					if !ok {
+						return
+					}
+					defer cancel()
+					n, err = rt.scopedDB.ExecContext(dbCtx, query, args...)
 				})
+				if rt.interrupted.Load() {
+					return 0
+				}
 				if err != nil {
 					panic(rt.vm.NewGoError(err))
 				}
@@ -362,16 +488,21 @@ func (rt *JSRuntime) buildContextObject() *goja.Object {
 			var respMap map[string]any
 			var reqErr error
 			rt.pauseTimerDuring(func() {
-				if err := rt.manager.validateExternalURL(rawURL); err != nil {
+				reqCtx, cancel, effTimeout, ok := rt.ioContext(timeout)
+				if !ok {
+					return
+				}
+				defer cancel()
+				if err := rt.manager.validateExternalURLContext(reqCtx, rawURL); err != nil {
 					reqErr = err
 					return
 				}
-				client := rt.manager.newHTTPClient(timeout)
+				client := rt.manager.newHTTPClient(effTimeout)
 				var bodyReader io.Reader
 				if body != "" {
 					bodyReader = strings.NewReader(body)
 				}
-				req, err := http.NewRequest(strings.ToUpper(method), rawURL, bodyReader)
+				req, err := http.NewRequestWithContext(reqCtx, strings.ToUpper(method), rawURL, bodyReader)
 				if err != nil {
 					reqErr = err
 					return
@@ -408,6 +539,9 @@ func (rt *JSRuntime) buildContextObject() *goja.Object {
 					"headers": respHeaders,
 				}
 			})
+			if rt.interrupted.Load() {
+				return nil
+			}
 			if reqErr != nil {
 				panic(rt.vm.NewGoError(reqErr))
 			}
@@ -554,20 +688,7 @@ func (rt *JSRuntime) buildContextObject() *goja.Object {
 		return rt.manager.HasCapability(name)
 	})
 	regCap := func(name string, fn goja.Callable) {
-		rt.manager.RegisterCapabilityHandler(slug, name, func(payload map[string]any) (any, error) {
-			var result any
-			err := rt.withTimeout(func() error {
-				val, callErr := fn(goja.Undefined(), rt.vm.ToValue(payload))
-				if callErr != nil {
-					return callErr
-				}
-				if val != nil && !goja.IsUndefined(val) && !goja.IsNull(val) {
-					result = val.Export()
-				}
-				return nil
-			})
-			return result, err
-		})
+		rt.manager.RegisterCapabilityHandler(slug, name, rt.wrapPayloadCallable(fn))
 	}
 	_ = obj.Set("registerCapabilityHandler", regCap)
 	_ = obj.Set("registerCapability", regCap)
@@ -882,20 +1003,7 @@ func (rt *JSRuntime) buildContextObject() *goja.Object {
 		}
 	}
 	setCtxProp("on", func(event string, fn goja.Callable) {
-		rt.manager.RegisterEventListener(slug, event, func(payload map[string]any) (any, error) {
-			var result any
-			err := rt.withTimeout(func() error {
-				val, callErr := fn(goja.Undefined(), rt.vm.ToValue(payload))
-				if callErr != nil {
-					return callErr
-				}
-				if val != nil && !goja.IsUndefined(val) && !goja.IsNull(val) {
-					result = val.Export()
-				}
-				return nil
-			})
-			return result, err
-		})
+		rt.manager.RegisterEventListener(slug, event, rt.wrapPayloadCallable(fn))
 	})
 	setCtxProp("emit", func(event string, payload ...map[string]any) []map[string]any {
 		var p map[string]any
@@ -975,8 +1083,16 @@ func (rt *JSRuntime) buildContextObject() *goja.Object {
 		var jobID string
 		var err error
 		rt.pauseTimerDuring(func() {
-			jobID, err = rt.manager.enqueueWebhookFrom(slug, rawURL, hdrs, bodyBytes)
+			qCtx, cancel, _, ok := rt.ioContext(defaultPluginDBTimeout)
+			if !ok {
+				return
+			}
+			defer cancel()
+			jobID, err = rt.manager.enqueueWebhookFrom(qCtx, slug, rawURL, hdrs, bodyBytes)
 		})
+		if rt.interrupted.Load() {
+			return map[string]any{"ok": false, "error": "timeout"}
+		}
 		if err != nil {
 			return map[string]any{"ok": false, "error": err.Error()}
 		}
@@ -1047,6 +1163,23 @@ func applyPluginComponentMeta(def *component.Definition, meta map[string]any) {
 			}
 			def.Params = append(def.Params, spec)
 		}
+	}
+}
+
+func (rt *JSRuntime) wrapPayloadCallable(fn goja.Callable) func(map[string]any) (any, error) {
+	return func(payload map[string]any) (any, error) {
+		var result any
+		err := rt.withTimeout(func() error {
+			val, callErr := fn(goja.Undefined(), rt.vm.ToValue(payload))
+			if callErr != nil {
+				return callErr
+			}
+			if val != nil && !goja.IsUndefined(val) && !goja.IsNull(val) {
+				result = val.Export()
+			}
+			return nil
+		})
+		return result, err
 	}
 }
 
