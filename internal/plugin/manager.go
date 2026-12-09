@@ -46,7 +46,7 @@ type CapabilityHandler func(payload map[string]any) (any, error)
 
 type registeredCapability struct {
 	pluginSlug string
-	fn         CapabilityHandler
+	fn         contextPayloadHandler
 }
 
 // NativeContext gives bundled Go plugins typed access to core services and plugin registration hooks.
@@ -449,6 +449,15 @@ func (m *Manager) IsEnabled(slug string) bool {
 
 // RegisterCapabilityHandler binds a named capability (e.g. "captcha") to a handler for cross-plugin dispatch.
 func (m *Manager) RegisterCapabilityHandler(slug, capability string, fn CapabilityHandler) {
+	if fn == nil {
+		return
+	}
+	m.registerCapabilityHandlerContext(slug, capability, func(_ context.Context, payload map[string]any) (any, error) {
+		return fn(payload)
+	})
+}
+
+func (m *Manager) registerCapabilityHandlerContext(slug, capability string, fn contextPayloadHandler) {
 	capability = strings.TrimSpace(capability)
 	if capability == "" || fn == nil {
 		return
@@ -492,7 +501,7 @@ func (m *Manager) BindMailProvider(mailSvc *mail.Service) {
 	mailSvc.ProviderInfo = func() (string, string, bool) {
 		return m.CapabilityOwner("mail")
 	}
-	mailSvc.ProviderSend = func(st mail.Settings, msg mail.Message) error {
+	sendViaProvider := func(ctx context.Context, st mail.Settings, msg mail.Message) error {
 		toList := make([]any, len(msg.To))
 		for i, addr := range msg.To {
 			toList[i] = addr
@@ -506,7 +515,7 @@ func (m *Manager) BindMailProvider(mailSvc *mail.Service) {
 			"subject":    msg.Subject,
 			"body":       msg.Body,
 		}
-		res, err := m.CallCapability("mail", payload)
+		res, err := m.callCapabilityContext(ctx, "", "mail", payload)
 		if err != nil {
 			return err
 		}
@@ -528,6 +537,10 @@ func (m *Manager) BindMailProvider(mailSvc *mail.Service) {
 			}
 		}
 		return nil
+	}
+	mailSvc.ProviderSendContext = sendViaProvider
+	mailSvc.ProviderSend = func(st mail.Settings, msg mail.Message) error {
+		return sendViaProvider(context.Background(), st, msg)
 	}
 }
 
@@ -596,23 +609,30 @@ func (m *Manager) unregisterPluginSourceProviders(pluginSlug string) {
 
 // CallCapability invokes the registered handler for the named capability.
 func (m *Manager) CallCapability(capability string, payload map[string]any) (any, error) {
-	return m.callCapabilityFrom("", capability, payload)
+	return m.callCapabilityContext(context.Background(), "", capability, payload)
 }
 
-func (m *Manager) callCapabilityFrom(callerSlug, capability string, payload map[string]any) (any, error) {
+func (m *Manager) callCapabilityContext(ctx context.Context, callerSlug, capability string, payload map[string]any) (any, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	ctx = withActivePlugin(ctx, callerSlug)
 	m.mu.RLock()
 	entry, ok := m.capabilities[strings.TrimSpace(capability)]
 	m.mu.RUnlock()
 	if !ok || entry.fn == nil {
 		return nil, fmt.Errorf("capability %q is not registered", capability)
 	}
-	if callerSlug != "" && entry.pluginSlug == callerSlug {
-		return nil, fmt.Errorf("plugin %q cannot recursively invoke its own capability %q", callerSlug, capability)
+	if entry.pluginSlug != "" && isPluginActiveInContext(ctx, entry.pluginSlug) {
+		return nil, fmt.Errorf("plugin %q cannot be re-entrantly invoked for capability %q", entry.pluginSlug, capability)
 	}
 	if payload == nil {
 		payload = map[string]any{}
 	}
-	return entry.fn(payload)
+	return entry.fn(ctx, payload)
 }
 
 // AdminMenu returns sidebar menu items registered by enabled plugins.

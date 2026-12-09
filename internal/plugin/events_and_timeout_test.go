@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/typedock/typedock/internal/mail"
 	"github.com/typedock/typedock/internal/queue"
 )
 
@@ -586,5 +587,348 @@ func TestSandboxWallClockCeilingBoundsRepeatedDBQueries(t *testing.T) {
 	scoped := NewScopedDB(mgr.DB, "wall-cap-db")
 	if _, err := scoped.QueryContext(canceledCtx, "SELECT id FROM "+scoped.Table("items")); err == nil {
 		t.Fatalf("expected error from canceled QueryContext, got nil")
+	}
+}
+
+func TestFormPluginWebhookErrorDoesNotLeakSecretURLInPublicResponse(t *testing.T) {
+	mgr, cfg, _ := setupPluginTestEnv(t)
+
+	repoFormDir, err := filepath.Abs(filepath.Join("..", "..", "plugins", "form"))
+	if err != nil {
+		t.Fatalf("abs form dir: %v", err)
+	}
+	destFormDir := filepath.Join(cfg.PluginsDir, "form")
+	if err := os.MkdirAll(destFormDir, 0o755); err != nil {
+		t.Fatalf("mkdir form dir: %v", err)
+	}
+	for _, fname := range []string{"plugin.json", "plugin.js"} {
+		data, err := os.ReadFile(filepath.Join(repoFormDir, fname))
+		if err != nil {
+			t.Fatalf("read %s: %v", fname, err)
+		}
+		if err := os.WriteFile(filepath.Join(destFormDir, fname), data, 0o644); err != nil {
+			t.Fatalf("write %s: %v", fname, err)
+		}
+	}
+
+	// Start and immediately close a server so the HTTP POST fails with *url.Error containing the full URL.
+	deadSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	secretURL := deadSrv.URL + "/macros/s/SECRET_DEPLOY_ID/exec?token=SUPERSECRET999"
+	deadSrv.Close()
+
+	mgr.urlValidator = func(context.Context, string) error { return nil }
+	mgr.httpClientFactory = func(timeout time.Duration) *http.Client {
+		return &http.Client{Timeout: timeout}
+	}
+
+	if err := mgr.Enable("form"); err != nil {
+		t.Fatalf("Enable form: %v", err)
+	}
+
+	rec := httptest.NewRecorder()
+	mgr.HandleAdminFrame(rec, postForm("/admin/plugins/form/_frame/forms/update", url.Values{
+		"name":            {"contact"},
+		"title":           {"Contact Us"},
+		"success_message": {"Thanks!"},
+		"webhook_url":     {secretURL},
+		"webhook_mode":    {"sync"},
+		"fields_json":     {`[{"name":"name","label":"Name","type":"text","required":true}]`},
+	}))
+	if rec.Code != http.StatusFound {
+		t.Fatalf("forms/update failed: %d", rec.Code)
+	}
+
+	subReq := postForm("/plugins/form/submit", url.Values{
+		"form_name": {"contact"},
+		"name":      {"Carol"},
+	})
+	subReq.Header.Set("Accept", "application/json")
+	rec = httptest.NewRecorder()
+	mgr.HandlePublicRoute(rec, subReq)
+	body := rec.Body.String()
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("expected 201, got %d: %s", rec.Code, body)
+	}
+	var resp struct {
+		OK            bool   `json:"ok"`
+		WebhookStatus string `json:"webhook_status"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("unmarshal response: %v (%s)", err, body)
+	}
+	if resp.WebhookStatus != "error" {
+		t.Fatalf("expected generic webhook_status='error' in public response, got %q (%s)", resp.WebhookStatus, body)
+	}
+	for _, secret := range []string{"SECRET_DEPLOY_ID", "SUPERSECRET999", "macros/s/", deadSrv.URL} {
+		if strings.Contains(body, secret) {
+			t.Fatalf("public form response leaked secret %q: %s", secret, body)
+		}
+	}
+
+	// Admin inbox still records diagnostic error details for operators.
+	rec = httptest.NewRecorder()
+	mgr.HandleAdminFrame(rec, httptest.NewRequest(http.MethodGet, "/admin/plugins/form/_frame/?form=contact", nil))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "Error") {
+		t.Fatalf("expected admin inbox to show webhook error badge, got %d: %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestEventBusReentrancyChainABANoDeadlock(t *testing.T) {
+	mgr, cfg, _ := setupPluginTestEnv(t)
+
+	writeJSPlugin(t, cfg.PluginsDir, "chain-a", `{
+		"slug": "chain-a",
+		"name": "Chain A",
+		"version": "1.0.0",
+		"entry": "plugin.js"
+	}`, `
+		function boot(ctx) {
+			ctx.registerCapability("cap-a", function(p) {
+				return { from: "a" };
+			});
+			ctx.on("step2", function(ev) {
+				ctx.setOption("reentered", "yes");
+				return { ok: true };
+			});
+			ctx.registerRoute("GET", "/start", function(req) {
+				var res = ctx.emit("step1", { origin: "a" });
+				return { status: 200, json: { ok: true, results: res } };
+			});
+			ctx.registerRoute("GET", "/ping", function(req) {
+				return { status: 200, body: "pong-a" };
+			});
+		}
+	`)
+
+	writeJSPlugin(t, cfg.PluginsDir, "chain-b", `{
+		"slug": "chain-b",
+		"name": "Chain B",
+		"version": "1.0.0",
+		"entry": "plugin.js"
+	}`, `
+		function boot(ctx) {
+			ctx.on("step1", function(ev) {
+				var nested = ctx.emit("step2", { origin: "b" });
+				var capErr = "";
+				try {
+					ctx.callCapability("cap-a", {});
+				} catch (e) {
+					capErr = String(e && e.message ? e.message : e);
+				}
+				return { ok: true, nestedCount: nested.length, capErr: capErr };
+			});
+			ctx.registerRoute("GET", "/ping", function(req) {
+				return { status: 200, body: "pong-b" };
+			});
+		}
+	`)
+
+	for _, slug := range []string{"chain-a", "chain-b"} {
+		if err := mgr.Enable(slug); err != nil {
+			t.Fatalf("Enable %s: %v", slug, err)
+		}
+	}
+
+	done := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		rec := httptest.NewRecorder()
+		mgr.HandlePublicRoute(rec, httptest.NewRequest(http.MethodGet, "/plugins/chain-a/start", nil))
+		done <- rec
+	}()
+
+	var rec *httptest.ResponseRecorder
+	select {
+	case rec = <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("A->B->A event/capability chain deadlocked!")
+	}
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 from A->B->A chain, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if got := mgr.Site.GetString("plugin.chain-a.reentered", ""); got != "" {
+		t.Fatalf("re-entrant listener in chain-a should have been skipped, got %q", got)
+	}
+	if !strings.Contains(rec.Body.String(), "re-entrantly") {
+		t.Fatalf("expected capability re-entrancy error in B result, got: %s", rec.Body.String())
+	}
+
+	// Both plugins must remain responsive immediately after (no leaked lock).
+	for _, path := range []string{"/plugins/chain-a/ping", "/plugins/chain-b/ping"} {
+		pingRec := httptest.NewRecorder()
+		mgr.HandlePublicRoute(pingRec, httptest.NewRequest(http.MethodGet, path, nil))
+		if pingRec.Code != http.StatusOK {
+			t.Fatalf("follow-up %s failed: %d %s", path, pingRec.Code, pingRec.Body.String())
+		}
+	}
+}
+
+func TestSandboxWallClockPropagatesToSetOptionEventMailAndQueue(t *testing.T) {
+	mgr, cfg, database := setupPluginTestEnv(t)
+
+	slowSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-time.After(450 * time.Millisecond):
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("slow"))
+		case <-r.Context().Done():
+		}
+	}))
+	t.Cleanup(slowSrv.Close)
+
+	q := queue.New(database, nil)
+	mgr.BindQueue(q)
+
+	mailSvc := mail.NewService(mgr.Site, "test-key")
+	if err := mgr.Site.Set("mail.driver", mail.DriverSMTP, "mail"); err != nil {
+		t.Fatalf("set mail.driver: %v", err)
+	}
+	if err := mgr.Site.Set("mail.from_email", "noreply@example.com", "mail"); err != nil {
+		t.Fatalf("set mail.from_email: %v", err)
+	}
+	if err := mgr.Site.Set("mail.smtp_host", "smtp.example.com", "mail"); err != nil {
+		t.Fatalf("set mail.smtp_host: %v", err)
+	}
+	mailSvc.SendFuncContext = func(ctx context.Context, _ mail.Settings, _ mail.Message) error {
+		select {
+		case <-time.After(450 * time.Millisecond):
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	mgr.BindMailProvider(mailSvc)
+
+	mgr.urlValidator = func(context.Context, string) error { return nil }
+	mgr.httpClientFactory = func(timeout time.Duration) *http.Client {
+		c := slowSrv.Client()
+		cp := *c
+		cp.Timeout = timeout
+		return &cp
+	}
+
+	writeJSPlugin(t, cfg.PluginsDir, "wall-caller", `{
+		"slug": "wall-caller",
+		"name": "Wall Caller",
+		"version": "1.0.0",
+		"entry": "plugin.js"
+	}`, `
+		function boot(ctx) {
+			ctx.registerRoute("GET", "/set-opt", function(req) {
+				ctx.setOption("blocked_key", "should_not_commit");
+				return { status: 200, body: "saved" };
+			});
+			ctx.registerRoute("GET", "/emit", function(req) {
+				ctx.emit("slow.ev", { x: 1 });
+				return { status: 200, body: "emitted" };
+			});
+			ctx.registerRoute("GET", "/enqueue", function(req) {
+				ctx.enqueueWebhook({ url: "`+slowSrv.URL+`/hook", body: { x: 1 } });
+				return { status: 200, body: "enqueued" };
+			});
+			ctx.registerRoute("GET", "/mail", function(req) {
+				ctx.sendMail({ to: "user@example.com", subject: "Hi", body: "Hello" });
+				return { status: 200, body: "mailed" };
+			});
+		}
+	`)
+
+	writeJSPlugin(t, cfg.PluginsDir, "wall-listener", `{
+		"slug": "wall-listener",
+		"name": "Wall Listener",
+		"version": "1.0.0",
+		"entry": "plugin.js"
+	}`, `
+		function boot(ctx) {
+			ctx.on("slow.ev", function(ev) {
+				ctx.http().get("`+slowSrv.URL+`/slow");
+				return { ok: true };
+			});
+		}
+	`)
+
+	for _, slug := range []string{"wall-caller", "wall-listener"} {
+		if err := mgr.Enable(slug); err != nil {
+			t.Fatalf("Enable %s: %v", slug, err)
+		}
+	}
+
+	mgr.mu.Lock()
+	mgr.activeJS["wall-caller"].maxWall = 50 * time.Millisecond
+	mgr.mu.Unlock()
+
+	holdDBWriteLock := func(dur time.Duration) <-chan struct{} {
+		locked := make(chan struct{})
+		released := make(chan struct{})
+		go func() {
+			defer close(released)
+			tx, err := database.Begin()
+			if err != nil {
+				close(locked)
+				return
+			}
+			_, _ = tx.Exec(`INSERT INTO site_options (key_name, value, group_name, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT(key_name) DO UPDATE SET value = excluded.value`,
+				"test.lock_probe", `"1"`, "test", "2026-01-01T00:00:00Z")
+			close(locked)
+			time.Sleep(dur)
+			_ = tx.Rollback()
+		}()
+		<-locked
+		return released
+	}
+
+	// 1. Site.SetContext aborts at ~50ms while DB write lock is held for 350ms, and does NOT commit the write.
+	rel1 := holdDBWriteLock(350 * time.Millisecond)
+	start := time.Now()
+	rec := httptest.NewRecorder()
+	mgr.HandlePublicRoute(rec, httptest.NewRequest(http.MethodGet, "/plugins/wall-caller/set-opt", nil))
+	elapsed := time.Since(start)
+	if rec.Code != http.StatusInternalServerError || !strings.Contains(rec.Body.String(), "wall-clock timeout") {
+		t.Fatalf("set-opt: expected 500 wall-clock timeout, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if elapsed >= 250*time.Millisecond {
+		t.Fatalf("set-opt waited for DB lock instead of canceling at 50ms: elapsed=%v", elapsed)
+	}
+	<-rel1
+	mgr.Site.InvalidateCache()
+	if got := mgr.Site.GetString("plugin.wall-caller.blocked_key", ""); got != "" {
+		t.Fatalf("set-opt should not have persisted value after timeout, got %q", got)
+	}
+
+	// 2. ctx.emit propagates remaining 50ms wall-clock budget into listener's ctx.http().
+	start = time.Now()
+	rec = httptest.NewRecorder()
+	mgr.HandlePublicRoute(rec, httptest.NewRequest(http.MethodGet, "/plugins/wall-caller/emit", nil))
+	elapsed = time.Since(start)
+	if rec.Code != http.StatusInternalServerError || !strings.Contains(rec.Body.String(), "wall-clock timeout") {
+		t.Fatalf("emit: expected 500 wall-clock timeout, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if elapsed >= 250*time.Millisecond {
+		t.Fatalf("emit waited for slow listener instead of propagating 50ms deadline: elapsed=%v", elapsed)
+	}
+
+	// 3. ctx.enqueueWebhook aborts DB write at ~50ms while DB write lock is held for 350ms.
+	rel2 := holdDBWriteLock(350 * time.Millisecond)
+	start = time.Now()
+	rec = httptest.NewRecorder()
+	mgr.HandlePublicRoute(rec, httptest.NewRequest(http.MethodGet, "/plugins/wall-caller/enqueue", nil))
+	elapsed = time.Since(start)
+	if rec.Code != http.StatusInternalServerError || !strings.Contains(rec.Body.String(), "wall-clock timeout") {
+		t.Fatalf("enqueue: expected 500 wall-clock timeout, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if elapsed >= 250*time.Millisecond {
+		t.Fatalf("enqueue waited for DB lock instead of canceling at 50ms: elapsed=%v", elapsed)
+	}
+	<-rel2
+
+	// 4. ctx.sendMail propagates remaining 50ms wall-clock budget into mail.Service.SendContext.
+	start = time.Now()
+	rec = httptest.NewRecorder()
+	mgr.HandlePublicRoute(rec, httptest.NewRequest(http.MethodGet, "/plugins/wall-caller/mail", nil))
+	elapsed = time.Since(start)
+	if rec.Code != http.StatusInternalServerError || !strings.Contains(rec.Body.String(), "wall-clock timeout") {
+		t.Fatalf("mail: expected 500 wall-clock timeout, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if elapsed >= 250*time.Millisecond {
+		t.Fatalf("mail waited instead of canceling at 50ms: elapsed=%v", elapsed)
 	}
 }

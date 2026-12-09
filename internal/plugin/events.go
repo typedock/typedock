@@ -13,6 +13,45 @@ import (
 	"github.com/typedock/typedock/internal/queue"
 )
 
+type activePluginsKey struct{}
+
+// withActivePlugin returns a child context that records slug in the active plugin call chain.
+func withActivePlugin(ctx context.Context, slug string) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	slug = strings.TrimSpace(slug)
+	if slug == "" {
+		return ctx
+	}
+	prev, _ := ctx.Value(activePluginsKey{}).(map[string]struct{})
+	if _, already := prev[slug]; already {
+		return ctx
+	}
+	next := make(map[string]struct{}, len(prev)+1)
+	for k := range prev {
+		next[k] = struct{}{}
+	}
+	next[slug] = struct{}{}
+	return context.WithValue(ctx, activePluginsKey{}, next)
+}
+
+// isPluginActiveInContext reports whether slug is already executing anywhere in the current call chain.
+func isPluginActiveInContext(ctx context.Context, slug string) bool {
+	if ctx == nil {
+		return false
+	}
+	slug = strings.TrimSpace(slug)
+	if slug == "" {
+		return false
+	}
+	active, _ := ctx.Value(activePluginsKey{}).(map[string]struct{})
+	_, ok := active[slug]
+	return ok
+}
+
+type contextPayloadHandler func(ctx context.Context, payload map[string]any) (any, error)
+
 // EventListener handles a published cross-plugin event (e.g. "form.submitted").
 type EventListener func(payload map[string]any) (any, error)
 
@@ -32,7 +71,7 @@ type EventListenerInfo struct {
 
 type registeredEventListener struct {
 	pluginSlug string
-	fn         EventListener
+	fn         contextPayloadHandler
 }
 
 // On registers a non-exclusive event listener for this native plugin.
@@ -42,7 +81,7 @@ func (nc *NativeContext) On(event string, fn EventListener) {
 
 // Emit publishes an event to all other plugins subscribed to the event name.
 func (nc *NativeContext) Emit(event string, payload map[string]any) []EventResult {
-	return nc.Manager.emitEventFrom(nc.Slug, event, payload)
+	return nc.Manager.emitEventContext(context.Background(), nc.Slug, event, payload)
 }
 
 // BindQueue wires the persistent job queue into the plugin manager so plugins
@@ -56,6 +95,15 @@ func (m *Manager) BindQueue(q *queue.Queue) {
 
 // RegisterEventListener subscribes a plugin to a named event (non-exclusive, 1-to-N).
 func (m *Manager) RegisterEventListener(slug, event string, fn EventListener) {
+	if fn == nil {
+		return
+	}
+	m.registerEventListenerContext(slug, event, func(_ context.Context, payload map[string]any) (any, error) {
+		return fn(payload)
+	})
+}
+
+func (m *Manager) registerEventListenerContext(slug, event string, fn contextPayloadHandler) {
 	event = strings.TrimSpace(event)
 	if event == "" || fn == nil {
 		return
@@ -97,14 +145,19 @@ func (m *Manager) EventListeners(event string) []EventListenerInfo {
 
 // EmitEvent publishes an event from Go core to all registered plugin listeners.
 func (m *Manager) EmitEvent(event string, payload map[string]any) []EventResult {
-	return m.emitEventFrom("", event, payload)
+	return m.emitEventContext(context.Background(), "", event, payload)
 }
 
-func (m *Manager) emitEventFrom(callerSlug, event string, payload map[string]any) []EventResult {
+func (m *Manager) emitEventContext(ctx context.Context, callerSlug, event string, payload map[string]any) []EventResult {
 	event = strings.TrimSpace(event)
 	if event == "" {
 		return []EventResult{}
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	ctx = withActivePlugin(ctx, callerSlug)
+
 	m.mu.RLock()
 	listeners := make([]registeredEventListener, len(m.eventListeners[event]))
 	copy(listeners, m.eventListeners[event])
@@ -115,13 +168,16 @@ func (m *Manager) emitEventFrom(callerSlug, event string, payload map[string]any
 		if l.fn == nil {
 			continue
 		}
-		if callerSlug != "" && l.pluginSlug == callerSlug {
+		if ctx.Err() != nil {
+			break
+		}
+		if l.pluginSlug != "" && isPluginActiveInContext(ctx, l.pluginSlug) {
 			if m.Logger != nil {
-				m.Logger.Warn("skipped self-recursive plugin event listener", "plugin", callerSlug, "event", event)
+				m.Logger.Warn("skipped re-entrant plugin event listener", "caller", callerSlug, "plugin", l.pluginSlug, "event", event)
 			}
 			continue
 		}
-		res, err := l.fn(cloneEventPayload(payload))
+		res, err := l.fn(ctx, cloneEventPayload(payload))
 		if err != nil {
 			if m.Logger != nil {
 				m.Logger.Warn("plugin event listener failed", "event", event, "plugin", l.pluginSlug, "err", err)
@@ -217,6 +273,12 @@ func (m *Manager) enqueueWebhookFrom(ctx context.Context, pluginSlug, rawURL str
 	if m == nil || m.Queue == nil {
 		return "", errors.New("queue service is not available")
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	rawURL = strings.TrimSpace(rawURL)
 	if rawURL == "" {
 		return "", errors.New("webhook url is required")
@@ -243,5 +305,5 @@ func (m *Manager) enqueueWebhookFrom(ctx context.Context, pluginSlug, rawURL str
 		Headers: hdrs,
 		Body:    body,
 	}
-	return m.Queue.Enqueue("webhooks", "webhook:dispatch", payload)
+	return m.Queue.EnqueueContext(ctx, "webhooks", "webhook:dispatch", payload)
 }

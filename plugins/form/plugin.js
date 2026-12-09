@@ -146,6 +146,13 @@ function boot(ctx) {
     };
   }
 
+  function publicDeliveryStatus(raw) {
+    var st = String(raw || "");
+    if (st === "sent" || st === "queued" || st === "skipped") return st;
+    if (st.indexOf("error") === 0) return "error";
+    return "skipped";
+  }
+
   function dispatchWebhook(webhookURL, webhookMode, eventPayload) {
     if (!webhookURL) return "skipped";
     var headers = {
@@ -165,16 +172,22 @@ function boot(ctx) {
       if (qRes && qRes.ok) {
         return "queued";
       }
-      return "error: " + String((qRes && qRes.error) || "enqueue failed");
+      var qErr = String((qRes && qRes.error) || "enqueue failed");
+      ctx.log().warn("form webhook enqueue failed: " + qErr);
+      return "error: " + qErr;
     }
     try {
       var res = ctx.http().post(webhookURL, JSON.stringify(eventPayload), headers);
       if (res && res.ok) {
         return "sent";
       }
-      return "error: HTTP " + (res ? res.status : "?");
+      var httpErr = "HTTP " + (res ? res.status : "?");
+      ctx.log().warn("form webhook delivery failed: " + httpErr);
+      return "error: " + httpErr;
     } catch (err) {
-      return "error: " + String(err && err.message ? err.message : err);
+      var msg = String(err && err.message ? err.message : err);
+      ctx.log().warn("form webhook delivery error: " + msg);
+      return "error: " + msg;
     }
   }
 
@@ -363,9 +376,13 @@ function boot(ctx) {
       db.exec("UPDATE " + subsTable + " SET webhook_status = ? WHERE id = ?", webhookStatus, subId);
     }
 
+    var publicMailStatus = publicDeliveryStatus(mailStatus);
+    var publicWebhookStatus = publicDeliveryStatus(webhookStatus);
+
     // Emit multi-subscriber "form.submitted" event for external notification/integration plugins
     if (ctx.emit) {
-      eventPayload.submission.webhook_status = webhookStatus;
+      eventPayload.submission.mail_status = publicMailStatus;
+      eventPayload.submission.webhook_status = publicWebhookStatus;
       ctx.emit("form.submitted", eventPayload);
     }
 
@@ -376,8 +393,8 @@ function boot(ctx) {
         ok: true,
         id: subId,
         message: form.success_message,
-        mail_status: mailStatus,
-        webhook_status: webhookStatus
+        mail_status: publicMailStatus,
+        webhook_status: publicWebhookStatus
       };
       if (redirectURL) resObj.redirect_url = redirectURL;
       return { status: 201, json: resObj };

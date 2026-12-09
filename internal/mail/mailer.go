@@ -2,6 +2,7 @@ package mail
 
 import (
 	"bytes"
+	"context"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/rand"
@@ -59,11 +60,13 @@ type Message struct {
 
 // Service manages mail configuration (in site_options) and message delivery.
 type Service struct {
-	Site         *content.SiteService
-	AppKey       string
-	SendFunc     func(Settings, Message) error              // optional test override
-	ProviderInfo func() (slug string, name string, ok bool) // optional active provides:["mail"] plugin hook
-	ProviderSend func(Settings, Message) error              // optional active provides:["mail"] plugin sender
+	Site                *content.SiteService
+	AppKey              string
+	SendFunc            func(Settings, Message) error                  // optional test override
+	SendFuncContext     func(context.Context, Settings, Message) error // optional context-aware test override
+	ProviderInfo        func() (slug string, name string, ok bool)     // optional active provides:["mail"] plugin hook
+	ProviderSend        func(Settings, Message) error                  // optional active provides:["mail"] plugin sender
+	ProviderSendContext func(context.Context, Settings, Message) error // optional context-aware active provides:["mail"] plugin sender
 }
 
 func NewService(site *content.SiteService, appKey string) *Service {
@@ -172,7 +175,7 @@ func (s *Service) SaveSettings(in Settings, newPassword string, clearPassword bo
 
 // ActiveProvider returns the slug and display name of the active "mail" capability plugin, if any.
 func (s *Service) ActiveProvider() (slug string, name string, ok bool) {
-	if s == nil || s.ProviderInfo == nil || s.ProviderSend == nil {
+	if s == nil || s.ProviderInfo == nil || (s.ProviderSend == nil && s.ProviderSendContext == nil) {
 		return "", "", false
 	}
 	return s.ProviderInfo()
@@ -210,6 +213,17 @@ func (s *Service) DefaultNotifyEmail() string {
 
 // Send delivers a plain-text UTF-8 email using the active "mail" plugin provider or configured transport.
 func (s *Service) Send(msg Message) error {
+	return s.SendContext(context.Background(), msg)
+}
+
+// SendContext delivers a plain-text UTF-8 email while honoring ctx cancellation/deadlines.
+func (s *Service) SendContext(ctx context.Context, msg Message) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if s == nil {
 		return errors.New("mail service unavailable")
 	}
@@ -232,14 +246,20 @@ func (s *Service) Send(msg Message) error {
 		msg.ReplyTo = ""
 	}
 
-	if s.SendFunc != nil {
+	if s.SendFuncContext != nil || s.SendFunc != nil {
 		if !hasProvider && (st.FromEmail == "" || !IsValidEmail(st.FromEmail)) {
 			return errors.New("invalid or missing From Email in Mail Settings")
+		}
+		if s.SendFuncContext != nil {
+			return s.SendFuncContext(ctx, st, msg)
 		}
 		return s.SendFunc(st, msg)
 	}
 
 	if hasProvider {
+		if s.ProviderSendContext != nil {
+			return s.ProviderSendContext(ctx, st, msg)
+		}
 		return s.ProviderSend(st, msg)
 	}
 
@@ -250,9 +270,9 @@ func (s *Service) Send(msg Message) error {
 	raw := BuildMIMEMessage(st.FromName, st.FromEmail, msg)
 	switch st.Driver {
 	case DriverSMTP:
-		return sendSMTP(st, recipients, raw)
+		return sendSMTPContext(ctx, st, recipients, raw)
 	case DriverSendmail:
-		return sendSendmail(st, raw)
+		return sendSendmailContext(ctx, st, raw)
 	default:
 		return fmt.Errorf("unsupported mail driver %q", st.Driver)
 	}
@@ -340,7 +360,7 @@ func BuildMIMEMessage(fromName, fromEmail string, msg Message) []byte {
 	return b.Bytes()
 }
 
-func sendSMTP(st Settings, recipients []string, raw []byte) error {
+func sendSMTPContext(ctx context.Context, st Settings, recipients []string, raw []byte) error {
 	if st.SMTPHost == "" {
 		return errors.New("SMTP host is required")
 	}
@@ -351,14 +371,35 @@ func sendSMTP(st Settings, recipients []string, raw []byte) error {
 	var conn net.Conn
 	var err error
 	if st.SMTPEncryption == EncTLS {
-		conn, err = tls.DialWithDialer(dialer, "tcp", addr, tlsCfg)
+		tlsDialer := &tls.Dialer{NetDialer: dialer, Config: tlsCfg}
+		conn, err = tlsDialer.DialContext(ctx, "tcp", addr)
 	} else {
-		conn, err = dialer.Dial("tcp", addr)
+		conn, err = dialer.DialContext(ctx, "tcp", addr)
 	}
 	if err != nil {
 		return fmt.Errorf("SMTP connect %s: %w", addr, err)
 	}
-	_ = conn.SetDeadline(time.Now().Add(20 * time.Second))
+	deadline := time.Now().Add(20 * time.Second)
+	if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
+		deadline = ctxDeadline
+	}
+	if err := conn.SetDeadline(deadline); err != nil {
+		if closeErr := conn.Close(); closeErr != nil {
+			return fmt.Errorf("SMTP deadline: %w (close: %v)", err, closeErr)
+		}
+		return fmt.Errorf("SMTP deadline: %w", err)
+	}
+	stopWatch := make(chan struct{})
+	defer close(stopWatch)
+	go func() {
+		select {
+		case <-ctx.Done():
+			if setErr := conn.SetDeadline(time.Now()); setErr != nil {
+				return
+			}
+		case <-stopWatch:
+		}
+	}()
 
 	client, err := smtp.NewClient(conn, st.SMTPHost)
 	if err != nil {
@@ -408,7 +449,7 @@ func sendSMTP(st Settings, recipients []string, raw []byte) error {
 	return nil
 }
 
-func sendSendmail(st Settings, raw []byte) error {
+func sendSendmailContext(ctx context.Context, st Settings, raw []byte) error {
 	path := strings.TrimSpace(st.SendmailPath)
 	if path == "" {
 		path = "/usr/sbin/sendmail"
@@ -416,7 +457,7 @@ func sendSendmail(st Settings, raw []byte) error {
 	if strings.ContainsAny(path, " \t\r\n;|&$`") {
 		return errors.New("invalid sendmail path")
 	}
-	cmd := exec.Command(path, "-t", "-i", "-f", st.FromEmail)
+	cmd := exec.CommandContext(ctx, path, "-t", "-i", "-f", st.FromEmail)
 	cmd.Stdin = bytes.NewReader(raw)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr

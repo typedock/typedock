@@ -30,6 +30,7 @@ const (
 	DefaultJSTimeout         = 200 * time.Millisecond
 	DefaultMaxWallTime       = 15 * time.Second
 	defaultPluginDBTimeout   = 5 * time.Second
+	defaultPluginMailTimeout = 15 * time.Second
 	defaultPluginHTTPTimeout = 10 * time.Second
 	minPluginHTTPTimeout     = 1 * time.Second
 	maxPluginHTTPTimeout     = 15 * time.Second
@@ -75,6 +76,7 @@ type JSRuntime struct {
 	timerMu        sync.Mutex
 	activeTimer    *time.Timer
 	activeCancel   *atomic.Bool
+	activeCtx      context.Context
 	activeTimeout  time.Duration
 	activeMaxWall  time.Duration
 	wallDeadline   time.Time
@@ -100,10 +102,26 @@ func newJSRuntime(m *Manifest, mgr *Manager, timeout time.Duration) *JSRuntime {
 }
 
 func (rt *JSRuntime) withTimeout(fn func() error) error {
-	return rt.withBudgets(rt.timeout, rt.maxWall, fn)
+	return rt.withBudgetsContext(context.Background(), rt.timeout, rt.maxWall, fn)
 }
 
-func (rt *JSRuntime) withBudgets(cpuDur, wallDur time.Duration, fn func() error) (err error) {
+func (rt *JSRuntime) withBudgets(cpuDur, wallDur time.Duration, fn func() error) error {
+	return rt.withBudgetsContext(context.Background(), cpuDur, wallDur, fn)
+}
+
+func (rt *JSRuntime) withBudgetsContext(parentCtx context.Context, cpuDur, wallDur time.Duration, fn func() error) (err error) {
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	if isPluginActiveInContext(parentCtx, rt.manifest.Slug) {
+		return fmt.Errorf("plugin %q re-entrant invocation blocked", rt.manifest.Slug)
+	}
+	if ctxErr := parentCtx.Err(); ctxErr != nil {
+		if errors.Is(ctxErr, context.DeadlineExceeded) {
+			return errors.New(rt.wallTimeoutMessage())
+		}
+		return ctxErr
+	}
 	if cpuDur <= 0 {
 		cpuDur = rt.timeout
 	}
@@ -116,12 +134,37 @@ func (rt *JSRuntime) withBudgets(cpuDur, wallDur time.Duration, fn func() error)
 	if wallDur <= 0 {
 		wallDur = DefaultMaxWallTime
 	}
+
 	rt.mu.Lock()
 	defer rt.mu.Unlock()
 
+	if ctxErr := parentCtx.Err(); ctxErr != nil {
+		if errors.Is(ctxErr, context.DeadlineExceeded) {
+			return errors.New(rt.wallTimeoutMessage())
+		}
+		return ctxErr
+	}
+
+	now := time.Now()
+	wallDeadline := now.Add(wallDur)
+	activeWall := wallDur
+	if pd, ok := parentCtx.Deadline(); ok && pd.Before(wallDeadline) {
+		wallDeadline = pd
+		rem := pd.Sub(now)
+		if rem <= 0 {
+			return errors.New(rt.wallTimeoutMessage())
+		}
+		activeWall = rem.Round(time.Millisecond)
+		if activeWall <= 0 {
+			activeWall = time.Millisecond
+		}
+	}
+
+	runCtx, runCancel := context.WithDeadline(withActivePlugin(parentCtx, rt.manifest.Slug), wallDeadline)
+	rt.activeCtx = runCtx
 	rt.activeTimeout = cpuDur
-	rt.activeMaxWall = wallDur
-	rt.wallDeadline = time.Now().Add(wallDur)
+	rt.activeMaxWall = activeWall
+	rt.wallDeadline = wallDeadline
 	rt.remaining = cpuDur
 	rt.pauseDepth = 0
 	rt.timerMu.Lock()
@@ -133,6 +176,7 @@ func (rt *JSRuntime) withBudgets(cpuDur, wallDur time.Duration, fn func() error)
 
 	defer func() {
 		rt.stopTimerLocked()
+		runCancel()
 		rt.timerMu.Lock()
 		wasInterrupted := rt.interrupted.Load()
 		intMsg := rt.interruptMsg
@@ -141,6 +185,7 @@ func (rt *JSRuntime) withBudgets(cpuDur, wallDur time.Duration, fn func() error)
 		rt.vm.ClearInterrupt()
 		rt.timerMu.Unlock()
 
+		rt.activeCtx = nil
 		rt.activeTimeout = 0
 		rt.activeMaxWall = 0
 		rt.wallDeadline = time.Time{}
@@ -240,11 +285,24 @@ func (rt *JSRuntime) stopTimerLocked() {
 	rt.timerMu.Unlock()
 }
 
-// ioContext returns a context bounded by min(capDur, remaining wall-clock budget)
-// along with the effective duration. Returns ok=false if the VM is already interrupted
-// or the total wall-clock ceiling has been reached.
+// ioContext returns a context derived from rt.activeCtx (preserving the active
+// plugin call stack and parent cancellation) bounded by min(capDur, remaining
+// wall-clock budget) along with the effective duration. Returns ok=false if the
+// VM is already interrupted or the total wall-clock ceiling has been reached.
 func (rt *JSRuntime) ioContext(capDur time.Duration) (context.Context, context.CancelFunc, time.Duration, bool) {
 	if rt.interrupted.Load() {
+		return nil, nil, 0, false
+	}
+	base := rt.activeCtx
+	if base == nil {
+		base = context.Background()
+	}
+	if baseErr := base.Err(); baseErr != nil {
+		if errors.Is(baseErr, context.DeadlineExceeded) {
+			rt.triggerInterrupt(rt.wallTimeoutMessage())
+		} else {
+			rt.triggerInterrupt(fmt.Sprintf("plugin execution canceled: %v", baseErr))
+		}
 		return nil, nil, 0, false
 	}
 	now := time.Now()
@@ -262,14 +320,14 @@ func (rt *JSRuntime) ioContext(capDur time.Duration) (context.Context, context.C
 		}
 	}
 	if deadline.IsZero() {
-		ctx, cancel := context.WithCancel(context.Background())
+		ctx, cancel := context.WithCancel(base)
 		return ctx, cancel, 0, true
 	}
 	eff := time.Until(deadline)
 	if eff <= 0 {
 		eff = time.Millisecond
 	}
-	ctx, cancel := context.WithDeadline(context.Background(), deadline)
+	ctx, cancel := context.WithDeadline(base, deadline)
 	return ctx, cancel, eff, true
 }
 
@@ -628,18 +686,7 @@ func (rt *JSRuntime) buildContextObject() *goja.Object {
 		if !isPluginAllowedSiteOption(slug, key) {
 			panic(rt.vm.NewGoError(fmt.Errorf("plugin %q is not allowed to read site option %q", slug, key)))
 		}
-		var v any
-		var ok bool
-		rt.pauseTimerDuring(func() {
-			v, ok = rt.manager.Site.Get(key)
-		})
-		if ok && v != nil {
-			return v
-		}
-		if len(def) > 0 {
-			return def[0]
-		}
-		return nil
+		return rt.readOptionValue(key, def)
 	})
 	_ = obj.Set("setSiteOption", func(key string, val any) {
 		// Force plugin writes into plugin.<slug>.* namespace unless already prefixed
@@ -648,38 +695,15 @@ func (rt *JSRuntime) buildContextObject() *goja.Object {
 		if !strings.HasPrefix(optKey, prefix) {
 			optKey = prefix + strings.TrimPrefix(optKey, ".")
 		}
-		var err error
-		rt.pauseTimerDuring(func() {
-			err = rt.manager.Site.Set(optKey, val, "plugin:"+slug)
-		})
-		if err != nil {
-			panic(rt.vm.NewGoError(err))
-		}
+		rt.writeOptionValue(optKey, slug, val)
 	})
 	_ = obj.Set("getOption", func(key string, def ...any) any {
 		optKey := "plugin." + slug + "." + strings.TrimPrefix(key, ".")
-		var v any
-		var ok bool
-		rt.pauseTimerDuring(func() {
-			v, ok = rt.manager.Site.Get(optKey)
-		})
-		if ok && v != nil {
-			return v
-		}
-		if len(def) > 0 {
-			return def[0]
-		}
-		return nil
+		return rt.readOptionValue(optKey, def)
 	})
 	_ = obj.Set("setOption", func(key string, val any) {
 		optKey := "plugin." + slug + "." + strings.TrimPrefix(key, ".")
-		var err error
-		rt.pauseTimerDuring(func() {
-			err = rt.manager.Site.Set(optKey, val, "plugin:"+slug)
-		})
-		if err != nil {
-			panic(rt.vm.NewGoError(err))
-		}
+		rt.writeOptionValue(optKey, slug, val)
 	})
 
 	// Cross-plugin capability bus:
@@ -688,7 +712,7 @@ func (rt *JSRuntime) buildContextObject() *goja.Object {
 		return rt.manager.HasCapability(name)
 	})
 	regCap := func(name string, fn goja.Callable) {
-		rt.manager.RegisterCapabilityHandler(slug, name, rt.wrapPayloadCallable(fn))
+		rt.manager.registerCapabilityHandlerContext(slug, name, rt.wrapPayloadCallable(fn))
 	}
 	_ = obj.Set("registerCapabilityHandler", regCap)
 	_ = obj.Set("registerCapability", regCap)
@@ -710,8 +734,16 @@ func (rt *JSRuntime) buildContextObject() *goja.Object {
 		var res any
 		var callErr error
 		rt.pauseTimerDuring(func() {
-			res, callErr = rt.manager.callCapabilityFrom(slug, name, p)
+			capCtx, cancel, _, ok := rt.ioContext(0)
+			if !ok {
+				return
+			}
+			defer cancel()
+			res, callErr = rt.manager.callCapabilityContext(capCtx, slug, name, p)
 		})
+		if rt.interrupted.Load() {
+			return nil
+		}
 		if callErr != nil {
 			panic(rt.vm.NewGoError(callErr))
 		}
@@ -980,13 +1012,21 @@ func (rt *JSRuntime) buildContextObject() *goja.Object {
 		replyTo, _ := opts["replyTo"].(string)
 		var sendErr error
 		rt.pauseTimerDuring(func() {
-			sendErr = rt.manager.Mail.Send(mail.Message{
+			mailCtx, cancel, _, ok := rt.ioContext(defaultPluginMailTimeout)
+			if !ok {
+				return
+			}
+			defer cancel()
+			sendErr = rt.manager.Mail.SendContext(mailCtx, mail.Message{
 				To:      toList,
 				ReplyTo: replyTo,
 				Subject: subj,
 				Body:    body,
 			})
 		})
+		if rt.interrupted.Load() {
+			return map[string]any{"ok": false, "error": "timeout"}
+		}
 		if sendErr != nil {
 			if rt.logger != nil {
 				rt.logger.Warn("plugin sendMail failed", "plugin", slug, "err", sendErr)
@@ -1003,7 +1043,7 @@ func (rt *JSRuntime) buildContextObject() *goja.Object {
 		}
 	}
 	setCtxProp("on", func(event string, fn goja.Callable) {
-		rt.manager.RegisterEventListener(slug, event, rt.wrapPayloadCallable(fn))
+		rt.manager.registerEventListenerContext(slug, event, rt.wrapPayloadCallable(fn))
 	})
 	setCtxProp("emit", func(event string, payload ...map[string]any) []map[string]any {
 		var p map[string]any
@@ -1012,8 +1052,16 @@ func (rt *JSRuntime) buildContextObject() *goja.Object {
 		}
 		var results []EventResult
 		rt.pauseTimerDuring(func() {
-			results = rt.manager.emitEventFrom(slug, event, p)
+			emitCtx, cancel, _, ok := rt.ioContext(0)
+			if !ok {
+				return
+			}
+			defer cancel()
+			results = rt.manager.emitEventContext(emitCtx, slug, event, p)
 		})
+		if rt.interrupted.Load() {
+			return []map[string]any{}
+		}
 		out := make([]map[string]any, 0, len(results))
 		for _, r := range results {
 			entry := map[string]any{
@@ -1166,10 +1214,51 @@ func applyPluginComponentMeta(def *component.Definition, meta map[string]any) {
 	}
 }
 
-func (rt *JSRuntime) wrapPayloadCallable(fn goja.Callable) func(map[string]any) (any, error) {
-	return func(payload map[string]any) (any, error) {
+func (rt *JSRuntime) readOptionValue(optKey string, def []any) any {
+	var v any
+	var ok bool
+	rt.pauseTimerDuring(func() {
+		optCtx, cancel, _, ctxOK := rt.ioContext(defaultPluginDBTimeout)
+		if !ctxOK {
+			return
+		}
+		defer cancel()
+		v, ok = rt.manager.Site.GetContext(optCtx, optKey)
+	})
+	if rt.interrupted.Load() {
+		return nil
+	}
+	if ok && v != nil {
+		return v
+	}
+	if len(def) > 0 {
+		return def[0]
+	}
+	return nil
+}
+
+func (rt *JSRuntime) writeOptionValue(optKey, slug string, val any) {
+	var err error
+	rt.pauseTimerDuring(func() {
+		optCtx, cancel, _, ok := rt.ioContext(defaultPluginDBTimeout)
+		if !ok {
+			return
+		}
+		defer cancel()
+		err = rt.manager.Site.SetContext(optCtx, optKey, val, "plugin:"+slug)
+	})
+	if rt.interrupted.Load() {
+		return
+	}
+	if err != nil {
+		panic(rt.vm.NewGoError(err))
+	}
+}
+
+func (rt *JSRuntime) wrapPayloadCallable(fn goja.Callable) contextPayloadHandler {
+	return func(ctx context.Context, payload map[string]any) (any, error) {
 		var result any
-		err := rt.withTimeout(func() error {
+		err := rt.withBudgetsContext(ctx, rt.timeout, rt.maxWall, func() error {
 			val, callErr := fn(goja.Undefined(), rt.vm.ToValue(payload))
 			if callErr != nil {
 				return callErr
@@ -1190,7 +1279,7 @@ func (rt *JSRuntime) wrapHTTPCallable(fn goja.Callable, isAdmin bool) RouteHandl
 			defer func() { _ = r.MultipartForm.RemoveAll() }()
 		}
 		var outVal goja.Value
-		err := rt.withTimeout(func() error {
+		err := rt.withBudgetsContext(r.Context(), rt.timeout, rt.maxWall, func() error {
 			var callErr error
 			outVal, callErr = fn(goja.Undefined(), rt.vm.ToValue(reqMap))
 			return callErr

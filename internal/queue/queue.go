@@ -166,11 +166,24 @@ func (q *Queue) handleWebhookDispatch(ctx context.Context, payload []byte) error
 
 // Enqueue adds a job to run immediately.
 func (q *Queue) Enqueue(queueName, handler string, payload any) (string, error) {
-	return q.EnqueueAt(queueName, handler, payload, time.Time{}, "")
+	return q.EnqueueContext(context.Background(), queueName, handler, payload)
+}
+
+// EnqueueContext adds a job to run immediately while honoring ctx cancellation/deadlines.
+func (q *Queue) EnqueueContext(ctx context.Context, queueName, handler string, payload any) (string, error) {
+	return q.EnqueueAtContext(ctx, queueName, handler, payload, time.Time{}, "")
 }
 
 // EnqueueAt adds a job scheduled to run at or after runAfter.
 func (q *Queue) EnqueueAt(queueName, handler string, payload any, runAfter time.Time, batchID string) (string, error) {
+	return q.EnqueueAtContext(context.Background(), queueName, handler, payload, runAfter, batchID)
+}
+
+// EnqueueAtContext adds a job scheduled to run at or after runAfter while honoring ctx cancellation/deadlines.
+func (q *Queue) EnqueueAtContext(ctx context.Context, queueName, handler string, payload any, runAfter time.Time, batchID string) (string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if queueName == "" {
 		queueName = "default"
 	}
@@ -205,7 +218,7 @@ func (q *Queue) EnqueueAt(queueName, handler string, payload any, runAfter time.
 
 	id := core.NewID()
 	now := core.NowUTC()
-	_, err := q.db.Exec(`
+	_, err := q.db.ExecContext(ctx, `
 		INSERT INTO jobs (id, queue, handler, payload, status, batch_id, attempts, run_after, created_at, updated_at)
 		VALUES (?, ?, ?, ?, 'pending', ?, 0, ?, ?, ?)
 	`, id, queueName, handler, payloadStr, batchVal, runAfterVal, now, now)
