@@ -1,0 +1,25 @@
+# Ratchet lint: only issues introduced relative to origin/main fail CI.
+# Existing findings are left for follow-up cleanups.
+# Run: golangci-lint run -c .golangci.new.yml --new-from-merge-base=origin/main ./...
+version: "2"
+
+linters:
+  default: none
+  enable:
+    - errcheck
+    - dupl
+  settings:
+    errcheck:
+      # `_ = svc.Save(...)` hides failed writes (e.g. "Media deleted." shown although Delete failed).
+      # Return or log the error instead of discarding it.
+      check-blank: true
+    dupl:
+      threshold: 100
+  exclusions:
+    rules:
+      - path: _test\.go
+        linters: [errcheck, dupl]
+
+issues:
+  max-issues-per-linter: 0
+  max-same-issues: 0

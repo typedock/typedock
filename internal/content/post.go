@@ -96,6 +96,20 @@ type PostInput struct {
 	SaveRevision    bool
 }
 
+// PartialPostSaveError means the post itself was saved, but related writes or the
+// final reload failed. Callers must retain PostID instead of retrying Create.
+// The returned *Post may be nil if the reload failed.
+type PartialPostSaveError struct {
+	PostID string
+	Err    error
+}
+
+func (e *PartialPostSaveError) Error() string {
+	return fmt.Sprintf("Content saved (ID: %s), but some related data could not be saved or loaded: %v", e.PostID, e.Err)
+}
+
+func (e *PartialPostSaveError) Unwrap() error { return e.Err }
+
 type PostService struct {
 	db       *db.DB
 	OnChange func()
@@ -360,22 +374,14 @@ func (s *PostService) Create(in PostInput) (*Post, error) {
 			post_type, status, author_id, parent_id, template, layout,
 			locale, published_at, scheduled_at, created_at, updated_at
 		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-	`, id, slug, strings.TrimSpace(in.Title), nullStr(in.Body), nullStr(in.BodyMarkdown), nullStr(excerpt),
-		postType, status, nullStr(in.AuthorID), nullStr(parentID), nullStr(in.Template), nullStr(in.Layout),
-		locale, nullStr(publishedAt), nullStr(in.ScheduledAt), now, now)
+	`, id, slug, strings.TrimSpace(in.Title), core.NullIfBlank(in.Body), core.NullIfBlank(in.BodyMarkdown), core.NullIfBlank(excerpt),
+		postType, status, core.NullIfBlank(in.AuthorID), core.NullIfBlank(parentID), core.NullIfBlank(in.Template), core.NullIfBlank(in.Layout),
+		locale, core.NullIfBlank(publishedAt), core.NullIfBlank(in.ScheduledAt), now, now)
 	if err != nil {
 		return nil, err
 	}
 
-	_ = s.syncCategories(id, in.CategoryIDs)
-	_ = s.syncTags(id, in.TagIDs)
-	_ = s.upsertSEOMeta(postType, id, in.OGImageID, in.SEOTitle, in.MetaDescription, in.CanonicalURL, in.Robots)
-	if in.SaveRevision {
-		_ = s.createRevision(id, in.Title, in.Body, in.BodyMarkdown, in.AuthorID)
-	}
-	s.notifyChange()
-
-	return s.GetByID(id)
+	return s.finishPostSave(id, postType, in)
 }
 
 // Update updates an existing post or page and optionally appends a revision.
@@ -443,9 +449,9 @@ func (s *PostService) Update(id string, in PostInput) (*Post, error) {
 			post_type = ?, status = ?, parent_id = ?, template = ?, layout = ?,
 			published_at = ?, scheduled_at = ?, updated_at = ?
 		WHERE id = ?
-	`, slug, title, nullStr(in.Body), nullStr(in.BodyMarkdown), nullStr(strings.TrimSpace(in.Excerpt)),
-		postType, status, nullStr(parentID), nullStr(in.Template), nullStr(in.Layout),
-		nullStr(publishedAt), nullStr(in.ScheduledAt), now, id)
+	`, slug, title, core.NullIfBlank(in.Body), core.NullIfBlank(in.BodyMarkdown), core.NullIfBlank(strings.TrimSpace(in.Excerpt)),
+		postType, status, core.NullIfBlank(parentID), core.NullIfBlank(in.Template), core.NullIfBlank(in.Layout),
+		core.NullIfBlank(publishedAt), core.NullIfBlank(in.ScheduledAt), now, id)
 	if err != nil {
 		return nil, err
 	}
@@ -453,26 +459,51 @@ func (s *PostService) Update(id string, in PostInput) (*Post, error) {
 		s.cascadeChildPageSlugs(id, existing.Slug, slug)
 	}
 
+	in.Title = title
+	return s.finishPostSave(id, postType, in)
+}
+
+// finishPostSave runs independent follow-up writes even if one fails. The post
+// has already been persisted, so revisions and cache invalidation must still run.
+func (s *PostService) finishPostSave(id, postType string, in PostInput) (*Post, error) {
+	var failures []error
 	if in.CategoryIDs != nil {
-		_ = s.syncCategories(id, in.CategoryIDs)
+		if err := s.syncCategories(id, in.CategoryIDs); err != nil {
+			failures = append(failures, fmt.Errorf("save categories: %w", err))
+		}
 	}
 	if in.TagIDs != nil {
-		_ = s.syncTags(id, in.TagIDs)
+		if err := s.syncTags(id, in.TagIDs); err != nil {
+			failures = append(failures, fmt.Errorf("save tags: %w", err))
+		}
 	}
-	_ = s.upsertSEOMeta(postType, id, in.OGImageID, in.SEOTitle, in.MetaDescription, in.CanonicalURL, in.Robots)
+	if err := s.upsertSEOMeta(postType, id, in.OGImageID, in.SEOTitle, in.MetaDescription, in.CanonicalURL, in.Robots); err != nil {
+		failures = append(failures, fmt.Errorf("save SEO metadata: %w", err))
+	}
 	if in.SaveRevision {
-		_ = s.createRevision(id, title, in.Body, in.BodyMarkdown, in.AuthorID)
+		if err := s.createRevision(id, in.Title, in.Body, in.BodyMarkdown, in.AuthorID); err != nil {
+			failures = append(failures, fmt.Errorf("save revision: %w", err))
+		}
 	}
 	s.notifyChange()
 
-	return s.GetByID(id)
+	p, err := s.GetByID(id)
+	if err != nil {
+		failures = append(failures, fmt.Errorf("reload saved content: %w", err))
+	} else if p == nil {
+		failures = append(failures, errors.New("saved content no longer exists"))
+	}
+	if err := errors.Join(failures...); err != nil {
+		return p, &PartialPostSaveError{PostID: id, Err: err}
+	}
+	return p, nil
 }
 
 // Autosave updates title, body, and excerpt for the given post and records a revision.
 func (s *PostService) Autosave(id, title, body, excerpt, authorID string) error {
 	now := core.NowUTC()
 	_, err := s.db.Exec(`UPDATE posts SET title = ?, body = ?, excerpt = ?, updated_at = ? WHERE id = ?`,
-		strings.TrimSpace(title), nullStr(body), nullStr(strings.TrimSpace(excerpt)), now, id)
+		strings.TrimSpace(title), core.NullIfBlank(body), core.NullIfBlank(strings.TrimSpace(excerpt)), now, id)
 	if err != nil {
 		return err
 	}
@@ -583,7 +614,7 @@ func (s *PostService) RestoreRevisionFiltered(postID, revID, authorID string, fi
 	now := core.NowUTC()
 	_, err = s.db.Exec(`
 		UPDATE posts SET title = ?, body = ?, body_markdown = ?, updated_at = ? WHERE id = ?
-	`, rev.Title, nullStr(restoredBody), nullStr(rev.BodyMarkdown), now, postID)
+	`, rev.Title, core.NullIfBlank(restoredBody), core.NullIfBlank(rev.BodyMarkdown), now, postID)
 	if err != nil {
 		return nil, err
 	}
@@ -754,27 +785,38 @@ func (s *PostService) hydrateTaxonomies(posts []*Post) error {
 }
 
 func (s *PostService) syncCategories(postID string, ids []string) error {
-	_, _ = s.db.Exec(`DELETE FROM post_categories WHERE post_id = ?`, postID)
-	for _, cid := range ids {
-		cid = strings.TrimSpace(cid)
-		if cid == "" {
-			continue
-		}
-		_, _ = s.db.Exec(`INSERT OR IGNORE INTO post_categories (post_id, category_id) VALUES (?, ?)`, postID, cid)
-	}
-	return nil
+	return s.replaceTermLinks("post_categories", "category_id", postID, ids)
 }
 
 func (s *PostService) syncTags(postID string, ids []string) error {
-	_, _ = s.db.Exec(`DELETE FROM post_tags WHERE post_id = ?`, postID)
-	for _, tid := range ids {
-		tid = strings.TrimSpace(tid)
-		if tid == "" {
+	return s.replaceTermLinks("post_tags", "tag_id", postID, ids)
+}
+
+// replaceTermLinks swaps a post's category/tag links in one transaction so a failed
+// insert never leaves the post with its links deleted.
+func (s *PostService) replaceTermLinks(table, column, postID string, ids []string) (err error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if err != nil {
+			err = errors.Join(err, tx.Rollback())
+		}
+	}()
+	if _, err = tx.Exec(`DELETE FROM `+table+` WHERE post_id = ?`, postID); err != nil {
+		return fmt.Errorf("clear %s: %w", table, err)
+	}
+	for _, id := range ids {
+		id = strings.TrimSpace(id)
+		if id == "" {
 			continue
 		}
-		_, _ = s.db.Exec(`INSERT OR IGNORE INTO post_tags (post_id, tag_id) VALUES (?, ?)`, postID, tid)
+		if _, err = tx.Exec(`INSERT OR IGNORE INTO `+table+` (post_id, `+column+`) VALUES (?, ?)`, postID, id); err != nil {
+			return fmt.Errorf("link %s %s: %w", table, id, err)
+		}
 	}
-	return nil
+	return tx.Commit()
 }
 
 func (s *PostService) upsertSEOMeta(targetType, targetID, ogImageID, seoTitle, metaDesc, canonicalURL, robots string) error {
@@ -793,7 +835,7 @@ func (s *PostService) upsertSEOMeta(targetType, targetID, ogImageID, seoTitle, m
 			og_image_id = excluded.og_image_id,
 			robots = excluded.robots,
 			updated_at = excluded.updated_at
-	`, core.NewID(), targetType, targetID, nullStr(seoTitle), nullStr(metaDesc), nullStr(canonicalURL), nullStr(ogImageID), nullStr(robots), now, now)
+	`, core.NewID(), targetType, targetID, core.NullIfBlank(seoTitle), core.NullIfBlank(metaDesc), core.NullIfBlank(canonicalURL), core.NullIfBlank(ogImageID), core.NullIfBlank(robots), now, now)
 	return err
 }
 
@@ -801,7 +843,7 @@ func (s *PostService) createRevision(postID, title, body, bodyMD, authorID strin
 	_, err := s.db.Exec(`
 		INSERT INTO post_revisions (id, post_id, title, body, body_markdown, author_id, created_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?)
-	`, core.NewID(), postID, title, nullStr(body), nullStr(bodyMD), nullStr(authorID), core.NowUTC())
+	`, core.NewID(), postID, title, core.NullIfBlank(body), core.NullIfBlank(bodyMD), core.NullIfBlank(authorID), core.NowUTC())
 	return err
 }
 

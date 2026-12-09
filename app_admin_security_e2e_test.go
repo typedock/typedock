@@ -23,7 +23,7 @@ import (
 	"github.com/typedock/typedock/internal/media"
 )
 
-func TestPhase1AdminSecurityFixesE2E(t *testing.T) {
+func TestAdminSecurityHardeningE2E(t *testing.T) {
 	wd, _ := filepath.Abs(".")
 	tmp := t.TempDir()
 	cfg := core.DefaultConfig(wd)

@@ -61,12 +61,12 @@ type Stats struct {
 
 // Queue implements a DB-backed job queue and scheduled publishing runner.
 type Queue struct {
-	db          *db.DB
-	logger      *slog.Logger
-	workerID    string
-	MaxAttempts int
-	LeaseTime   time.Duration
-	BackoffBase time.Duration
+	db              *db.DB
+	logger          *slog.Logger
+	workerID        string
+	MaxAttempts     int
+	LeaseTime       time.Duration
+	BackoffBase     time.Duration
 	HTTPClient      *http.Client
 	ExternalRefresh func(ctx context.Context) (refreshed int, failed int, err error)
 

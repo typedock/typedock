@@ -902,7 +902,7 @@ func extractTarGz(archivePath, binaryDst string) (extractedArchive, error) {
 		if err != nil {
 			return out, err
 		}
-		if hdr.Typeflag != tar.TypeReg && hdr.Typeflag != tar.TypeRegA {
+		if hdr.Typeflag != tar.TypeReg {
 			continue
 		}
 		cleanPath, ok := cleanArchivePath(hdr.Name)

@@ -2,6 +2,7 @@ package admin
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -101,11 +102,11 @@ func (h *Handler) Register(mux *http.ServeMux) {
 	mux.Handle("GET /admin/posts/new", requirePerm("posts:create", h.handlePostNew))
 	mux.Handle("POST /admin/posts", requirePerm("posts:create", h.handlePostCreate))
 	mux.Handle("GET /admin/posts/{id}/edit", requirePerm("posts:read", h.handlePostEdit))
-	mux.Handle("POST /admin/posts/{id}", requirePerm("posts:read", h.handlePostUpdate))
-	mux.Handle("POST /admin/posts/{id}/trash", requirePerm("posts:read", h.handlePostTrash))
-	mux.Handle("POST /admin/posts/{id}/restore", requirePerm("posts:read", h.handlePostRestore))
-	mux.Handle("POST /admin/posts/{id}/delete", requirePerm("posts:read", h.handlePostDelete))
-	mux.Handle("POST /admin/posts/{id}/revisions/{rev_id}/restore", requirePerm("posts:read", h.handlePostRevisionRestore))
+	mux.Handle("POST /admin/posts/{id}", requirePerm("posts:edit_own", h.handlePostUpdate))
+	mux.Handle("POST /admin/posts/{id}/trash", requirePerm("posts:delete_own", h.handlePostTrash))
+	mux.Handle("POST /admin/posts/{id}/restore", requirePerm("posts:edit_own", h.handlePostRestore))
+	mux.Handle("POST /admin/posts/{id}/delete", requirePerm("posts:delete_own", h.handlePostDelete))
+	mux.Handle("POST /admin/posts/{id}/revisions/{rev_id}/restore", requirePerm("posts:edit_own", h.handlePostRevisionRestore))
 
 	mux.Handle("GET /admin/pages", requirePerm("pages:read", h.handlePagesIndex))
 	mux.Handle("GET /admin/pages/new", requirePerm("pages:create", h.handlePageNew))
@@ -160,7 +161,7 @@ func (h *Handler) Register(mux *http.ServeMux) {
 	// Editor & Media APIs
 	mux.Handle("POST /admin/api/media/upload", requirePerm("media:upload", h.handleAPIMediaUpload))
 	mux.Handle("GET /admin/api/media", requirePerm("media:read", h.handleAPIMediaList))
-	mux.Handle("POST /admin/api/posts/{id}/autosave", requirePerm("posts:read", h.handleAPIAutosave))
+	mux.Handle("POST /admin/api/posts/{id}/autosave", requirePerm("posts:edit_own", h.handleAPIAutosave))
 	mux.Handle("GET /admin/api/ogp", authed(h.handleAPIOGP))
 	mux.Handle("GET /admin/api/link-card", authed(h.handleAPIOGP))
 	mux.Handle("GET /admin/api/oembed", authed(h.handleAPIOEmbed))
@@ -284,14 +285,8 @@ func (h *Handler) handlePageNew(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handlePostEdit(w http.ResponseWriter, r *http.Request) {
-	p, err := h.Posts.GetByID(r.PathValue("id"))
-	if err != nil || p == nil {
-		http.NotFound(w, r)
-		return
-	}
-	u := auth.CurrentUser(r.Context())
-	if !auth.CanEditContent(u, p.PostType, p.AuthorID) {
-		http.Error(w, "403 Forbidden", http.StatusForbidden)
+	p, _ := h.loadPostFor(w, r, postActionEdit)
+	if p == nil {
 		return
 	}
 	h.renderPostEditor(w, r, p, p.PostType)
@@ -398,31 +393,31 @@ func (h *Handler) renderPostEditor(w http.ResponseWriter, r *http.Request, p *co
 	compJSONSafe := safeScriptJSON(compCatalog)
 
 	h.render(w, r, "posts_edit.html", nav, map[string]any{
-		"post":                p,
-		"post_type":           postType,
-		"post_type_label":     label,
-		"form_action":         formAction,
-		"published_at_input":  pubInput,
-		"public_path":         publicPath,
-		"public_url":          publicURL,
-		"preview_url":         previewURL,
-		"parent_pages":        parentPages,
-		"parent_prefix":       parentPrefix,
+		"post":                     p,
+		"post_type":                postType,
+		"post_type_label":          label,
+		"form_action":              formAction,
+		"published_at_input":       pubInput,
+		"public_path":              publicPath,
+		"public_url":               publicURL,
+		"preview_url":              previewURL,
+		"parent_pages":             parentPages,
+		"parent_prefix":            parentPrefix,
 		"slug_input_value":         slugInputValue,
 		"custom_templates":         customTemplates,
 		"inherited_template_label": inheritedTemplateLabel,
-		"route_warnings":      routeWarnings,
-		"permalink_mode":      siteInfo.PostPermalinkMode,
-		"site_timezone":       siteInfo.Timezone,
-		"seo_noindex":         strings.Contains(strings.ToLower(p.Robots), "noindex"),
-		"categories":            catRows,
-		"tags":                  tagRows,
-		"tags_json":             tagsJSONSafe,
-		"can_manage_categories": auth.Can(u, "categories:manage"),
-		"can_manage_tags":       auth.Can(u, "tags:manage"),
-		"revisions":             revisions,
-		"component_defs_json": compJSONSafe,
-		"ai_writing_enabled":  h.Plugins != nil && h.Plugins.IsEnabled("simple-ai-writing"),
+		"route_warnings":           routeWarnings,
+		"permalink_mode":           siteInfo.PostPermalinkMode,
+		"site_timezone":            siteInfo.Timezone,
+		"seo_noindex":              strings.Contains(strings.ToLower(p.Robots), "noindex"),
+		"categories":               catRows,
+		"tags":                     tagRows,
+		"tags_json":                tagsJSONSafe,
+		"can_manage_categories":    auth.Can(u, "categories:manage"),
+		"can_manage_tags":          auth.Can(u, "tags:manage"),
+		"revisions":                revisions,
+		"component_defs_json":      compJSONSafe,
+		"ai_writing_enabled":       h.Plugins != nil && h.Plugins.IsEnabled("simple-ai-writing"),
 	})
 }
 
@@ -435,6 +430,11 @@ func (h *Handler) handlePostCreate(w http.ResponseWriter, r *http.Request) {
 	p, err := h.Posts.Create(in)
 	if err != nil {
 		setFlash(w, r, "error", err.Error())
+		var partial *content.PartialPostSaveError
+		if errors.As(err, &partial) {
+			http.Redirect(w, r, core.URL(r.Context(), "/admin/posts/"+partial.PostID+"/edit"), http.StatusFound)
+			return
+		}
 		newPath := "/admin/posts/new"
 		if in.PostType == "page" {
 			newPath = "/admin/pages/new"
@@ -451,17 +451,11 @@ func (h *Handler) handlePostCreate(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handlePostUpdate(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("id")
-	existing, err := h.Posts.GetByID(id)
-	if err != nil || existing == nil {
-		http.NotFound(w, r)
+	existing, u := h.loadPostFor(w, r, postActionEdit)
+	if existing == nil {
 		return
 	}
-	u := auth.CurrentUser(r.Context())
-	if !auth.CanEditContent(u, existing.PostType, existing.AuthorID) {
-		http.Error(w, "403 Forbidden", http.StatusForbidden)
-		return
-	}
+	id := existing.ID
 
 	in, removed := h.parsePostForm(r, u, existing.PostType)
 	in.AuthorID = u.ID
@@ -556,20 +550,9 @@ func (h *Handler) parsePostForm(r *http.Request, u *auth.User, forcedPostType st
 		OGImageID:       strings.TrimSpace(r.FormValue("og_image_id")),
 		SEOTitle:        strings.TrimSpace(r.FormValue("seo_title")),
 		MetaDescription: strings.TrimSpace(r.FormValue("meta_description")),
-		CanonicalURL:    sanitizeCanonicalInput(r.FormValue("canonical_url")),
+		CanonicalURL:    core.SanitizeLinkURL(r.FormValue("canonical_url")),
 		Robots:          robotsFromForm(r.FormValue("seo_noindex")),
 	}, removed
-}
-
-func sanitizeCanonicalInput(raw string) string {
-	s := strings.TrimSpace(raw)
-	if s == "" {
-		return ""
-	}
-	if strings.HasPrefix(s, "https://") || strings.HasPrefix(s, "http://") || (strings.HasPrefix(s, "/") && !strings.HasPrefix(s, "//")) {
-		return s
-	}
-	return ""
 }
 
 func robotsFromForm(noindex string) string {
@@ -580,18 +563,12 @@ func robotsFromForm(noindex string) string {
 }
 
 func (h *Handler) handlePostRevisionRestore(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("id")
 	revID := r.PathValue("rev_id")
-	p, err := h.Posts.GetByID(id)
-	if err != nil || p == nil {
-		http.NotFound(w, r)
+	p, u := h.loadPostFor(w, r, postActionEdit)
+	if p == nil {
 		return
 	}
-	u := auth.CurrentUser(r.Context())
-	if !auth.CanEditContent(u, p.PostType, p.AuthorID) {
-		http.Error(w, "403 Forbidden", http.StatusForbidden)
-		return
-	}
+	id := p.ID
 	var removed []string
 	filterFn := func(rawBody string) string {
 		if h.Components == nil {
@@ -616,51 +593,68 @@ func (h *Handler) handlePostRevisionRestore(w http.ResponseWriter, r *http.Reque
 }
 
 func (h *Handler) handlePostTrash(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("id")
-	p, _ := h.Posts.GetByID(id)
+	p, _ := h.loadPostFor(w, r, postActionDelete)
 	if p == nil {
-		http.NotFound(w, r)
 		return
 	}
-	if !auth.CanDeleteContent(auth.CurrentUser(r.Context()), p.PostType, p.AuthorID) {
-		http.Error(w, "403 Forbidden", http.StatusForbidden)
-		return
-	}
+	id := p.ID
 	_ = h.Posts.Trash(id)
 	setFlash(w, r, "success", "Moved to trash.")
 	http.Redirect(w, r, core.URL(r.Context(), listPathForType(p.PostType)), http.StatusFound)
 }
 
 func (h *Handler) handlePostRestore(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("id")
-	p, _ := h.Posts.GetByID(id)
+	p, _ := h.loadPostFor(w, r, postActionEdit)
 	if p == nil {
-		http.NotFound(w, r)
 		return
 	}
-	if !auth.CanEditContent(auth.CurrentUser(r.Context()), p.PostType, p.AuthorID) {
-		http.Error(w, "403 Forbidden", http.StatusForbidden)
-		return
-	}
+	id := p.ID
 	_ = h.Posts.Restore(id)
 	setFlash(w, r, "success", "Restored to draft.")
 	http.Redirect(w, r, core.URL(r.Context(), listPathForType(p.PostType)), http.StatusFound)
 }
 
 func (h *Handler) handlePostDelete(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("id")
-	p, _ := h.Posts.GetByID(id)
+	p, _ := h.loadPostFor(w, r, postActionDelete)
 	if p == nil {
-		http.NotFound(w, r)
 		return
 	}
-	if !auth.CanDeleteContent(auth.CurrentUser(r.Context()), p.PostType, p.AuthorID) {
-		http.Error(w, "403 Forbidden", http.StatusForbidden)
-		return
-	}
+	id := p.ID
 	_ = h.Posts.Delete(id)
 	setFlash(w, r, "success", "Permanently deleted.")
 	http.Redirect(w, r, core.URL(r.Context(), listPathForType(p.PostType)+"?status=trash"), http.StatusFound)
+}
+
+type postAction int
+
+const (
+	postActionEdit postAction = iota
+	postActionDelete
+)
+
+// loadPostFor loads the post named by the {id} path value and checks that the current user may
+// perform action on it (ownership included). On failure it writes 404 or 403 and returns nil.
+// Route-level permissions only say "may edit some posts"; every handler that touches one post
+// must go through this so the per-post check cannot be forgotten.
+func (h *Handler) loadPostFor(w http.ResponseWriter, r *http.Request, action postAction) (*content.Post, *auth.User) {
+	p, err := h.Posts.GetByID(r.PathValue("id"))
+	if err != nil || p == nil {
+		http.NotFound(w, r)
+		return nil, nil
+	}
+	u := auth.CurrentUser(r.Context())
+	allowed := false
+	switch action {
+	case postActionEdit:
+		allowed = auth.CanEditContent(u, p.PostType, p.AuthorID)
+	case postActionDelete:
+		allowed = auth.CanDeleteContent(u, p.PostType, p.AuthorID)
+	}
+	if !allowed {
+		http.Error(w, "403 Forbidden", http.StatusForbidden)
+		return nil, nil
+	}
+	return p, u
 }
 
 func listPathForType(postType string) string {
@@ -1292,7 +1286,7 @@ func parseSlotParamsJSON(raw string) (map[string]any, error) {
 	}
 	var params map[string]any
 	if err := json.Unmarshal([]byte(raw), &params); err != nil {
-		return nil, fmt.Errorf("Params must be valid JSON object: %w", err)
+		return nil, fmt.Errorf("params must be valid JSON object: %w", err)
 	}
 	if params == nil {
 		params = map[string]any{}
@@ -1399,67 +1393,81 @@ func (h *Handler) handleSettingsGeneralPost(w http.ResponseWriter, r *http.Reque
 		ppp = 10
 	}
 	archiveSlug := content.Slugify(r.FormValue("posts_archive_slug"), "posts")
-	_ = h.Site.Set("site.name", strings.TrimSpace(r.FormValue("site_name")), "general")
-	_ = h.Site.Set("site.description", strings.TrimSpace(r.FormValue("site_description")), "general")
-	_ = h.Site.Set("site.language", strings.TrimSpace(r.FormValue("site_language")), "general")
-	adminLoc := strings.TrimSpace(r.FormValue("admin_locale"))
-	cookiePath := core.BasePath(r.Context())
-	if cookiePath == "" {
-		cookiePath = "/"
+	opts := []content.Option{
+		{Key: "site.name", Value: strings.TrimSpace(r.FormValue("site_name"))},
+		{Key: "site.description", Value: strings.TrimSpace(r.FormValue("site_description"))},
+		{Key: "site.language", Value: strings.TrimSpace(r.FormValue("site_language"))},
 	}
-	if adminLoc == "auto" {
-		_ = h.Site.Set("site.admin_locale", "auto", "general")
-		// Clear explicit browser cookie so Accept-Language detection takes effect immediately
-		http.SetCookie(w, &http.Cookie{
-			Name:     adminLocaleCookieName,
-			Value:    "",
-			Path:     cookiePath,
-			MaxAge:   -1,
-			HttpOnly: true,
-			Secure:   core.IsHTTPS(r),
-			SameSite: http.SameSiteLaxMode,
-		})
-	} else if isSupportedAdminLocale(adminLoc) {
-		_ = h.Site.Set("site.admin_locale", adminLoc, "general")
-		// Sync browser cookie so the chosen locale takes effect immediately
-		http.SetCookie(w, &http.Cookie{
-			Name:     adminLocaleCookieName,
-			Value:    adminLoc,
-			Path:     cookiePath,
-			MaxAge:   86400 * 365,
-			HttpOnly: true,
-			Secure:   core.IsHTTPS(r),
-			SameSite: http.SameSiteLaxMode,
-		})
+	adminLoc := strings.TrimSpace(r.FormValue("admin_locale"))
+	setLocaleCookie := adminLoc == "auto" || isSupportedAdminLocale(adminLoc)
+	if setLocaleCookie {
+		opts = append(opts, content.Option{Key: "site.admin_locale", Value: adminLoc})
 	}
 	if tz := strings.TrimSpace(r.FormValue("site_timezone")); tz != "" {
 		if _, err := time.LoadLocation(tz); err == nil {
-			_ = h.Site.Set("site.timezone", tz, "general")
+			opts = append(opts, content.Option{Key: "site.timezone", Value: tz})
 		}
 	}
-	_ = h.Site.Set("site.home_mode", strings.TrimSpace(r.FormValue("home_mode")), "general")
-	_ = h.Site.Set("site.home_page_id", strings.TrimSpace(r.FormValue("home_page_id")), "general")
 	permalinkMode := content.NormalizePermalinkMode(r.FormValue("post_permalink_mode"))
-	_ = h.Site.Set("site.posts_archive_slug", archiveSlug, "general")
-	_ = h.Site.Set("site.posts_archive_label", strings.TrimSpace(r.FormValue("posts_archive_label")), "general")
-	_ = h.Site.Set("site.post_permalink_mode", permalinkMode, "general")
-	_ = h.Site.Set("site.posts_per_page", ppp, "general")
+	opts = append(opts,
+		content.Option{Key: "site.home_mode", Value: strings.TrimSpace(r.FormValue("home_mode"))},
+		content.Option{Key: "site.home_page_id", Value: strings.TrimSpace(r.FormValue("home_page_id"))},
+		content.Option{Key: "site.posts_archive_slug", Value: archiveSlug},
+		content.Option{Key: "site.posts_archive_label", Value: strings.TrimSpace(r.FormValue("posts_archive_label"))},
+		content.Option{Key: "site.post_permalink_mode", Value: permalinkMode},
+		content.Option{Key: "site.posts_per_page", Value: ppp},
+	)
 
 	if _, hasFavField := r.PostForm["favicon_media_id"]; hasFavField {
 		favMediaID := strings.TrimSpace(r.FormValue("favicon_media_id"))
 		if favMediaID == "" {
-			_ = h.Site.Set("site.favicon_media_id", "", "general")
-			_ = h.Site.Set("site.favicon_url", "", "general")
+			opts = append(opts,
+				content.Option{Key: "site.favicon_media_id", Value: ""},
+				content.Option{Key: "site.favicon_url", Value: ""},
+			)
 		} else if h.Media != nil {
 			if item, err := h.Media.GetByID(favMediaID, ""); err == nil && item != nil && strings.HasPrefix(item.MimeType, "image/") {
-				_ = h.Site.Set("site.favicon_media_id", item.ID, "general")
-				_ = h.Site.Set("site.favicon_url", item.URL, "general")
+				opts = append(opts,
+					content.Option{Key: "site.favicon_media_id", Value: item.ID},
+					content.Option{Key: "site.favicon_url", Value: item.URL},
+				)
 			}
 		}
 	}
 
+	if err := h.Site.SetMany("general", opts); err != nil {
+		setFlash(w, r, "error", "Failed to save general settings: "+err.Error())
+		http.Redirect(w, r, core.URL(r.Context(), "/admin/settings/general"), http.StatusFound)
+		return
+	}
+	if setLocaleCookie {
+		setAdminLocaleCookie(w, r, adminLoc)
+	}
 	setFlash(w, r, "success", "General settings saved.")
 	http.Redirect(w, r, core.URL(r.Context(), "/admin/settings/general"), http.StatusFound)
+}
+
+// setAdminLocaleCookie syncs the browser cookie with the saved admin locale so it takes effect
+// immediately; "auto" clears the cookie so Accept-Language detection applies.
+func setAdminLocaleCookie(w http.ResponseWriter, r *http.Request, adminLoc string) {
+	cookiePath := core.BasePath(r.Context())
+	if cookiePath == "" {
+		cookiePath = "/"
+	}
+	c := &http.Cookie{
+		Name:     adminLocaleCookieName,
+		Value:    adminLoc,
+		Path:     cookiePath,
+		MaxAge:   86400 * 365,
+		HttpOnly: true,
+		Secure:   core.IsHTTPS(r),
+		SameSite: http.SameSiteLaxMode,
+	}
+	if adminLoc == "auto" {
+		c.Value = ""
+		c.MaxAge = -1
+	}
+	http.SetCookie(w, c)
 }
 
 // --- Flash Cookies ---

@@ -1586,7 +1586,7 @@ func (s *Service) FetchSitemapEntries(slug string) (*Source, []SitemapEntry, err
 			}
 			entries = append(entries, SitemapEntry{
 				Path:    it.EffectivePath(),
-				LastMod: firstNonEmpty(it.UpdatedAt, it.PublishedAt),
+				LastMod: core.FirstNonEmpty(it.UpdatedAt, it.PublishedAt),
 			})
 		}
 		return src, entries, nil

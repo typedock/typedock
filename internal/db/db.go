@@ -30,8 +30,12 @@ var (
 )
 
 // DB wraps *sql.DB along with driver metadata and dialect-aware query rebinding.
+//
+// The *sql.DB is deliberately not embedded: every query method must go through Rebind,
+// and an embedded handle would silently expose un-rebound methods (as happened with
+// transactions before Tx existed). Add a forwarding method here instead of reaching for it.
 type DB struct {
-	*sql.DB
+	sqlDB          *sql.DB
 	Driver         string
 	siteOptionsGen atomic.Uint64
 }
@@ -55,8 +59,10 @@ func (d *DB) BumpSiteOptionsGen() {
 
 // Tx wraps *sql.Tx with dialect-aware query rebinding so transactions using `?`
 // placeholders work identically across SQLite, MySQL, PostgreSQL, and libSQL.
+//
+// *sql.Tx is not embedded for the same reason as in DB.
 type Tx struct {
-	*sql.Tx
+	tx     *sql.Tx
 	driver string
 }
 
@@ -224,83 +230,95 @@ func TranslateDDL(driver, stmt string) string {
 }
 
 func (d *DB) Exec(query string, args ...any) (sql.Result, error) {
-	return d.DB.Exec(d.Rebind(query), args...)
+	return d.sqlDB.Exec(d.Rebind(query), args...)
 }
 
 func (d *DB) ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error) {
-	return d.DB.ExecContext(ctx, d.Rebind(query), args...)
+	return d.sqlDB.ExecContext(ctx, d.Rebind(query), args...)
 }
 
 func (d *DB) Query(query string, args ...any) (*sql.Rows, error) {
-	return d.DB.Query(d.Rebind(query), args...)
+	return d.sqlDB.Query(d.Rebind(query), args...)
 }
 
 func (d *DB) QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error) {
-	return d.DB.QueryContext(ctx, d.Rebind(query), args...)
+	return d.sqlDB.QueryContext(ctx, d.Rebind(query), args...)
 }
 
 func (d *DB) QueryRow(query string, args ...any) *sql.Row {
-	return d.DB.QueryRow(d.Rebind(query), args...)
+	return d.sqlDB.QueryRow(d.Rebind(query), args...)
 }
 
 func (d *DB) QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row {
-	return d.DB.QueryRowContext(ctx, d.Rebind(query), args...)
+	return d.sqlDB.QueryRowContext(ctx, d.Rebind(query), args...)
 }
 
 func (d *DB) Prepare(query string) (*sql.Stmt, error) {
-	return d.DB.Prepare(d.Rebind(query))
+	return d.sqlDB.Prepare(d.Rebind(query))
 }
 
 func (d *DB) PrepareContext(ctx context.Context, query string) (*sql.Stmt, error) {
-	return d.DB.PrepareContext(ctx, d.Rebind(query))
+	return d.sqlDB.PrepareContext(ctx, d.Rebind(query))
 }
 
 func (d *DB) Begin() (*Tx, error) {
-	tx, err := d.DB.Begin()
+	tx, err := d.sqlDB.Begin()
 	if err != nil {
 		return nil, err
 	}
-	return &Tx{Tx: tx, driver: d.Driver}, nil
+	return &Tx{tx: tx, driver: d.Driver}, nil
 }
 
 func (d *DB) BeginTx(ctx context.Context, opts *sql.TxOptions) (*Tx, error) {
-	tx, err := d.DB.BeginTx(ctx, opts)
+	tx, err := d.sqlDB.BeginTx(ctx, opts)
 	if err != nil {
 		return nil, err
 	}
-	return &Tx{Tx: tx, driver: d.Driver}, nil
+	return &Tx{tx: tx, driver: d.Driver}, nil
 }
 
+func (t *Tx) Commit() error   { return t.tx.Commit() }
+func (t *Tx) Rollback() error { return t.tx.Rollback() }
+
+// Close closes the underlying connection pool.
+func (d *DB) Close() error { return d.sqlDB.Close() }
+
+// Ping verifies the connection is alive.
+func (d *DB) Ping() error { return d.sqlDB.Ping() }
+
+// PingContext verifies the connection is alive.
+func (d *DB) PingContext(ctx context.Context) error { return d.sqlDB.PingContext(ctx) }
+
 func (t *Tx) Exec(query string, args ...any) (sql.Result, error) {
-	return t.Tx.Exec(RebindForDriver(t.driver, query), args...)
+	return t.tx.Exec(RebindForDriver(t.driver, query), args...)
 }
 
 func (t *Tx) ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error) {
-	return t.Tx.ExecContext(ctx, RebindForDriver(t.driver, query), args...)
+	return t.tx.ExecContext(ctx, RebindForDriver(t.driver, query), args...)
 }
 
 func (t *Tx) Query(query string, args ...any) (*sql.Rows, error) {
-	return t.Tx.Query(RebindForDriver(t.driver, query), args...)
+	return t.tx.Query(RebindForDriver(t.driver, query), args...)
 }
 
 func (t *Tx) QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error) {
-	return t.Tx.QueryContext(ctx, RebindForDriver(t.driver, query), args...)
+	return t.tx.QueryContext(ctx, RebindForDriver(t.driver, query), args...)
 }
 
 func (t *Tx) QueryRow(query string, args ...any) *sql.Row {
-	return t.Tx.QueryRow(RebindForDriver(t.driver, query), args...)
+	return t.tx.QueryRow(RebindForDriver(t.driver, query), args...)
 }
 
 func (t *Tx) QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row {
-	return t.Tx.QueryRowContext(ctx, RebindForDriver(t.driver, query), args...)
+	return t.tx.QueryRowContext(ctx, RebindForDriver(t.driver, query), args...)
 }
 
 func (t *Tx) Prepare(query string) (*sql.Stmt, error) {
-	return t.Tx.Prepare(RebindForDriver(t.driver, query))
+	return t.tx.Prepare(RebindForDriver(t.driver, query))
 }
 
 func (t *Tx) PrepareContext(ctx context.Context, query string) (*sql.Stmt, error) {
-	return t.Tx.PrepareContext(ctx, RebindForDriver(t.driver, query))
+	return t.tx.PrepareContext(ctx, RebindForDriver(t.driver, query))
 }
 
 // Open initializes the database connection according to cfg.
@@ -387,7 +405,7 @@ func openSQLite(path string) (*DB, error) {
 		}
 	}
 
-	return &DB{DB: sqlDB, Driver: "sqlite"}, nil
+	return &DB{sqlDB: sqlDB, Driver: "sqlite"}, nil
 }
 
 func openMySQL(cfg *core.Config) (*DB, error) {
@@ -424,7 +442,7 @@ func openMySQL(cfg *core.Config) (*DB, error) {
 		_ = sqlDB.Close()
 		return nil, fmt.Errorf("ping mysql: %w", err)
 	}
-	return &DB{DB: sqlDB, Driver: "mysql"}, nil
+	return &DB{sqlDB: sqlDB, Driver: "mysql"}, nil
 }
 
 func openPostgres(cfg *core.Config) (*DB, error) {
@@ -460,7 +478,7 @@ func openPostgres(cfg *core.Config) (*DB, error) {
 		_ = sqlDB.Close()
 		return nil, fmt.Errorf("ping postgres: %w", err)
 	}
-	return &DB{DB: sqlDB, Driver: "postgres"}, nil
+	return &DB{sqlDB: sqlDB, Driver: "postgres"}, nil
 }
 
 func openLibSQL(cfg *core.Config) (*DB, error) {
@@ -493,5 +511,5 @@ func openLibSQL(cfg *core.Config) (*DB, error) {
 		_ = sqlDB.Close()
 		return nil, fmt.Errorf("ping libsql: %w", err)
 	}
-	return &DB{DB: sqlDB, Driver: "libsql"}, nil
+	return &DB{sqlDB: sqlDB, Driver: "libsql"}, nil
 }

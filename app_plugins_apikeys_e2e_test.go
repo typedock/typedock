@@ -18,7 +18,7 @@ import (
 	"github.com/typedock/typedock/internal/db"
 )
 
-func TestPhase2EndToEndWorkflow(t *testing.T) {
+func TestPluginsAPIKeysAndUsersE2E(t *testing.T) {
 	wd, _ := filepath.Abs(".")
 	tmp := t.TempDir()
 	cfg := core.DefaultConfig(wd)

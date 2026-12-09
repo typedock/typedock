@@ -32,7 +32,7 @@ func extractCSRF(t *testing.T, body string) string {
 	return m[1]
 }
 
-func TestPhase1EndToEndWorkflow(t *testing.T) {
+func TestInstallPublishAndThemeSwitchE2E(t *testing.T) {
 	wd, _ := filepath.Abs(".")
 	tmp := t.TempDir()
 	cfg := core.DefaultConfig(wd)

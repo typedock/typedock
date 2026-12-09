@@ -30,6 +30,8 @@ go run . -http :8080
 ```bash
 go vet ./...
 go test -race ./...
+golangci-lint run ./...                                                        # strict (gofmt, staticcheck, unused)
+golangci-lint run -c .golangci.new.yml --new-from-merge-base=origin/main ./... # errcheck/dupl on new code only
 ```
 
 ### Verifying Static Cross-Builds

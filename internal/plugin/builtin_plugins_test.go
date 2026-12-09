@@ -11,8 +11,8 @@ import (
 	"github.com/typedock/typedock/internal/component"
 	"github.com/typedock/typedock/internal/content"
 	"github.com/typedock/typedock/internal/core"
-	"github.com/typedock/typedock/internal/mail"
 	"github.com/typedock/typedock/internal/db"
+	"github.com/typedock/typedock/internal/mail"
 )
 
 func setupRealPluginsTestEnv(t *testing.T) *Manager {

@@ -60,10 +60,7 @@ func isSafeMarkdownURL(raw string) bool {
 		strings.HasPrefix(lower, "mailto:") ||
 		strings.HasPrefix(s, "/") ||
 		strings.HasPrefix(s, "#") {
-		if strings.HasPrefix(s, "//") {
-			return false
-		}
-		return true
+		return !strings.HasPrefix(s, "//")
 	}
 	// Reject any other explicit URI scheme (javascript:, vbscript:, data:, file:, etc.)
 	if idx := strings.IndexAny(s, ":/?#"); idx >= 0 && s[idx] == ':' {

@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/typedock/typedock/internal/content"
 	"github.com/typedock/typedock/internal/core"
 	"github.com/typedock/typedock/internal/update"
 )
@@ -87,9 +88,15 @@ func (h *Handler) handleSettingsUpdateGet(w http.ResponseWriter, r *http.Request
 }
 
 func (h *Handler) handleSettingsUpdateConfig(w http.ResponseWriter, r *http.Request) {
-	_ = h.Site.Set("update.manifest_url", strings.TrimSpace(r.FormValue("manifest_url")), "update")
-	_ = h.Site.Set("update.public_key", strings.TrimSpace(r.FormValue("public_key")), "update")
-	setFlash(w, r, "success", "Update settings saved.")
+	err := h.Site.SetMany("update", []content.Option{
+		{Key: "update.manifest_url", Value: strings.TrimSpace(r.FormValue("manifest_url"))},
+		{Key: "update.public_key", Value: strings.TrimSpace(r.FormValue("public_key"))},
+	})
+	if err != nil {
+		setFlash(w, r, "error", "Failed to save update settings: "+err.Error())
+	} else {
+		setFlash(w, r, "success", "Update settings saved.")
+	}
 	http.Redirect(w, r, core.URL(r.Context(), "/admin/settings/update"), http.StatusFound)
 }
 

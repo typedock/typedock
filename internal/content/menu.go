@@ -317,7 +317,7 @@ func (s *MenuService) ReplaceItems(menuID string, items []*MenuItem) error {
 		if _, err := tx.Exec(`
 			INSERT INTO menu_items (id, menu_id, parent_id, label, url, target_type, target_id, css_class, icon, sort_order, created_at)
 			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-		`, id, menuID, parent, it.Label, nullStr(it.URL), nullStr(it.TargetType), nullStr(it.TargetID), nullStr(it.CSSClass), nullStr(it.Icon), i, now); err != nil {
+		`, id, menuID, parent, it.Label, core.NullIfBlank(it.URL), core.NullIfBlank(it.TargetType), core.NullIfBlank(it.TargetID), core.NullIfBlank(it.CSSClass), core.NullIfBlank(it.Icon), i, now); err != nil {
 			return err
 		}
 	}

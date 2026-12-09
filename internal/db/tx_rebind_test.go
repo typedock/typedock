@@ -78,7 +78,7 @@ func TestTxRebindsQueriesForPostgres(t *testing.T) {
 	spyInst.queries = nil
 	spyInst.mu.Unlock()
 
-	pgDB := &DB{DB: rawDB, Driver: "postgres"}
+	pgDB := &DB{sqlDB: rawDB, Driver: "postgres"}
 	tx, err := pgDB.Begin()
 	if err != nil {
 		t.Fatal(err)

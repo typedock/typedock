@@ -5,10 +5,12 @@ import (
 	"net/url"
 	"strings"
 	"testing"
+
+	"github.com/typedock/typedock/internal/core"
 )
 
-func TestPhase1AdminSanitizersAndScriptJSON(t *testing.T) {
-	// sanitizeCanonicalInput must reject protocol-relative URLs and unsafe schemes.
+func TestSanitizersAndScriptJSON(t *testing.T) {
+	// core.SanitizeLinkURL must reject protocol-relative URLs and unsafe schemes.
 	cases := []struct {
 		in   string
 		want string
@@ -21,8 +23,8 @@ func TestPhase1AdminSanitizersAndScriptJSON(t *testing.T) {
 		{"data:text/html,<script>alert(1)</script>", ""},
 	}
 	for _, tc := range cases {
-		if got := sanitizeCanonicalInput(tc.in); got != tc.want {
-			t.Errorf("sanitizeCanonicalInput(%q) = %q, want %q", tc.in, got, tc.want)
+		if got := core.SanitizeLinkURL(tc.in); got != tc.want {
+			t.Errorf("core.SanitizeLinkURL(%q) = %q, want %q", tc.in, got, tc.want)
 		}
 	}
 

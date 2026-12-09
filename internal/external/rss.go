@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/typedock/typedock/internal/content"
+	"github.com/typedock/typedock/internal/core"
 )
 
 // --- Core Provider: RSS 2.0 / Atom 1.0 / YouTube / Media RSS ---
@@ -422,7 +423,7 @@ func normalizeFeedEntry(e rawFeedEntry, idx int, usedSlugs map[string]int) Item 
 	}
 
 	// Extract image in priority order
-	imageURL := firstNonEmpty(
+	imageURL := core.FirstNonEmpty(
 		e.mediaGroupThumb,
 		e.mediaThumb,
 		e.mediaContentImg,
@@ -434,7 +435,7 @@ func normalizeFeedEntry(e rawFeedEntry, idx int, usedSlugs map[string]int) Item 
 	)
 
 	// Build clean plain-text excerpt
-	excerptSource := firstNonEmpty(e.mediaDescription, e.summary, e.description, e.contentHTML)
+	excerptSource := core.FirstNonEmpty(e.mediaDescription, e.summary, e.description, e.contentHTML)
 	excerpt := truncateText(collapseWhitespace(stripBasicTags(excerptSource)), 180)
 
 	// Build safe BodyHTML (escape plain text like YouTube descriptions; strip dangerous tags from HTML)
@@ -580,15 +581,6 @@ func normalizeFeedDate(raw string) string {
 
 func collapseWhitespace(s string) string {
 	return strings.Join(strings.Fields(s), " ")
-}
-
-func firstNonEmpty(vals ...string) string {
-	for _, v := range vals {
-		if strings.TrimSpace(v) != "" {
-			return v
-		}
-	}
-	return ""
 }
 
 func shortStableHash(s string) string {

@@ -256,10 +256,10 @@ func (p *BackupPlugin) handleCreate(w http.ResponseWriter, r *http.Request) {
 	base := core.URL(r.Context(), "/admin/plugins/backup/_frame/")
 	rec, err := p.CreateBackup(r.FormValue("note"))
 	if err != nil {
-		http.Redirect(w, r, base+"?err="+err.Error(), http.StatusFound)
+		redirectWithMsg(w, r, base, "err", err.Error())
 		return
 	}
-	http.Redirect(w, r, base+"?msg=Created+"+rec.Filename, http.StatusFound)
+	redirectWithMsg(w, r, base, "msg", "Created "+rec.Filename)
 }
 
 func (p *BackupPlugin) handleDownload(w http.ResponseWriter, r *http.Request) {
@@ -279,5 +279,5 @@ func (p *BackupPlugin) handleDownload(w http.ResponseWriter, r *http.Request) {
 func (p *BackupPlugin) handleDelete(w http.ResponseWriter, r *http.Request) {
 	base := core.URL(r.Context(), "/admin/plugins/backup/_frame/")
 	_ = p.DeleteBackup(strings.TrimSpace(r.FormValue("id")))
-	http.Redirect(w, r, base+"?msg=Backup+deleted", http.StatusFound)
+	redirectWithMsg(w, r, base, "msg", "Backup deleted")
 }

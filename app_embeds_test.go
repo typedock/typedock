@@ -309,12 +309,12 @@ func TestEmbedsEndToEndWorkflow(t *testing.T) {
 	postCSRF := extractCSRF(t, string(postNewBody))
 
 	createPostResp, err := adminClient.PostForm(base+"/admin/posts", url.Values{
-		"_csrf_token":  {postCSRF},
-		"post_type":    {"post"},
-		"title":        {"Fresh News After Cache"},
-		"slug":         {"fresh-news-after-cache"},
-		"status":       {"published"},
-		"body":         {"<p>Fresh update</p>"},
+		"_csrf_token":    {postCSRF},
+		"post_type":      {"post"},
+		"title":          {"Fresh News After Cache"},
+		"slug":           {"fresh-news-after-cache"},
+		"status":         {"published"},
+		"body":           {"<p>Fresh update</p>"},
 		"category_ids[]": {newsCat.ID},
 	})
 	if err != nil || createPostResp.StatusCode != 200 {

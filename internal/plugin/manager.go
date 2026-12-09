@@ -115,17 +115,17 @@ type Manager struct {
 	Cache          *Cache
 	Logger         *slog.Logger
 
-	mu             sync.RWMutex
-	natives        map[string]NativePlugin
-	activeJS       map[string]*JSRuntime
-	loadErrors     map[string]string
-	publicRoutes   []registeredRoute
-	adminRoutes    []registeredRoute
-	adminMenus     []AdminMenuItem
-	redirects      []registeredRedirect
+	mu                    sync.RWMutex
+	natives               map[string]NativePlugin
+	activeJS              map[string]*JSRuntime
+	loadErrors            map[string]string
+	publicRoutes          []registeredRoute
+	adminRoutes           []registeredRoute
+	adminMenus            []AdminMenuItem
+	redirects             []registeredRedirect
 	pluginCompKeys        map[string][]string
 	pluginSourceProviders map[string][]string
-	capabilities   map[string]registeredCapability
+	capabilities          map[string]registeredCapability
 }
 
 func NewManager(cfg *core.Config, database *db.DB, site *content.SiteService, posts *content.PostService, cats *content.CategoryService, tags *content.TagService, med *media.Service, comps *component.Registry, logger *slog.Logger) *Manager {
@@ -134,23 +134,23 @@ func NewManager(cfg *core.Config, database *db.DB, site *content.SiteService, po
 		slotSvc = component.NewSlotService(database)
 	}
 	return &Manager{
-		Config:         cfg,
-		DB:             database,
-		Site:           site,
-		Posts:          posts,
-		Categories:     cats,
-		Tags:           tags,
-		Media:          med,
-		Components:     comps,
-		Slots:          slotSvc,
-		Cache:          NewCache(),
-		Logger:         logger,
-		natives:        make(map[string]NativePlugin),
-		activeJS:       make(map[string]*JSRuntime),
-		loadErrors:     make(map[string]string),
+		Config:                cfg,
+		DB:                    database,
+		Site:                  site,
+		Posts:                 posts,
+		Categories:            cats,
+		Tags:                  tags,
+		Media:                 med,
+		Components:            comps,
+		Slots:                 slotSvc,
+		Cache:                 NewCache(),
+		Logger:                logger,
+		natives:               make(map[string]NativePlugin),
+		activeJS:              make(map[string]*JSRuntime),
+		loadErrors:            make(map[string]string),
 		pluginCompKeys:        make(map[string][]string),
 		pluginSourceProviders: make(map[string][]string),
-		capabilities:   make(map[string]registeredCapability),
+		capabilities:          make(map[string]registeredCapability),
 	}
 }
 
