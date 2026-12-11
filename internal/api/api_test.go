@@ -3,6 +3,9 @@ package api
 import (
 	"bytes"
 	"encoding/json"
+	"image"
+	"image/color"
+	"image/png"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
@@ -18,7 +21,7 @@ import (
 	"github.com/typedock/typedock/internal/media"
 )
 
-func setupAPITest(t *testing.T) (http.Handler, *auth.Service, *auth.User, string) {
+func setupAPITestWithHandler(t *testing.T) (*Handler, http.Handler, *auth.Service, *auth.User, string) {
 	t.Helper()
 	tmp := t.TempDir()
 	cfg, err := core.LoadConfig(tmp, filepath.Join(tmp, "storage"))
@@ -44,7 +47,15 @@ func setupAPITest(t *testing.T) (http.Handler, *auth.Service, *auth.User, string
 	tagSvc := content.NewTagService(database)
 	mediaSvc := media.NewService(database, cfg.UploadsDir(), cfg.UploadMaxBytes)
 	comps := component.NewRegistry()
-	comps.Register(&component.Definition{Type: "custom_html", RequiresCapability: "content:unfiltered_html"})
+	comps.Register(&component.Definition{Type: "custom_html", Label: "Custom HTML", RequiresCapability: "content:unfiltered_html"})
+	comps.Register(&component.Definition{
+		Type:  "callout",
+		Label: "Callout",
+		Params: []component.ParamSpec{
+			{Name: "variant", Label: "Variant", Type: "select", Default: "info"},
+			{Name: "body", Label: "Body", Type: "textarea"},
+		},
+	})
 
 	adminUser, err := authSvc.CreateUser("admin@example.com", "Admin", "password123", "admin", "admin")
 	if err != nil {
@@ -66,6 +77,11 @@ func setupAPITest(t *testing.T) (http.Handler, *auth.Service, *auth.User, string
 	}
 	mux := http.NewServeMux()
 	h.Register(mux)
+	return h, mux, authSvc, adminUser, plainKey
+}
+
+func setupAPITest(t *testing.T) (http.Handler, *auth.Service, *auth.User, string) {
+	_, mux, authSvc, adminUser, plainKey := setupAPITestWithHandler(t)
 	return mux, authSvc, adminUser, plainKey
 }
 
@@ -202,5 +218,233 @@ func TestRESTAPIv1PostsPagesMediaCRUD(t *testing.T) {
 	handler.ServeHTTP(rec, delMedReq)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("media delete failed: %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestRESTAPIv1MigrationTaxonomiesUpsertBodyHTMLMediaImportAndManifest(t *testing.T) {
+	h, handler, authSvc, _, adminKey := setupAPITestWithHandler(t)
+	_ = h.Site.Set("content.embed_allowed_hosts", "www.docswell.com\nexample.org", "general")
+
+	doJSON := func(method, path, key, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, path, strings.NewReader(body))
+		if key != "" {
+			req.Header.Set("Authorization", "Bearer "+key)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 1. Rich manifest includes component_schemas, embed_allowed_hosts, and new endpoints.
+	rec := doJSON(http.MethodGet, "/api/v1/manifest", "", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("manifest status = %d: %s", rec.Code, rec.Body.String())
+	}
+	for _, want := range []string{
+		`"component_schemas"`,
+		`"requires_capability":"content:unfiltered_html"`,
+		`"embed_allowed_hosts":["www.docswell.com","example.org"]`,
+		`"/api/v1/categories"`,
+		`"/api/v1/tags"`,
+		`"/api/v1/media/import"`,
+	} {
+		if !strings.Contains(rec.Body.String(), want) {
+			t.Errorf("manifest missing %s:\n%s", want, rec.Body.String())
+		}
+	}
+
+	// 2. Categories & Tags CRUD + idempotent POST
+	rec = doJSON(http.MethodPost, "/api/v1/categories", adminKey, `{"name":"Docswell","slug":"docswell","sort_order":10}`)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create category failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var catResp struct {
+		Data     content.Category `json:"data"`
+		Existing bool             `json:"existing"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &catResp)
+	if catResp.Data.ID == "" || catResp.Data.Slug != "docswell" {
+		t.Fatalf("unexpected category: %+v", catResp)
+	}
+	// Repeat POST returns 200 existing=true
+	rec = doJSON(http.MethodPost, "/api/v1/categories", adminKey, `{"name":"Docswell","slug":"docswell"}`)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"existing":true`) {
+		t.Fatalf("expected idempotent category 200 existing=true, got %d %s", rec.Code, rec.Body.String())
+	}
+	rec = doJSON(http.MethodGet, "/api/v1/categories?slug=docswell", adminKey, "")
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), catResp.Data.ID) {
+		t.Fatalf("get category by slug failed: %d %s", rec.Code, rec.Body.String())
+	}
+	rec = doJSON(http.MethodDelete, "/api/v1/categories/"+catResp.Data.ID, adminKey, "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("delete category failed: %d %s", rec.Code, rec.Body.String())
+	}
+
+	rec = doJSON(http.MethodPost, "/api/v1/tags", adminKey, `{"name":"FAQ","slug":"faq"}`)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create tag failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var tagResp struct {
+		Data content.Tag `json:"data"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &tagResp)
+	rec = doJSON(http.MethodPost, "/api/v1/tags", adminKey, `{"name":"FAQ","slug":"faq"}`)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"existing":true`) {
+		t.Fatalf("expected idempotent tag 200 existing=true, got %d %s", rec.Code, rec.Body.String())
+	}
+	rec = doJSON(http.MethodDelete, "/api/v1/tags/"+tagResp.Data.ID, adminKey, "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("delete tag failed: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// 3. Pages with parent_slug, sort_order, body_html (including data-td-component), and idempotent upsert
+	rec = doJSON(http.MethodPost, "/api/v1/pages", adminKey, `{
+		"title": "Docs",
+		"slug": "docs",
+		"sort_order": 1,
+		"status": "published",
+		"external_source": "wordpress",
+		"external_id": "kb-1"
+	}`)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create docs parent failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var parentResp struct {
+		Data content.Post `json:"data"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &parentResp)
+
+	rec = doJSON(http.MethodPost, "/api/v1/pages", adminKey, `{
+		"title": "資料アップロード",
+		"slug": "upload",
+		"parent_slug": "docs",
+		"sort_order": 10,
+		"template": "page-docs",
+		"status": "published",
+		"body_html": "<h2>手順</h2><p>ファイルを選びます。</p><div data-td-component=\"callout\" data-td-params='{\"variant\":\"tip\",\"body\":\"PDF推奨\"}'></div>",
+		"external_source": "wordpress",
+		"external_id": "doc-101",
+		"external_url": "https://support.example.com/docs/upload/"
+	}`)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create child page failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var childResp struct {
+		Data     content.Post `json:"data"`
+		Upserted bool         `json:"upserted"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &childResp)
+	if childResp.Data.Slug != "docs/upload" || childResp.Data.ParentID != parentResp.Data.ID || childResp.Data.SortOrder != 10 {
+		t.Fatalf("unexpected child page: %+v", childResp.Data)
+	}
+	if !strings.Contains(childResp.Data.Body, `"component":"callout"`) || !strings.Contains(childResp.Data.Body, `"PDF推奨"`) {
+		t.Fatalf("expected body_html converted to Tiptap componentBlock, got: %s", childResp.Data.Body)
+	}
+
+	// Re-POST same (external_source, external_id) -> 200 OK upserted=true, same ID, updated title & sort_order
+	rec = doJSON(http.MethodPost, "/api/v1/pages", adminKey, `{
+		"title": "資料アップロード v2",
+		"sort_order": 20,
+		"external_source": "wordpress",
+		"external_id": "doc-101"
+	}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("upsert page failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var upsertedResp struct {
+		Data     content.Post `json:"data"`
+		Upserted bool         `json:"upserted"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &upsertedResp)
+	if !upsertedResp.Upserted || upsertedResp.Data.ID != childResp.Data.ID || upsertedResp.Data.Title != "資料アップロード v2" || upsertedResp.Data.SortOrder != 20 || upsertedResp.Data.ParentID != parentResp.Data.ID {
+		t.Fatalf("unexpected upsert result: %+v", upsertedResp)
+	}
+
+	// Lookup via ?external_source=&external_id= and ?slug=
+	rec = doJSON(http.MethodGet, "/api/v1/pages?external_source=wordpress&external_id=doc-101", adminKey, "")
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), childResp.Data.ID) {
+		t.Fatalf("lookup by external_id failed: %d %s", rec.Code, rec.Body.String())
+	}
+	rec = doJSON(http.MethodGet, "/api/v1/pages?slug=docs/upload", adminKey, "")
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), childResp.Data.ID) {
+		t.Fatalf("lookup by slug failed: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// Cross post_type conflict on same external_id
+	rec = doJSON(http.MethodPost, "/api/v1/posts", adminKey, `{"title":"Wrong Type","external_source":"wordpress","external_id":"doc-101"}`)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("expected 409 conflict for cross post_type external_id, got %d %s", rec.Code, rec.Body.String())
+	}
+
+	// Security: contributor body_html with data-td-component="custom_html" must be stripped!
+	contrib, _ := authSvc.CreateUser("c2@example.com", "Contrib2", "password123", "contributor", "contrib2")
+	contribKey, _, _ := authSvc.CreateAPIKey(contrib.ID, "Contrib2 Key", nil, "")
+	rec = doJSON(http.MethodPost, "/api/v1/posts", contribKey, `{
+		"title": "HTML XSS Test",
+		"body_html": "<p>Safe</p><div data-td-component=\"custom_html\" data-td-params='{\"html\":\"<script>alert(1)</script>\"}'></div>"
+	}`)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("contrib body_html post failed: %d %s", rec.Code, rec.Body.String())
+	}
+	if strings.Contains(rec.Body.String(), "custom_html") {
+		t.Fatalf("expected custom_html stripped from contributor body_html: %s", rec.Body.String())
+	}
+	// Security: contributor cannot create categories
+	rec = doJSON(http.MethodPost, "/api/v1/categories", contribKey, `{"name":"Forbidden"}`)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for contributor creating category, got %d", rec.Code)
+	}
+
+	// 4. POST /api/v1/media/import (SSRF guard + dedup)
+	var pngBuf bytes.Buffer
+	img := image.NewRGBA(image.Rect(0, 0, 8, 6))
+	img.Set(0, 0, color.RGBA{10, 200, 100, 255})
+	_ = png.Encode(&pngBuf, img)
+	pngBytes := pngBuf.Bytes()
+
+	imgSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "image/png")
+		_, _ = w.Write(pngBytes)
+	}))
+	defer imgSrv.Close()
+
+	// Default SSRF guard blocks loopback URL
+	rec = doJSON(http.MethodPost, "/api/v1/media/import", adminKey, `{"source_url":"`+imgSrv.URL+`/pic.png"}`)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 SSRF block for loopback media import, got %d %s", rec.Code, rec.Body.String())
+	}
+
+	// With test HTTP client injected, first import returns 201, second returns 200 deduplicated=true
+	h.MediaImportHTTPClient = imgSrv.Client()
+	rec = doJSON(http.MethodPost, "/api/v1/media/import", adminKey, `{
+		"source_url": "`+imgSrv.URL+`/pic.png",
+		"alt_text": "Screenshot",
+		"external_source": "wordpress",
+		"external_id": "att-99"
+	}`)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("media import first call failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var mImport1 struct {
+		Data         media.Item `json:"data"`
+		Deduplicated bool       `json:"deduplicated"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &mImport1)
+	if mImport1.Deduplicated || mImport1.Data.ID == "" || mImport1.Data.Width != 8 {
+		t.Fatalf("unexpected media import 1: %+v", mImport1)
+	}
+
+	rec = doJSON(http.MethodPost, "/api/v1/media/import", adminKey, `{"source_url":"`+imgSrv.URL+`/pic.png"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("media import second call should return 200, got %d %s", rec.Code, rec.Body.String())
+	}
+	var mImport2 struct {
+		Data         media.Item `json:"data"`
+		Deduplicated bool       `json:"deduplicated"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &mImport2)
+	if !mImport2.Deduplicated || mImport2.Data.ID != mImport1.Data.ID {
+		t.Fatalf("expected deduplicated media import returning same ID: %+v", mImport2)
 	}
 }

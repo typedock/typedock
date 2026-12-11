@@ -227,6 +227,55 @@ func (s *PostService) GetBySlug(slug, postType string, publishedOnly bool) (*Pos
 	return p, nil
 }
 
+// GetByExternalID returns the post or page associated with (externalSource, externalID), or nil.
+func (s *PostService) GetByExternalID(externalSource, externalID string) (*Post, error) {
+	externalSource = strings.TrimSpace(externalSource)
+	externalID = strings.TrimSpace(externalID)
+	if externalSource == "" || externalID == "" {
+		return nil, nil
+	}
+	row := s.db.QueryRow(postSelectSQL+` WHERE p.external_source = ? AND p.external_id = ? LIMIT 1`, externalSource, externalID)
+	p, err := scanPost(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	_ = s.hydrateTaxonomies([]*Post{p})
+	return p, nil
+}
+
+// SetExternalRef records external migration/sync identifiers on an existing post or page.
+func (s *PostService) SetExternalRef(id, externalSource, externalID, externalURL string) error {
+	id = strings.TrimSpace(id)
+	externalSource = strings.TrimSpace(externalSource)
+	externalID = strings.TrimSpace(externalID)
+	externalURL = strings.TrimSpace(externalURL)
+	if id == "" || (externalSource == "" && externalID == "" && externalURL == "") {
+		return nil
+	}
+	if externalSource != "" && externalID != "" {
+		if externalURL != "" {
+			_, err := s.db.Exec(
+				`UPDATE posts SET external_source = ?, external_id = ?, external_url = ? WHERE id = ?`,
+				externalSource, externalID, externalURL, id,
+			)
+			return err
+		}
+		_, err := s.db.Exec(
+			`UPDATE posts SET external_source = ?, external_id = ? WHERE id = ?`,
+			externalSource, externalID, id,
+		)
+		return err
+	}
+	if externalURL != "" {
+		_, err := s.db.Exec(`UPDATE posts SET external_url = ? WHERE id = ?`, externalURL, id)
+		return err
+	}
+	return nil
+}
+
 func (s *PostService) List(f PostFilter) ([]*Post, int, error) {
 	where, args := buildPostWhere(f)
 

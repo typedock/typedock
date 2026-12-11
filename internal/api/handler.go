@@ -27,6 +27,9 @@ type Handler struct {
 	ThemeLoader *theme.Loader
 	Components  *component.Registry
 	External    *external.Service
+	// MediaImportHTTPClient optionally overrides the HTTP client for POST /api/v1/media/import (tests only).
+	// When nil (default), SSRF protection and core.NewSafeHTTPClient are always enforced.
+	MediaImportHTTPClient *http.Client
 }
 
 // Register mounts all /api/v1/* endpoints onto mux.
@@ -74,9 +77,19 @@ func (h *Handler) Register(mux *http.ServeMux) {
 		h.handleContentDelete(w, r, u, k, "page")
 	}))
 
+	// Categories & Tags
+	mux.HandleFunc("GET /api/v1/categories", h.withAPIKey("posts:read", h.handleCategoryList))
+	mux.HandleFunc("POST /api/v1/categories", h.withAPIKey("categories:manage", h.handleCategoryCreate))
+	mux.HandleFunc("DELETE /api/v1/categories/{id}", h.withAPIKey("categories:manage", h.handleCategoryDelete))
+
+	mux.HandleFunc("GET /api/v1/tags", h.withAPIKey("posts:read", h.handleTagList))
+	mux.HandleFunc("POST /api/v1/tags", h.withAPIKey("tags:manage", h.handleTagCreate))
+	mux.HandleFunc("DELETE /api/v1/tags/{id}", h.withAPIKey("tags:manage", h.handleTagDelete))
+
 	// Media
 	mux.HandleFunc("GET /api/v1/media", h.withAPIKey("media:read", h.handleMediaList))
 	mux.HandleFunc("POST /api/v1/media", h.withAPIKey("media:upload", h.handleMediaUpload))
+	mux.HandleFunc("POST /api/v1/media/import", h.withAPIKey("media:upload", h.handleMediaImport))
 	mux.HandleFunc("GET /api/v1/media/{id}", h.withAPIKey("media:read", h.handleMediaGet))
 	mux.HandleFunc("DELETE /api/v1/media/{id}", h.withAPIKey("", h.handleMediaDelete))
 
@@ -107,10 +120,13 @@ func (h *Handler) handleRoot(w http.ResponseWriter, r *http.Request) {
 		"version": "v1",
 		"runtime": core.Version,
 		"endpoints": map[string]string{
-			"manifest": core.URL(r.Context(), "/api/v1/manifest"),
-			"posts":    core.URL(r.Context(), "/api/v1/posts"),
-			"pages":    core.URL(r.Context(), "/api/v1/pages"),
-			"media":    core.URL(r.Context(), "/api/v1/media"),
+			"manifest":     core.URL(r.Context(), "/api/v1/manifest"),
+			"posts":        core.URL(r.Context(), "/api/v1/posts"),
+			"pages":        core.URL(r.Context(), "/api/v1/pages"),
+			"categories":   core.URL(r.Context(), "/api/v1/categories"),
+			"tags":         core.URL(r.Context(), "/api/v1/tags"),
+			"media":        core.URL(r.Context(), "/api/v1/media"),
+			"media_import": core.URL(r.Context(), "/api/v1/media/import"),
 		},
 	})
 }
@@ -118,32 +134,65 @@ func (h *Handler) handleRoot(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) handleManifest(w http.ResponseWriter, r *http.Request) {
 	info := h.Site.Info()
 	activeTheme := ""
+	pageTemplates := []map[string]string{}
+	postTemplates := []map[string]string{}
 	if h.ThemeLoader != nil {
 		if m, err := h.ThemeLoader.Active(); err == nil && m != nil {
 			activeTheme = m.Slug
 		}
+		for _, opt := range h.ThemeLoader.ListCustomTemplates("page") {
+			pageTemplates = append(pageTemplates, map[string]string{
+				"name":  opt.Name,
+				"label": opt.Label,
+				"file":  opt.File,
+			})
+		}
+		for _, opt := range h.ThemeLoader.ListCustomTemplates("post") {
+			postTemplates = append(postTemplates, map[string]string{
+				"name":  opt.Name,
+				"label": opt.Label,
+				"file":  opt.File,
+			})
+		}
 	}
 	var compTypes []string
+	compSchemas := map[string]any{}
 	if h.Components != nil {
 		for _, c := range h.Components.List() {
 			compTypes = append(compTypes, c.Type)
+			schema := c.EditorSchema()
+			if c.RequiresCapability != "" {
+				schema["requires_capability"] = c.RequiresCapability
+			}
+			compSchemas[c.Type] = schema
 		}
+	}
+	embedHosts := content.ParseEmbedAllowedHosts(info.EmbedAllowedHosts)
+	if embedHosts == nil {
+		embedHosts = []string{}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"data": map[string]any{
-			"cms":                "TypeDock",
-			"version":            core.Version,
-			"api_version":        "v1",
-			"site_name":          info.Name,
-			"site_description":   info.Description,
-			"language":           info.Language,
-			"posts_archive_slug": info.PostsArchiveSlug,
-			"active_theme":       activeTheme,
-			"components":         compTypes,
+			"cms":                 "TypeDock",
+			"version":             core.Version,
+			"api_version":         "v1",
+			"site_name":           info.Name,
+			"site_description":    info.Description,
+			"language":            info.Language,
+			"posts_archive_slug":  info.PostsArchiveSlug,
+			"active_theme":        activeTheme,
+			"components":          compTypes,
+			"component_schemas":   compSchemas,
+			"page_templates":      pageTemplates,
+			"post_templates":      postTemplates,
+			"embed_allowed_hosts": embedHosts,
 			"endpoints": map[string]string{
-				"posts": core.URL(r.Context(), "/api/v1/posts"),
-				"pages": core.URL(r.Context(), "/api/v1/pages"),
-				"media": core.URL(r.Context(), "/api/v1/media"),
+				"posts":        core.URL(r.Context(), "/api/v1/posts"),
+				"pages":        core.URL(r.Context(), "/api/v1/pages"),
+				"categories":   core.URL(r.Context(), "/api/v1/categories"),
+				"tags":         core.URL(r.Context(), "/api/v1/tags"),
+				"media":        core.URL(r.Context(), "/api/v1/media"),
+				"media_import": core.URL(r.Context(), "/api/v1/media/import"),
 			},
 		},
 	})
@@ -153,9 +202,12 @@ type contentPayload struct {
 	Title           *string  `json:"title"`
 	Slug            *string  `json:"slug"`
 	Body            *string  `json:"body"`
+	BodyHTML        *string  `json:"body_html"`
 	BodyMarkdown    *string  `json:"body_markdown"`
 	Excerpt         *string  `json:"excerpt"`
 	ParentID        *string  `json:"parent_id"`
+	ParentSlug      *string  `json:"parent_slug"`
+	SortOrder       *int     `json:"sort_order"`
 	Template        *string  `json:"template"`
 	Layout          *string  `json:"layout"`
 	Status          *string  `json:"status"`
@@ -168,6 +220,9 @@ type contentPayload struct {
 	MetaDescription *string  `json:"meta_description"`
 	CanonicalURL    *string  `json:"canonical_url"`
 	Robots          *string  `json:"robots"`
+	ExternalSource  *string  `json:"external_source"`
+	ExternalID      *string  `json:"external_id"`
+	ExternalURL     *string  `json:"external_url"`
 }
 
 func (h *Handler) handleContentList(w http.ResponseWriter, r *http.Request, postType string) {
@@ -180,6 +235,45 @@ func (h *Handler) handleContentList(w http.ResponseWriter, r *http.Request, post
 	if page < 1 {
 		page = 1
 	}
+
+	// Exact lookup by (external_source, external_id)
+	extSrc := strings.TrimSpace(q.Get("external_source"))
+	extID := strings.TrimSpace(q.Get("external_id"))
+	if extSrc != "" && extID != "" {
+		p, err := h.Posts.GetByExternalID(extSrc, extID)
+		if err != nil {
+			writeJSONError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		items := []*content.Post{}
+		if p != nil && p.PostType == postType {
+			items = append(items, p)
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"data": items,
+			"meta": map[string]any{"total": len(items), "page": 1, "limit": limit},
+		})
+		return
+	}
+
+	// Exact lookup by slug
+	if slug := strings.Trim(strings.TrimSpace(q.Get("slug")), "/"); slug != "" {
+		p, err := h.Posts.GetBySlug(slug, postType, false)
+		if err != nil {
+			writeJSONError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		items := []*content.Post{}
+		if p != nil {
+			items = append(items, p)
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"data": items,
+			"meta": map[string]any{"total": len(items), "page": 1, "limit": limit},
+		})
+		return
+	}
+
 	offset := (page - 1) * limit
 	status := strings.TrimSpace(q.Get("status"))
 
@@ -221,12 +315,62 @@ func (h *Handler) handleContentGet(w http.ResponseWriter, r *http.Request, postT
 	writeJSON(w, http.StatusOK, map[string]any{"data": p})
 }
 
+func (h *Handler) resolvePageParentID(payload *contentPayload, fallback string) (string, int, string) {
+	if payload.ParentID != nil {
+		return strings.TrimSpace(*payload.ParentID), 0, ""
+	}
+	if payload.ParentSlug != nil {
+		ps := strings.Trim(strings.TrimSpace(*payload.ParentSlug), "/")
+		if ps == "" {
+			return "", 0, ""
+		}
+		parent, err := h.Posts.GetBySlug(ps, "page", false)
+		if err != nil {
+			return "", http.StatusInternalServerError, err.Error()
+		}
+		if parent == nil {
+			return "", http.StatusUnprocessableEntity, "parent_slug not found: " + ps
+		}
+		return parent.ID, 0, ""
+	}
+	return fallback, 0, ""
+}
+
+func (h *Handler) filterBodyForUser(u *auth.User, body string) string {
+	if !auth.Can(u, "content:unfiltered_html") && h.Components != nil {
+		body, _ = content.FilterUnsafeBlocks(body, h.Components.RequiredCapability, func(cap string) bool {
+			return auth.Can(u, cap)
+		})
+	}
+	return body
+}
+
 func (h *Handler) handleContentCreate(w http.ResponseWriter, r *http.Request, u *auth.User, k *auth.APIKey, postType string) {
 	var payload contentPayload
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<20)).Decode(&payload); err != nil {
 		writeJSONError(w, http.StatusBadRequest, "invalid JSON payload: "+err.Error())
 		return
 	}
+
+	// Idempotent upsert when (external_source, external_id) matches an existing item.
+	extSrc := strings.TrimSpace(strVal(payload.ExternalSource))
+	extID := strings.TrimSpace(strVal(payload.ExternalID))
+	if extSrc != "" && extID != "" {
+		existing, err := h.Posts.GetByExternalID(extSrc, extID)
+		if err != nil {
+			writeJSONError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		if existing != nil {
+			if existing.PostType != postType {
+				writeJSONError(w, http.StatusConflict, "external_id already belongs to a "+existing.PostType)
+				return
+			}
+			h.applyContentUpdate(w, u, k, postType, existing, &payload, true)
+			return
+		}
+	}
+
 	title := strings.TrimSpace(strVal(payload.Title))
 	if title == "" {
 		writeJSONError(w, http.StatusUnprocessableEntity, "title is required")
@@ -239,16 +383,26 @@ func (h *Handler) handleContentCreate(w http.ResponseWriter, r *http.Request, u 
 	if (status == "published" || status == "scheduled") && (!auth.CanPublishContent(u, postType) || !k.Allows(postType+"s:publish")) {
 		status = "draft"
 	}
+
 	body := strVal(payload.Body)
-	if !auth.Can(u, "content:unfiltered_html") && h.Components != nil {
-		body, _ = content.FilterUnsafeBlocks(body, h.Components.RequiredCapability, func(cap string) bool {
-			return auth.Can(u, cap)
-		})
+	if strings.TrimSpace(body) == "" && payload.BodyHTML != nil && strings.TrimSpace(*payload.BodyHTML) != "" {
+		body = content.HTMLToTiptapJSON(*payload.BodyHTML)
 	}
+	body = h.filterBodyForUser(u, body)
 
 	parentID := ""
 	if postType == "page" {
-		parentID = strings.TrimSpace(strVal(payload.ParentID))
+		var code int
+		var errMsg string
+		parentID, code, errMsg = h.resolvePageParentID(&payload, "")
+		if code != 0 {
+			writeJSONError(w, code, errMsg)
+			return
+		}
+	}
+	sortOrder := 0
+	if payload.SortOrder != nil {
+		sortOrder = *payload.SortOrder
 	}
 
 	created, err := h.Posts.Create(content.PostInput{
@@ -259,6 +413,7 @@ func (h *Handler) handleContentCreate(w http.ResponseWriter, r *http.Request, u 
 		BodyMarkdown:    strVal(payload.BodyMarkdown),
 		Excerpt:         strVal(payload.Excerpt),
 		ParentID:        parentID,
+		SortOrder:       sortOrder,
 		Template:        strings.TrimSpace(strVal(payload.Template)),
 		Layout:          strings.TrimSpace(strVal(payload.Layout)),
 		Status:          status,
@@ -274,6 +429,18 @@ func (h *Handler) handleContentCreate(w http.ResponseWriter, r *http.Request, u 
 		Robots:          strings.TrimSpace(strVal(payload.Robots)),
 		SaveRevision:    true,
 	})
+	savedID := ""
+	if created != nil {
+		savedID = created.ID
+	} else {
+		var partial *content.PartialPostSaveError
+		if errors.As(err, &partial) {
+			savedID = partial.PostID
+		}
+	}
+	if savedID != "" && (extSrc != "" || extID != "" || strVal(payload.ExternalURL) != "") {
+		_ = h.Posts.SetExternalRef(savedID, extSrc, extID, core.SanitizeLinkURL(strVal(payload.ExternalURL)))
+	}
 	writePostSaveResponse(w, http.StatusCreated, created, err)
 }
 
@@ -288,6 +455,16 @@ func (h *Handler) handleContentUpdate(w http.ResponseWriter, r *http.Request, u 
 		writeJSONError(w, http.StatusNotFound, postType+" not found")
 		return
 	}
+
+	var payload contentPayload
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<20)).Decode(&payload); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid JSON payload: "+err.Error())
+		return
+	}
+	h.applyContentUpdate(w, u, k, postType, existing, &payload, false)
+}
+
+func (h *Handler) applyContentUpdate(w http.ResponseWriter, u *auth.User, k *auth.APIKey, postType string, existing *content.Post, payload *contentPayload, isUpsert bool) {
 	if !auth.CanEditContent(u, postType, existing.AuthorID) {
 		writeJSONError(w, http.StatusForbidden, "cannot edit this "+postType)
 		return
@@ -298,12 +475,6 @@ func (h *Handler) handleContentUpdate(w http.ResponseWriter, r *http.Request, u 
 	}
 	if !k.Allows(editPerm) && !k.Allows(postType+"s:edit_any") {
 		writeJSONError(w, http.StatusForbidden, "api key lacks edit permission")
-		return
-	}
-
-	var payload contentPayload
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<20)).Decode(&payload); err != nil {
-		writeJSONError(w, http.StatusBadRequest, "invalid JSON payload: "+err.Error())
 		return
 	}
 
@@ -318,12 +489,11 @@ func (h *Handler) handleContentUpdate(w http.ResponseWriter, r *http.Request, u 
 	body := existing.Body
 	if payload.Body != nil {
 		body = *payload.Body
+	} else if payload.BodyHTML != nil {
+		body = content.HTMLToTiptapJSON(*payload.BodyHTML)
 	}
-	if !auth.Can(u, "content:unfiltered_html") && h.Components != nil {
-		body, _ = content.FilterUnsafeBlocks(body, h.Components.RequiredCapability, func(cap string) bool {
-			return auth.Can(u, cap)
-		})
-	}
+	body = h.filterBodyForUser(u, body)
+
 	bodyMarkdown := existing.BodyMarkdown
 	if payload.BodyMarkdown != nil {
 		bodyMarkdown = *payload.BodyMarkdown
@@ -333,8 +503,18 @@ func (h *Handler) handleContentUpdate(w http.ResponseWriter, r *http.Request, u 
 		excerpt = *payload.Excerpt
 	}
 	parentID := existing.ParentID
-	if postType == "page" && payload.ParentID != nil {
-		parentID = strings.TrimSpace(*payload.ParentID)
+	if postType == "page" {
+		var code int
+		var errMsg string
+		parentID, code, errMsg = h.resolvePageParentID(payload, existing.ParentID)
+		if code != 0 {
+			writeJSONError(w, code, errMsg)
+			return
+		}
+	}
+	sortOrder := existing.SortOrder
+	if payload.SortOrder != nil {
+		sortOrder = *payload.SortOrder
 	}
 	template := existing.Template
 	if payload.Template != nil {
@@ -375,7 +555,7 @@ func (h *Handler) handleContentUpdate(w http.ResponseWriter, r *http.Request, u 
 		}
 	}
 
-	updated, err := h.Posts.Update(id, content.PostInput{
+	updated, err := h.Posts.Update(existing.ID, content.PostInput{
 		PostType:        postType,
 		Title:           title,
 		Slug:            slug,
@@ -383,6 +563,7 @@ func (h *Handler) handleContentUpdate(w http.ResponseWriter, r *http.Request, u 
 		BodyMarkdown:    bodyMarkdown,
 		Excerpt:         excerpt,
 		ParentID:        parentID,
+		SortOrder:       sortOrder,
 		Template:        template,
 		Layout:          layout,
 		Status:          status,
@@ -398,18 +579,33 @@ func (h *Handler) handleContentUpdate(w http.ResponseWriter, r *http.Request, u 
 		Robots:          robots,
 		SaveRevision:    true,
 	})
-	writePostSaveResponse(w, http.StatusOK, updated, err)
+	if err == nil && (payload.ExternalSource != nil || payload.ExternalID != nil || payload.ExternalURL != nil) {
+		_ = h.Posts.SetExternalRef(
+			existing.ID,
+			strVal(payload.ExternalSource),
+			strVal(payload.ExternalID),
+			core.SanitizeLinkURL(strVal(payload.ExternalURL)),
+		)
+	}
+	writePostSaveResponseWithUpsert(w, http.StatusOK, updated, err, isUpsert)
 }
 
 // A partial save is a persisted resource, not a failed creation to retry. Keep
 // its ID available even when the final reload could not populate data.
 func writePostSaveResponse(w http.ResponseWriter, status int, post *content.Post, err error) {
+	writePostSaveResponseWithUpsert(w, status, post, err, false)
+}
+
+func writePostSaveResponseWithUpsert(w http.ResponseWriter, status int, post *content.Post, err error, upserted bool) {
 	var partial *content.PartialPostSaveError
 	if err != nil && !errors.As(err, &partial) {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	response := map[string]any{"data": post}
+	if upserted {
+		response["upserted"] = true
+	}
 	if partial != nil {
 		response["saved_id"] = partial.PostID
 		response["warnings"] = []string{partial.Error()}
@@ -447,6 +643,185 @@ func (h *Handler) handleContentDelete(w http.ResponseWriter, r *http.Request, u 
 		err = h.Posts.Trash(id)
 	}
 	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"deleted": true, "id": id})
+}
+
+type categoryPayload struct {
+	Name        string `json:"name"`
+	Slug        string `json:"slug"`
+	Description string `json:"description"`
+	ParentID    string `json:"parent_id"`
+	SortOrder   int    `json:"sort_order"`
+}
+
+func (h *Handler) handleCategoryList(w http.ResponseWriter, r *http.Request, u *auth.User, k *auth.APIKey) {
+	if h.Categories == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"data": []*content.Category{}})
+		return
+	}
+	if slug := strings.TrimSpace(r.URL.Query().Get("slug")); slug != "" {
+		c, err := h.Categories.GetBySlug(slug)
+		if err != nil {
+			writeJSONError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		items := []*content.Category{}
+		if c != nil {
+			items = append(items, c)
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"data": items})
+		return
+	}
+	items, err := h.Categories.List()
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if items == nil {
+		items = []*content.Category{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"data": items})
+}
+
+func (h *Handler) handleCategoryCreate(w http.ResponseWriter, r *http.Request, u *auth.User, k *auth.APIKey) {
+	if h.Categories == nil {
+		writeJSONError(w, http.StatusNotFound, "categories service unavailable")
+		return
+	}
+	var payload categoryPayload
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&payload); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid JSON payload: "+err.Error())
+		return
+	}
+	name := strings.TrimSpace(payload.Name)
+	if name == "" {
+		writeJSONError(w, http.StatusUnprocessableEntity, "name is required")
+		return
+	}
+	slug := strings.TrimSpace(payload.Slug)
+	lookupSlug := content.Slugify(name, "category")
+	if slug != "" {
+		lookupSlug = content.Slugify(slug, "category")
+	}
+	if existing, err := h.Categories.GetBySlug(lookupSlug); err == nil && existing != nil {
+		writeJSON(w, http.StatusOK, map[string]any{"data": existing, "existing": true})
+		return
+	}
+	created, err := h.Categories.Create(name, slug, strings.TrimSpace(payload.Description), strings.TrimSpace(payload.ParentID), payload.SortOrder)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{"data": created})
+}
+
+func (h *Handler) handleCategoryDelete(w http.ResponseWriter, r *http.Request, u *auth.User, k *auth.APIKey) {
+	if h.Categories == nil {
+		writeJSONError(w, http.StatusNotFound, "categories service unavailable")
+		return
+	}
+	id := r.PathValue("id")
+	existing, err := h.Categories.GetByID(id)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if existing == nil {
+		writeJSONError(w, http.StatusNotFound, "category not found")
+		return
+	}
+	if err := h.Categories.Delete(id); err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"deleted": true, "id": id})
+}
+
+type tagPayload struct {
+	Name string `json:"name"`
+	Slug string `json:"slug"`
+}
+
+func (h *Handler) handleTagList(w http.ResponseWriter, r *http.Request, u *auth.User, k *auth.APIKey) {
+	if h.Tags == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"data": []*content.Tag{}})
+		return
+	}
+	if slug := strings.TrimSpace(r.URL.Query().Get("slug")); slug != "" {
+		tg, err := h.Tags.GetBySlug(slug)
+		if err != nil {
+			writeJSONError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		items := []*content.Tag{}
+		if tg != nil {
+			items = append(items, tg)
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"data": items})
+		return
+	}
+	items, err := h.Tags.List()
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if items == nil {
+		items = []*content.Tag{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"data": items})
+}
+
+func (h *Handler) handleTagCreate(w http.ResponseWriter, r *http.Request, u *auth.User, k *auth.APIKey) {
+	if h.Tags == nil {
+		writeJSONError(w, http.StatusNotFound, "tags service unavailable")
+		return
+	}
+	var payload tagPayload
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&payload); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid JSON payload: "+err.Error())
+		return
+	}
+	name := strings.TrimSpace(payload.Name)
+	if name == "" {
+		writeJSONError(w, http.StatusUnprocessableEntity, "name is required")
+		return
+	}
+	slug := strings.TrimSpace(payload.Slug)
+	lookupSlug := content.Slugify(name, "tag")
+	if slug != "" {
+		lookupSlug = content.Slugify(slug, "tag")
+	}
+	if existing, err := h.Tags.GetBySlug(lookupSlug); err == nil && existing != nil {
+		writeJSON(w, http.StatusOK, map[string]any{"data": existing, "existing": true})
+		return
+	}
+	created, err := h.Tags.Create(name, slug)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{"data": created})
+}
+
+func (h *Handler) handleTagDelete(w http.ResponseWriter, r *http.Request, u *auth.User, k *auth.APIKey) {
+	if h.Tags == nil {
+		writeJSONError(w, http.StatusNotFound, "tags service unavailable")
+		return
+	}
+	id := r.PathValue("id")
+	existing, err := h.Tags.GetByID(id)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if existing == nil {
+		writeJSONError(w, http.StatusNotFound, "tag not found")
+		return
+	}
+	if err := h.Tags.Delete(id); err != nil {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
@@ -513,6 +888,50 @@ func (h *Handler) handleMediaUpload(w http.ResponseWriter, r *http.Request, u *a
 		return
 	}
 	writeJSON(w, http.StatusCreated, map[string]any{"data": item})
+}
+
+type mediaImportPayload struct {
+	SourceURL      string `json:"source_url"`
+	Filename       string `json:"filename"`
+	AltText        string `json:"alt_text"`
+	Caption        string `json:"caption"`
+	ExternalSource string `json:"external_source"`
+	ExternalID     string `json:"external_id"`
+}
+
+func (h *Handler) handleMediaImport(w http.ResponseWriter, r *http.Request, u *auth.User, k *auth.APIKey) {
+	var payload mediaImportPayload
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&payload); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid JSON payload: "+err.Error())
+		return
+	}
+	if strings.TrimSpace(payload.SourceURL) == "" {
+		writeJSONError(w, http.StatusUnprocessableEntity, "source_url is required")
+		return
+	}
+	res, err := h.Media.ImportFromURL(r.Context(), media.ImportURLOptions{
+		SourceURL:      payload.SourceURL,
+		Filename:       payload.Filename,
+		AltText:        payload.AltText,
+		Caption:        payload.Caption,
+		UploadedBy:     u.ID,
+		BasePath:       core.BasePath(r.Context()),
+		ExternalSource: payload.ExternalSource,
+		ExternalID:     payload.ExternalID,
+		HTTPClient:     h.MediaImportHTTPClient,
+	})
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	status := http.StatusCreated
+	if res.Deduplicated {
+		status = http.StatusOK
+	}
+	writeJSON(w, status, map[string]any{
+		"data":         res.Item,
+		"deduplicated": res.Deduplicated,
+	})
 }
 
 func (h *Handler) handleMediaDelete(w http.ResponseWriter, r *http.Request, u *auth.User, k *auth.APIKey) {
