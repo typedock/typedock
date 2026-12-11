@@ -343,9 +343,7 @@ func convertHTMLParagraphWithMedia(parent *xhtml.Node) []any {
 // whitespace from the last inline text node while preserving spaces between inline nodes.
 func trimInlineEdges(inlines []any) []any {
 	out := make([]any, 0, len(inlines))
-	for _, n := range inlines {
-		out = append(out, n)
-	}
+	out = append(out, inlines...)
 	for len(out) > 0 {
 		m, ok := out[0].(map[string]any)
 		if !ok || strVal(m["type"]) != "text" {
