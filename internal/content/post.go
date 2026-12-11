@@ -95,8 +95,24 @@ type PostInput struct {
 	MetaDescription string
 	CanonicalURL    string
 	Robots          string
+	ExternalSource  string
+	ExternalID      string
+	ExternalURL     string
 	SaveRevision    bool
 }
+
+// DuplicateExternalRefError indicates that Create collided with an existing post/page
+// sharing the same (external_source, external_id) unique key.
+type DuplicateExternalRefError struct {
+	Existing *Post
+	Err      error
+}
+
+func (e *DuplicateExternalRefError) Error() string {
+	return fmt.Sprintf("content with the same external reference already exists (ID: %s): %v", e.Existing.ID, e.Err)
+}
+
+func (e *DuplicateExternalRefError) Unwrap() error { return e.Err }
 
 // PartialPostSaveError means the post itself was saved, but related writes or the
 // final reload failed. Callers must retain PostID instead of retrying Create.
@@ -242,7 +258,9 @@ func (s *PostService) GetByExternalID(externalSource, externalID string) (*Post,
 	if err != nil {
 		return nil, err
 	}
-	_ = s.hydrateTaxonomies([]*Post{p})
+	if err := s.hydrateTaxonomies([]*Post{p}); err != nil {
+		return nil, err
+	}
 	return p, nil
 }
 
@@ -418,17 +436,33 @@ func (s *PostService) Create(in PostInput) (*Post, error) {
 	}
 	excerpt := strings.TrimSpace(in.Excerpt)
 
+	extSrc := strings.TrimSpace(in.ExternalSource)
+	extID := strings.TrimSpace(in.ExternalID)
+	extURL := strings.TrimSpace(in.ExternalURL)
+	var extSrcVal, extIDVal any
+	if extSrc != "" && extID != "" {
+		extSrcVal = extSrc
+		extIDVal = extID
+	}
+
 	id := core.NewID()
 	_, err := s.db.Exec(`
 		INSERT INTO posts (
 			id, slug, title, body, body_markdown, excerpt,
 			post_type, status, author_id, parent_id, sort_order, template, layout,
-			locale, published_at, scheduled_at, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			locale, published_at, scheduled_at, created_at, updated_at,
+			external_source, external_id, external_url
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`, id, slug, strings.TrimSpace(in.Title), core.NullIfBlank(in.Body), core.NullIfBlank(in.BodyMarkdown), core.NullIfBlank(excerpt),
 		postType, status, core.NullIfBlank(in.AuthorID), core.NullIfBlank(parentID), in.SortOrder, core.NullIfBlank(in.Template), core.NullIfBlank(in.Layout),
-		locale, core.NullIfBlank(publishedAt), core.NullIfBlank(in.ScheduledAt), now, now)
+		locale, core.NullIfBlank(publishedAt), core.NullIfBlank(in.ScheduledAt), now, now,
+		extSrcVal, extIDVal, core.NullIfBlank(extURL))
 	if err != nil {
+		if extSrc != "" && extID != "" {
+			if existing, findErr := s.GetByExternalID(extSrc, extID); findErr == nil && existing != nil {
+				return nil, &DuplicateExternalRefError{Existing: existing, Err: err}
+			}
+		}
 		return nil, err
 	}
 

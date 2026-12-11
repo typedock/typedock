@@ -1,6 +1,7 @@
 package content
 
 import (
+	"errors"
 	"strings"
 	"testing"
 
@@ -476,5 +477,81 @@ func TestHTMLToTiptapRichNodesAndImageHelpers(t *testing.T) {
 	})
 	if count != 1 || !strings.Contains(rewritten, `"/uploads/2026/hero.png"`) || strings.Contains(rewritten, "old.example.com") {
 		t.Fatalf("RewriteTiptapImageURLs count=%d doc=%s", count, rewritten)
+	}
+}
+
+func TestHTMLToTiptapInlineImageWhitespaceAndVideoEmbeds(t *testing.T) {
+	// 1. Whitespace between inline nodes must be preserved when splitting a paragraph around images.
+	raw := `<p>Hello <strong>world</strong><img src="/uploads/a.png" alt="A" /> after <em>italic</em></p>`
+	doc := HTMLToTiptapJSON(raw)
+	rendered := NewTiptapRenderer(nil).Render(doc)
+	for _, want := range []string{
+		`<p>Hello <strong>world</strong></p>`,
+		`<img src="/uploads/a.png" alt="A"`,
+		`<p>after <em>italic</em></p>`,
+	} {
+		if !strings.Contains(rendered, want) {
+			t.Errorf("rendered HTML missing %q:\n%s", want, rendered)
+		}
+	}
+	if strings.Contains(rendered, "Helloworld") || strings.Contains(rendered, "afteritalic") {
+		t.Fatalf("inline whitespace was stripped:\n%s", rendered)
+	}
+
+	// 2. Gutenberg wp-block-embed preserves YouTube & Vimeo video players through TiptapRenderer.
+	embedHTML := `
+	<figure class="wp-block-embed">
+		<div class="wp-block-embed__wrapper">https://www.youtube.com/watch?v=dQw4w9WgXcQ</div>
+	</figure>
+	<figure class="wp-block-embed">
+		<div class="wp-block-embed__wrapper">https://vimeo.com/123456789</div>
+	</figure>
+	<figure class="wp-block-embed">
+		<div class="wp-block-embed__wrapper">https://evil.example/?q=youtube.com/watch?v=dQw4w9WgXcQ</div>
+	</figure>`
+	embedDoc := HTMLToTiptapJSON(embedHTML)
+	embedRendered := NewTiptapRenderer(nil).Render(embedDoc)
+	if !strings.Contains(embedRendered, `<iframe src="https://www.youtube-nocookie.com/embed/dQw4w9WgXcQ"`) {
+		t.Errorf("expected YouTube iframe player, got:\n%s", embedRendered)
+	}
+	if !strings.Contains(embedRendered, `<iframe src="https://player.vimeo.com/video/123456789"`) {
+		t.Errorf("expected Vimeo iframe player, got:\n%s", embedRendered)
+	}
+	if strings.Contains(embedRendered, `<iframe src="https://evil.example`) {
+		t.Errorf("spoofed embed URL must not render iframe:\n%s", embedRendered)
+	}
+}
+
+func TestPostCreateAtomicExternalRefRejectsDuplicate(t *testing.T) {
+	database := setupContentDB(t)
+	posts := NewPostService(database)
+
+	first, err := posts.Create(PostInput{
+		Title:          "First",
+		PostType:       "page",
+		Status:         "published",
+		ExternalSource: "wordpress",
+		ExternalID:     "wp-777",
+		ExternalURL:    "https://old.example/first",
+	})
+	if err != nil || first == nil {
+		t.Fatalf("first Create: %v", err)
+	}
+
+	_, err = posts.Create(PostInput{
+		Title:          "Second Duplicate",
+		PostType:       "page",
+		Status:         "published",
+		ExternalSource: "wordpress",
+		ExternalID:     "wp-777",
+	})
+	var dupErr *DuplicateExternalRefError
+	if !errors.As(err, &dupErr) || dupErr.Existing == nil || dupErr.Existing.ID != first.ID {
+		t.Fatalf("expected DuplicateExternalRefError pointing to %s, got %v", first.ID, err)
+	}
+
+	list, total, err := posts.List(PostFilter{PostType: "page"})
+	if err != nil || total != 1 || len(list) != 1 {
+		t.Fatalf("expected exactly 1 page in DB after duplicate Create, got total=%d err=%v", total, err)
 	}
 }

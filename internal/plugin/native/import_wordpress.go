@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"html"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -398,15 +399,25 @@ func (p *WordPressImportPlugin) saveImportBatch(report *WordPressImportReport, o
 	if p.ctx == nil || p.ctx.DB == nil || report == nil {
 		return
 	}
-	summaryBytes, _ := json.Marshal(report)
-	optBytes, _ := json.Marshal(map[string]any{
+	summaryBytes, err := json.Marshal(report)
+	if err != nil {
+		log.Printf("import-wordpress: marshal report: %v", err)
+		summaryBytes = []byte("{}")
+	}
+	optBytes, err := json.Marshal(map[string]any{
 		"download_media": opts.DownloadMedia,
 	})
+	if err != nil {
+		log.Printf("import-wordpress: marshal options: %v", err)
+		optBytes = []byte("{}")
+	}
 	now := core.NowUTC()
-	_, _ = p.ctx.DB.Exec(`
+	if _, err := p.ctx.DB.Exec(`
 		INSERT INTO imports (id, importer, source_name, status, processed, options, summary, created_by, created_at, updated_at)
 		VALUES (?, 'wordpress', ?, ?, ?, ?, ?, ?, ?, ?)
-	`, report.BatchID, core.NullIfBlank(opts.SourceName), status, report.Imported, string(optBytes), string(summaryBytes), core.NullIfBlank(authorID), now, now)
+	`, report.BatchID, core.NullIfBlank(opts.SourceName), status, report.Imported, string(optBytes), string(summaryBytes), core.NullIfBlank(authorID), now, now); err != nil {
+		log.Printf("import-wordpress: save import batch %s: %v", report.BatchID, err)
+	}
 }
 
 func (p *WordPressImportPlugin) latestReport() (*WordPressImportReport, string) {

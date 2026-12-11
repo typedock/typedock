@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"path"
@@ -129,7 +130,11 @@ func (s *Service) ImportFromURL(ctx context.Context, opts ImportURLOptions) (*Im
 	if err != nil {
 		return nil, fmt.Errorf("fetch media: %w", err)
 	}
-	defer resp.Body.Close()
+	defer func() {
+		if cerr := resp.Body.Close(); cerr != nil {
+			log.Printf("media import: close response body: %v", cerr)
+		}
+	}()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, fmt.Errorf("fetch media HTTP %d", resp.StatusCode)

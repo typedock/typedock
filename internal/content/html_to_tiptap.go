@@ -37,7 +37,10 @@ func HTMLToTiptapJSON(rawHTML string) string {
 				},
 			},
 		}
-		b, _ := json.Marshal(doc)
+		b, mErr := json.Marshal(doc)
+		if mErr != nil {
+			return `{"type":"doc","content":[{"type":"paragraph"}]}`
+		}
 		return string(b)
 	}
 
@@ -50,7 +53,10 @@ func HTMLToTiptapJSON(rawHTML string) string {
 		blocks = []any{map[string]any{"type": "paragraph"}}
 	}
 	doc := map[string]any{"type": "doc", "content": blocks}
-	b, _ := json.Marshal(doc)
+	b, mErr := json.Marshal(doc)
+	if mErr != nil {
+		return `{"type":"doc","content":[{"type":"paragraph"}]}`
+	}
 	return string(b)
 }
 
@@ -171,7 +177,9 @@ func convertHTMLBlockChildren(parent *xhtml.Node) []any {
 			flushInline()
 			params := map[string]any{}
 			if rawParams := strings.TrimSpace(htmlAttrVal(c, "data-td-params")); rawParams != "" {
-				_ = json.Unmarshal([]byte(rawParams), &params)
+				if err := json.Unmarshal([]byte(rawParams), &params); err != nil {
+					params = map[string]any{}
+				}
 			}
 			blocks = append(blocks, map[string]any{
 				"type": "componentBlock",
@@ -189,7 +197,7 @@ func convertHTMLBlockChildren(parent *xhtml.Node) []any {
 		case "p", "figcaption":
 			flushInline()
 			if findFirstDescendantTag(c, "img") != nil || findFirstDescendantTag(c, "iframe") != nil {
-				blocks = append(blocks, convertHTMLBlockChildren(c)...)
+				blocks = append(blocks, convertHTMLParagraphWithMedia(c)...)
 			} else {
 				inlines := convertHTMLInline(c, nil)
 				if len(inlines) > 0 {
@@ -286,6 +294,88 @@ func convertHTMLBlockChildren(parent *xhtml.Node) []any {
 	return blocks
 }
 
+func convertHTMLParagraphWithMedia(parent *xhtml.Node) []any {
+	var blocks []any
+	var pendingInline []any
+
+	flushInline := func() {
+		trimmed := trimInlineEdges(pendingInline)
+		if len(trimmed) > 0 {
+			blocks = append(blocks, map[string]any{"type": "paragraph", "content": trimmed})
+		}
+		pendingInline = nil
+	}
+
+	var walk func(n *xhtml.Node, marks []map[string]any)
+	walk = func(n *xhtml.Node, marks []map[string]any) {
+		for c := n.FirstChild; c != nil; c = c.NextSibling {
+			if c.Type == xhtml.ElementNode {
+				tag := strings.ToLower(c.Data)
+				switch tag {
+				case "img":
+					flushInline()
+					if imgNode := buildTiptapImageNode(c, "", ""); imgNode != nil {
+						blocks = append(blocks, imgNode)
+					}
+					continue
+				case "iframe":
+					flushInline()
+					if emb := buildTiptapEmbedFromIframe(c); emb != nil {
+						blocks = append(blocks, emb)
+					}
+					continue
+				}
+				if findFirstDescendantTag(c, "img") != nil || findFirstDescendantTag(c, "iframe") != nil {
+					walk(c, marks)
+					continue
+				}
+			}
+			pendingInline = append(pendingInline, convertHTMLInlineNode(c, marks)...)
+		}
+	}
+
+	walk(parent, nil)
+	flushInline()
+	return blocks
+}
+
+// trimInlineEdges trims leading whitespace from the first inline text node and trailing
+// whitespace from the last inline text node while preserving spaces between inline nodes.
+func trimInlineEdges(inlines []any) []any {
+	out := make([]any, 0, len(inlines))
+	for _, n := range inlines {
+		out = append(out, n)
+	}
+	for len(out) > 0 {
+		m, ok := out[0].(map[string]any)
+		if !ok || strVal(m["type"]) != "text" {
+			break
+		}
+		trimmed := strings.TrimLeft(strVal(m["text"]), " \t\r\n")
+		if trimmed == "" {
+			out = out[1:]
+			continue
+		}
+		m["text"] = trimmed
+		break
+	}
+	for len(out) > 0 {
+		last := len(out) - 1
+		m, ok := out[last].(map[string]any)
+		if !ok || strVal(m["type"]) != "text" {
+			break
+		}
+		trimmed := strings.TrimRight(strVal(m["text"]), " \t\r\n")
+		if trimmed == "" {
+			out = out[:last]
+			continue
+		}
+		m["text"] = trimmed
+		break
+	}
+	return out
+}
+
 func convertHTMLFigure(fig *xhtml.Node) []any {
 	classes := htmlClassList(fig)
 	// Gutenberg embed figure: <figure class="wp-block-embed ...">
@@ -378,11 +468,18 @@ func buildTiptapEmbedFromFigure(fig *xhtml.Node) map[string]any {
 	if rawURL == "" {
 		return nil
 	}
+	attrs := map[string]any{
+		"url": rawURL,
+	}
+	if provider, embedHTML := ResolveKnownEmbed(rawURL); embedHTML != "" {
+		attrs["html"] = embedHTML
+		if provider != "" {
+			attrs["provider"] = provider
+		}
+	}
 	return map[string]any{
-		"type": "embed",
-		"attrs": map[string]any{
-			"url": rawURL,
-		},
+		"type":  "embed",
+		"attrs": attrs,
 	}
 }
 

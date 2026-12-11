@@ -427,19 +427,19 @@ func (h *Handler) handleContentCreate(w http.ResponseWriter, r *http.Request, u 
 		MetaDescription: strVal(payload.MetaDescription),
 		CanonicalURL:    core.SanitizeLinkURL(strVal(payload.CanonicalURL)),
 		Robots:          strings.TrimSpace(strVal(payload.Robots)),
+		ExternalSource:  extSrc,
+		ExternalID:      extID,
+		ExternalURL:     core.SanitizeLinkURL(strVal(payload.ExternalURL)),
 		SaveRevision:    true,
 	})
-	savedID := ""
-	if created != nil {
-		savedID = created.ID
-	} else {
-		var partial *content.PartialPostSaveError
-		if errors.As(err, &partial) {
-			savedID = partial.PostID
+	var dupErr *content.DuplicateExternalRefError
+	if errors.As(err, &dupErr) && dupErr.Existing != nil {
+		if dupErr.Existing.PostType != postType {
+			writeJSONError(w, http.StatusConflict, "external_id already belongs to a "+dupErr.Existing.PostType)
+			return
 		}
-	}
-	if savedID != "" && (extSrc != "" || extID != "" || strVal(payload.ExternalURL) != "") {
-		_ = h.Posts.SetExternalRef(savedID, extSrc, extID, core.SanitizeLinkURL(strVal(payload.ExternalURL)))
+		h.applyContentUpdate(w, u, k, postType, dupErr.Existing, &payload, true)
+		return
 	}
 	writePostSaveResponse(w, http.StatusCreated, created, err)
 }
@@ -580,12 +580,15 @@ func (h *Handler) applyContentUpdate(w http.ResponseWriter, u *auth.User, k *aut
 		SaveRevision:    true,
 	})
 	if err == nil && (payload.ExternalSource != nil || payload.ExternalID != nil || payload.ExternalURL != nil) {
-		_ = h.Posts.SetExternalRef(
+		if refErr := h.Posts.SetExternalRef(
 			existing.ID,
 			strVal(payload.ExternalSource),
 			strVal(payload.ExternalID),
 			core.SanitizeLinkURL(strVal(payload.ExternalURL)),
-		)
+		); refErr != nil {
+			writeJSONError(w, http.StatusConflict, "failed to update external reference: "+refErr.Error())
+			return
+		}
 	}
 	writePostSaveResponseWithUpsert(w, http.StatusOK, updated, err, isUpsert)
 }
@@ -657,33 +660,55 @@ type categoryPayload struct {
 	SortOrder   int    `json:"sort_order"`
 }
 
-func (h *Handler) handleCategoryList(w http.ResponseWriter, r *http.Request, u *auth.User, k *auth.APIKey) {
-	if h.Categories == nil {
-		writeJSON(w, http.StatusOK, map[string]any{"data": []*content.Category{}})
-		return
-	}
+func writeTermList[T any](w http.ResponseWriter, r *http.Request, getBySlug func(string) (*T, error), listAll func() ([]*T, error)) {
 	if slug := strings.TrimSpace(r.URL.Query().Get("slug")); slug != "" {
-		c, err := h.Categories.GetBySlug(slug)
+		item, err := getBySlug(slug)
 		if err != nil {
 			writeJSONError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
-		items := []*content.Category{}
-		if c != nil {
-			items = append(items, c)
+		items := []*T{}
+		if item != nil {
+			items = append(items, item)
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"data": items})
 		return
 	}
-	items, err := h.Categories.List()
+	items, err := listAll()
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	if items == nil {
-		items = []*content.Category{}
+		items = []*T{}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"data": items})
+}
+
+func writeTermDelete[T any](w http.ResponseWriter, r *http.Request, label string, getByID func(string) (*T, error), del func(string) error) {
+	id := r.PathValue("id")
+	existing, err := getByID(id)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if existing == nil {
+		writeJSONError(w, http.StatusNotFound, label+" not found")
+		return
+	}
+	if err := del(id); err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"deleted": true, "id": id})
+}
+
+func (h *Handler) handleCategoryList(w http.ResponseWriter, r *http.Request, u *auth.User, k *auth.APIKey) {
+	if h.Categories == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"data": []*content.Category{}})
+		return
+	}
+	writeTermList(w, r, h.Categories.GetBySlug, h.Categories.List)
 }
 
 func (h *Handler) handleCategoryCreate(w http.ResponseWriter, r *http.Request, u *auth.User, k *auth.APIKey) {
@@ -723,21 +748,7 @@ func (h *Handler) handleCategoryDelete(w http.ResponseWriter, r *http.Request, u
 		writeJSONError(w, http.StatusNotFound, "categories service unavailable")
 		return
 	}
-	id := r.PathValue("id")
-	existing, err := h.Categories.GetByID(id)
-	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	if existing == nil {
-		writeJSONError(w, http.StatusNotFound, "category not found")
-		return
-	}
-	if err := h.Categories.Delete(id); err != nil {
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"deleted": true, "id": id})
+	writeTermDelete(w, r, "category", h.Categories.GetByID, h.Categories.Delete)
 }
 
 type tagPayload struct {
@@ -750,28 +761,7 @@ func (h *Handler) handleTagList(w http.ResponseWriter, r *http.Request, u *auth.
 		writeJSON(w, http.StatusOK, map[string]any{"data": []*content.Tag{}})
 		return
 	}
-	if slug := strings.TrimSpace(r.URL.Query().Get("slug")); slug != "" {
-		tg, err := h.Tags.GetBySlug(slug)
-		if err != nil {
-			writeJSONError(w, http.StatusInternalServerError, err.Error())
-			return
-		}
-		items := []*content.Tag{}
-		if tg != nil {
-			items = append(items, tg)
-		}
-		writeJSON(w, http.StatusOK, map[string]any{"data": items})
-		return
-	}
-	items, err := h.Tags.List()
-	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	if items == nil {
-		items = []*content.Tag{}
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"data": items})
+	writeTermList(w, r, h.Tags.GetBySlug, h.Tags.List)
 }
 
 func (h *Handler) handleTagCreate(w http.ResponseWriter, r *http.Request, u *auth.User, k *auth.APIKey) {
@@ -811,21 +801,7 @@ func (h *Handler) handleTagDelete(w http.ResponseWriter, r *http.Request, u *aut
 		writeJSONError(w, http.StatusNotFound, "tags service unavailable")
 		return
 	}
-	id := r.PathValue("id")
-	existing, err := h.Tags.GetByID(id)
-	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	if existing == nil {
-		writeJSONError(w, http.StatusNotFound, "tag not found")
-		return
-	}
-	if err := h.Tags.Delete(id); err != nil {
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"deleted": true, "id": id})
+	writeTermDelete(w, r, "tag", h.Tags.GetByID, h.Tags.Delete)
 }
 
 func (h *Handler) handleMediaList(w http.ResponseWriter, r *http.Request, u *auth.User, k *auth.APIKey) {

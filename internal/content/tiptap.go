@@ -389,7 +389,30 @@ func (r *TiptapRenderer) renderEmbed(node map[string]any) string {
 var (
 	iframeSrcRe = regexp.MustCompile(`(?i)<iframe[^>]+src=["']([^"']+)["']`)
 	embedHostRe = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$`)
+	ytWatchRe   = regexp.MustCompile(`(?:youtube\.com/watch\?.*v=|youtu\.be/|youtube\.com/shorts/|youtube\.com/embed/|youtube-nocookie\.com/embed/)([A-Za-z0-9_-]{11})`)
+	vimeoRe     = regexp.MustCompile(`vimeo\.com/(?:video/)?(\d+)`)
 )
+
+// ResolveKnownEmbed builds a deterministic, allowlisted iframe snippet for supported video providers
+// (YouTube via youtube-nocookie.com and Vimeo via player.vimeo.com) without external network calls.
+func ResolveKnownEmbed(rawURL string) (provider, embedHTML string) {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
+		return "", ""
+	}
+	host := strings.ToLower(u.Hostname())
+	switch host {
+	case "youtube.com", "www.youtube.com", "m.youtube.com", "youtu.be", "www.youtube-nocookie.com":
+		if m := ytWatchRe.FindStringSubmatch(u.String()); len(m) == 2 {
+			return "YouTube", fmt.Sprintf(`<iframe src="https://www.youtube-nocookie.com/embed/%s" loading="lazy" allowfullscreen frameborder="0"></iframe>`, m[1])
+		}
+	case "vimeo.com", "www.vimeo.com", "player.vimeo.com":
+		if m := vimeoRe.FindStringSubmatch(u.String()); len(m) == 2 {
+			return "Vimeo", fmt.Sprintf(`<iframe src="https://player.vimeo.com/video/%s" loading="lazy" allowfullscreen frameborder="0"></iframe>`, m[1])
+		}
+	}
+	return "", ""
+}
 
 var allowedEmbedHosts = map[string]bool{
 	"www.youtube.com":          true,

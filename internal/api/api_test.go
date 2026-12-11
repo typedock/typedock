@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/typedock/typedock/internal/auth"
@@ -446,5 +447,52 @@ func TestRESTAPIv1MigrationTaxonomiesUpsertBodyHTMLMediaImportAndManifest(t *tes
 	_ = json.Unmarshal(rec.Body.Bytes(), &mImport2)
 	if !mImport2.Deduplicated || mImport2.Data.ID != mImport1.Data.ID {
 		t.Fatalf("expected deduplicated media import returning same ID: %+v", mImport2)
+	}
+}
+
+func TestRESTAPIv1ConcurrentExternalIDUpsertNoDuplicates(t *testing.T) {
+	h, handler, _, _, adminKey := setupAPITestWithHandler(t)
+
+	const workers = 6
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	statuses := make([]int, workers)
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			req := httptest.NewRequest(http.MethodPost, "/api/v1/pages", strings.NewReader(`{
+				"title": "Concurrent Page",
+				"slug": "concurrent-page",
+				"status": "published",
+				"external_source": "wordpress",
+				"external_id": "race-9001"
+			}`))
+			req.Header.Set("Authorization", "Bearer "+adminKey)
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+			statuses[idx] = rec.Code
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	createdCount := 0
+	for _, code := range statuses {
+		if code == http.StatusCreated {
+			createdCount++
+		} else if code != http.StatusOK {
+			t.Errorf("unexpected status code in concurrent upsert: %d (all=%v)", code, statuses)
+		}
+	}
+	if createdCount != 1 {
+		t.Fatalf("expected exactly 1 HTTP 201 across concurrent POSTs, got %d (statuses=%v)", createdCount, statuses)
+	}
+
+	pages, total, err := h.Posts.List(content.PostFilter{PostType: "page"})
+	if err != nil || total != 1 || len(pages) != 1 {
+		t.Fatalf("expected exactly 1 page in DB after concurrent POSTs, got total=%d err=%v", total, err)
 	}
 }
