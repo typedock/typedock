@@ -425,3 +425,56 @@ func TestPageSortOrderAndEmbedAllowedHosts(t *testing.T) {
 		t.Errorf("expected configured host iframe to render, got: %s", out)
 	}
 }
+
+func TestHTMLToTiptapRichNodesAndImageHelpers(t *testing.T) {
+	rawHTML := `
+	<figure class="wp-block-image aligncenter">
+		<img src="https://old.example.com/uploads/hero.png" alt="Hero" width="480" />
+		<figcaption>Figure caption</figcaption>
+	</figure>
+	<p>Text with <mark data-color="green">highlight</mark>, H<sub>2</sub>O, x<sup>2</sup>, and <a href="https://example.com" target="_blank">ext</a>.</p>
+	<pre><code class="language-go">fmt.Println("hi")</code></pre>
+	<figure class="wp-block-embed">
+		<div class="wp-block-embed__wrapper">https://www.youtube.com/watch?v=dQw4w9WgXcQ</div>
+	</figure>
+	<div data-td-component="callout" data-td-params='{"variant":"tip","body":"Watch out"}'></div>`
+
+	doc := HTMLToTiptapJSON(rawHTML)
+	for _, want := range []string{
+		`"type":"image"`,
+		`"align":"center"`,
+		`"width":480`,
+		`"caption":"Figure caption"`,
+		`"type":"highlight"`,
+		`"color":"green"`,
+		`"type":"subscript"`,
+		`"type":"superscript"`,
+		`"target":"_blank"`,
+		`"type":"codeBlock"`,
+		`"language":"go"`,
+		`"type":"embed"`,
+		`"url":"https://www.youtube.com/watch?v=dQw4w9WgXcQ"`,
+		`"type":"componentBlock"`,
+		`"component":"callout"`,
+		`"variant":"tip"`,
+	} {
+		if !strings.Contains(doc, want) {
+			t.Errorf("HTMLToTiptapJSON missing %s:\n%s", want, doc)
+		}
+	}
+
+	urls := CollectTiptapImageURLs(doc)
+	if len(urls) != 1 || urls[0] != "https://old.example.com/uploads/hero.png" {
+		t.Fatalf("CollectTiptapImageURLs = %#v", urls)
+	}
+
+	rewritten, count := RewriteTiptapImageURLs(doc, func(src string) string {
+		if src == "https://old.example.com/uploads/hero.png" {
+			return "/uploads/2026/hero.png"
+		}
+		return src
+	})
+	if count != 1 || !strings.Contains(rewritten, `"/uploads/2026/hero.png"`) || strings.Contains(rewritten, "old.example.com") {
+		t.Fatalf("RewriteTiptapImageURLs count=%d doc=%s", count, rewritten)
+	}
+}

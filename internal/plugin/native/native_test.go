@@ -190,6 +190,162 @@ func TestWordPressImportPluginWXR(t *testing.T) {
 	}
 }
 
+func TestWordPressImportHierarchySlugsMediaAndWarnings(t *testing.T) {
+	mgr, _, _, posts, med := setupNativeTestEnv(t)
+	wp := NewWordPressImportPlugin()
+	mgr.RegisterNative(wp)
+	if err := mgr.Enable("import-wordpress"); err != nil {
+		t.Fatalf("Enable import-wordpress: %v", err)
+	}
+
+	jpgBytes := makeTestJPEG(t, 120, 80)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/wp-content/uploads/guide.jpg", "/wp-content/uploads/hero.jpg":
+			w.Header().Set("Content-Type", "image/jpeg")
+			_, _ = w.Write(jpgBytes)
+		default:
+			// Simulate resized variant 404 to test fallback to original full URL.
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	wxr := `<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"
+	xmlns:excerpt="http://wordpress.org/export/1.2/excerpt/"
+	xmlns:content="http://purl.org/rss/1.0/modules/content/"
+	xmlns:wp="http://wordpress.org/export/1.2/">
+<channel>
+	<item>
+		<title>Guide Image</title>
+		<wp:post_id>501</wp:post_id>
+		<wp:post_type>attachment</wp:post_type>
+		<wp:attachment_url>` + srv.URL + `/wp-content/uploads/guide.jpg</wp:attachment_url>
+		<wp:postmeta>
+			<wp:meta_key>_wp_attachment_image_alt</wp:meta_key>
+			<wp:meta_value>Guide Alt Text</wp:meta_value>
+		</wp:postmeta>
+	</item>
+	<item>
+		<title>Hero Image</title>
+		<wp:post_id>502</wp:post_id>
+		<wp:post_type>attachment</wp:post_type>
+		<wp:attachment_url>` + srv.URL + `/wp-content/uploads/hero.jpg</wp:attachment_url>
+	</item>
+	<!-- Child page intentionally appears BEFORE its parent in XML -->
+	<item>
+		<title>プライバシーポリシー</title>
+		<wp:post_id>243</wp:post_id>
+		<wp:post_parent>252</wp:post_parent>
+		<wp:menu_order>15</wp:menu_order>
+		<wp:post_name>privacy</wp:post_name>
+		<wp:post_type>page</wp:post_type>
+		<wp:status>publish</wp:status>
+		<content:encoded><![CDATA[<figure class="wp-block-image"><img src="` + srv.URL + `/wp-content/uploads/guide-1024x576.jpg" alt="" /><figcaption>Guide screen</figcaption></figure>]]></content:encoded>
+	</item>
+	<item>
+		<title>ポリシー</title>
+		<wp:post_id>252</wp:post_id>
+		<wp:post_parent>0</wp:post_parent>
+		<wp:menu_order>5</wp:menu_order>
+		<wp:post_name>policy</wp:post_name>
+		<wp:post_type>page</wp:post_type>
+		<wp:status>publish</wp:status>
+		<content:encoded><![CDATA[<p>Policy hub</p><p>[hubspot type="form" portal="123" id="abc"]</p>]]></content:encoded>
+	</item>
+	<item>
+		<title>資料アップロード手順</title>
+		<wp:post_id>301</wp:post_id>
+		<wp:post_name>%e8%b3%87%e6%96%99</wp:post_name>
+		<wp:post_type>post</wp:post_type>
+		<wp:status>publish</wp:status>
+		<content:encoded><![CDATA[<p><img src="` + srv.URL + `/wp-content/uploads/guide.jpg" /></p>]]></content:encoded>
+		<wp:postmeta>
+			<wp:meta_key>_thumbnail_id</wp:meta_key>
+			<wp:meta_value>502</wp:meta_value>
+		</wp:postmeta>
+	</item>
+	<item>
+		<title>BetterDocs Item</title>
+		<wp:post_id>401</wp:post_id>
+		<wp:post_type>docs</wp:post_type>
+		<wp:status>publish</wp:status>
+	</item>
+	<item>
+		<title>FAQ Item</title>
+		<wp:post_id>402</wp:post_id>
+		<wp:post_type>betterdocs_faq</wp:post_type>
+		<wp:status>publish</wp:status>
+	</item>
+</channel>
+</rss>`
+
+	rep, err := wp.ImportWXRWithOptions(strings.NewReader(wxr), "", WordPressImportOptions{
+		SourceName:    "support.xml",
+		DownloadMedia: true,
+		HTTPClient:    srv.Client(),
+	})
+	if err != nil {
+		t.Fatalf("ImportWXRWithOptions: %v", err)
+	}
+	if rep.Imported != 3 || rep.Skipped != 0 || len(rep.Errors) != 0 {
+		t.Fatalf("unexpected report counts: %#v", rep)
+	}
+	if rep.MediaImported != 2 || rep.MediaReused < 1 || rep.MediaFailed != 0 {
+		t.Fatalf("unexpected media stats: %#v", rep)
+	}
+	if rep.SkippedTypes["docs"] != 1 || rep.SkippedTypes["betterdocs_faq"] != 1 {
+		t.Fatalf("expected skipped custom post types, got: %#v", rep.SkippedTypes)
+	}
+	if len(rep.ShortcodeWarnings) != 1 || !strings.Contains(rep.ShortcodeWarnings[0], "hubspot") {
+		t.Fatalf("expected hubspot shortcode warning, got: %#v", rep.ShortcodeWarnings)
+	}
+
+	// Verify parent/child hierarchy & sort_order
+	parentPage, err := posts.GetBySlug("policy", "page", false)
+	if err != nil || parentPage == nil {
+		t.Fatalf("parent page not found: %v", err)
+	}
+	childPage, err := posts.GetBySlug("policy/privacy", "page", false)
+	if err != nil || childPage == nil {
+		t.Fatalf("child page at policy/privacy not found: %v", err)
+	}
+	if childPage.ParentID != parentPage.ID || childPage.SortOrder != 15 || parentPage.SortOrder != 5 {
+		t.Fatalf("unexpected hierarchy/sort_order: parent=%+v child=%+v", parentPage, childPage)
+	}
+	// Verify child page image URL was rewritten from resized URL via fallback to full URL.
+	if strings.Contains(childPage.Body, srv.URL) || !strings.Contains(childPage.Body, `"/uploads/`) {
+		t.Fatalf("expected childPage image URL rewritten to local /uploads/, got: %s", childPage.Body)
+	}
+
+	// Verify percent-decoded Japanese slug and featured image (_thumbnail_id -> OGImageID)
+	jaPost, err := posts.GetBySlug("資料", "post", false)
+	if err != nil || jaPost == nil {
+		t.Fatalf("Japanese decoded slug post '資料' not found: %v", err)
+	}
+	if jaPost.OGImageID == "" {
+		t.Fatalf("expected OGImageID populated from _thumbnail_id")
+	}
+	if ogItem, err := med.GetByID(jaPost.OGImageID, ""); err != nil || ogItem == nil {
+		t.Fatalf("featured image media record missing: %v", err)
+	}
+	if strings.Contains(jaPost.Body, srv.URL) || !strings.Contains(jaPost.Body, `"/uploads/`) {
+		t.Fatalf("expected jaPost image URL rewritten to local /uploads/, got: %s", jaPost.Body)
+	}
+
+	// Verify latest report persisted in imports table and rendered on admin GET /
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	wp.handleIndex(rec, req)
+	htmlBody := rec.Body.String()
+	for _, want := range []string{"Latest Import Report", "support.xml", "docs", "betterdocs_faq", "hubspot"} {
+		if !strings.Contains(htmlBody, want) {
+			t.Errorf("admin index HTML missing %q:\n%s", want, htmlBody)
+		}
+	}
+}
+
 func TestWordPressHTMLToTiptapTable(t *testing.T) {
 	wpHTML := `
 	<!-- wp:table -->
