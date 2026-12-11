@@ -1,8 +1,8 @@
 # AI Agent Authoring Guide
 
-TypeDock is designed so coding agents can build custom client themes and small extensions **safely against an explicit contract** — without risking server compromise or brittle runtime hacks.
+TypeDock is designed so coding agents can build custom client themes, small extensions, and content migrations **safely against an explicit contract** — without risking server compromise or brittle runtime hacks.
 
-Give this guide (along with `themes/kinari/theme.json` or `plugins/social/plugin.js`) as context when asking an AI coding agent to scaffold a TypeDock theme or plugin.
+Give this guide (along with `themes/kinari/theme.json` or `plugins/social/plugin.js`) as context when asking an AI coding agent to scaffold a TypeDock theme or plugin. For migrating existing WordPress sites (including custom post types and theme-specific blocks) via REST API v1, see the [AI-Assisted WordPress Migration Guide](wordpress-migration.md).
 
 ---
 
@@ -36,3 +36,10 @@ Give this guide (along with `themes/kinari/theme.json` or `plugins/social/plugin
 - URL redirect resolver: `plugins/redirect/`
 - Capability provider (`provides: ["captcha"]`): `plugins/turnstile-captcha/`
 - Custom mail transport (`provides: ["mail"]`): see `docs/plugins/mail-provider.md`
+
+---
+
+## Migrating from WordPress with an AI Agent
+
+- For standard WordPress posts/pages/media, use the built-in `import-wordpress` native module from Admin.
+- For custom post types, theme-specific Gutenberg blocks, or shortcodes, follow the [AI-Assisted WordPress Migration Guide](wordpress-migration.md) to run an idempotent migration through REST API v1 (`GET /api/v1/manifest`, `POST /api/v1/media/import`, `POST /api/v1/categories`, `POST /api/v1/tags`, and `POST /api/v1/pages` / `/posts` with `body_html` and `external_source` / `external_id`).
