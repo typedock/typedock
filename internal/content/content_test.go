@@ -1,6 +1,7 @@
 package content
 
 import (
+	"errors"
 	"strings"
 	"testing"
 
@@ -338,5 +339,219 @@ func TestPostCreateKeepsEmptyExcerptAndPlainTextHelpers(t *testing.T) {
 	mdWithMeta := RenderPostMarkdown(p)
 	if !strings.Contains(mdWithMeta, `description: "SEO summary"`) {
 		t.Fatalf("expected RenderPostMarkdown to prefer MetaDescription:\n%s", mdWithMeta)
+	}
+}
+
+func TestPageSortOrderAndEmbedAllowedHosts(t *testing.T) {
+	db := setupContentDB(t)
+	posts := NewPostService(db)
+
+	root, err := posts.Create(PostInput{
+		Title:    "Docs",
+		Slug:     "docs",
+		PostType: "page",
+		Status:   "published",
+	})
+	if err != nil {
+		t.Fatalf("create root: %v", err)
+	}
+
+	// Create children with titles in reverse alphabetical order vs sort_order
+	for _, tc := range []struct {
+		title string
+		slug  string
+		order int
+	}{
+		{"Zebra First", "zebra", 10},
+		{"Alpha Third", "alpha", 30},
+		{"Middle Second", "middle", 20},
+	} {
+		if _, err := posts.Create(PostInput{
+			Title:     tc.title,
+			Slug:      tc.slug,
+			PostType:  "page",
+			Status:    "published",
+			ParentID:  root.ID,
+			SortOrder: tc.order,
+		}); err != nil {
+			t.Fatalf("create child %s: %v", tc.slug, err)
+		}
+	}
+
+	children, err := posts.ListChildPages(root.ID, "sort_order")
+	if err != nil {
+		t.Fatalf("ListChildPages: %v", err)
+	}
+	if len(children) != 3 {
+		t.Fatalf("expected 3 children, got %d", len(children))
+	}
+	if children[0].Title != "Zebra First" || children[1].Title != "Middle Second" || children[2].Title != "Alpha Third" {
+		t.Fatalf("unexpected sort_order result: %q, %q, %q", children[0].Title, children[1].Title, children[2].Title)
+	}
+
+	// Update sort_order and verify persistence
+	updated, err := posts.Update(children[2].ID, PostInput{
+		Title:     children[2].Title,
+		Slug:      "alpha",
+		PostType:  "page",
+		Status:    "published",
+		ParentID:  root.ID,
+		SortOrder: 1,
+	})
+	if err != nil {
+		t.Fatalf("update child: %v", err)
+	}
+	if updated.SortOrder != 1 {
+		t.Fatalf("expected SortOrder=1, got %d", updated.SortOrder)
+	}
+	children, err = posts.ListChildPages(root.ID, "sort_order")
+	if err != nil || children[0].Title != "Alpha Third" {
+		t.Fatalf("expected Alpha Third first after update, got %v (err=%v)", children[0].Title, err)
+	}
+
+	// ParseEmbedAllowedHosts normalization & validation
+	hosts := ParseEmbedAllowedHosts(" https://www.Docswell.com/s/foo , docswell.com:443\ninvalid host\n*.evil.com\nwww.docswell.com ")
+	if len(hosts) != 2 || hosts[0] != "www.docswell.com" || hosts[1] != "docswell.com" {
+		t.Fatalf("ParseEmbedAllowedHosts = %#v", hosts)
+	}
+
+	embedDoc := `{"type":"doc","content":[{"type":"embed","attrs":{"url":"https://www.docswell.com/s/test","html":"<iframe src=\"https://www.docswell.com/slide/123/embed\"></iframe>"}}]}`
+	defaultRenderer := NewTiptapRenderer(nil)
+	if out := defaultRenderer.Render(embedDoc); strings.Contains(out, "<iframe") {
+		t.Errorf("expected unconfigured host iframe to be blocked, got: %s", out)
+	}
+	customRenderer := NewTiptapRenderer(nil)
+	customRenderer.ExtraEmbedHosts = hosts
+	if out := customRenderer.Render(embedDoc); !strings.Contains(out, `<iframe src="https://www.docswell.com/slide/123/embed"`) {
+		t.Errorf("expected configured host iframe to render, got: %s", out)
+	}
+}
+
+func TestHTMLToTiptapRichNodesAndImageHelpers(t *testing.T) {
+	rawHTML := `
+	<figure class="wp-block-image aligncenter">
+		<img src="https://old.example.com/uploads/hero.png" alt="Hero" width="480" />
+		<figcaption>Figure caption</figcaption>
+	</figure>
+	<p>Text with <mark data-color="green">highlight</mark>, H<sub>2</sub>O, x<sup>2</sup>, and <a href="https://example.com" target="_blank">ext</a>.</p>
+	<pre><code class="language-go">fmt.Println("hi")</code></pre>
+	<figure class="wp-block-embed">
+		<div class="wp-block-embed__wrapper">https://www.youtube.com/watch?v=dQw4w9WgXcQ</div>
+	</figure>
+	<div data-td-component="callout" data-td-params='{"variant":"tip","body":"Watch out"}'></div>`
+
+	doc := HTMLToTiptapJSON(rawHTML)
+	for _, want := range []string{
+		`"type":"image"`,
+		`"align":"center"`,
+		`"width":480`,
+		`"caption":"Figure caption"`,
+		`"type":"highlight"`,
+		`"color":"green"`,
+		`"type":"subscript"`,
+		`"type":"superscript"`,
+		`"target":"_blank"`,
+		`"type":"codeBlock"`,
+		`"language":"go"`,
+		`"type":"embed"`,
+		`"url":"https://www.youtube.com/watch?v=dQw4w9WgXcQ"`,
+		`"type":"componentBlock"`,
+		`"component":"callout"`,
+		`"variant":"tip"`,
+	} {
+		if !strings.Contains(doc, want) {
+			t.Errorf("HTMLToTiptapJSON missing %s:\n%s", want, doc)
+		}
+	}
+
+	urls := CollectTiptapImageURLs(doc)
+	if len(urls) != 1 || urls[0] != "https://old.example.com/uploads/hero.png" {
+		t.Fatalf("CollectTiptapImageURLs = %#v", urls)
+	}
+
+	rewritten, count := RewriteTiptapImageURLs(doc, func(src string) string {
+		if src == "https://old.example.com/uploads/hero.png" {
+			return "/uploads/2026/hero.png"
+		}
+		return src
+	})
+	if count != 1 || !strings.Contains(rewritten, `"/uploads/2026/hero.png"`) || strings.Contains(rewritten, "old.example.com") {
+		t.Fatalf("RewriteTiptapImageURLs count=%d doc=%s", count, rewritten)
+	}
+}
+
+func TestHTMLToTiptapInlineImageWhitespaceAndVideoEmbeds(t *testing.T) {
+	// 1. Whitespace between inline nodes must be preserved when splitting a paragraph around images.
+	raw := `<p>Hello <strong>world</strong><img src="/uploads/a.png" alt="A" /> after <em>italic</em></p>`
+	doc := HTMLToTiptapJSON(raw)
+	rendered := NewTiptapRenderer(nil).Render(doc)
+	for _, want := range []string{
+		`<p>Hello <strong>world</strong></p>`,
+		`<img src="/uploads/a.png" alt="A"`,
+		`<p>after <em>italic</em></p>`,
+	} {
+		if !strings.Contains(rendered, want) {
+			t.Errorf("rendered HTML missing %q:\n%s", want, rendered)
+		}
+	}
+	if strings.Contains(rendered, "Helloworld") || strings.Contains(rendered, "afteritalic") {
+		t.Fatalf("inline whitespace was stripped:\n%s", rendered)
+	}
+
+	// 2. Gutenberg wp-block-embed preserves YouTube & Vimeo video players through TiptapRenderer.
+	embedHTML := `
+	<figure class="wp-block-embed">
+		<div class="wp-block-embed__wrapper">https://www.youtube.com/watch?v=dQw4w9WgXcQ</div>
+	</figure>
+	<figure class="wp-block-embed">
+		<div class="wp-block-embed__wrapper">https://vimeo.com/123456789</div>
+	</figure>
+	<figure class="wp-block-embed">
+		<div class="wp-block-embed__wrapper">https://evil.example/?q=youtube.com/watch?v=dQw4w9WgXcQ</div>
+	</figure>`
+	embedDoc := HTMLToTiptapJSON(embedHTML)
+	embedRendered := NewTiptapRenderer(nil).Render(embedDoc)
+	if !strings.Contains(embedRendered, `<iframe src="https://www.youtube-nocookie.com/embed/dQw4w9WgXcQ"`) {
+		t.Errorf("expected YouTube iframe player, got:\n%s", embedRendered)
+	}
+	if !strings.Contains(embedRendered, `<iframe src="https://player.vimeo.com/video/123456789"`) {
+		t.Errorf("expected Vimeo iframe player, got:\n%s", embedRendered)
+	}
+	if strings.Contains(embedRendered, `<iframe src="https://evil.example`) {
+		t.Errorf("spoofed embed URL must not render iframe:\n%s", embedRendered)
+	}
+}
+
+func TestPostCreateAtomicExternalRefRejectsDuplicate(t *testing.T) {
+	database := setupContentDB(t)
+	posts := NewPostService(database)
+
+	first, err := posts.Create(PostInput{
+		Title:          "First",
+		PostType:       "page",
+		Status:         "published",
+		ExternalSource: "wordpress",
+		ExternalID:     "wp-777",
+		ExternalURL:    "https://old.example/first",
+	})
+	if err != nil || first == nil {
+		t.Fatalf("first Create: %v", err)
+	}
+
+	_, err = posts.Create(PostInput{
+		Title:          "Second Duplicate",
+		PostType:       "page",
+		Status:         "published",
+		ExternalSource: "wordpress",
+		ExternalID:     "wp-777",
+	})
+	var dupErr *DuplicateExternalRefError
+	if !errors.As(err, &dupErr) || dupErr.Existing == nil || dupErr.Existing.ID != first.ID {
+		t.Fatalf("expected DuplicateExternalRefError pointing to %s, got %v", first.ID, err)
+	}
+
+	list, total, err := posts.List(PostFilter{PostType: "page"})
+	if err != nil || total != 1 || len(list) != 1 {
+		t.Fatalf("expected exactly 1 page in DB after duplicate Create, got total=%d err=%v", total, err)
 	}
 }

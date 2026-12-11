@@ -4,6 +4,8 @@ import "strings"
 
 func pageOrderBySQL(order string) string {
 	switch strings.ToLower(strings.TrimSpace(order)) {
+	case "sort_order":
+		return ` ORDER BY p.sort_order ASC, p.title ASC, p.created_at ASC`
 	case "slug":
 		return ` ORDER BY p.slug ASC, p.title ASC`
 	case "created_asc":

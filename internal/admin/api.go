@@ -2,7 +2,6 @@ package admin
 
 import (
 	"encoding/json"
-	"fmt"
 	"html"
 	"io"
 	"net/http"
@@ -167,11 +166,6 @@ func (h *Handler) handleAPIOGP(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-var (
-	ytWatchRe = regexp.MustCompile(`(?:youtube\.com/watch\?.*v=|youtu\.be/|youtube\.com/shorts/)([A-Za-z0-9_-]{11})`)
-	vimeoRe   = regexp.MustCompile(`vimeo\.com/(?:video/)?(\d+)`)
-)
-
 func (h *Handler) handleAPIOEmbed(w http.ResponseWriter, r *http.Request) {
 	rawURL := strings.TrimSpace(r.URL.Query().Get("url"))
 	parsed, err := core.ValidateExternalURL(rawURL)
@@ -179,19 +173,8 @@ func (h *Handler) handleAPIOEmbed(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 		return
 	}
-
-	if m := ytWatchRe.FindStringSubmatch(parsed.String()); len(m) == 2 {
-		embedHTML := fmt.Sprintf(`<iframe src="https://www.youtube-nocookie.com/embed/%s" loading="lazy" allowfullscreen frameborder="0"></iframe>`, m[1])
-		writeJSON(w, http.StatusOK, map[string]any{"url": parsed.String(), "provider": "YouTube", "html": embedHTML})
-		return
-	}
-	if m := vimeoRe.FindStringSubmatch(parsed.String()); len(m) == 2 {
-		embedHTML := fmt.Sprintf(`<iframe src="https://player.vimeo.com/video/%s" loading="lazy" allowfullscreen frameborder="0"></iframe>`, m[1])
-		writeJSON(w, http.StatusOK, map[string]any{"url": parsed.String(), "provider": "Vimeo", "html": embedHTML})
-		return
-	}
-
-	writeJSON(w, http.StatusOK, map[string]any{"url": parsed.String(), "provider": "", "html": ""})
+	provider, embedHTML := content.ResolveKnownEmbed(parsed.String())
+	writeJSON(w, http.StatusOK, map[string]any{"url": parsed.String(), "provider": provider, "html": embedHTML})
 }
 
 func writeJSON(w http.ResponseWriter, status int, payload any) {

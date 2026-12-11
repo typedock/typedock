@@ -458,6 +458,11 @@ func (h *Handler) handlePostUpdate(w http.ResponseWriter, r *http.Request) {
 	id := existing.ID
 
 	in, removed := h.parsePostForm(r, u, existing.PostType)
+	if existing.PostType == "page" {
+		if _, hasSortOrder := r.PostForm["sort_order"]; !hasSortOrder {
+			in.SortOrder = existing.SortOrder
+		}
+	}
 	in.AuthorID = u.ID
 	in.SaveRevision = true
 
@@ -531,8 +536,14 @@ func (h *Handler) parsePostForm(r *http.Request, u *auth.User, forcedPostType st
 	}
 
 	parentID := ""
+	sortOrder := 0
 	if postType == "page" {
 		parentID = strings.TrimSpace(r.FormValue("parent_id"))
+		if rawOrder := strings.TrimSpace(r.FormValue("sort_order")); rawOrder != "" {
+			if n, err := strconv.Atoi(rawOrder); err == nil {
+				sortOrder = n
+			}
+		}
 	}
 	return content.PostInput{
 		Title:           strings.TrimSpace(r.FormValue("title")),
@@ -541,6 +552,7 @@ func (h *Handler) parsePostForm(r *http.Request, u *auth.User, forcedPostType st
 		Excerpt:         strings.TrimSpace(r.FormValue("excerpt")),
 		PostType:        postType,
 		ParentID:        parentID,
+		SortOrder:       sortOrder,
 		Template:        sanitizeTemplateInput(postType, r.FormValue("template")),
 		Status:          status,
 		PublishedAt:     pubAt,
@@ -1417,6 +1429,11 @@ func (h *Handler) handleSettingsGeneralPost(w http.ResponseWriter, r *http.Reque
 		content.Option{Key: "site.post_permalink_mode", Value: permalinkMode},
 		content.Option{Key: "site.posts_per_page", Value: ppp},
 	)
+
+	if _, hasEmbedHosts := r.PostForm["embed_allowed_hosts"]; hasEmbedHosts {
+		normalized := strings.Join(content.ParseEmbedAllowedHosts(r.FormValue("embed_allowed_hosts")), "\n")
+		opts = append(opts, content.Option{Key: "content.embed_allowed_hosts", Value: normalized})
+	}
 
 	if _, hasFavField := r.PostForm["favicon_media_id"]; hasFavField {
 		favMediaID := strings.TrimSpace(r.FormValue("favicon_media_id"))

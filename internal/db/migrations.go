@@ -584,6 +584,14 @@ func allMigrations() []Migration {
 				`CREATE INDEX ix_external_sources_mount_path ON external_sources (mount_path)`,
 			},
 		},
+		{
+			Version: "20240001000027",
+			Name:    "AddPostSortOrder",
+			SQL: []string{
+				`ALTER TABLE posts ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0`,
+				`CREATE INDEX ix_posts_parent_sort ON posts (parent_id, sort_order)`,
+			},
+		},
 	}
 }
 

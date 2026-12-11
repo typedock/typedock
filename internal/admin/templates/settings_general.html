@@ -100,6 +100,11 @@
             <label>{{ t('settings.general.per_page') }}</label>
             <input type="number" name="posts_per_page" value="{{ site.posts_per_page }}" min="1" max="100">
         </div>
+        <div class="form-group">
+            <label>{{ t('settings.general.embed_hosts') }}</label>
+            <textarea name="embed_allowed_hosts" rows="3" placeholder="www.docswell.com&#10;speakerdeck.com">{{ site.embed_allowed_hosts }}</textarea>
+            <div class="text-xs text-slate-500 mt-1">{{ t('settings.general.embed_hosts_hint') }}</div>
+        </div>
         <button type="submit" class="btn btn-primary">{{ t('settings.general.save') }}</button>
     </form>
 </div>

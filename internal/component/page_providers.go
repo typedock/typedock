@@ -34,6 +34,7 @@ func registerPageComponents(reg *Registry, deps ProviderDeps) {
 				Type:    "select",
 				Default: "title",
 				Options: []ParamOption{
+					{Value: "sort_order", Label: "Sort Order"},
 					{Value: "title", Label: "Title (A-Z)"},
 					{Value: "created_asc", Label: "Oldest first"},
 					{Value: "created_desc", Label: "Newest first"},
@@ -141,6 +142,7 @@ func registerPageComponents(reg *Registry, deps ProviderDeps) {
 				Type:    "select",
 				Default: "title",
 				Options: []ParamOption{
+					{Value: "sort_order", Label: "Sort Order"},
 					{Value: "title", Label: "Title (A-Z)"},
 					{Value: "created_asc", Label: "Oldest first"},
 					{Value: "created_desc", Label: "Newest first"},

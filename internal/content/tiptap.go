@@ -26,6 +26,7 @@ type Heading struct {
 // TiptapRenderer renders Tiptap 3 / ProseMirror JSON documents into safe HTML.
 type TiptapRenderer struct {
 	RenderComponent ComponentRenderFunc
+	ExtraEmbedHosts []string
 }
 
 var (
@@ -375,7 +376,7 @@ func (r *TiptapRenderer) renderEmbed(node map[string]any) string {
 	embedHTML := strVal(attrs["html"])
 	if embedHTML != "" {
 		// Only permit iframe embeds from allowlisted providers.
-		if sanitized := sanitizeEmbedHTML(embedHTML); sanitized != "" {
+		if sanitized := r.sanitizeEmbedHTML(embedHTML); sanitized != "" {
 			return `<div class="block block-embed"><div class="embed-wrapper">` + sanitized + `</div></div>`
 		}
 	}
@@ -385,7 +386,33 @@ func (r *TiptapRenderer) renderEmbed(node map[string]any) string {
 	return `<div class="block block-embed"><a href="` + html.EscapeString(rawURL) + `" target="_blank" rel="noopener noreferrer">` + html.EscapeString(rawURL) + `</a></div>`
 }
 
-var iframeSrcRe = regexp.MustCompile(`(?i)<iframe[^>]+src=["']([^"']+)["']`)
+var (
+	iframeSrcRe = regexp.MustCompile(`(?i)<iframe[^>]+src=["']([^"']+)["']`)
+	embedHostRe = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$`)
+	ytWatchRe   = regexp.MustCompile(`(?:youtube\.com/watch\?.*v=|youtu\.be/|youtube\.com/shorts/|youtube\.com/embed/|youtube-nocookie\.com/embed/)([A-Za-z0-9_-]{11})`)
+	vimeoRe     = regexp.MustCompile(`vimeo\.com/(?:video/)?(\d+)`)
+)
+
+// ResolveKnownEmbed builds a deterministic, allowlisted iframe snippet for supported video providers
+// (YouTube via youtube-nocookie.com and Vimeo via player.vimeo.com) without external network calls.
+func ResolveKnownEmbed(rawURL string) (provider, embedHTML string) {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
+		return "", ""
+	}
+	host := strings.ToLower(u.Hostname())
+	switch host {
+	case "youtube.com", "www.youtube.com", "m.youtube.com", "youtu.be", "www.youtube-nocookie.com":
+		if m := ytWatchRe.FindStringSubmatch(u.String()); len(m) == 2 {
+			return "YouTube", fmt.Sprintf(`<iframe src="https://www.youtube-nocookie.com/embed/%s" loading="lazy" allowfullscreen frameborder="0"></iframe>`, m[1])
+		}
+	case "vimeo.com", "www.vimeo.com", "player.vimeo.com":
+		if m := vimeoRe.FindStringSubmatch(u.String()); len(m) == 2 {
+			return "Vimeo", fmt.Sprintf(`<iframe src="https://player.vimeo.com/video/%s" loading="lazy" allowfullscreen frameborder="0"></iframe>`, m[1])
+		}
+	}
+	return "", ""
+}
 
 var allowedEmbedHosts = map[string]bool{
 	"www.youtube.com":          true,
@@ -397,7 +424,63 @@ var allowedEmbedHosts = map[string]bool{
 	"open.spotify.com":         true,
 }
 
-func sanitizeEmbedHTML(raw string) string {
+// ParseEmbedAllowedHosts parses comma-, whitespace-, or newline-separated hostnames
+// (or URLs whose hostnames are extracted) into a deduplicated, normalized allowlist.
+func ParseEmbedAllowedHosts(raw string) []string {
+	fields := strings.FieldsFunc(raw, func(r rune) bool {
+		return r == ',' || r == ';' || r == '\n' || r == '\r' || r == '\t' || r == ' '
+	})
+	seen := make(map[string]bool, len(fields))
+	out := make([]string, 0, len(fields))
+	for _, f := range fields {
+		s := strings.ToLower(strings.TrimSpace(f))
+		if s == "" {
+			continue
+		}
+		if strings.Contains(s, "://") {
+			if u, err := url.Parse(s); err == nil {
+				s = strings.ToLower(u.Hostname())
+			} else {
+				continue
+			}
+		} else {
+			s = strings.TrimPrefix(s, "//")
+			if idx := strings.IndexAny(s, "/?#"); idx >= 0 {
+				s = s[:idx]
+			}
+			if idx := strings.IndexByte(s, ':'); idx >= 0 {
+				s = s[:idx]
+			}
+		}
+		s = strings.Trim(s, ".")
+		if !embedHostRe.MatchString(s) || seen[s] {
+			continue
+		}
+		seen[s] = true
+		out = append(out, s)
+	}
+	return out
+}
+
+func (r *TiptapRenderer) isAllowedEmbedHost(host string) bool {
+	host = strings.ToLower(strings.TrimSpace(host))
+	if host == "" {
+		return false
+	}
+	if allowedEmbedHosts[host] {
+		return true
+	}
+	if r != nil {
+		for _, extra := range r.ExtraEmbedHosts {
+			if strings.EqualFold(strings.TrimSpace(extra), host) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (r *TiptapRenderer) sanitizeEmbedHTML(raw string) string {
 	m := iframeSrcRe.FindStringSubmatch(raw)
 	if len(m) < 2 {
 		return ""
@@ -406,7 +489,7 @@ func sanitizeEmbedHTML(raw string) string {
 	if err != nil || (u.Scheme != "https" && u.Scheme != "http") {
 		return ""
 	}
-	if !allowedEmbedHosts[strings.ToLower(u.Hostname())] {
+	if !r.isAllowedEmbedHost(u.Hostname()) {
 		return ""
 	}
 	return `<iframe src="` + html.EscapeString(u.String()) + `" loading="lazy" allowfullscreen frameborder="0" referrerpolicy="strict-origin-when-cross-origin"></iframe>`

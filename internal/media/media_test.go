@@ -2,11 +2,15 @@ package media
 
 import (
 	"bytes"
+	"context"
 	"image"
 	"image/color"
 	"image/png"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/typedock/typedock/internal/core"
@@ -87,5 +91,101 @@ func TestMediaUploadListDelete(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(uploadsDir, filepath.FromSlash(it.Path))); !os.IsNotExist(err) {
 		t.Error("expected file removed after Delete")
+	}
+}
+
+func TestMediaImportFromURLDedupAndSSRF(t *testing.T) {
+	tmp := t.TempDir()
+	cfg := core.DefaultConfig(tmp)
+	cfg.DBSQLitePath = ":memory:"
+	database, err := db.Open(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	if _, err := database.Migrate(); err != nil {
+		t.Fatal(err)
+	}
+
+	uploadsDir := filepath.Join(tmp, "uploads")
+	svc := NewService(database, uploadsDir, 1<<20)
+
+	// Generate a 6x5 PNG in memory
+	img := image.NewRGBA(image.Rect(0, 0, 6, 5))
+	img.Set(1, 1, color.RGBA{0, 128, 255, 255})
+	var pngBuf bytes.Buffer
+	if err := png.Encode(&pngBuf, img); err != nil {
+		t.Fatal(err)
+	}
+	pngBytes := pngBuf.Bytes()
+
+	hits := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		if r.URL.Path == "/img/sample.png" {
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write(pngBytes)
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	// 1. Default HTTPClient (nil) MUST block loopback URLs (SSRF guard).
+	if _, err := svc.ImportFromURL(context.Background(), ImportURLOptions{
+		SourceURL: srv.URL + "/img/sample.png",
+	}); err == nil {
+		t.Fatal("expected SSRF protection to reject loopback URL when HTTPClient is nil")
+	}
+
+	// 2. With injected test HTTPClient, download succeeds and stores metadata.
+	res1, err := svc.ImportFromURL(context.Background(), ImportURLOptions{
+		SourceURL:      srv.URL + "/img/sample.png",
+		AltText:        "Sample Diagram",
+		Caption:        "Diagram caption",
+		BasePath:       "/docs",
+		ExternalSource: "wordpress",
+		ExternalID:     "wp-att-42",
+		HTTPClient:     srv.Client(),
+	})
+	if err != nil {
+		t.Fatalf("ImportFromURL first call: %v", err)
+	}
+	if res1.Deduplicated || res1.Item == nil {
+		t.Fatalf("expected fresh import, got %+v", res1)
+	}
+	if res1.Item.Width != 6 || res1.Item.Height != 5 || res1.Item.AltText != "Sample Diagram" || !strings.HasPrefix(res1.Item.URL, "/docs/uploads/") {
+		t.Fatalf("unexpected imported item: %+v", res1.Item)
+	}
+	if hits != 1 {
+		t.Fatalf("expected 1 HTTP fetch, got %d", hits)
+	}
+
+	// 3. Second call with same source_url deduplicates without re-fetching.
+	res2, err := svc.ImportFromURL(context.Background(), ImportURLOptions{
+		SourceURL:  srv.URL + "/img/sample.png",
+		BasePath:   "/docs",
+		HTTPClient: srv.Client(),
+	})
+	if err != nil {
+		t.Fatalf("ImportFromURL dedup by URL: %v", err)
+	}
+	if !res2.Deduplicated || res2.Item.ID != res1.Item.ID || hits != 1 {
+		t.Fatalf("expected deduplicated hit without refetch: res=%+v hits=%d", res2, hits)
+	}
+
+	// 4. Different URL but same (external_source, external_id) also deduplicates.
+	res3, err := svc.ImportFromURL(context.Background(), ImportURLOptions{
+		SourceURL:      srv.URL + "/img/other-url.png",
+		ExternalSource: "wordpress",
+		ExternalID:     "wp-att-42",
+		BasePath:       "/docs",
+		HTTPClient:     srv.Client(),
+	})
+	if err != nil {
+		t.Fatalf("ImportFromURL dedup by external_id: %v", err)
+	}
+	if !res3.Deduplicated || res3.Item.ID != res1.Item.ID || hits != 1 {
+		t.Fatalf("expected deduplicated hit by external_id: res=%+v hits=%d", res3, hits)
 	}
 }

@@ -111,6 +111,7 @@ Documentation lives in [`docs/`](docs/) and is published at [typedock.com](https
 - [Plugin Development Guide](docs/plugins/guide.md)
 - [Mail Provider Plugin Specification](docs/plugins/mail-provider.md)
 - [AI Agent Authoring Guide](docs/ai/agent-guide.md)
+- [AI-Assisted WordPress Migration Guide](docs/ai/wordpress-migration.md)
 
 ## Contributing & Security
 

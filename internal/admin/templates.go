@@ -98,6 +98,7 @@ func (h *Handler) render(w http.ResponseWriter, r *http.Request, tplName, active
 			"posts_per_page":      siteInfo.PostsPerPage,
 			"favicon_media_id":    siteInfo.FaviconMediaID,
 			"favicon_url":         siteInfo.FaviconURL,
+			"embed_allowed_hosts": siteInfo.EmbedAllowedHosts,
 		},
 		"base_path":               core.BasePath(r.Context()),
 		"admin_locale":            adminLocale,

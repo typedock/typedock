@@ -24,6 +24,7 @@ type Post struct {
 	AuthorName      string
 	AuthorSlug      string
 	ParentID        string
+	SortOrder       int
 	Template        string
 	Layout          string
 	Locale          string
@@ -81,6 +82,7 @@ type PostInput struct {
 	Status          string
 	AuthorID        string
 	ParentID        string
+	SortOrder       int
 	Template        string
 	Layout          string
 	Locale          string
@@ -93,8 +95,24 @@ type PostInput struct {
 	MetaDescription string
 	CanonicalURL    string
 	Robots          string
+	ExternalSource  string
+	ExternalID      string
+	ExternalURL     string
 	SaveRevision    bool
 }
+
+// DuplicateExternalRefError indicates that Create collided with an existing post/page
+// sharing the same (external_source, external_id) unique key.
+type DuplicateExternalRefError struct {
+	Existing *Post
+	Err      error
+}
+
+func (e *DuplicateExternalRefError) Error() string {
+	return fmt.Sprintf("content with the same external reference already exists (ID: %s): %v", e.Existing.ID, e.Err)
+}
+
+func (e *DuplicateExternalRefError) Unwrap() error { return e.Err }
 
 // PartialPostSaveError means the post itself was saved, but related writes or the
 // final reload failed. Callers must retain PostID instead of retrying Create.
@@ -130,7 +148,7 @@ const postSelectSQL = `
 	       p.post_type, p.status, p.author_id,
 	       COALESCE(NULLIF(u.display_name, ''), u.name, '') AS author_name,
 	       COALESCE(u.slug, '') AS author_slug,
-	       p.parent_id, p.template, p.layout, p.locale,
+	       p.parent_id, p.sort_order, p.template, p.layout, p.locale,
 	       p.published_at, p.scheduled_at, p.created_at, p.updated_at,
 	       COALESCE(sm.og_image_id, '') AS og_image_id,
 	       COALESCE(m.path, '') AS og_image_url,
@@ -156,7 +174,7 @@ func scanPost(scanner interface{ Scan(dest ...any) error }) (*Post, error) {
 		&p.ID, &p.Slug, &p.Title, &body, &bodyMD, &excerpt,
 		&p.PostType, &p.Status, &authorID,
 		&authorName, &authorSlug,
-		&parentID, &tpl, &layout, &p.Locale,
+		&parentID, &p.SortOrder, &tpl, &layout, &p.Locale,
 		&publishedAt, &scheduledAt, &p.CreatedAt, &p.UpdatedAt,
 		&ogImageID, &ogImageURL, &seoTitle, &metaDesc, &canonical, &robots,
 	)
@@ -225,6 +243,57 @@ func (s *PostService) GetBySlug(slug, postType string, publishedOnly bool) (*Pos
 	return p, nil
 }
 
+// GetByExternalID returns the post or page associated with (externalSource, externalID), or nil.
+func (s *PostService) GetByExternalID(externalSource, externalID string) (*Post, error) {
+	externalSource = strings.TrimSpace(externalSource)
+	externalID = strings.TrimSpace(externalID)
+	if externalSource == "" || externalID == "" {
+		return nil, nil
+	}
+	row := s.db.QueryRow(postSelectSQL+` WHERE p.external_source = ? AND p.external_id = ? LIMIT 1`, externalSource, externalID)
+	p, err := scanPost(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if err := s.hydrateTaxonomies([]*Post{p}); err != nil {
+		return nil, err
+	}
+	return p, nil
+}
+
+// SetExternalRef records external migration/sync identifiers on an existing post or page.
+func (s *PostService) SetExternalRef(id, externalSource, externalID, externalURL string) error {
+	id = strings.TrimSpace(id)
+	externalSource = strings.TrimSpace(externalSource)
+	externalID = strings.TrimSpace(externalID)
+	externalURL = strings.TrimSpace(externalURL)
+	if id == "" || (externalSource == "" && externalID == "" && externalURL == "") {
+		return nil
+	}
+	if externalSource != "" && externalID != "" {
+		if externalURL != "" {
+			_, err := s.db.Exec(
+				`UPDATE posts SET external_source = ?, external_id = ?, external_url = ? WHERE id = ?`,
+				externalSource, externalID, externalURL, id,
+			)
+			return err
+		}
+		_, err := s.db.Exec(
+			`UPDATE posts SET external_source = ?, external_id = ? WHERE id = ?`,
+			externalSource, externalID, id,
+		)
+		return err
+	}
+	if externalURL != "" {
+		_, err := s.db.Exec(`UPDATE posts SET external_url = ? WHERE id = ?`, externalURL, id)
+		return err
+	}
+	return nil
+}
+
 func (s *PostService) List(f PostFilter) ([]*Post, int, error) {
 	where, args := buildPostWhere(f)
 
@@ -236,7 +305,7 @@ func (s *PostService) List(f PostFilter) ([]*Post, int, error) {
 
 	orderBy := ` ORDER BY COALESCE(p.published_at, p.created_at) DESC, p.created_at DESC`
 	if f.PostType == "page" {
-		orderBy = ` ORDER BY p.title ASC, p.created_at DESC`
+		orderBy = ` ORDER BY p.sort_order ASC, p.title ASC, p.created_at DESC`
 	}
 	limit := f.Limit
 	if limit <= 0 {
@@ -367,17 +436,33 @@ func (s *PostService) Create(in PostInput) (*Post, error) {
 	}
 	excerpt := strings.TrimSpace(in.Excerpt)
 
+	extSrc := strings.TrimSpace(in.ExternalSource)
+	extID := strings.TrimSpace(in.ExternalID)
+	extURL := strings.TrimSpace(in.ExternalURL)
+	var extSrcVal, extIDVal any
+	if extSrc != "" && extID != "" {
+		extSrcVal = extSrc
+		extIDVal = extID
+	}
+
 	id := core.NewID()
 	_, err := s.db.Exec(`
 		INSERT INTO posts (
 			id, slug, title, body, body_markdown, excerpt,
-			post_type, status, author_id, parent_id, template, layout,
-			locale, published_at, scheduled_at, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			post_type, status, author_id, parent_id, sort_order, template, layout,
+			locale, published_at, scheduled_at, created_at, updated_at,
+			external_source, external_id, external_url
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`, id, slug, strings.TrimSpace(in.Title), core.NullIfBlank(in.Body), core.NullIfBlank(in.BodyMarkdown), core.NullIfBlank(excerpt),
-		postType, status, core.NullIfBlank(in.AuthorID), core.NullIfBlank(parentID), core.NullIfBlank(in.Template), core.NullIfBlank(in.Layout),
-		locale, core.NullIfBlank(publishedAt), core.NullIfBlank(in.ScheduledAt), now, now)
+		postType, status, core.NullIfBlank(in.AuthorID), core.NullIfBlank(parentID), in.SortOrder, core.NullIfBlank(in.Template), core.NullIfBlank(in.Layout),
+		locale, core.NullIfBlank(publishedAt), core.NullIfBlank(in.ScheduledAt), now, now,
+		extSrcVal, extIDVal, core.NullIfBlank(extURL))
 	if err != nil {
+		if extSrc != "" && extID != "" {
+			if existing, findErr := s.GetByExternalID(extSrc, extID); findErr == nil && existing != nil {
+				return nil, &DuplicateExternalRefError{Existing: existing, Err: err}
+			}
+		}
 		return nil, err
 	}
 
@@ -446,11 +531,11 @@ func (s *PostService) Update(id string, in PostInput) (*Post, error) {
 	_, err = s.db.Exec(`
 		UPDATE posts SET
 			slug = ?, title = ?, body = ?, body_markdown = ?, excerpt = ?,
-			post_type = ?, status = ?, parent_id = ?, template = ?, layout = ?,
+			post_type = ?, status = ?, parent_id = ?, sort_order = ?, template = ?, layout = ?,
 			published_at = ?, scheduled_at = ?, updated_at = ?
 		WHERE id = ?
 	`, slug, title, core.NullIfBlank(in.Body), core.NullIfBlank(in.BodyMarkdown), core.NullIfBlank(strings.TrimSpace(in.Excerpt)),
-		postType, status, core.NullIfBlank(parentID), core.NullIfBlank(in.Template), core.NullIfBlank(in.Layout),
+		postType, status, core.NullIfBlank(parentID), in.SortOrder, core.NullIfBlank(in.Template), core.NullIfBlank(in.Layout),
 		core.NullIfBlank(publishedAt), core.NullIfBlank(in.ScheduledAt), now, id)
 	if err != nil {
 		return nil, err
