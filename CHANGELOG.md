@@ -6,6 +6,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.3.2] - 2026-12-11
+
+### Added
+- **Page `sort_order` & Configurable Embed Allowlist** (#16, `internal/db/migrations.go`, `internal/content/`, `internal/component/page_providers.go`, `internal/admin/`, `internal/frontend/handler.go`): Added DB migration `20240001000027_AddPostSortOrder` with `sort_order` support across `PostService`, `child_pages`/`page_tree` ordering, and the Admin page editor, plus `content.embed_allowed_hosts` in General Settings (`content.ParseEmbedAllowedHosts`, `TiptapRenderer.ExtraEmbedHosts`) for allowlisting additional iframe embed hosts alongside built-in providers.
+- **Upgraded WordPress WXR Importer & Shared HTML-to-Tiptap Converter** (#16, `internal/content/html_to_tiptap.go`, `internal/media/import.go`, `internal/plugin/native/import_wordpress.go` bumped to `1.1.0`): Added shared `content.HTMLToTiptapJSON` (preserving images with alignment/width/captions, inline whitespace around images, tables, marks, deterministic YouTube/Vimeo embed players via `ResolveKnownEmbed`, and `<div data-td-component="..." data-td-params='{...}'>` component blocks), SSRF-safe deduplicated `media.Service.ImportFromURL`, 2-pass topological page hierarchy restoration (`wp:post_parent` + `wp:menu_order`), percent-decoded multilingual slugs, resized `-WxH` image fallback, featured image (`_thumbnail_id` -> `og_image_id`) import, skipped CPT/shortcode warnings, and `imports` batch history.
+- **Migration-Ready REST API v1** (#16, `internal/api/handler.go`, `internal/content/post.go`): Added `GET/POST/DELETE /api/v1/categories` and `/api/v1/tags` (idempotent `POST`), `POST /api/v1/media/import`, `body_html` conversion on post/page create/update (with `FilterUnsafeBlocks` RBAC enforcement), `parent_slug` and `sort_order` fields, atomic `external_source`/`external_id` idempotent upserts (`POST` creates or updates cleanly without duplicate races) and query lookup, and enriched `GET /api/v1/manifest` (`component_schemas`, `page_templates`, `post_templates`, `embed_allowed_hosts`).
+- **AI-Assisted WordPress Migration Guide** (#16, `docs/ai/wordpress-migration.md`, `docs/ai/agent-guide.md`, `README.md`): Documented the end-to-end API workflow for migrating complex WordPress themes (such as SWELL) and custom post types (such as BetterDocs) using AI coding agents, with plugin-level WXR transform hooks tracked in #15.
+
+### Changed
+- Shared `content.ResolveKnownEmbed` between Admin oEmbed (`internal/admin/api.go`) and `HTMLToTiptapJSON` (`internal/content/html_to_tiptap.go`), enforcing host validation before matching YouTube and Vimeo embed URLs.
+
 ## [0.3.1] - 2026-12-09
 
 ### Added
