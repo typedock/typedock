@@ -327,6 +327,7 @@ type SiteInfo struct {
 	PostsPerPage      int
 	FaviconMediaID    string
 	FaviconURL        string
+	EmbedAllowedHosts string
 }
 
 func (s *SiteService) Info() SiteInfo {
@@ -367,5 +368,6 @@ func (s *SiteService) Info() SiteInfo {
 		PostsPerPage:      ppp,
 		FaviconMediaID:    optionString(snap, "site.favicon_media_id", ""),
 		FaviconURL:        optionString(snap, "site.favicon_url", ""),
+		EmbedAllowedHosts: optionString(snap, "content.embed_allowed_hosts", ""),
 	}
 }

@@ -567,6 +567,9 @@ func (h *Handler) buildPostView(p *content.Post, rc *component.RenderContext) ma
 	tiptap := content.NewTiptapRenderer(func(compType string, params map[string]any) (string, error) {
 		return h.Components.Render(compType, params, rc)
 	})
+	if h.Site != nil {
+		tiptap.ExtraEmbedHosts = content.ParseEmbedAllowedHosts(h.Site.Info().EmbedAllowedHosts)
+	}
 	renderedBody := tiptap.Render(p.Body, p.BodyMarkdown)
 
 	pubDate := p.PublishedAt

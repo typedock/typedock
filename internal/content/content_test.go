@@ -340,3 +340,88 @@ func TestPostCreateKeepsEmptyExcerptAndPlainTextHelpers(t *testing.T) {
 		t.Fatalf("expected RenderPostMarkdown to prefer MetaDescription:\n%s", mdWithMeta)
 	}
 }
+
+func TestPageSortOrderAndEmbedAllowedHosts(t *testing.T) {
+	db := setupContentDB(t)
+	posts := NewPostService(db)
+
+	root, err := posts.Create(PostInput{
+		Title:    "Docs",
+		Slug:     "docs",
+		PostType: "page",
+		Status:   "published",
+	})
+	if err != nil {
+		t.Fatalf("create root: %v", err)
+	}
+
+	// Create children with titles in reverse alphabetical order vs sort_order
+	for _, tc := range []struct {
+		title string
+		slug  string
+		order int
+	}{
+		{"Zebra First", "zebra", 10},
+		{"Alpha Third", "alpha", 30},
+		{"Middle Second", "middle", 20},
+	} {
+		if _, err := posts.Create(PostInput{
+			Title:     tc.title,
+			Slug:      tc.slug,
+			PostType:  "page",
+			Status:    "published",
+			ParentID:  root.ID,
+			SortOrder: tc.order,
+		}); err != nil {
+			t.Fatalf("create child %s: %v", tc.slug, err)
+		}
+	}
+
+	children, err := posts.ListChildPages(root.ID, "sort_order")
+	if err != nil {
+		t.Fatalf("ListChildPages: %v", err)
+	}
+	if len(children) != 3 {
+		t.Fatalf("expected 3 children, got %d", len(children))
+	}
+	if children[0].Title != "Zebra First" || children[1].Title != "Middle Second" || children[2].Title != "Alpha Third" {
+		t.Fatalf("unexpected sort_order result: %q, %q, %q", children[0].Title, children[1].Title, children[2].Title)
+	}
+
+	// Update sort_order and verify persistence
+	updated, err := posts.Update(children[2].ID, PostInput{
+		Title:     children[2].Title,
+		Slug:      "alpha",
+		PostType:  "page",
+		Status:    "published",
+		ParentID:  root.ID,
+		SortOrder: 1,
+	})
+	if err != nil {
+		t.Fatalf("update child: %v", err)
+	}
+	if updated.SortOrder != 1 {
+		t.Fatalf("expected SortOrder=1, got %d", updated.SortOrder)
+	}
+	children, err = posts.ListChildPages(root.ID, "sort_order")
+	if err != nil || children[0].Title != "Alpha Third" {
+		t.Fatalf("expected Alpha Third first after update, got %v (err=%v)", children[0].Title, err)
+	}
+
+	// ParseEmbedAllowedHosts normalization & validation
+	hosts := ParseEmbedAllowedHosts(" https://www.Docswell.com/s/foo , docswell.com:443\ninvalid host\n*.evil.com\nwww.docswell.com ")
+	if len(hosts) != 2 || hosts[0] != "www.docswell.com" || hosts[1] != "docswell.com" {
+		t.Fatalf("ParseEmbedAllowedHosts = %#v", hosts)
+	}
+
+	embedDoc := `{"type":"doc","content":[{"type":"embed","attrs":{"url":"https://www.docswell.com/s/test","html":"<iframe src=\"https://www.docswell.com/slide/123/embed\"></iframe>"}}]}`
+	defaultRenderer := NewTiptapRenderer(nil)
+	if out := defaultRenderer.Render(embedDoc); strings.Contains(out, "<iframe") {
+		t.Errorf("expected unconfigured host iframe to be blocked, got: %s", out)
+	}
+	customRenderer := NewTiptapRenderer(nil)
+	customRenderer.ExtraEmbedHosts = hosts
+	if out := customRenderer.Render(embedDoc); !strings.Contains(out, `<iframe src="https://www.docswell.com/slide/123/embed"`) {
+		t.Errorf("expected configured host iframe to render, got: %s", out)
+	}
+}
