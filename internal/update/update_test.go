@@ -118,6 +118,7 @@ func TestUpdaterCheckApplyAndRollback(t *testing.T) {
 
 	upd := NewUpdater(cfg)
 	upd.HTTPClient = srv.Client()
+	upd.AllowInsecureHTTP = true
 	upd.Platform = "linux/amd64"
 
 	check, err := upd.CheckLatest(context.Background(), "")
@@ -283,6 +284,7 @@ func TestUpdaterGitHubReleaseTarGzWithoutMinisignAndFullRollback(t *testing.T) {
 
 	upd := NewUpdater(cfg)
 	upd.HTTPClient = srv.Client()
+	upd.AllowInsecureHTTP = true
 	upd.Platform = "linux/amd64"
 
 	check, err := upd.CheckLatest(context.Background(), "")
@@ -401,6 +403,7 @@ func TestUpdaterAssetFailurePreservesBinaryAndPrev(t *testing.T) {
 	}
 	upd := NewUpdater(cfg)
 	upd.HTTPClient = srv.Client()
+	upd.AllowInsecureHTTP = true
 	upd.Platform = "linux/amd64"
 
 	check, err := upd.CheckLatest(context.Background(), "")
@@ -472,6 +475,7 @@ func TestUpdaterGitHubReleaseFCGIZipAndChecksumMismatch(t *testing.T) {
 	}
 	upd := NewUpdater(cfg)
 	upd.HTTPClient = srv.Client()
+	upd.AllowInsecureHTTP = true
 	upd.Platform = "linux/amd64"
 
 	check, err := upd.CheckLatest(context.Background(), "")
@@ -537,5 +541,62 @@ func TestIsNewerVersion(t *testing.T) {
 		if got := isNewerVersion(tc.cur, tc.latest); got != tc.want {
 			t.Errorf("isNewerVersion(%q, %q) = %v, want %v", tc.cur, tc.latest, got, tc.want)
 		}
+	}
+}
+
+func TestMinisignKeyRotationAndUpdaterSecurityGuards(t *testing.T) {
+	pubA, privA, _ := ed25519.GenerateKey(rand.Reader)
+	pubB, privB, _ := ed25519.GenerateKey(rand.Reader)
+	keyIDA := [8]byte{1, 1, 1, 1, 1, 1, 1, 1}
+	keyIDB := [8]byte{2, 2, 2, 2, 2, 2, 2, 2}
+	pubAStr := FormatMinisignPublicKey(pubA, keyIDA)
+	pubBStr := FormatMinisignPublicKey(pubB, keyIDB)
+
+	payload := []byte("release-payload-v2")
+	sigA := SignMinisign(privA, keyIDA, payload, true, "v2.0.0")
+	sigB := SignMinisign(privB, keyIDB, payload, true, "v2.0.0")
+
+	// Keyring with [KeyA, KeyB] accepts signatures from BOTH keys (zero-downtime rotation)
+	keyring := []string{pubAStr, pubBStr}
+	if _, _, err := VerifyMinisignAny(keyring, sigA, payload); err != nil {
+		t.Fatalf("expected KeyA signature to verify in keyring: %v", err)
+	}
+	if _, _, err := VerifyMinisignAny(keyring, sigB, payload); err != nil {
+		t.Fatalf("expected KeyB signature to verify in keyring: %v", err)
+	}
+	// After retiring KeyA, only KeyB is accepted
+	if _, _, err := VerifyMinisignAny([]string{pubBStr}, sigA, payload); err == nil {
+		t.Fatal("expected retired KeyA signature to be rejected")
+	}
+
+	// Plain HTTP URL must be rejected when AllowInsecureHTTP is false
+	upd := NewUpdater(&core.Config{})
+	if _, err := upd.CheckLatest(context.Background(), "http://example.com/manifest.json"); err == nil || !strings.Contains(err.Error(), "https://") {
+		t.Fatalf("expected plain HTTP rejection, got: %v", err)
+	}
+
+	// Downgrade must be rejected by Apply
+	if _, err := upd.Apply(context.Background(), &CheckResult{
+		CurrentVersion: "1.0.0",
+		LatestVersion:  "0.9.0",
+		Asset:          Asset{URL: "https://example.com/bin"},
+	}, "", filepath.Join(t.TempDir(), "bin")); err == nil || !strings.Contains(err.Error(), "downgrade") {
+		t.Fatalf("expected downgrade rejection, got: %v", err)
+	}
+
+	// Unverified release (no minisign AND no sha256) must be refused
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("unsigned-bin"))
+	}))
+	defer srv.Close()
+	updUnv := NewUpdater(&core.Config{})
+	updUnv.HTTPClient = srv.Client()
+	updUnv.AllowInsecureHTTP = true
+	if _, err := updUnv.Apply(context.Background(), &CheckResult{
+		CurrentVersion: "0.1.0",
+		LatestVersion:  "0.2.0",
+		Asset:          Asset{URL: srv.URL + "/bin"},
+	}, "", filepath.Join(t.TempDir(), "bin")); err == nil || !strings.Contains(err.Error(), "unverified") {
+		t.Fatalf("expected unverified update rejection, got: %v", err)
 	}
 }
