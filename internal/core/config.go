@@ -3,7 +3,9 @@ package core
 import (
 	"crypto/rand"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -15,31 +17,41 @@ var Version = "0.1.0-dev"
 // Config holds runtime configuration loaded from config.json and environment variables.
 // Environment variables always override values from config.json.
 type Config struct {
-	AppEnv            string `json:"app_env"`
-	AppDebug          bool   `json:"app_debug"`
-	AppURL            string `json:"app_url"`
-	AppBasePath       string `json:"app_base_path"`
-	AppKey            string `json:"app_key"`
-	SessionSecret     string `json:"session_secret"`
-	DBDriver          string `json:"db_driver"`
-	DBSQLitePath      string `json:"db_sqlite_path"`
-	DBHost            string `json:"db_host"`
-	DBPort            int    `json:"db_port"`
-	DBDatabase        string `json:"db_database"`
-	DBUsername        string `json:"db_username"`
-	DBPassword        string `json:"db_password"`
-	DBURL             string `json:"db_url"`
-	DBAuthToken       string `json:"db_auth_token"`
-	UpdateManifestURL string `json:"update_manifest_url"`
-	UpdatePublicKey   string `json:"update_public_key"`
-	RootDir           string `json:"-"`
-	DataDir           string `json:"data_dir"`
-	PublicDir         string `json:"public_dir"`
-	ThemesDir         string `json:"themes_dir"`
-	PluginsDir        string `json:"plugins_dir"`
-	EmbedsDir         string `json:"embeds_dir"`
-	UploadMaxBytes    int64  `json:"upload_max_bytes"`
-	SkipStartupInit   bool   `json:"skip_startup_init"`
+	AppEnv            string   `json:"app_env,omitempty"`
+	AppDebug          bool     `json:"app_debug,omitempty"`
+	AppURL            string   `json:"app_url,omitempty"`
+	AppBasePath       string   `json:"app_base_path,omitempty"`
+	AppKey            string   `json:"app_key,omitempty"`
+	SessionSecret     string   `json:"session_secret,omitempty"`
+	DBDriver          string   `json:"db_driver,omitempty"`
+	DBSQLitePath      string   `json:"db_sqlite_path,omitempty"`
+	DBHost            string   `json:"db_host,omitempty"`
+	DBPort            int      `json:"db_port,omitempty"`
+	DBDatabase        string   `json:"db_database,omitempty"`
+	DBUsername        string   `json:"db_username,omitempty"`
+	DBPassword        string   `json:"db_password,omitempty"`
+	DBURL             string   `json:"db_url,omitempty"`
+	DBAuthToken       string   `json:"db_auth_token,omitempty"`
+	UpdateManifestURL string   `json:"update_manifest_url,omitempty"`
+	UpdatePublicKey   string   `json:"update_public_key,omitempty"`
+	UpdatePublicKeys  []string `json:"update_public_keys,omitempty"`
+	TrustedProxies    []string `json:"trusted_proxies,omitempty"`
+	RootDir           string   `json:"-"`
+	DataDir           string   `json:"data_dir,omitempty"`
+	PublicDir         string   `json:"public_dir,omitempty"`
+	ThemesDir         string   `json:"themes_dir,omitempty"`
+	PluginsDir        string   `json:"plugins_dir,omitempty"`
+	EmbedsDir         string   `json:"embeds_dir,omitempty"`
+	UploadMaxBytes    int64    `json:"upload_max_bytes,omitempty"`
+	SkipStartupInit   bool     `json:"skip_startup_init,omitempty"`
+}
+
+// pointerConfig is written to <RootDir>/config.json when secrets & full config live
+// safely in an external DataDir outside the webroot. It contains NO secrets.
+type pointerConfig struct {
+	DataDir         string `json:"data_dir"`
+	AppBasePath     string `json:"app_base_path,omitempty"`
+	SkipStartupInit bool   `json:"skip_startup_init,omitempty"`
 }
 
 // DefaultConfig returns sensible defaults rooted at rootDir.
@@ -78,28 +90,59 @@ func DefaultConfig(rootDir string) *Config {
 	}
 }
 
-// LoadConfig loads configuration from rootDir/config.json (if present) and applies
-// environment variable overrides and optional explicit dataDir override.
+// LoadConfig loads configuration using a two-tier lookup that keeps backward compatibility:
+//  1. Explicit TYPEDOCK_CONFIG file (if set), else <RootDir>/config.json (may be a secret-free pointer or legacy full config)
+//  2. Resolve DataDir (taking dataDirOverride / TYPEDOCK_DATA_DIR into account)
+//  3. <DataDir>/config.json (authoritative full config with DB credentials, safely outside webroot)
+//  4. Environment variable overrides
+//  5. <DataDir>/.secrets.json for AppKey / SessionSecret fallback
 func LoadConfig(rootDir, dataDirOverride string) (*Config, error) {
 	cfg := DefaultConfig(rootDir)
 
-	cfgPath := filepath.Join(cfg.RootDir, "config.json")
-	if raw, err := os.ReadFile(cfgPath); err == nil {
+	primaryCfgPath := strings.TrimSpace(os.Getenv("TYPEDOCK_CONFIG"))
+	if primaryCfgPath == "" {
+		primaryCfgPath = filepath.Join(cfg.RootDir, "config.json")
+	}
+	if raw, err := os.ReadFile(primaryCfgPath); err == nil {
 		if err := json.Unmarshal(raw, cfg); err != nil {
 			return nil, err
 		}
 	}
 
+	// Determine effective DataDir before checking <DataDir>/config.json
 	if dataDirOverride != "" {
-		absData, err := filepath.Abs(dataDirOverride)
-		if err == nil {
+		if absData, err := filepath.Abs(dataDirOverride); err == nil {
 			cfg.DataDir = absData
 		} else {
 			cfg.DataDir = dataDirOverride
 		}
-		if os.Getenv("DB_SQLITE_PATH") == "" {
-			cfg.DBSQLitePath = filepath.Join(cfg.DataDir, "cms.db")
+	} else if v := strings.TrimSpace(os.Getenv("TYPEDOCK_DATA_DIR")); v != "" {
+		cfg.DataDir = v
+	}
+	if !filepath.IsAbs(cfg.DataDir) {
+		cfg.DataDir = filepath.Join(cfg.RootDir, cfg.DataDir)
+	}
+
+	// Tier 2: load authoritative <DataDir>/config.json if present and distinct from primaryCfgPath
+	dataCfgPath := filepath.Join(cfg.DataDir, "config.json")
+	if filepath.Clean(dataCfgPath) != filepath.Clean(primaryCfgPath) {
+		if raw, err := os.ReadFile(dataCfgPath); err == nil {
+			if err := json.Unmarshal(raw, cfg); err != nil {
+				return nil, fmt.Errorf("parse %s: %w", dataCfgPath, err)
+			}
+			// Re-apply explicit dataDirOverride if caller passed one
+			if dataDirOverride != "" {
+				if absData, err := filepath.Abs(dataDirOverride); err == nil {
+					cfg.DataDir = absData
+				} else {
+					cfg.DataDir = dataDirOverride
+				}
+			}
 		}
+	}
+
+	if dataDirOverride != "" && os.Getenv("DB_SQLITE_PATH") == "" {
+		cfg.DBSQLitePath = filepath.Join(cfg.DataDir, "cms.db")
 	}
 
 	// Environment overrides
@@ -158,6 +201,12 @@ func LoadConfig(rootDir, dataDirOverride string) (*Config, error) {
 	if v := os.Getenv("UPDATE_PUBLIC_KEY"); v != "" {
 		cfg.UpdatePublicKey = v
 	}
+	if v := strings.TrimSpace(os.Getenv("UPDATE_PUBLIC_KEYS")); v != "" {
+		cfg.UpdatePublicKeys = splitCSVOrLines(v)
+	}
+	if v := strings.TrimSpace(os.Getenv("TRUSTED_PROXIES")); v != "" {
+		cfg.TrustedProxies = splitCSVOrLines(v)
+	}
 	if v := os.Getenv("TYPEDOCK_DATA_DIR"); v != "" && dataDirOverride == "" {
 		cfg.DataDir = v
 		if os.Getenv("DB_SQLITE_PATH") == "" {
@@ -198,7 +247,7 @@ func LoadConfig(rootDir, dataDirOverride string) (*Config, error) {
 	} else if !filepath.IsAbs(cfg.EmbedsDir) {
 		cfg.EmbedsDir = filepath.Join(cfg.RootDir, cfg.EmbedsDir)
 	}
-	if cfg.DBSQLitePath == "" {
+	if cfg.DBSQLitePath == "" || (cfg.DBDriver == "sqlite" && filepath.Dir(cfg.DBSQLitePath) == filepath.Join(cfg.RootDir, "storage") && cfg.DataDir != filepath.Join(cfg.RootDir, "storage")) {
 		cfg.DBSQLitePath = filepath.Join(cfg.DataDir, "cms.db")
 	} else if !filepath.IsAbs(cfg.DBSQLitePath) && cfg.DBSQLitePath != ":memory:" && !strings.HasPrefix(cfg.DBSQLitePath, "file:") {
 		cfg.DBSQLitePath = filepath.Join(cfg.RootDir, cfg.DBSQLitePath)
@@ -208,23 +257,40 @@ func LoadConfig(rootDir, dataDirOverride string) (*Config, error) {
 		loadOrPersistSecrets(cfg)
 	}
 
+	ConfigureTrustedProxies(cfg.TrustedProxies)
+
 	return cfg, nil
 }
 
+func splitCSVOrLines(raw string) []string {
+	var out []string
+	for _, part := range strings.FieldsFunc(raw, func(r rune) bool {
+		return r == ',' || r == '\n' || r == '\r'
+	}) {
+		if s := strings.TrimSpace(part); s != "" {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
 // EnsureDirs creates required runtime directories.
+// Private runtime directories under DataDir use 0700; public uploads uses 0755.
 func (c *Config) EnsureDirs() error {
-	dirs := []string{
+	privateDirs := []string{
 		c.DataDir,
 		filepath.Join(c.DataDir, "cache"),
 		filepath.Join(c.DataDir, "logs"),
 		filepath.Join(c.DataDir, "sessions"),
 		filepath.Join(c.DataDir, "backups"),
-		filepath.Join(c.PublicDir, "uploads"),
 	}
-	for _, d := range dirs {
-		if err := os.MkdirAll(d, 0o755); err != nil {
+	for _, d := range privateDirs {
+		if err := os.MkdirAll(d, 0o700); err != nil {
 			return err
 		}
+	}
+	if err := os.MkdirAll(filepath.Join(c.PublicDir, "uploads"), 0o755); err != nil {
+		return err
 	}
 	return nil
 }
@@ -242,8 +308,18 @@ func (c *Config) BackupsDir() string {
 // GenerateKey returns a 256-bit random key formatted as "base64:<encoded>".
 func GenerateKey() string {
 	b := make([]byte, 32)
-	_, _ = rand.Read(b)
+	if _, err := rand.Read(b); err != nil {
+		panic(fmt.Sprintf("crypto/rand failed: %v", err))
+	}
 	return "base64:" + base64.StdEncoding.EncodeToString(b)
+}
+
+func randomHex(nBytes int) string {
+	b := make([]byte, nBytes)
+	if _, err := rand.Read(b); err != nil {
+		panic(fmt.Sprintf("crypto/rand failed: %v", err))
+	}
+	return hex.EncodeToString(b)
 }
 
 type persistedSecrets struct {
@@ -279,25 +355,112 @@ func loadOrPersistSecrets(cfg *Config) {
 		}
 	}
 	if changed && cfg.DataDir != "" {
-		_ = os.MkdirAll(cfg.DataDir, 0o755)
+		_ = os.MkdirAll(cfg.DataDir, 0o700)
 		if b, err := json.MarshalIndent(stored, "", "  "); err == nil {
-			_ = os.WriteFile(secPath, b, 0o600)
+			_ = writeFileAtomic(secPath, b, 0o600)
 		}
 	}
 }
 
-// WriteConfig persists cfg to path (typically <RootDir>/config.json) with mode 0600.
+func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
+	dir := filepath.Dir(path)
+	// Use dot-prefixed random temp file so Apache/Nginx dotfile rules always deny access during write
+	f, err := os.CreateTemp(dir, ".config-tmp-*")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	if err := f.Chmod(perm); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
+}
+
+// WriteConfig persists cfg to path with mode 0600 atomically.
 func WriteConfig(path string, cfg *Config) error {
 	b, err := json.MarshalIndent(cfg, "", "  ")
 	if err != nil {
 		return err
 	}
 	b = append(b, '\n')
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, b, 0o600); err != nil {
+	return writeFileAtomic(path, b, 0o600)
+}
+
+// WriteSplitConfig persists all secrets and database credentials into <cfg.DataDir>/config.json
+// (outside webroot when external storage is used), and writes ONLY a secret-free pointer
+// (data_dir, app_base_path, skip_startup_init) to <rootDir>/config.json when rootDir is
+// inside public_html or coincides with PublicDir.
+func WriteSplitConfig(rootDir string, cfg *Config) error {
+	if err := os.MkdirAll(cfg.DataDir, 0o700); err != nil {
 		return err
 	}
-	return os.Rename(tmp, path)
+	// Write authoritative full config into DataDir/config.json (excluding app_key/session_secret
+	// duplication is avoided if stored in .secrets.json, or kept safely inside 0700 DataDir)
+	dataCfgPath := filepath.Join(cfg.DataDir, "config.json")
+	if err := WriteConfig(dataCfgPath, cfg); err != nil {
+		return err
+	}
+
+	rootCfgPath := filepath.Join(rootDir, "config.json")
+	if filepath.Clean(rootCfgPath) == filepath.Clean(dataCfgPath) {
+		return nil
+	}
+
+	// Write secret-free pointer to RootDir/config.json so FastCGI/CGI workers find DataDir
+	// without ever placing DB passwords, tokens, or encryption keys under public_html.
+	ptr := pointerConfig{
+		DataDir:         cfg.DataDir,
+		AppBasePath:     cfg.AppBasePath,
+		SkipStartupInit: cfg.SkipStartupInit,
+	}
+	b, err := json.MarshalIndent(ptr, "", "  ")
+	if err != nil {
+		return err
+	}
+	b = append(b, '\n')
+	return writeFileAtomic(rootCfgPath, b, 0o600)
+}
+
+// HasExposedRootSecrets reports whether <RootDir>/config.json resides in a web-accessible
+// directory (PublicDir == RootDir or inside public_html) and currently contains sensitive
+// credentials (app_key, session_secret, db_password, db_url, db_auth_token).
+func (c *Config) HasExposedRootSecrets() bool {
+	if c == nil || c.RootDir == "" {
+		return false
+	}
+	inWebRoot := filepath.Clean(c.RootDir) == filepath.Clean(c.PublicDir) || IsUnderPublicHTML(c.RootDir)
+	if !inWebRoot {
+		return false
+	}
+	raw, err := os.ReadFile(filepath.Join(c.RootDir, "config.json"))
+	if err != nil {
+		return false
+	}
+	var probe Config
+	if err := json.Unmarshal(raw, &probe); err != nil {
+		return false
+	}
+	return probe.AppKey != "" || probe.SessionSecret != "" || probe.DBPassword != "" || probe.DBURL != "" || probe.DBAuthToken != ""
 }
 
 // IsUnderPublicHTML returns true if path resides inside a public_html / htdocs / www directory.
@@ -349,7 +512,7 @@ func CheckDirWritable(dir string) bool {
 			if !fi.IsDir() {
 				return false
 			}
-			probe := filepath.Join(cur, ".td-write-probe-"+GenerateKey()[:8])
+			probe := filepath.Join(cur, ".td-write-probe-"+randomHex(8))
 			if err := os.WriteFile(probe, []byte("ok"), 0o600); err != nil {
 				return false
 			}
