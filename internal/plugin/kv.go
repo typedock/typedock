@@ -134,17 +134,49 @@ func (kv *PluginKV) Set(ctx context.Context, key, value string) error {
 		kv.slug, key, value, now,
 	)
 	if err != nil {
-		// Handle concurrent insert race gracefully with a final update.
-		if _, updErr := kv.db.ExecContext(
+		// Only retry with UPDATE when INSERT failed due to a genuine duplicate-key race.
+		if !isDuplicateKeyError(err) {
+			return err
+		}
+		updRes, updErr := kv.db.ExecContext(
 			ctx,
 			`UPDATE plugin_kv SET v = ?, updated_at = ? WHERE plugin_slug = ? AND k = ?`,
 			value, now, kv.slug, key,
-		); updErr == nil {
+		)
+		if updErr != nil {
+			return updErr
+		}
+		if n, raErr := updRes.RowsAffected(); raErr == nil && n > 0 {
+			return nil
+		}
+		// MySQL may report 0 affected rows when the concurrent insert already stored
+		// the exact same value and timestamp; confirm persistence explicitly.
+		var persisted string
+		if checkErr := kv.db.QueryRowContext(
+			ctx,
+			`SELECT v FROM plugin_kv WHERE plugin_slug = ? AND k = ? LIMIT 1`,
+			kv.slug, key,
+		).Scan(&persisted); checkErr == nil && persisted == value {
 			return nil
 		}
 		return err
 	}
 	return nil
+}
+
+// isDuplicateKeyError reports whether err represents a unique / primary-key conflict
+// across SQLite, libSQL, PostgreSQL, and MySQL drivers.
+func isDuplicateKeyError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "unique constraint failed") ||
+		strings.Contains(msg, "primary key constraint failed") ||
+		strings.Contains(msg, "duplicate key value violates unique constraint") ||
+		strings.Contains(msg, "sqlstate 23505") ||
+		strings.Contains(msg, "duplicate entry") ||
+		strings.Contains(msg, "error 1062")
 }
 
 // Delete removes key from this plugin's namespace and reports whether a row was deleted.
@@ -198,7 +230,7 @@ func (kv *PluginKV) ListWithOptions(ctx context.Context, opts KVListOptions) ([]
 	args := []any{kv.slug}
 
 	if opts.Prefix != "" {
-		conds = append(conds, `k LIKE ? ESCAPE '\'`)
+		conds = append(conds, `k LIKE ? ESCAPE '!'`)
 		args = append(args, escapeLikePrefix(opts.Prefix)+"%")
 	}
 	if opts.Cursor != "" {
@@ -235,8 +267,8 @@ func (kv *PluginKV) ListWithOptions(ctx context.Context, opts KVListOptions) ([]
 }
 
 func escapeLikePrefix(s string) string {
-	s = strings.ReplaceAll(s, `\`, `\\`)
-	s = strings.ReplaceAll(s, `%`, `\%`)
-	s = strings.ReplaceAll(s, `_`, `\_`)
+	s = strings.ReplaceAll(s, `!`, `!!`)
+	s = strings.ReplaceAll(s, `%`, `!%`)
+	s = strings.ReplaceAll(s, `_`, `!_`)
 	return s
 }

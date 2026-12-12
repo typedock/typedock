@@ -1,7 +1,9 @@
 package db
 
 import (
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/url"
 	"strconv"
@@ -696,7 +698,11 @@ func migrateLegacyPluginTablesToKV(d *DB) error {
 	now := core.NowUTC()
 
 	// 1. Legacy redirect plugin rules -> plugin_slug="redirect", key="rule:<id>"
-	for _, r := range readLegacyTableRows(d, "plugin_redirect_rules") {
+	redirectRows, err := readLegacyTableRows(d, "plugin_redirect_rules")
+	if err != nil {
+		return fmt.Errorf("read legacy plugin_redirect_rules: %w", err)
+	}
+	for _, r := range redirectRows {
 		id := strings.TrimSpace(r["id"])
 		if id == "" {
 			id = core.NewID()
@@ -726,7 +732,11 @@ func migrateLegacyPluginTablesToKV(d *DB) error {
 	}
 
 	// 2. Legacy form plugin definitions -> plugin_slug="form", key="form:<slug>"
-	for _, r := range readLegacyTableRows(d, "plugin_form_forms") {
+	formRows, err := readLegacyTableRows(d, "plugin_form_forms")
+	if err != nil {
+		return fmt.Errorf("read legacy plugin_form_forms: %w", err)
+	}
+	for _, r := range formRows {
 		slug := strings.TrimSpace(r["slug"])
 		if slug == "" {
 			continue
@@ -761,7 +771,11 @@ func migrateLegacyPluginTablesToKV(d *DB) error {
 	}
 
 	// 3. Legacy form plugin submissions -> plugin_slug="form", key="sub:<created_at>:<id>"
-	for _, r := range readLegacyTableRows(d, "plugin_form_submissions") {
+	submissionRows, err := readLegacyTableRows(d, "plugin_form_submissions")
+	if err != nil {
+		return fmt.Errorf("read legacy plugin_form_submissions: %w", err)
+	}
+	for _, r := range submissionRows {
 		id := strings.TrimSpace(r["id"])
 		if id == "" {
 			id = core.NewID()
@@ -787,16 +801,48 @@ func migrateLegacyPluginTablesToKV(d *DB) error {
 	return nil
 }
 
-func readLegacyTableRows(d *DB, table string) []map[string]string {
+func legacyTableExists(d *DB, table string) (bool, error) {
+	var query string
+	switch d.Driver {
+	case "postgres":
+		query = `SELECT 1 FROM information_schema.tables WHERE table_schema = current_schema() AND table_name = ? LIMIT 1`
+	case "mysql":
+		query = `SELECT 1 FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = ? LIMIT 1`
+	default:
+		query = `SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ? LIMIT 1`
+	}
+	var exists int
+	err := d.QueryRow(query, table).Scan(&exists)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func readLegacyTableRows(d *DB, table string) ([]map[string]string, error) {
+	exists, err := legacyTableExists(d, table)
+	if err != nil {
+		return nil, err
+	}
+	if !exists {
+		return nil, nil
+	}
+
 	rows, err := d.Query("SELECT * FROM " + table)
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	defer rows.Close()
 
 	cols, err := rows.Columns()
-	if err != nil || len(cols) == 0 {
-		return nil
+	if err != nil {
+		return nil, err
+	}
+	if len(cols) == 0 {
+		return nil, nil
 	}
 	var out []map[string]string
 	for rows.Next() {
@@ -806,7 +852,7 @@ func readLegacyTableRows(d *DB, table string) []map[string]string {
 			ptrs[i] = &raw[i]
 		}
 		if err := rows.Scan(ptrs...); err != nil {
-			continue
+			return nil, err
 		}
 		rec := make(map[string]string, len(cols))
 		for i, c := range cols {
@@ -814,7 +860,10 @@ func readLegacyTableRows(d *DB, table string) []map[string]string {
 		}
 		out = append(out, rec)
 	}
-	return out
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 func legacyValToString(v any) string {
@@ -849,8 +898,12 @@ func insertPluginKVIfMissing(d *DB, slug, key string, val any, updatedAt string)
 		return nil
 	}
 	var exists int
-	if err := d.QueryRow(`SELECT 1 FROM plugin_kv WHERE plugin_slug = ? AND k = ? LIMIT 1`, slug, key).Scan(&exists); err == nil && exists == 1 {
+	err := d.QueryRow(`SELECT 1 FROM plugin_kv WHERE plugin_slug = ? AND k = ? LIMIT 1`, slug, key).Scan(&exists)
+	if err == nil && exists == 1 {
 		return nil
+	}
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
 	}
 	encoded, err := json.Marshal(val)
 	if err != nil {

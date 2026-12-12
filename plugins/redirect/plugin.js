@@ -1,6 +1,8 @@
 function boot(ctx) {
   var RULE_PREFIX = "rule:";
   var MAX_RULES = 500;
+  var KV_PAGE_SIZE = 500;
+  var MAX_LOAD_PAGES = 20;
   var MAX_REGEX_LEN = 256;
 
   function esc(s) {
@@ -138,15 +140,29 @@ function boot(ctx) {
   }
 
   function loadRules() {
-    var entries = ctx.kv.list({ prefix: RULE_PREFIX, limit: MAX_RULES });
     var rules = [];
-    for (var i = 0; i < entries.length; i++) {
-      try {
-        var r = JSON.parse(entries[i].value || "{}");
-        if (r && r.id && r.source_path) {
-          rules.push(r);
-        }
-      } catch (e) {}
+    var cursor = "";
+    for (var page = 0; page < MAX_LOAD_PAGES; page++) {
+      var opts = { prefix: RULE_PREFIX, limit: KV_PAGE_SIZE };
+      if (cursor) {
+        opts.cursor = cursor;
+      }
+      var entries = ctx.kv.list(opts);
+      if (!entries || entries.length === 0) {
+        break;
+      }
+      for (var i = 0; i < entries.length; i++) {
+        try {
+          var r = JSON.parse(entries[i].value || "{}");
+          if (r && r.id && r.source_path) {
+            rules.push(r);
+          }
+        } catch (e) {}
+      }
+      if (entries.length < KV_PAGE_SIZE) {
+        break;
+      }
+      cursor = entries[entries.length - 1].key;
     }
     return rules;
   }

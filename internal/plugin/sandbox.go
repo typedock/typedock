@@ -1586,8 +1586,5 @@ func isAllowedPluginResponseHeader(name string) bool {
 		"host":
 		return false
 	}
-	if strings.HasPrefix(lk, "access-control-") {
-		return false
-	}
-	return true
+	return !strings.HasPrefix(lk, "access-control-")
 }

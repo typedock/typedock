@@ -2,6 +2,7 @@ package db
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/typedock/typedock/internal/core"
@@ -195,5 +196,61 @@ func TestValidateLibSQLBaseURL(t *testing.T) {
 		if _, err := validateLibSQLBaseURL(configured, badURL); err == nil {
 			t.Errorf("expected %q to be rejected", badURL)
 		}
+	}
+}
+
+func TestMigrateLegacyPluginTablesFailsOnReadErrorAndRetries(t *testing.T) {
+	cfg := core.DefaultConfig(t.TempDir())
+	cfg.DBSQLitePath = ":memory:"
+	d, err := Open(cfg)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer d.Close()
+
+	// Create a real legacy table, insert a row, then attach a virtual generated column whose evaluation
+	// fails on SELECT * so readLegacyTableRows hits a genuine DB read error.
+	if _, err := d.Exec(`CREATE TABLE plugin_redirect_rules (id TEXT PRIMARY KEY, source_path TEXT NOT NULL, target_url TEXT NOT NULL, status_code INTEGER NOT NULL DEFAULT 301, is_regex INTEGER NOT NULL DEFAULT 0, hits INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL)`); err != nil {
+		t.Fatalf("create legacy table: %v", err)
+	}
+	if _, err := d.Exec(`INSERT INTO plugin_redirect_rules (id, source_path, target_url, status_code, is_regex, hits, created_at) VALUES ('r1', '/old', '/new', 301, 0, 1, '2026-01-01T00:00:00Z')`); err != nil {
+		t.Fatalf("insert legacy row: %v", err)
+	}
+	if _, err := d.Exec(`ALTER TABLE plugin_redirect_rules ADD COLUMN broken TEXT GENERATED ALWAYS AS (json_extract('{malformed', '$')) VIRTUAL`); err != nil {
+		t.Fatalf("add broken generated column: %v", err)
+	}
+
+	if _, err := d.Migrate(); err == nil {
+		t.Fatal("expected Migrate() to fail when reading an existing legacy table errors")
+	}
+
+	var applied int
+	if err := d.QueryRow(`SELECT COUNT(*) FROM migrations WHERE version = '20240001000029'`).Scan(&applied); err != nil {
+		t.Fatalf("check migrations table: %v", err)
+	}
+	if applied != 0 {
+		t.Fatalf("expected migration 20240001000029 NOT to be recorded after read failure, got count=%d", applied)
+	}
+
+	// Restore readable legacy table and retry Migrate() -> must succeed and copy the row.
+	if _, err := d.Exec(`DROP TABLE plugin_redirect_rules`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Exec(`CREATE TABLE plugin_redirect_rules (id TEXT PRIMARY KEY, source_path TEXT NOT NULL, target_url TEXT NOT NULL, status_code INTEGER NOT NULL DEFAULT 301, is_regex INTEGER NOT NULL DEFAULT 0, hits INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Exec(`INSERT INTO plugin_redirect_rules (id, source_path, target_url, status_code, is_regex, hits, created_at) VALUES ('r1', '/old', '/new', 301, 0, 4, '2026-01-01T00:00:00Z')`); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := d.Migrate(); err != nil {
+		t.Fatalf("retry Migrate() after restoring readable legacy table failed: %v", err)
+	}
+	var ruleRaw string
+	if err := d.QueryRow(`SELECT v FROM plugin_kv WHERE plugin_slug = 'redirect' AND k = 'rule:r1'`).Scan(&ruleRaw); err != nil {
+		t.Fatalf("expected migrated rule after retry: %v", err)
+	}
+	if !strings.Contains(ruleRaw, `"/old"`) || !strings.Contains(ruleRaw, `"/new"`) {
+		t.Fatalf("unexpected migrated rule payload: %s", ruleRaw)
 	}
 }

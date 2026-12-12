@@ -241,3 +241,50 @@ func TestUpdaterBundledPluginsZipAndFailurePreservesState(t *testing.T) {
 		t.Fatalf("zip plugin not installed: got %q", string(got))
 	}
 }
+
+func TestBundledFormAndRedirectUpgradeFromPreviousRelease(t *testing.T) {
+	// Ensure the actual bundled form and redirect manifests in this repo are strictly newer
+	// than the previous release's ctx.db()-based versions (form 1.1.0, redirect 1.0.0) so
+	// self-updates automatically replace old plugin.js implementations.
+	repoPluginsDir := filepath.Join("..", "..", "plugins")
+	archivePlugins := make(map[string]map[string][]byte)
+	for _, slug := range []string{"form", "redirect"} {
+		manifestBytes, err := os.ReadFile(filepath.Join(repoPluginsDir, slug, "plugin.json"))
+		if err != nil {
+			t.Fatalf("read repo %s/plugin.json: %v", slug, err)
+		}
+		jsBytes, err := os.ReadFile(filepath.Join(repoPluginsDir, slug, "plugin.js"))
+		if err != nil {
+			t.Fatalf("read repo %s/plugin.js: %v", slug, err)
+		}
+		archivePlugins[slug] = map[string][]byte{
+			"plugin.json": manifestBytes,
+			"plugin.js":   jsBytes,
+		}
+	}
+
+	localPluginsDir := filepath.Join(t.TempDir(), "plugins")
+	seedOld := func(slug, version string) {
+		dir := filepath.Join(localPluginsDir, slug)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "plugin.json"), []byte(`{"slug":"`+slug+`","version":"`+version+`","entry":"plugin.js"}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "plugin.js"), []byte(`function boot(ctx){ ctx.db(); }`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	seedOld("form", "1.1.0")
+	seedOld("redirect", "1.0.0")
+
+	selected, err := selectBundledPluginsToSync(localPluginsDir, archivePlugins)
+	if err != nil {
+		t.Fatalf("selectBundledPluginsToSync: %v", err)
+	}
+	want := []string{"form", "redirect"}
+	if !reflect.DeepEqual(selected, want) {
+		t.Fatalf("selectBundledPluginsToSync = %v, want %v (previous release plugins must be upgraded)", selected, want)
+	}
+}

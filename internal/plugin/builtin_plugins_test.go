@@ -2,6 +2,8 @@ package plugin
 
 import (
 	"bytes"
+	"context"
+	"fmt"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
@@ -563,5 +565,59 @@ func TestRedirectPluginCSVImportAndExport(t *testing.T) {
 	exportBody := rec.Body.String()
 	if rec.Code != http.StatusOK || !strings.HasPrefix(exportBody, "\uFEFFsource_path,target_url,status_code,is_regex") || !strings.Contains(exportBody, "/promo-2025,/campaigns/2027,308,0") {
 		t.Fatalf("unexpected export.csv: code=%d body=%q", rec.Code, exportBody)
+	}
+}
+
+func TestRedirectPluginPreservesMoreThan500LegacyRules(t *testing.T) {
+	mgr := setupRealPluginsTestEnv(t)
+	if err := mgr.Enable("redirect"); err != nil {
+		t.Fatalf("Enable redirect: %v", err)
+	}
+
+	// Seed 501 existing rules directly into plugin_kv (simulating legacy migration with >500 rules).
+	kv := NewPluginKV(mgr.DB, "redirect")
+	for i := 1; i <= 501; i++ {
+		id := fmt.Sprintf("legacy-%04d", i)
+		payload := fmt.Sprintf(
+			`{"id":%q,"source_path":"/legacy-%04d","target_url":"/dest-%04d","status_code":301,"is_regex":false,"hits":0,"created_at":"2026-01-01T00:00:00Z"}`,
+			id, i, i,
+		)
+		if err := kv.Set(context.Background(), "rule:"+id, payload); err != nil {
+			t.Fatalf("seed rule %d: %v", i, err)
+		}
+	}
+
+	handler := mgr.RedirectMiddleware()(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	for _, num := range []int{500, 501} {
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, fmt.Sprintf("/legacy-%04d", num), nil))
+		wantTarget := fmt.Sprintf("/dest-%04d", num)
+		if rec.Code != http.StatusMovedPermanently || rec.Header().Get("Location") != wantTarget {
+			t.Fatalf("rule %d: got status=%d loc=%q, want 301 %q", num, rec.Code, rec.Header().Get("Location"), wantTarget)
+		}
+	}
+
+	// CSV export must include all 501 rules (1 header + 501 data rows).
+	rec := httptest.NewRecorder()
+	mgr.HandleAdminFrame(rec, httptest.NewRequest(http.MethodGet, "/admin/plugins/redirect/_frame/export.csv", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("export.csv status=%d", rec.Code)
+	}
+	lines := strings.Split(strings.TrimSpace(rec.Body.String()), "\r\n")
+	if len(lines) != 502 {
+		t.Fatalf("export.csv lines = %d, want 502 (header + 501 rules)", len(lines))
+	}
+
+	// Creating a brand new rule beyond MAX_RULES is still blocked.
+	rec = httptest.NewRecorder()
+	mgr.HandleAdminFrame(rec, postForm("/admin/plugins/redirect/_frame/create", url.Values{
+		"source_path": {"/extra-502"},
+		"target_url":  {"/dest-502"},
+		"status_code": {"301"},
+	}))
+	if rec.Code != http.StatusFound || !strings.Contains(rec.Header().Get("Location"), "limit") {
+		t.Fatalf("expected create beyond 500 rules to be rejected with limit message, got %d %q", rec.Code, rec.Header().Get("Location"))
 	}
 }
