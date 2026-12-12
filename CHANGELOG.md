@@ -6,6 +6,26 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-12
+
+### Added
+- **Isolated Plugin KV Store & Legacy Data Migration** (#17, `internal/plugin/kv.go`, `internal/db/migrations.go`): Added quota-bounded, plugin-scoped `plugin_kv` storage (`ctx.kv.get`, `set`, `delete`, `list` with prefix filtering, reverse ordering, cursor pagination, portable `LIKE ... ESCAPE '!'`, and duplicate-key-only upsert retry) with DB migrations `20240001000028_CreatePluginKV` and retryable `20240001000029_MigrateLegacyPluginTablesToKV` to copy existing `form` and `redirect` records on upgrade.
+- **Two-Tier Split `config.json` & Exposure Warning** (#17, `internal/core/config.go`, `internal/admin/install.go`, `internal/admin/templates/dashboard.html`): Split runtime configuration so secrets (DB credentials, `app_key`, mail/storage secrets) can reside outside the web root in `<DataDir>/config.json` (`0600`) referenced by a secret-free pointer in `<RootDir>/config.json`, preserving explicitly configured SQLite paths and surfacing an Admin dashboard warning when secrets remain inside the web root.
+- **Multi-Key Minisign Keyring Rotation** (#17, `internal/update/minisign.go`, `internal/update/updater.go`, `build.sh`): Added support for verifying self-update archives against multiple trusted Minisign public keys (`UPDATE_PUBLIC_KEYS` / `-ldflags`) to enable zero-downtime signing key rotation.
+- **Redirect Plugin CSV Import & Export** (#17, `plugins/redirect/plugin.js`): Added CSV bulk import (file upload or pasted CSV, duplicate skip/overwrite modes, URL and regex validation) alongside full CSV export in the bundled `redirect` plugin.
+- **AST-Based Sanitizers, Rate Limiter & Trusted Proxy Controls** (#17, `internal/content/sanitize.go`, `internal/core/ratelimit.go`, `internal/core/request.go`, `internal/core/errors.go`): Added HTML/CSS/URL sanitizers (`SanitizeEmbedHTML`, `SanitizeCSS`, `SanitizeSafeURL`), environment-aware `PublicError`, in-memory IP rate limiting, and explicit `trusted_proxies` (`X-Forwarded-For` / `CF-Connecting-IP`) validation.
+
+### Changed
+- **Breaking (Plugins)**: Removed raw SQL access (`ctx.db()`, `internal/plugin/db_guard.go`, and `plugin.json` SQL `migrations`) from the JS plugin sandbox; JS plugins must now persist data via `ctx.kv`.
+- **Bundled Plugin Upgrades (`2.0.0`)**: Rewrote `plugins/form` and `plugins/redirect` onto `ctx.kv` and bumped both `plugin.json` versions to `2.0.0` so the self-updater automatically replaces legacy `ctx.db()` scripts on upgrade. `redirect` loads rules via cursor pagination so upgrades with >500 legacy rules remain active and exportable while retaining the 500-rule creation limit.
+- **Breaking (API & CLI)**: `GET /api/v1/manifest` now requires authentication; `/api/v1` and `/healthz` no longer expose version numbers or internal filesystem paths; `-cli seed` no longer uses a hardcoded default admin password.
+- **Safe Editor Embed & Bookmark Placeholders**: Replaced raw `innerHTML` preview rendering in `admin/src/editor/extensions/embed.js` and `bookmark.js` with safe placeholder cards and rebuilt `public/admin/dist/editor.bundle.js`.
+
+### Security
+- **Authentication, Sessions & Access Control** (#17, `internal/auth/`, `internal/admin/`, `internal/api/`): Encrypted TOTP secrets at rest with AES-256-GCM (maintaining transparent legacy plaintext compatibility), added TOTP replay protection, HMAC-signed pending 2FA setup tokens, password + TOTP re-verification on 2FA disable, 15-minute pending-2FA sessions with token rotation, session revocation on password/role changes, pre-parse CSRF cookie validation, fail-closed API key permissions, login/2FA IP rate limiting, installer TOCTOU protection, and `settings:manage` enforcement on `/admin/api/queue/tick`.
+- **Self-Updater, Mailer, Storage & Media Hardening** (#17, `internal/update/`, `internal/mail/`, `internal/db/`, `internal/storage/`, `internal/media/`): Blocked DB/UI overrides of updater trust anchors, enforced HTTPS and downgrade/decompression guards on updates, restricted `sendmail` binaries to an allowlist while rejecting `-`-prefixed recipients, added SMTP SSRF validation and removed silent STARTTLS downgrade, validated libSQL Hrana `base_url` and S3 redirects against SSRF, and added `image.DecodeConfig` dimension checks against decompression bombs.
+- **Plugin Sandbox & Content Sanitization** (#17, `internal/plugin/`, `internal/content/`, `internal/admin/`): Enforced symlink containment for plugin/theme paths, blocked undeclared capabilities and core component hijacking, stripped sensitive response headers from plugin routes, made iframe sanitization idempotent using `golang.org/x/net/html`, and consistently applied `content.embed_allowed_hosts` across admin post saves, autosaves, and revision restores.
+
 ## [0.3.2] - 2026-12-11
 
 ### Added
