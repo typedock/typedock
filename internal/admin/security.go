@@ -61,6 +61,15 @@ func (h *Handler) handleLogin2FAPost(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, core.URL(r.Context(), "/admin/dashboard"), http.StatusFound)
 		return
 	}
+	if !h.allowAuthRate(r, "2fa-login") {
+		w.WriteHeader(http.StatusTooManyRequests)
+		h.render(w, r, "login_2fa.html", "", map[string]any{
+			"email":        u.Email,
+			"hide_sidebar": true,
+			"error":        "Too many verification attempts. Please wait a moment and try again.",
+		})
+		return
+	}
 	if auth.IsUserLocked(u) {
 		h.Auth.DestroySession(w, r)
 		setFlash(w, r, "error", "Too many invalid 2FA attempts. Account temporarily locked. Please try again later.")
@@ -84,7 +93,9 @@ func (h *Handler) handleLogin2FAPost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = h.Auth.ClearLoginAttempts(u.ID)
-	_ = h.Auth.MarkSession2FAVerified(r)
+	if err := h.Auth.CompleteSession2FA(w, r); err != nil {
+		_ = h.Auth.MarkSession2FAVerified(r)
+	}
 	http.Redirect(w, r, core.URL(r.Context(), "/admin/dashboard"), http.StatusFound)
 }
 
@@ -94,19 +105,22 @@ func (h *Handler) buildTOTPViewData(u *auth.User) map[string]any {
 	}
 	_, enabled, _ := h.Auth.GetTOTPSecret(u.ID)
 	pendingSecret := ""
+	pendingSecretSig := ""
 	otpauthURI := ""
 	qrDataURI := ""
 	if !enabled {
 		pendingSecret, _ = auth.GenerateTOTPSecret()
+		pendingSecretSig = h.Auth.SignPendingTOTPSecret(u.ID, pendingSecret)
 		siteName := h.Site.GetString("site.name", "TypeDock")
 		otpauthURI = auth.TOTPAuthURI(siteName, u.Email, pendingSecret)
 		qrDataURI, _ = auth.TOTPQRCodeDataURI(otpauthURI)
 	}
 	return map[string]any{
-		"totp_enabled":   enabled,
-		"pending_secret": pendingSecret,
-		"otpauth_uri":    otpauthURI,
-		"qr_data_uri":    qrDataURI,
+		"totp_enabled":       enabled,
+		"pending_secret":     pendingSecret,
+		"pending_secret_sig": pendingSecretSig,
+		"otpauth_uri":        otpauthURI,
+		"qr_data_uri":        qrDataURI,
 	}
 }
 
@@ -127,11 +141,19 @@ func (h *Handler) handleSettingsSecurityGet(w http.ResponseWriter, r *http.Reque
 func (h *Handler) handleSettings2FAEnable(w http.ResponseWriter, r *http.Request) {
 	u := auth.CurrentUser(r.Context())
 	secret := strings.TrimSpace(r.FormValue("secret"))
+	secretSig := strings.TrimSpace(r.FormValue("secret_sig"))
 	code := strings.TrimSpace(r.FormValue("code"))
+	if !h.Auth.VerifyPendingTOTPSecret(u.ID, secret, secretSig) {
+		setFlash(w, r, "error", "2FA setup session expired or invalid. Please reload the page and scan the QR code again.")
+		http.Redirect(w, r, core.URL(r.Context(), safe2FARedirect(r)), http.StatusFound)
+		return
+	}
 	if err := h.Auth.EnableTOTP(u.ID, secret, code); err != nil {
 		setFlash(w, r, "error", err.Error())
 	} else {
-		_ = h.Auth.MarkSession2FAVerified(r)
+		if err := h.Auth.CompleteSession2FA(w, r); err != nil {
+			_ = h.Auth.MarkSession2FAVerified(r)
+		}
 		setFlash(w, r, "success", "Two-factor authentication (TOTP) enabled.")
 	}
 	http.Redirect(w, r, core.URL(r.Context(), safe2FARedirect(r)), http.StatusFound)
@@ -139,12 +161,17 @@ func (h *Handler) handleSettings2FAEnable(w http.ResponseWriter, r *http.Request
 
 func (h *Handler) handleSettings2FADisable(w http.ResponseWriter, r *http.Request) {
 	u := auth.CurrentUser(r.Context())
+	if !h.allowAuthRate(r, "2fa-disable") {
+		setFlash(w, r, "error", "Too many attempts. Please wait a moment and try again.")
+		http.Redirect(w, r, core.URL(r.Context(), safe2FARedirect(r)), http.StatusFound)
+		return
+	}
 	password := r.FormValue("password")
 	code := strings.TrimSpace(r.FormValue("code"))
 	passwordOK := password != "" && auth.VerifyPassword(password, u.PasswordHash)
 	totpOK := code != "" && h.Auth.VerifyUserTOTP(u.ID, code)
-	if !passwordOK && !totpOK {
-		setFlash(w, r, "error", "Please enter your current password or a valid 6-digit authenticator code to disable 2FA.")
+	if !passwordOK || !totpOK {
+		setFlash(w, r, "error", "Please enter both your current password and a valid 6-digit authenticator code to disable 2FA.")
 		http.Redirect(w, r, core.URL(r.Context(), safe2FARedirect(r)), http.StatusFound)
 		return
 	}

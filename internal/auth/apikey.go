@@ -120,10 +120,14 @@ func (s *Service) AuthenticateAPIKey(rawKey string) (*User, *APIKey, error) {
 			return nil, nil, err
 		}
 		if hmac.Equal([]byte(storedHash), []byte(wantHash)) {
-			if permsStr.Valid && permsStr.String != "" {
-				_ = json.Unmarshal([]byte(permsStr.String), &k.Permissions)
+			if permsStr.Valid && strings.TrimSpace(permsStr.String) != "" {
+				// Fail closed on corrupted permission JSON rather than degrading to wildcard [].
+				if err := json.Unmarshal([]byte(permsStr.String), &k.Permissions); err != nil {
+					_ = rows.Close()
+					return nil, nil, ErrInvalidAPIKey
+				}
 			}
-			k.ExpiresAt = expStr.String
+			k.ExpiresAt = strings.TrimSpace(expStr.String)
 			k.LastUsedAt = lastUsed.String
 			cp := k
 			matched = &cp
@@ -135,14 +139,16 @@ func (s *Service) AuthenticateAPIKey(rawKey string) (*User, *APIKey, error) {
 		return nil, nil, ErrInvalidAPIKey
 	}
 
+	// Fail closed on unparseable or expired timestamps.
 	if matched.ExpiresAt != "" {
-		if exp, err := core.ParseTime(matched.ExpiresAt); err == nil && time.Now().UTC().After(exp) {
+		exp, err := core.ParseTime(matched.ExpiresAt)
+		if err != nil || time.Now().UTC().After(exp) {
 			return nil, nil, ErrInvalidAPIKey
 		}
 	}
 
 	u, err := s.GetUserByID(matched.UserID)
-	if err != nil {
+	if err != nil || IsUserLocked(u) {
 		return nil, nil, ErrInvalidAPIKey
 	}
 

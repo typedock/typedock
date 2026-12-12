@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/typedock/typedock/internal/auth"
@@ -50,6 +51,20 @@ type Handler struct {
 	Mail           *mail.Service
 	OnConfigReload func() (*auth.Service, error)
 	tpl            *templateEngine
+	authLimiter    *core.RateLimiter
+}
+
+var authLimiterInitMu sync.Mutex
+
+func (h *Handler) allowAuthRate(r *http.Request, bucket string) bool {
+	authLimiterInitMu.Lock()
+	limiter := h.authLimiter
+	if limiter == nil {
+		limiter = core.NewRateLimiter(20, time.Minute)
+		h.authLimiter = limiter
+	}
+	authLimiterInitMu.Unlock()
+	return limiter.Allow(bucket + ":" + core.ClientIP(r))
 }
 
 func safeScriptJSON(v any) string {
@@ -67,6 +82,7 @@ func NewHandler(h Handler) (*Handler, error) {
 		return nil, err
 	}
 	h.tpl = tpl
+	h.authLimiter = core.NewRateLimiter(20, time.Minute)
 	return &h, nil
 }
 
@@ -182,7 +198,12 @@ func (h *Handler) Register(mux *http.ServeMux) {
 // --- Install & Auth ---
 
 func (h *Handler) handleLoginGet(w http.ResponseWriter, r *http.Request) {
-	if has, _ := h.DB.HasUsers(); !has {
+	has, err := h.DB.HasUsers()
+	if err != nil {
+		http.Error(w, "Database temporarily unavailable. Please try again later.", http.StatusServiceUnavailable)
+		return
+	}
+	if !has {
 		http.Redirect(w, r, core.URL(r.Context(), "/admin/install"), http.StatusFound)
 		return
 	}
@@ -195,6 +216,14 @@ func (h *Handler) handleLoginGet(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) handleLoginPost(w http.ResponseWriter, r *http.Request) {
 	email := strings.TrimSpace(r.FormValue("email"))
+	if !h.allowAuthRate(r, "login") {
+		w.WriteHeader(http.StatusTooManyRequests)
+		h.render(w, r, "login.html", "", map[string]any{
+			"error": "Too many login attempts. Please wait a moment and try again.",
+			"email": email,
+		})
+		return
+	}
 	pass := r.FormValue("password")
 	user, err := h.Auth.Authenticate(email, pass)
 	if err != nil {
@@ -228,6 +257,8 @@ func (h *Handler) handleLogout(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) handleDashboard(w http.ResponseWriter, r *http.Request) {
 	recent, _, _ := h.Posts.List(content.PostFilter{PostType: "post", Limit: 8})
+	u := auth.CurrentUser(r.Context())
+	exposedSecrets := h.Config != nil && auth.Can(u, "settings:manage") && h.Config.HasExposedRootSecrets()
 	h.render(w, r, "dashboard.html", "dashboard", map[string]any{
 		"stats": map[string]any{
 			"published_posts": h.Posts.CountByTypeStatus("post", "published"),
@@ -235,7 +266,8 @@ func (h *Handler) handleDashboard(w http.ResponseWriter, r *http.Request) {
 			"pages":           h.Posts.CountByTypeStatus("page", ""),
 			"media":           h.Media.Count(),
 		},
-		"recent_posts": recent,
+		"recent_posts":           recent,
+		"config_secrets_exposed": exposedSecrets,
 	})
 }
 
@@ -424,6 +456,9 @@ func (h *Handler) renderPostEditor(w http.ResponseWriter, r *http.Request, p *co
 func (h *Handler) handlePostCreate(w http.ResponseWriter, r *http.Request) {
 	u := auth.CurrentUser(r.Context())
 	in, removed := h.parsePostForm(r, u, "")
+	if in.Status == "trash" && !auth.CanDeleteContent(u, in.PostType, u.ID) {
+		in.Status = "draft"
+	}
 	in.AuthorID = u.ID
 	in.SaveRevision = true
 
@@ -458,6 +493,10 @@ func (h *Handler) handlePostUpdate(w http.ResponseWriter, r *http.Request) {
 	id := existing.ID
 
 	in, removed := h.parsePostForm(r, u, existing.PostType)
+	if in.Status == "trash" && existing.Status != "trash" && !auth.CanDeleteContent(u, existing.PostType, existing.AuthorID) {
+		http.Error(w, "403 Forbidden", http.StatusForbidden)
+		return
+	}
 	if existing.PostType == "page" {
 		if _, hasSortOrder := r.PostForm["sort_order"]; !hasSortOrder {
 			in.SortOrder = existing.SortOrder
@@ -966,7 +1005,9 @@ func (h *Handler) handleMenuUpdate(w http.ResponseWriter, r *http.Request) {
 		}
 		u := "#"
 		if i < len(urls) && strings.TrimSpace(urls[i]) != "" {
-			u = strings.TrimSpace(urls[i])
+			if safe := core.SanitizeSafeURL(urls[i], true); safe != "" {
+				u = safe
+			}
 		}
 		items = append(items, &content.MenuItem{Label: lbl, URL: u, TargetType: "url"})
 	}

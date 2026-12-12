@@ -3,11 +3,13 @@ package admin
 import (
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/typedock/typedock/internal/auth"
 	"github.com/typedock/typedock/internal/component"
@@ -17,10 +19,36 @@ import (
 	"github.com/typedock/typedock/internal/theme"
 )
 
+var installSubmitMu sync.Mutex
+
 type envCheck struct {
 	Label  string
 	Value  string
 	Status string // "ok" | "warn" | "error"
+}
+
+// checkAlreadyInstalled checks if users already exist, failing CLOSED on DB errors
+// so transient DB outages (e.g. SQLITE_BUSY or network DB timeout) can NEVER reopen /admin/install.
+func (h *Handler) checkAlreadyInstalled() (installed bool, dbErr error) {
+	has, err := h.DB.HasUsers()
+	if err != nil {
+		return true, err
+	}
+	return has, nil
+}
+
+func isForbiddenExternalDataDir(p string) bool {
+	cleaned := filepath.Clean(p)
+	if cleaned == "/" || cleaned == "." || strings.ContainsRune(p, '\x00') {
+		return true
+	}
+	sl := strings.ToLower(filepath.ToSlash(cleaned))
+	for _, sys := range []string{"/etc", "/bin", "/sbin", "/usr", "/proc", "/sys", "/dev", "/boot", "/root", "/lib", "/lib64"} {
+		if sl == sys || strings.HasPrefix(sl, sys+"/") {
+			return true
+		}
+	}
+	return false
 }
 
 func (h *Handler) buildInstallViewData(r *http.Request, overrides map[string]any) map[string]any {
@@ -109,7 +137,13 @@ func boolStatus(ok bool) string {
 }
 
 func (h *Handler) handleInstallGet(w http.ResponseWriter, r *http.Request) {
-	if has, _ := h.DB.HasUsers(); has {
+	installed, dbErr := h.checkAlreadyInstalled()
+	if dbErr != nil {
+		slog.Error("install check failed (database unavailable)", "err", dbErr)
+		http.Error(w, "Database temporarily unavailable. Please try again later.", http.StatusServiceUnavailable)
+		return
+	}
+	if installed {
 		http.Redirect(w, r, core.URL(r.Context(), "/admin/login"), http.StatusFound)
 		return
 	}
@@ -134,9 +168,14 @@ func (h *Handler) buildTargetConfigFromInstallForm(r *http.Request) (newCfg *cor
 		}
 		if !filepath.IsAbs(extDir) {
 			extDir = filepath.Clean(filepath.Join(h.Config.RootDir, extDir))
+		} else {
+			extDir = filepath.Clean(extDir)
+		}
+		if isForbiddenExternalDataDir(extDir) {
+			return nil, false, fmt.Errorf("storage directory path is not permitted")
 		}
 		if !core.CheckDirWritable(extDir) {
-			return nil, false, fmt.Errorf("storage directory %q is not writable", extDir)
+			return nil, false, fmt.Errorf("storage directory is not writable")
 		}
 		if filepath.Clean(extDir) != filepath.Clean(h.Config.DataDir) {
 			newCfg.DataDir = extDir
@@ -207,7 +246,13 @@ func (h *Handler) buildTargetConfigFromInstallForm(r *http.Request) (newCfg *cor
 // handleInstallTestDB verifies storage writability and database connectivity during setup.
 func (h *Handler) handleInstallTestDB(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
-	if has, _ := h.DB.HasUsers(); has {
+	installed, dbErr := h.checkAlreadyInstalled()
+	if dbErr != nil {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "database temporarily unavailable"})
+		return
+	}
+	if installed {
 		w.WriteHeader(http.StatusForbidden)
 		_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "already installed"})
 		return
@@ -224,7 +269,7 @@ func (h *Handler) handleInstallTestDB(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusBadRequest)
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"ok":    false,
-			"error": fmt.Sprintf("Storage directory %q is not writable", newCfg.DataDir),
+			"error": "Storage directory is not writable",
 		})
 		return
 	}
@@ -234,8 +279,9 @@ func (h *Handler) handleInstallTestDB(w http.ResponseWriter, r *http.Request) {
 	if newCfg.DBDriver != "sqlite" {
 		testDB, err := db.Open(newCfg)
 		if err != nil {
+			slog.Error("install test-db connection failed", "driver", newCfg.DBDriver, "err", err)
 			w.WriteHeader(http.StatusBadRequest)
-			_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": err.Error()})
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": core.PublicError(h.Config, "database connection failed", err)})
 			return
 		}
 		_ = testDB.Close()
@@ -251,7 +297,16 @@ func (h *Handler) handleInstallTestDB(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handleInstallPost(w http.ResponseWriter, r *http.Request) {
-	if has, _ := h.DB.HasUsers(); has {
+	installSubmitMu.Lock()
+	defer installSubmitMu.Unlock()
+
+	installed, dbErr := h.checkAlreadyInstalled()
+	if dbErr != nil {
+		slog.Error("install post check failed (database unavailable)", "err", dbErr)
+		http.Error(w, "Database temporarily unavailable. Please try again later.", http.StatusServiceUnavailable)
+		return
+	}
+	if installed {
 		http.Redirect(w, r, core.URL(r.Context(), "/admin/login"), http.StatusFound)
 		return
 	}
@@ -316,7 +371,7 @@ func (h *Handler) handleInstallPost(w http.ResponseWriter, r *http.Request) {
 	if !needsReconfig {
 		adminID, err := h.DB.SeedInitial(seedOpts)
 		if err != nil {
-			renderErr(err.Error())
+			renderErr(core.PublicError(h.Config, "Failed to initialize database.", err))
 			return
 		}
 		if themeSlug != "" {
@@ -328,12 +383,17 @@ func (h *Handler) handleInstallPost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Reconfigure path: external storage directory and/or custom database engine
+	// Reconfigure path: external storage directory and/or custom database engine.
+	// Only chmod if we created DataDir ourselves to avoid mutating permissions on pre-existing shared dirs.
+	_, statErr := os.Stat(newCfg.DataDir)
+	createdNewDataDir := os.IsNotExist(statErr)
 	if err := newCfg.EnsureDirs(); err != nil {
-		renderErr(fmt.Sprintf("Failed to create storage directories at %s: %v", newCfg.DataDir, err))
+		renderErr(core.PublicError(h.Config, "Failed to create storage directories.", err))
 		return
 	}
-	_ = os.Chmod(newCfg.DataDir, 0o700)
+	if createdNewDataDir {
+		_ = os.Chmod(newCfg.DataDir, 0o700)
+	}
 
 	// Persist stable secrets into the new DataDir as well
 	if secBytes, err := json.MarshalIndent(map[string]string{
@@ -345,18 +405,21 @@ func (h *Handler) handleInstallPost(w http.ResponseWriter, r *http.Request) {
 
 	newDB, err := db.Open(newCfg)
 	if err != nil {
-		renderErr(fmt.Sprintf("Failed to connect to %s database: %v", newCfg.DBDriver, err))
+		slog.Error("install open db failed", "driver", newCfg.DBDriver, "err", err)
+		renderErr(core.PublicError(h.Config, "Failed to connect to database.", err))
 		return
 	}
 	if _, err := newDB.Migrate(); err != nil {
 		_ = newDB.Close()
-		renderErr(fmt.Sprintf("Database migration failed: %v", err))
+		slog.Error("install migrate failed", "err", err)
+		renderErr(core.PublicError(h.Config, "Database migration failed.", err))
 		return
 	}
 	adminID, err := newDB.SeedInitial(seedOpts)
 	if err != nil {
 		_ = newDB.Close()
-		renderErr(fmt.Sprintf("Database seed failed: %v", err))
+		slog.Error("install seed failed", "err", err)
+		renderErr(core.PublicError(h.Config, "Database seed failed.", err))
 		return
 	}
 	if themeSlug != "" {
@@ -366,11 +429,13 @@ func (h *Handler) handleInstallPost(w http.ResponseWriter, r *http.Request) {
 		_, _ = newThemeLoader.Activate(themeSlug, true)
 	}
 
-	// Persist config.json so all future FastCGI/CGI workers & restarts use the new storage/DB
-	cfgPath := filepath.Join(h.Config.RootDir, "config.json")
-	if err := core.WriteConfig(cfgPath, newCfg); err != nil {
+	// Two-tier config persistence:
+	// - Full config (including DB credentials & secrets) is written to <DataDir>/config.json (0600, outside webroot)
+	// - <RootDir>/config.json receives ONLY a secret-free pointer (data_dir) so webroot exposure never leaks secrets!
+	if err := core.WriteSplitConfig(h.Config.RootDir, newCfg); err != nil {
 		_ = newDB.Close()
-		renderErr(fmt.Sprintf("Installed database, but failed to write config.json: %v", err))
+		slog.Error("install write config failed", "err", err)
+		renderErr(core.PublicError(h.Config, "Installed database, but failed to write configuration.", err))
 		return
 	}
 	_ = newDB.Close()
@@ -380,7 +445,8 @@ func (h *Handler) handleInstallPost(w http.ResponseWriter, r *http.Request) {
 	if h.OnConfigReload != nil {
 		reloadedAuth, reloadErr := h.OnConfigReload()
 		if reloadErr != nil {
-			renderErr(fmt.Sprintf("config.json saved, but live reload failed (restart process to activate): %v", reloadErr))
+			slog.Error("install live reload failed", "err", reloadErr)
+			renderErr(core.PublicError(h.Config, "Configuration saved, but live reload failed (restart process to activate).", reloadErr))
 			return
 		}
 		activeAuth = reloadedAuth

@@ -5,14 +5,16 @@ import (
 	"encoding/json"
 	"net/http"
 	"time"
+
+	"github.com/typedock/typedock/internal/core"
 )
 
 func (h *Handler) registerQueueRoutes(
 	mux *http.ServeMux,
-	authed func(http.HandlerFunc) http.Handler,
-	_ func(string, http.HandlerFunc) http.Handler,
+	_ func(http.HandlerFunc) http.Handler,
+	requirePerm func(string, http.HandlerFunc) http.Handler,
 ) {
-	mux.Handle("POST /admin/api/queue/tick", authed(h.handleAPIQueueTick))
+	mux.Handle("POST /admin/api/queue/tick", requirePerm("settings:manage", h.handleAPIQueueTick))
 }
 
 func (h *Handler) handleAPIQueueTick(w http.ResponseWriter, r *http.Request) {
@@ -27,7 +29,7 @@ func (h *Handler) handleAPIQueueTick(w http.ResponseWriter, r *http.Request) {
 	res, err := h.Queue.Tick(ctx, 10)
 	if err != nil {
 		w.WriteHeader(http.StatusInternalServerError)
-		_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": err.Error()})
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": core.PublicError(h.Config, "Queue tick failed", err)})
 		return
 	}
 	_ = json.NewEncoder(w).Encode(map[string]any{

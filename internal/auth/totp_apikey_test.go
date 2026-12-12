@@ -2,6 +2,7 @@ package auth
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"net/http"
 	"net/http/httptest"
@@ -11,7 +12,8 @@ import (
 )
 
 func TestTOTPGenerationVerificationAnd2FASession(t *testing.T) {
-	_, svc := setupAuthDB(t)
+	database, svc := setupAuthDB(t)
+	svc.SetEncryptionKey("test-app-encryption-key-0123456789")
 	u, err := svc.CreateUser("totp@example.com", "TOTP User", "password123", "admin", "totp")
 	if err != nil {
 		t.Fatalf("CreateUser: %v", err)
@@ -51,6 +53,18 @@ func TestTOTPGenerationVerificationAnd2FASession(t *testing.T) {
 		t.Fatal("expected wrong TOTP code to fail")
 	}
 
+	// Pending secret HMAC binding
+	sig := svc.SignPendingTOTPSecret(u.ID, secret)
+	if !svc.VerifyPendingTOTPSecret(u.ID, secret, sig) {
+		t.Fatal("expected valid pending TOTP secret signature to verify")
+	}
+	if svc.VerifyPendingTOTPSecret(u.ID, "JBSWY3DPEHPK3PXP", sig) {
+		t.Fatal("expected tampered TOTP secret to fail signature check")
+	}
+	if svc.VerifyPendingTOTPSecret("other-user", secret, sig) {
+		t.Fatal("expected wrong userID to fail pending TOTP signature check")
+	}
+
 	// Reject enabling with wrong code
 	if err := svc.EnableTOTP(u.ID, secret, "999999"); err == nil && code != "999999" {
 		t.Fatal("expected EnableTOTP to fail with invalid code")
@@ -58,8 +72,36 @@ func TestTOTPGenerationVerificationAnd2FASession(t *testing.T) {
 	if err := svc.EnableTOTP(u.ID, secret, code); err != nil {
 		t.Fatalf("EnableTOTP: %v", err)
 	}
-	if !svc.VerifyUserTOTP(u.ID, code) {
-		t.Fatal("expected VerifyUserTOTP to succeed")
+
+	// Stored secret must be encrypted at rest in DB, yet GetTOTPSecret returns plaintext.
+	var storedRaw string
+	if err := database.QueryRow(`SELECT two_factor_secret FROM users WHERE id = ?`, u.ID).Scan(&storedRaw); err != nil {
+		t.Fatalf("query stored secret: %v", err)
+	}
+	if !strings.HasPrefix(storedRaw, totpEncPrefix) || strings.Contains(storedRaw, secret) {
+		t.Fatalf("expected encrypted two_factor_secret in DB, got %q", storedRaw)
+	}
+	gotSecret, gotEnabled, err := svc.GetTOTPSecret(u.ID)
+	if err != nil || !gotEnabled || gotSecret != secret {
+		t.Fatalf("GetTOTPSecret mismatch: got=(%q,%v,%v)", gotSecret, gotEnabled, err)
+	}
+
+	// Refuses to overwrite an already-enabled 2FA secret without disabling first.
+	if err := svc.EnableTOTP(u.ID, secret, code); err == nil {
+		t.Fatal("expected EnableTOTP to fail when 2FA is already enabled")
+	}
+
+	// Replaying the exact same time-step code used for enrollment must be rejected.
+	if svc.VerifyUserTOTP(u.ID, code) {
+		t.Fatal("expected replay of enrollment TOTP code to be rejected")
+	}
+	// Next 30s step (within +1 skew window) succeeds once, then its replay is rejected.
+	nextCode, _ := TOTPCode(secret, now.Add(30*time.Second))
+	if !svc.VerifyUserTOTP(u.ID, nextCode) {
+		t.Fatal("expected VerifyUserTOTP to succeed for fresh time step")
+	}
+	if svc.VerifyUserTOTP(u.ID, nextCode) {
+		t.Fatal("expected immediate replay of TOTP code to be rejected")
 	}
 
 	// Unverified 2FA session should redirect to /admin/login/2fa in RequireAuth
@@ -82,14 +124,49 @@ func TestTOTPGenerationVerificationAnd2FASession(t *testing.T) {
 		t.Fatalf("expected redirect to /admin/login/2fa, got %d %q", rec1.Code, rec1.Header().Get("Location"))
 	}
 
-	// Mark verified and retry
-	if err := svc.MarkSession2FAVerified(req1); err != nil {
-		t.Fatalf("MarkSession2FAVerified: %v", err)
+	// CompleteSession2FA rotates the session token so the old pre-2FA token becomes invalid.
+	rotRec := httptest.NewRecorder()
+	if err := svc.CompleteSession2FA(rotRec, req1); err != nil {
+		t.Fatalf("CompleteSession2FA: %v", err)
 	}
+	rotatedCookies := rotRec.Result().Cookies()
+	if len(rotatedCookies) == 0 || rotatedCookies[0].Value == sessCookie.Value {
+		t.Fatalf("expected rotated session cookie, got %#v", rotatedCookies)
+	}
+
+	// Old cookie must no longer authenticate.
+	recOld := httptest.NewRecorder()
+	protected.ServeHTTP(recOld, req1)
+	if recOld.Code != http.StatusFound || recOld.Header().Get("Location") != "/admin/login" {
+		t.Fatalf("expected old pre-2FA cookie to be invalidated, got %d %q", recOld.Code, recOld.Header().Get("Location"))
+	}
+
+	// New rotated cookie succeeds.
+	req2 := httptest.NewRequest(http.MethodGet, "/admin/dashboard", nil)
+	req2.AddCookie(rotatedCookies[0])
 	rec2 := httptest.NewRecorder()
-	protected.ServeHTTP(rec2, req1)
+	protected.ServeHTTP(rec2, req2)
 	if rec2.Code != http.StatusOK {
-		t.Fatalf("expected 200 after 2FA verified, got %d", rec2.Code)
+		t.Fatalf("expected 200 with rotated 2FA session, got %d", rec2.Code)
+	}
+
+	// Legacy plaintext two_factor_secret rows must continue to work transparently on upgrade.
+	if _, err := database.Exec(`UPDATE users SET two_factor_secret = ? WHERE id = ?`, secret, u.ID); err != nil {
+		t.Fatalf("insert legacy plaintext secret: %v", err)
+	}
+	legacySecret, legacyEnabled, err := svc.GetTOTPSecret(u.ID)
+	if err != nil || !legacyEnabled || legacySecret != secret {
+		t.Fatalf("legacy plaintext TOTP secret failed: (%q, %v, %v)", legacySecret, legacyEnabled, err)
+	}
+
+	// Updating user password revokes active sessions.
+	if err := svc.UpdateUser(u.ID, u.Name, u.DisplayName, u.Email, u.Slug, u.Role, "", "", "newpassword123"); err != nil {
+		t.Fatalf("UpdateUser password: %v", err)
+	}
+	recAfterPwd := httptest.NewRecorder()
+	protected.ServeHTTP(recAfterPwd, req2)
+	if recAfterPwd.Code != http.StatusFound || recAfterPwd.Header().Get("Location") != "/admin/login" {
+		t.Fatalf("expected session revoked after password change, got %d %q", recAfterPwd.Code, recAfterPwd.Header().Get("Location"))
 	}
 
 	// Disable 2FA
@@ -103,7 +180,7 @@ func TestTOTPGenerationVerificationAnd2FASession(t *testing.T) {
 }
 
 func TestAPIKeyCreateAuthAndRevoke(t *testing.T) {
-	_, svc := setupAuthDB(t)
+	database, svc := setupAuthDB(t)
 	u, err := svc.CreateUser("api@example.com", "API Admin", "password123", "admin", "apiadmin")
 	if err != nil {
 		t.Fatalf("CreateUser: %v", err)
@@ -131,6 +208,37 @@ func TestAPIKeyCreateAuthAndRevoke(t *testing.T) {
 		t.Fatal("expected last_used_at to be updated")
 	}
 
+	// Fail closed on corrupted permissions JSON
+	if _, err := database.Exec(`UPDATE api_keys SET permissions = '{corrupt' WHERE id = ?`, key.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := svc.AuthenticateAPIKey(plain); err == nil {
+		t.Fatal("expected corrupted permissions JSON to fail closed")
+	}
+	if _, err := database.Exec(`UPDATE api_keys SET permissions = '["posts:read"]' WHERE id = ?`, key.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	// Fail closed on unparseable expires_at
+	if _, err := database.Exec(`UPDATE api_keys SET expires_at = 'not-a-timestamp' WHERE id = ?`, key.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := svc.AuthenticateAPIKey(plain); err == nil {
+		t.Fatal("expected unparseable expires_at to fail closed")
+	}
+	if _, err := database.Exec(`UPDATE api_keys SET expires_at = NULL WHERE id = ?`, key.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	// Reject API key when owning user is locked
+	if _, err := database.Exec(`UPDATE users SET locked_until = ? WHERE id = ?`, time.Now().UTC().Add(10*time.Minute).Format(time.RFC3339), u.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := svc.AuthenticateAPIKey(plain); err == nil {
+		t.Fatal("expected locked user's API key to be rejected")
+	}
+	_ = svc.ClearLoginAttempts(u.ID)
+
 	// List & Revoke
 	keys, err := svc.ListAPIKeys(u.ID)
 	if err != nil || len(keys) != 1 {
@@ -142,4 +250,67 @@ func TestAPIKeyCreateAuthAndRevoke(t *testing.T) {
 	if _, _, err := svc.AuthenticateAPIKey(plain); err == nil {
 		t.Fatal("expected revoked API key to fail authentication")
 	}
+}
+
+func TestCSRFAndTwoFactorFailClosed(t *testing.T) {
+	if TwoFactorVerified(context.Background()) {
+		t.Fatal("expected TwoFactorVerified to fail closed when absent from context")
+	}
+
+	handler := CSRFMiddleware("csrf-test-secret")(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	// 1. Obtain a valid CSRF cookie via GET
+	getRec := httptest.NewRecorder()
+	handler.ServeHTTP(getRec, httptest.NewRequest(http.MethodGet, "/admin/login", nil))
+	cookies := getRec.Result().Cookies()
+	if len(cookies) == 0 {
+		t.Fatal("expected CSRF cookie on GET")
+	}
+	csrfCookie := cookies[0]
+
+	// 2. Mutating request with token ONLY in URL query string must be rejected
+	qReq := httptest.NewRequest(http.MethodPost, "/admin/login?_csrf_token="+csrfCookie.Value, strings.NewReader("email=a@b.c"))
+	qReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	qReq.AddCookie(csrfCookie)
+	qRec := httptest.NewRecorder()
+	handler.ServeHTTP(qRec, qReq)
+	if qRec.Code != 419 {
+		t.Fatalf("expected 419 when _csrf_token is only in URL query, got %d", qRec.Code)
+	}
+
+	// 3. Mutating request without prior CSRF cookie must be rejected without reading body
+	bodyRead := false
+	noCookieReq := httptest.NewRequest(http.MethodPost, "/admin/api/media/upload", &trackingReader{onRead: func() { bodyRead = true }})
+	noCookieReq.Header.Set("Content-Type", "multipart/form-data; boundary=abc")
+	noCookieRec := httptest.NewRecorder()
+	handler.ServeHTTP(noCookieRec, noCookieReq)
+	if noCookieRec.Code != 419 {
+		t.Fatalf("expected 419 without CSRF cookie, got %d", noCookieRec.Code)
+	}
+	if bodyRead {
+		t.Fatal("expected CSRF middleware to reject missing cookie before reading request body")
+	}
+
+	// 4. Valid POST body form token succeeds (case-insensitive Content-Type)
+	okReq := httptest.NewRequest(http.MethodPost, "/admin/login", strings.NewReader("_csrf_token="+csrfCookie.Value))
+	okReq.Header.Set("Content-Type", "Application/X-WWW-Form-Urlencoded; charset=utf-8")
+	okReq.AddCookie(csrfCookie)
+	okRec := httptest.NewRecorder()
+	handler.ServeHTTP(okRec, okReq)
+	if okRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 with valid POST CSRF token, got %d", okRec.Code)
+	}
+}
+
+type trackingReader struct {
+	onRead func()
+}
+
+func (tr *trackingReader) Read(p []byte) (int, error) {
+	if tr.onRead != nil {
+		tr.onRead()
+	}
+	return 0, http.ErrBodyReadAfterClose
 }

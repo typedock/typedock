@@ -5,6 +5,7 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
+	"mime"
 	"net/http"
 	"strings"
 	"time"
@@ -37,11 +38,17 @@ func CurrentUser(ctx context.Context) *User {
 }
 
 // TwoFactorVerified reports whether the current session has completed 2FA verification.
+// Fails closed (returns false) when the verification state is not present in ctx.
 func TwoFactorVerified(ctx context.Context) bool {
 	if v, ok := ctx.Value(ctxKeyTwoFAVerified).(bool); ok {
 		return v
 	}
-	return true
+	return false
+}
+
+// WithTwoFactorVerified explicitly sets the 2FA verification flag on ctx (useful in tests).
+func WithTwoFactorVerified(ctx context.Context, verified bool) context.Context {
+	return context.WithValue(ctx, ctxKeyTwoFAVerified, verified)
 }
 
 // CSRFToken returns the active CSRF token for the current request.
@@ -72,6 +79,25 @@ func SessionMiddleware(svc *Service) func(http.Handler) http.Handler {
 	}
 }
 
+func isMutatingMethod(method string) bool {
+	switch method {
+	case http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete:
+		return true
+	default:
+		return false
+	}
+}
+
+func writeCSRFError(w http.ResponseWriter, r *http.Request) {
+	if strings.HasPrefix(r.URL.Path, "/admin/api/") || strings.Contains(r.Header.Get("Accept"), "application/json") {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(419)
+		_, _ = w.Write([]byte(`{"error":"CSRF token mismatch"}`))
+		return
+	}
+	http.Error(w, "CSRF token mismatch", 419)
+}
+
 // CSRFMiddleware ensures a signed CSRF cookie exists, exposes the token via auth.CSRFToken(ctx),
 // and validates mutating requests (POST, PUT, PATCH, DELETE) against `_csrf_token` or `X-CSRF-Token`.
 func CSRFMiddleware(secret string) func(http.Handler) http.Handler {
@@ -83,7 +109,8 @@ func CSRFMiddleware(secret string) func(http.Handler) http.Handler {
 				}
 			}()
 
-			token := readValidCSRFCookie(r, secret)
+			existingToken := readValidCSRFCookie(r, secret)
+			token := existingToken
 			if token == "" {
 				var err error
 				token, err = generateSignedCSRF(secret)
@@ -92,16 +119,11 @@ func CSRFMiddleware(secret string) func(http.Handler) http.Handler {
 				}
 			}
 
-			switch r.Method {
-			case http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete:
-				if !verifyCSRFRequest(w, r, token) {
-					if strings.HasPrefix(r.URL.Path, "/admin/api/") || strings.Contains(r.Header.Get("Accept"), "application/json") {
-						w.Header().Set("Content-Type", "application/json")
-						w.WriteHeader(419)
-						_, _ = w.Write([]byte(`{"error":"CSRF token mismatch"}`))
-						return
-					}
-					http.Error(w, "CSRF token mismatch", 419)
+			if isMutatingMethod(r.Method) {
+				// Reject mutating requests lacking a pre-existing valid CSRF cookie BEFORE
+				// reading or parsing any multipart/form request body (prevents pre-auth memory/disk DoS).
+				if existingToken == "" || !verifyCSRFRequest(w, r, existingToken) {
+					writeCSRFError(w, r)
 					return
 				}
 			}
@@ -214,15 +236,19 @@ func verifyCSRFRequest(w http.ResponseWriter, r *http.Request, cookieToken strin
 	}
 	reqToken := r.Header.Get(CSRFHeaderName)
 	if reqToken == "" {
-		ct := r.Header.Get("Content-Type")
-		if strings.HasPrefix(ct, "multipart/form-data") {
-			r.Body = http.MaxBytesReader(w, r.Body, maxCSRFMultipartBytes)
-			_ = r.ParseMultipartForm(8 << 20)
-		} else if strings.HasPrefix(ct, "application/x-www-form-urlencoded") {
-			r.Body = http.MaxBytesReader(w, r.Body, maxCSRFFormBytes)
-			_ = r.ParseForm()
+		mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+		if err == nil {
+			switch strings.ToLower(mediaType) {
+			case "multipart/form-data":
+				r.Body = http.MaxBytesReader(w, r.Body, maxCSRFMultipartBytes)
+				_ = r.ParseMultipartForm(8 << 20)
+			case "application/x-www-form-urlencoded":
+				r.Body = http.MaxBytesReader(w, r.Body, maxCSRFFormBytes)
+				_ = r.ParseForm()
+			}
 		}
-		reqToken = r.FormValue(CSRFFormField)
+		// Only accept `_csrf_token` from POST body, never URL query strings.
+		reqToken = r.PostFormValue(CSRFFormField)
 	}
 	if reqToken == "" {
 		return false

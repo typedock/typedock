@@ -22,7 +22,11 @@
                 <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
                 <div>
                     <label class="form-label" for="disable-2fa-password">{{ t('users.2fa_disable_password_label') }}</label>
-                    <input id="disable-2fa-password" name="password" type="password" autocomplete="current-password" required class="form-input" style="width:240px">
+                    <input id="disable-2fa-password" name="password" type="password" autocomplete="current-password" required class="form-input" style="width:220px">
+                </div>
+                <div>
+                    <label class="form-label" for="disable-2fa-code">{{ t('users.2fa_code_label') }}</label>
+                    <input id="disable-2fa-code" name="code" type="text" inputmode="numeric" autocomplete="one-time-code" required placeholder="123456" class="form-input" style="width:160px">
                 </div>
                 <button type="submit" class="btn btn-danger btn-sm">{{ t('users.2fa_disable_btn') }}</button>
             </form>
@@ -44,6 +48,7 @@
                     <form method="post" action="{{ url('/admin/settings/security/2fa/enable') }}" class="flex flex-wrap items-end gap-3">
                         <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
                         <input type="hidden" name="secret" value="{{ pending_secret }}">
+                        <input type="hidden" name="secret_sig" value="{{ pending_secret_sig }}">
                         <div>
                             <label class="form-label" for="code">{{ t('users.2fa_code_label') }}</label>
                             <input id="code" name="code" type="text" inputmode="numeric" autocomplete="one-time-code" required placeholder="123456" class="form-input" style="width:180px">
