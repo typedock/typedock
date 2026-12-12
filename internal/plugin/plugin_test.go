@@ -59,53 +59,6 @@ func writeJSPlugin(t *testing.T, pluginsDir, slug, manifestJSON, scriptJS string
 	}
 }
 
-func TestScopedDBPrefixEnforcement(t *testing.T) {
-	_, _, database := setupPluginTestEnv(t)
-	sdb := NewScopedDB(database, "my-demo")
-
-	if got := sdb.Prefix(); got != "plugin_my_demo_" {
-		t.Fatalf("unexpected prefix: %q", got)
-	}
-	if got := sdb.Table("items"); got != "plugin_my_demo_items" {
-		t.Fatalf("unexpected table name: %q", got)
-	}
-
-	// Allowed: CREATE / INSERT / SELECT on plugin_my_demo_*
-	if _, err := sdb.Exec(`CREATE TABLE IF NOT EXISTS plugin_my_demo_items (id TEXT PRIMARY KEY, name TEXT)`); err != nil {
-		t.Fatalf("create scoped table failed: %v", err)
-	}
-	if _, err := sdb.Exec(`INSERT INTO plugin_my_demo_items (id, name) VALUES (?, ?)`, "1", "alpha"); err != nil {
-		t.Fatalf("insert scoped row failed: %v", err)
-	}
-	rows, err := sdb.Query(`SELECT id, name FROM plugin_my_demo_items WHERE id = ?`, "1")
-	if err != nil {
-		t.Fatalf("select scoped row failed: %v", err)
-	}
-	if len(rows) != 1 || rows[0]["name"] != "alpha" {
-		t.Fatalf("unexpected rows: %#v", rows)
-	}
-
-	// Disallowed queries
-	blocked := []string{
-		`SELECT * FROM users`,
-		`DELETE FROM posts`,
-		`SELECT * FROM plugin_other_items`,
-		`PRAGMA table_info(users)`,
-		`ATTACH DATABASE '/tmp/x.db' AS x`,
-		`SELECT * FROM sqlite_master`,
-		`SELECT * FROM plugin_my_demo_items; DROP TABLE users`,
-		`UPDATE plugin_my_demo_items SET name='x' WHERE id IN (SELECT id FROM users)`,
-	}
-	for _, q := range blocked {
-		if _, err := sdb.Query(q); err == nil {
-			t.Errorf("expected Query(%q) to be blocked, but succeeded", q)
-		}
-		if _, err := sdb.Exec(q); err == nil {
-			t.Errorf("expected Exec(%q) to be blocked, but succeeded", q)
-		}
-	}
-}
-
 func TestGojaTimeoutSandbox(t *testing.T) {
 	mgr, cfg, _ := setupPluginTestEnv(t)
 	writeJSPlugin(t, cfg.PluginsDir, "infinite", `{
@@ -168,16 +121,14 @@ func TestJSPluginLifecycleRoutesComponentsRedirects(t *testing.T) {
 		"admin_csp": "default-src 'self'; script-src 'none'; frame-ancestors 'self'"
 	}`, `
 function boot(ctx) {
-	var db = ctx.db();
-	db.exec("CREATE TABLE IF NOT EXISTS " + db.table("notes") + " (id TEXT PRIMARY KEY, body TEXT)");
-	db.exec("INSERT OR REPLACE INTO " + db.table("notes") + " (id, body) VALUES (?, ?)", "n1", "stored-note");
+	ctx.kv.set("note:n1", "stored-note");
 
 	ctx.setOption("greeting", "Hello from option");
 	ctx.registerAdminMenu("Hello JS");
 
 	ctx.registerAdminRoute("GET", "/", function(req) {
-		var rows = ctx.db().query("SELECT body FROM " + ctx.db().table("notes"));
-		return "<h1>" + ctx.escapeHtml(ctx.getOption("greeting", "")) + ": " + rows[0].body + "</h1>";
+		var note = ctx.kv.get("note:n1");
+		return "<h1>" + ctx.escapeHtml(ctx.getOption("greeting", "")) + ": " + note + "</h1>";
 	});
 
 	ctx.registerRoute("GET", "/ping", function(req) {

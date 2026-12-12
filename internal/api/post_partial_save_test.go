@@ -56,7 +56,7 @@ func TestAPIPartialSaveReturnsResourceAndWarnings(t *testing.T) {
 
 func TestAPIPartialSaveKeepsIDWithoutReloadedData(t *testing.T) {
 	rec := httptest.NewRecorder()
-	writePostSaveResponse(rec, http.StatusCreated, nil, &content.PartialPostSaveError{
+	(&Handler{}).writePostSaveResponse(rec, http.StatusCreated, nil, &content.PartialPostSaveError{
 		PostID: "saved-post", Err: errors.New("reload failed"),
 	})
 	if rec.Code != http.StatusCreated || !strings.Contains(rec.Body.String(), `"saved_id":"saved-post"`) || !strings.Contains(rec.Body.String(), `"warnings"`) {

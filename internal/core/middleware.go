@@ -30,20 +30,25 @@ func BasePathMiddleware(configuredBasePath string) func(http.Handler) http.Handl
 				}
 			}
 
-			for _, scriptPath := range []string{"/app.fcgi", "/app.cgi"} {
-				if r2.URL.Path == scriptPath {
-					r2.URL.Path = "/"
-					if r2.URL.RawPath != "" {
-						r2.URL.RawPath = "/"
+			// Only strip /app.fcgi or /app.cgi gateway script prefixes when actually running
+			// under FastCGI or CGI. In Standalone/Docker HTTP mode, stripping them unconditionally
+			// could allow bypassing reverse-proxy path ACLs (e.g. /app.fcgi/admin).
+			if IsFastCGI() || IsCGI() || requestEnv(r, "SCRIPT_NAME") != "" {
+				for _, scriptPath := range []string{"/app.fcgi", "/app.cgi"} {
+					if r2.URL.Path == scriptPath {
+						r2.URL.Path = "/"
+						if r2.URL.RawPath != "" {
+							r2.URL.RawPath = "/"
+						}
+						break
 					}
-					break
-				}
-				if strings.HasPrefix(r2.URL.Path, scriptPath+"/") {
-					r2.URL.Path = strings.TrimPrefix(r2.URL.Path, scriptPath)
-					if r2.URL.RawPath != "" && strings.HasPrefix(r2.URL.RawPath, scriptPath+"/") {
-						r2.URL.RawPath = strings.TrimPrefix(r2.URL.RawPath, scriptPath)
+					if strings.HasPrefix(r2.URL.Path, scriptPath+"/") {
+						r2.URL.Path = strings.TrimPrefix(r2.URL.Path, scriptPath)
+						if r2.URL.RawPath != "" && strings.HasPrefix(r2.URL.RawPath, scriptPath+"/") {
+							r2.URL.RawPath = strings.TrimPrefix(r2.URL.RawPath, scriptPath)
+						}
+						break
 					}
-					break
 				}
 			}
 

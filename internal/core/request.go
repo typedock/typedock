@@ -10,6 +10,7 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
+	"sync"
 )
 
 type ctxKey int
@@ -18,6 +19,106 @@ const (
 	ctxKeyBasePath ctxKey = iota + 1
 	ctxKeyCSP
 )
+
+var (
+	trustedProxyMu     sync.RWMutex
+	trustedProxyMode   string // "", "none", "*", or "cidr"
+	trustedProxyNets   []*net.IPNet
+	trustedProxySingle []net.IP
+)
+
+// ConfigureTrustedProxies configures which reverse-proxy peer IPs/CIDRs are allowed to supply
+// X-Forwarded-For, X-Real-IP, CF-Connecting-IP, X-Forwarded-Proto, X-Forwarded-Ssl, and Cf-Visitor.
+//   - empty slice (default): trusts FastCGI/CGI gateway and loopback/private proxy peers only.
+//   - ["none"]: never trusts forwarded proxy headers.
+//   - ["*"]: trusts all proxy peers (explicit opt-in).
+//   - ["127.0.0.1/8", "10.0.0.0/8", ...]: trusts only matching CIDRs or exact IPs.
+func ConfigureTrustedProxies(entries []string) {
+	trustedProxyMu.Lock()
+	defer trustedProxyMu.Unlock()
+
+	trustedProxyMode = ""
+	trustedProxyNets = nil
+	trustedProxySingle = nil
+	if len(entries) == 0 {
+		return
+	}
+	for _, raw := range entries {
+		e := strings.TrimSpace(raw)
+		if e == "" {
+			continue
+		}
+		if strings.EqualFold(e, "none") {
+			trustedProxyMode = "none"
+			trustedProxyNets = nil
+			trustedProxySingle = nil
+			return
+		}
+		if e == "*" {
+			trustedProxyMode = "*"
+			return
+		}
+		if strings.Contains(e, "/") {
+			if _, ipNet, err := net.ParseCIDR(e); err == nil {
+				trustedProxyNets = append(trustedProxyNets, ipNet)
+				trustedProxyMode = "cidr"
+			}
+		} else if ip := net.ParseIP(e); ip != nil {
+			trustedProxySingle = append(trustedProxySingle, ip)
+			trustedProxyMode = "cidr"
+		}
+	}
+}
+
+func isTrustedProxyPeer(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	// Under Apache FastCGI / CGI, the web server itself is the trusted front-end gateway.
+	if IsFastCGI() || IsCGI() {
+		return true
+	}
+
+	trustedProxyMu.RLock()
+	mode := trustedProxyMode
+	nets := trustedProxyNets
+	singles := trustedProxySingle
+	trustedProxyMu.RUnlock()
+
+	if mode == "none" {
+		return false
+	}
+	if mode == "*" {
+		return true
+	}
+
+	host := r.RemoteAddr
+	if h, _, err := net.SplitHostPort(r.RemoteAddr); err == nil && h != "" {
+		host = h
+	}
+	ip := net.ParseIP(strings.TrimSpace(host))
+	if ip == nil {
+		return false
+	}
+
+	if mode == "cidr" {
+		for _, s := range singles {
+			if s.Equal(ip) {
+				return true
+			}
+		}
+		for _, n := range nets {
+			if n.Contains(ip) {
+				return true
+			}
+		}
+		return false
+	}
+
+	// Default mode: trust only loopback and RFC 1918 / ULA private reverse-proxy peers
+	// (e.g. local Nginx/Caddy/Docker bridge), preventing public clients from spoofing headers.
+	return ip.IsLoopback() || ip.IsPrivate()
+}
 
 // IsCGI returns true when launched as a standard CGI script (RFC 3875),
 // i.e. GATEWAY_INTERFACE="CGI/..." is set in the process environment.
@@ -132,10 +233,22 @@ func URL(ctx context.Context, p string) string {
 	return bp + p
 }
 
-// IsHTTPS accurately detects HTTPS behind TLS, Cloudflare, reverse proxies, FastCGI, and CGI.
+// IsHTTPS accurately detects HTTPS behind TLS, trusted reverse proxies, FastCGI, and CGI.
 func IsHTTPS(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
 	if r.TLS != nil {
 		return true
+	}
+	if v := requestEnv(r, "HTTPS"); strings.EqualFold(v, "on") || v == "1" {
+		return true
+	}
+	if strings.EqualFold(requestEnv(r, "REQUEST_SCHEME"), "https") {
+		return true
+	}
+	if !isTrustedProxyPeer(r) {
+		return false
 	}
 	if strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https") {
 		return true
@@ -150,12 +263,6 @@ func IsHTTPS(r *http.Request) bool {
 		if json.Unmarshal([]byte(cfv), &parsed) == nil && strings.EqualFold(parsed.Scheme, "https") {
 			return true
 		}
-	}
-	if v := requestEnv(r, "HTTPS"); strings.EqualFold(v, "on") || v == "1" {
-		return true
-	}
-	if strings.EqualFold(requestEnv(r, "REQUEST_SCHEME"), "https") {
-		return true
 	}
 	return false
 }
@@ -175,19 +282,22 @@ func AuthorizationHeader(r *http.Request) string {
 	return ""
 }
 
-// ClientIP extracts the best-effort client IP address.
+// ClientIP extracts the client IP address, honoring forwarded proxy headers ONLY when
+// the request originates from a trusted reverse proxy or FastCGI/CGI gateway.
 func ClientIP(r *http.Request) string {
-	if ip := strings.TrimSpace(r.Header.Get("CF-Connecting-IP")); ip != "" {
-		return ip
-	}
-	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-		parts := strings.Split(xff, ",")
-		if first := strings.TrimSpace(parts[0]); first != "" {
-			return first
+	if isTrustedProxyPeer(r) {
+		if ip := strings.TrimSpace(r.Header.Get("CF-Connecting-IP")); ip != "" && net.ParseIP(ip) != nil {
+			return ip
 		}
-	}
-	if xri := strings.TrimSpace(r.Header.Get("X-Real-IP")); xri != "" {
-		return xri
+		if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+			parts := strings.Split(xff, ",")
+			if first := strings.TrimSpace(parts[0]); first != "" && net.ParseIP(first) != nil {
+				return first
+			}
+		}
+		if xri := strings.TrimSpace(r.Header.Get("X-Real-IP")); xri != "" && net.ParseIP(xri) != nil {
+			return xri
+		}
 	}
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err == nil && host != "" {

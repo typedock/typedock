@@ -439,7 +439,7 @@ func (h *Handler) handleAuthor(w http.ResponseWriter, r *http.Request) {
 			"name":        author.EffectiveName(),
 			"slug":        author.Slug,
 			"bio":         author.Bio,
-			"website_url": author.WebsiteURL,
+			"website_url": core.SanitizeSafeURL(author.WebsiteURL, false),
 			"avatar_url":  author.AvatarPath,
 		},
 		"posts":      h.buildPostViews(posts, rc),
@@ -528,7 +528,7 @@ func (h *Handler) renderLayout(w http.ResponseWriter, r *http.Request, layout st
 	}
 	out, err := h.Engine.RenderLayout(layout, data, h.Components, rc)
 	if err != nil {
-		http.Error(w, fmt.Sprintf("Template render error: %v", err), http.StatusInternalServerError)
+		http.Error(w, core.PublicError(h.Config, "Failed to render page", err), http.StatusInternalServerError)
 		return
 	}
 	if isPreview, _ := data["preview_mode"].(bool); isPreview && rc != nil && rc.Post != nil {

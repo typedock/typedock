@@ -32,6 +32,7 @@ if [[ "${1:-}" == "--bundle" ]]; then
   cp -a "${SCRIPT_DIR}/themes" "${STAGE}/themes"
   cp -a "${SCRIPT_DIR}/plugins" "${STAGE}/plugins"
   mkdir -p "${STAGE}/uploads" "${STAGE}/storage"
+  chmod 700 "${STAGE}/storage"
   chmod 755 "${STAGE}/app.fcgi"
   tar -czf "${ARCHIVE}" -C "${STAGE}" .
   rm -rf "${STAGE}"
@@ -85,13 +86,15 @@ if [[ -n "${DEPLOY_URL}" ]]; then
   BASE_URL="${DEPLOY_URL%/}"
   echo "==> 5. Smoke checking ${BASE_URL}/healthz..."
   curl -fsSL "${BASE_URL}/healthz" && echo ""
-  echo "==> 6. Verifying storage/ is blocked (expect HTTP 403)..."
-  STATUS="$(curl -s -o /dev/null -w '%{http_code}' "${BASE_URL}/storage/cms.db" || true)"
-  echo "GET ${BASE_URL}/storage/cms.db -> HTTP ${STATUS}"
-  if [[ "${STATUS}" != "403" ]]; then
-    echo "WARNING: Expected 403 for storage/cms.db, got ${STATUS}!" >&2
-    exit 1
-  fi
+  echo "==> 6. Verifying storage/ and config.json are blocked (expect HTTP 403)..."
+  for PROTECTED in "/storage/cms.db" "/config.json"; do
+    STATUS="$(curl -s -o /dev/null -w '%{http_code}' "${BASE_URL}${PROTECTED}" || true)"
+    echo "GET ${BASE_URL}${PROTECTED} -> HTTP ${STATUS}"
+    if [[ "${STATUS}" != "403" ]]; then
+      echo "WARNING: Expected 403 for ${PROTECTED}, got ${STATUS}!" >&2
+      exit 1
+    fi
+  done
 fi
 
 echo "==> Deploy complete!"

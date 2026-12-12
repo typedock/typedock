@@ -1,41 +1,89 @@
 function boot(ctx) {
-  var db = ctx.db();
-  var formsTable = db.table("forms");
-  var subsTable = db.table("submissions");
+  var FORM_PREFIX = "form:";
+  var SUB_PREFIX = "sub:";
+  var MAX_FORMS = 200;
+  var MAX_EXPORT_SUBS = 5000;
 
-  db.exec(
-    "CREATE TABLE IF NOT EXISTS " + formsTable + " (" +
-    "id TEXT PRIMARY KEY, slug TEXT NOT NULL UNIQUE, title TEXT NOT NULL, " +
-    "fields_json TEXT NOT NULL, success_message TEXT NOT NULL, " +
-    "redirect_url TEXT NOT NULL DEFAULT '', notify_email TEXT NOT NULL DEFAULT '', " +
-    "webhook_url TEXT NOT NULL DEFAULT '', webhook_mode TEXT NOT NULL DEFAULT 'sync', created_at TEXT NOT NULL)"
-  );
-  db.exec(
-    "CREATE TABLE IF NOT EXISTS " + subsTable + " (" +
-    "id TEXT PRIMARY KEY, form_slug TEXT NOT NULL, payload_json TEXT NOT NULL, " +
-    "ip TEXT NOT NULL, mail_status TEXT NOT NULL DEFAULT '', " +
-    "webhook_status TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL)"
-  );
-  // Idempotent upgrades for existing installations
-  try { db.exec("ALTER TABLE " + formsTable + " ADD COLUMN redirect_url TEXT NOT NULL DEFAULT ''"); } catch (e) {}
-  try { db.exec("ALTER TABLE " + formsTable + " ADD COLUMN notify_email TEXT NOT NULL DEFAULT ''"); } catch (e) {}
-  try { db.exec("ALTER TABLE " + formsTable + " ADD COLUMN webhook_url TEXT NOT NULL DEFAULT ''"); } catch (e) {}
-  try { db.exec("ALTER TABLE " + formsTable + " ADD COLUMN webhook_mode TEXT NOT NULL DEFAULT 'sync'"); } catch (e) {}
-  try { db.exec("ALTER TABLE " + subsTable + " ADD COLUMN mail_status TEXT NOT NULL DEFAULT ''"); } catch (e) {}
-  try { db.exec("ALTER TABLE " + subsTable + " ADD COLUMN webhook_status TEXT NOT NULL DEFAULT ''"); } catch (e) {}
+  function getForm(slug) {
+    if (!slug) return null;
+    var raw = ctx.kv.get(FORM_PREFIX + slug);
+    if (!raw) return null;
+    try {
+      var obj = JSON.parse(raw);
+      return (obj && obj.slug) ? obj : null;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  function saveForm(fm) {
+    ctx.kv.set(FORM_PREFIX + fm.slug, fm);
+  }
+
+  function listForms() {
+    var entries = ctx.kv.list({ prefix: FORM_PREFIX, limit: MAX_FORMS });
+    var forms = [];
+    for (var i = 0; i < entries.length; i++) {
+      try {
+        var fm = JSON.parse(entries[i].value || "{}");
+        if (fm && fm.slug) forms.push(fm);
+      } catch (e) {}
+    }
+    forms.sort(function (a, b) {
+      return String(b.created_at || "").localeCompare(String(a.created_at || ""));
+    });
+    return forms;
+  }
+
+  function subKVKey(createdAt, id) {
+    return SUB_PREFIX + (createdAt || "0000-00-00T00:00:00Z") + ":" + id;
+  }
+
+  function listSubmissions(maxCount, filterForm) {
+    var out = [];
+    var cursor = "";
+    var maxPages = 20;
+    for (var page = 0; page < maxPages && out.length < maxCount; page++) {
+      var batchSize = filterForm ? 500 : Math.min(500, maxCount - out.length);
+      var opts = { prefix: SUB_PREFIX, limit: batchSize, reverse: true };
+      if (cursor) opts.cursor = cursor;
+      var entries = ctx.kv.list(opts);
+      if (!entries || entries.length === 0) break;
+      for (var i = 0; i < entries.length; i++) {
+        cursor = entries[i].key;
+        try {
+          var item = JSON.parse(entries[i].value || "{}");
+          if (!item || !item.id) continue;
+          if (filterForm && item.form_slug !== filterForm) continue;
+          item._kv_key = entries[i].key;
+          out.push(item);
+          if (out.length >= maxCount) break;
+        } catch (e) {}
+      }
+      if (entries.length < batchSize) break;
+    }
+    return out;
+  }
 
   // Seed default contact form block on first boot
-  var existing = db.query("SELECT id FROM " + formsTable + " WHERE slug = ? LIMIT 1", "contact");
-  if (existing.length === 0) {
+  if (!getForm("contact")) {
     var defaultFields = JSON.stringify([
       { name: "name", label: "Name", type: "text", required: true },
       { name: "email", label: "Email", type: "email", required: true },
       { name: "message", label: "Message", type: "textarea", required: true }
     ]);
-    db.exec(
-      "INSERT INTO " + formsTable + " (id, slug, title, fields_json, success_message, redirect_url, notify_email, webhook_url, webhook_mode, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-      ctx.newId(), "contact", "Contact Us", defaultFields, "Thank you! Your message has been received.", "", "", "", "sync", ctx.now()
-    );
+    saveForm({
+      id: ctx.newId(),
+      slug: "contact",
+      title: "Contact Us",
+      fields_json: defaultFields,
+      success_message: "Thank you! Your message has been received.",
+      redirect_url: "",
+      notify_email: "",
+      webhook_url: "",
+      webhook_mode: "sync",
+      created_at: ctx.now()
+    });
   }
 
   function esc(s) {
@@ -241,12 +289,12 @@ function boot(ctx) {
   ctx.registerComponent("form", "Form Block", function (params, renderCtx) {
     var formName = (params && (params.name || params.slug)) ? String(params.name || params.slug).trim() : "contact";
     if (!formName) formName = "contact";
-    var rows = db.query("SELECT slug, title, fields_json FROM " + formsTable + " WHERE slug = ? LIMIT 1", formName);
-    if (rows.length === 0) {
+    var form = getForm(formName);
+    if (!form) {
       return '<p class="td-form-missing">Form block not found: ' + esc(formName) + "</p>";
     }
     var basePath = (renderCtx && renderCtx.basePath) || "";
-    return renderFormMarkup(rows[0], basePath);
+    return renderFormMarkup(form, basePath);
   }, {
     icon: "✉️",
     description: "Embeds a form configured in Form Block.",
@@ -292,11 +340,10 @@ function boot(ctx) {
       }
     }
     var formName = (req.form.form_name || req.form.form_slug || "contact").trim();
-    var forms = db.query("SELECT slug, title, fields_json, success_message, redirect_url, notify_email, webhook_url, webhook_mode FROM " + formsTable + " WHERE slug = ? LIMIT 1", formName);
-    if (forms.length === 0) {
+    var form = getForm(formName);
+    if (!form) {
       return { status: 404, json: { ok: false, error: "Form block not found" } };
     }
-    var form = forms[0];
     var fields = parseFields(form.fields_json);
 
     var payload = {};
@@ -362,18 +409,26 @@ function boot(ctx) {
     }
 
     var subId = ctx.newId();
+    var subKey = subKVKey(now, subId);
+    var subRecord = {
+      id: subId,
+      form_slug: formName,
+      payload_json: JSON.stringify(payload),
+      ip: req.ip || "",
+      mail_status: mailStatus,
+      webhook_status: "skipped",
+      created_at: now
+    };
     // Persist the submission before invoking external webhooks or event listeners
-    db.exec(
-      "INSERT INTO " + subsTable + " (id, form_slug, payload_json, ip, mail_status, webhook_status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-      subId, formName, JSON.stringify(payload), req.ip || "", mailStatus, "skipped", now
-    );
+    ctx.kv.set(subKey, subRecord);
 
     var webhookURL = normalizeWebhookURL(form.webhook_url);
     var webhookMode = normalizeWebhookMode(form.webhook_mode);
     var eventPayload = buildEventPayload(form, fields, subId, payload, req.ip || "", now, mailStatus, "skipped", false);
     var webhookStatus = dispatchWebhook(webhookURL, webhookMode, eventPayload);
     if (webhookStatus !== "skipped") {
-      db.exec("UPDATE " + subsTable + " SET webhook_status = ? WHERE id = ?", webhookStatus, subId);
+      subRecord.webhook_status = webhookStatus;
+      ctx.kv.set(subKey, subRecord);
     }
 
     var publicMailStatus = publicDeliveryStatus(mailStatus);
@@ -438,9 +493,9 @@ function boot(ctx) {
     '.sub-dl dd{margin:0;color:#0f172a;white-space:pre-wrap;word-break:break-word}';
 
   ctx.registerAdminRoute("GET", "/", function (req) {
-    var forms = db.query("SELECT id, slug, title, fields_json, success_message, redirect_url, notify_email, webhook_url, webhook_mode, created_at FROM " + formsTable + " ORDER BY created_at DESC");
+    var forms = listForms();
     var filterForm = ((req.query && (req.query.form || req.query.name)) || "").trim();
-    var allSubs = db.query("SELECT id, form_slug, payload_json, ip, mail_status, webhook_status, created_at FROM " + subsTable + " ORDER BY created_at DESC LIMIT 200");
+    var allSubs = listSubmissions(200, "");
     var basePath = req.basePath || "";
     var base = basePath + "/admin/plugins/form/_frame";
 
@@ -576,6 +631,7 @@ function boot(ctx) {
         '<td><form method="post" action="' + esc(base + "/submissions/delete") + '" style="margin:0">' +
         '<input type="hidden" name="_csrf_token" value="' + esc(req.csrfToken) + '">' +
         '<input type="hidden" name="id" value="' + esc(s.id) + '">' +
+        '<input type="hidden" name="key" value="' + esc(s._kv_key || "") + '">' +
         '<input type="hidden" name="form" value="' + esc(filterForm) + '">' +
         '<button type="submit" class="del">Delete</button></form></td></tr>';
     }
@@ -608,13 +664,13 @@ function boot(ctx) {
     var subs;
     var formFields = [];
     if (filterForm) {
-      subs = db.query("SELECT id, form_slug, payload_json, ip, mail_status, webhook_status, created_at FROM " + subsTable + " WHERE form_slug = ? ORDER BY created_at DESC", filterForm);
-      var fRows = db.query("SELECT fields_json FROM " + formsTable + " WHERE slug = ? LIMIT 1", filterForm);
-      if (fRows.length > 0) {
-        formFields = parseFields(fRows[0].fields_json);
+      subs = listSubmissions(MAX_EXPORT_SUBS, filterForm);
+      var fObj = getForm(filterForm);
+      if (fObj) {
+        formFields = parseFields(fObj.fields_json);
       }
     } else {
-      subs = db.query("SELECT id, form_slug, payload_json, ip, mail_status, webhook_status, created_at FROM " + subsTable + " ORDER BY created_at DESC");
+      subs = listSubmissions(MAX_EXPORT_SUBS, "");
     }
 
     var colKeys = [];
@@ -676,11 +732,10 @@ function boot(ctx) {
     var basePath = req.basePath || "";
     var base = basePath + "/admin/plugins/form/_frame";
     var formName = ((req.query && (req.query.name || req.query.slug)) || "").trim();
-    var rows = db.query("SELECT id, slug, title, fields_json, success_message, redirect_url, notify_email, webhook_url, webhook_mode FROM " + formsTable + " WHERE slug = ? LIMIT 1", formName);
-    if (rows.length === 0) {
+    var fm = getForm(formName);
+    if (!fm) {
       return { redirect: base + "/", status: 302 };
     }
-    var fm = rows[0];
     var fields = parseFields(fm.fields_json);
     var fieldsJSONSafe = JSON.stringify(fields).replace(/<\//g, "<\\/");
     var flash = "";
@@ -798,10 +853,17 @@ function boot(ctx) {
     if (fields.length === 0) {
       fields = [{ name: "message", label: "Message", type: "textarea", required: true }];
     }
-    db.exec(
-      "UPDATE " + formsTable + " SET title = ?, fields_json = ?, success_message = ?, redirect_url = ?, notify_email = ?, webhook_url = ?, webhook_mode = ? WHERE slug = ?",
-      title, JSON.stringify(fields), msg, redir, notify, webhookURL, webhookMode, formName
-    );
+    var existingForm = getForm(formName);
+    if (existingForm) {
+      existingForm.title = title;
+      existingForm.fields_json = JSON.stringify(fields);
+      existingForm.success_message = msg;
+      existingForm.redirect_url = redir;
+      existingForm.notify_email = notify;
+      existingForm.webhook_url = webhookURL;
+      existingForm.webhook_mode = webhookMode;
+      saveForm(existingForm);
+    }
     var warnParam = (rawWebhook && !webhookURL) ? "&wh_warn=invalid_url" : "";
     return { redirect: base + "/forms/edit?name=" + encodeURIComponent(formName) + "&saved=1" + warnParam, status: 302 };
   });
@@ -809,11 +871,10 @@ function boot(ctx) {
   ctx.registerAdminRoute("POST", "/forms/test-webhook", function (req) {
     var base = (req.basePath || "") + "/admin/plugins/form/_frame";
     var formName = (req.form.name || req.form.slug || "").trim();
-    var rows = db.query("SELECT slug, title, fields_json, webhook_url, webhook_mode FROM " + formsTable + " WHERE slug = ? LIMIT 1", formName);
-    if (rows.length === 0) {
+    var fm = getForm(formName);
+    if (!fm) {
       return { redirect: base + "/", status: 302 };
     }
-    var fm = rows[0];
     var webhookURL = normalizeWebhookURL(fm.webhook_url);
     var editBase = base + "/forms/edit?name=" + encodeURIComponent(fm.slug);
     if (!webhookURL) {
@@ -862,10 +923,18 @@ function boot(ctx) {
         { name: "email", label: "Email", type: "email", required: true },
         { name: "message", label: "Message", type: "textarea", required: true }
       ]);
-      db.exec(
-        "INSERT OR REPLACE INTO " + formsTable + " (id, slug, title, fields_json, success_message, redirect_url, notify_email, webhook_url, webhook_mode, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        ctx.newId(), formName, title, fields, msg, redir, notify, "", "sync", ctx.now()
-      );
+      saveForm({
+        id: ctx.newId(),
+        slug: formName,
+        title: title,
+        fields_json: fields,
+        success_message: msg,
+        redirect_url: redir,
+        notify_email: notify,
+        webhook_url: "",
+        webhook_mode: "sync",
+        created_at: ctx.now()
+      });
       return { redirect: base + "/forms/edit?name=" + encodeURIComponent(formName) + "&saved=1", status: 302 };
     }
     return { redirect: base + "/", status: 302 };
@@ -874,14 +943,24 @@ function boot(ctx) {
   ctx.registerAdminRoute("POST", "/forms/delete", function (req) {
     var formName = (req.form.name || req.form.slug || "").trim();
     if (formName) {
-      db.exec("DELETE FROM " + formsTable + " WHERE slug = ?", formName);
+      ctx.kv.delete(FORM_PREFIX + formName);
     }
     return { redirect: (req.basePath || "") + "/admin/plugins/form/_frame/?deleted=1", status: 302 };
   });
 
   ctx.registerAdminRoute("POST", "/submissions/delete", function (req) {
-    if (req.form.id) {
-      db.exec("DELETE FROM " + subsTable + " WHERE id = ?", req.form.id);
+    var kvKey = (req.form.key || "").trim();
+    var subId = (req.form.id || "").trim();
+    if (kvKey && kvKey.indexOf(SUB_PREFIX) === 0) {
+      ctx.kv.delete(kvKey);
+    } else if (subId) {
+      var all = listSubmissions(MAX_EXPORT_SUBS, "");
+      for (var i = 0; i < all.length; i++) {
+        if (all[i].id === subId && all[i]._kv_key) {
+          ctx.kv.delete(all[i]._kv_key);
+          break;
+        }
+      }
     }
     var filterForm = (req.form.form || "").trim();
     var back = (req.basePath || "") + "/admin/plugins/form/_frame/" + (filterForm ? ("?form=" + encodeURIComponent(filterForm)) : "");

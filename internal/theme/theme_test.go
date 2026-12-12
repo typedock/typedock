@@ -104,12 +104,22 @@ func TestRenderDefaultAndKinariThemes(t *testing.T) {
 		t.Fatalf("Activate(kinari): %v", err)
 	}
 	_ = settingsSvc.Save("kinari", map[string]map[string]any{
-		"colors": {"accent": "#114488; body{display:none}"},
+		"colors":   {"accent": "#114488; body{display:none}"},
+		"advanced": {"custom_css": ".box > p { color: red; }</style><script>alert(1)</script>"},
 	})
 	merged := settingsSvc.All(mKinari)
 	cssVars := RenderCSSVariables(mKinari, merged)
-	if !strings.Contains(cssVars, "--td-colors-accent: #114488  body display:none;") {
-		t.Errorf("CSS sanitization/variable output unexpected:\n%s", cssVars)
+	if strings.Contains(cssVars, "display:none") || strings.Contains(cssVars, "--td-colors-accent:") {
+		t.Errorf("malicious CSS value should be rejected:\n%s", cssVars)
+	}
+	_ = settingsSvc.Save("kinari", map[string]map[string]any{
+		"colors":   {"accent": "#114488"},
+		"advanced": {"custom_css": ".box > p { color: red; }</style><script>alert(1)</script>"},
+	})
+	merged = settingsSvc.All(mKinari)
+	cssVars = RenderCSSVariables(mKinari, merged)
+	if !strings.Contains(cssVars, "--td-colors-accent: #114488;") {
+		t.Errorf("valid CSS variable output unexpected:\n%s", cssVars)
 	}
 
 	htmlKinari, err := engine.RenderLayout("home.html", map[string]any{
@@ -126,8 +136,11 @@ func TestRenderDefaultAndKinariThemes(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RenderLayout(kinari home): %v", err)
 	}
-	if !strings.Contains(htmlKinari, "--td-colors-accent:") || !strings.Contains(htmlKinari, "Latest stories") {
+	if !strings.Contains(htmlKinari, "--td-colors-accent: #114488;") || !strings.Contains(htmlKinari, "Latest stories") {
 		t.Errorf("kinari home render unexpected:\n%s", htmlKinari)
+	}
+	if strings.Contains(htmlKinari, "<script>alert(1)") {
+		t.Errorf("custom_css </style> breakout was not sanitized:\n%s", htmlKinari)
 	}
 }
 

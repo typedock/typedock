@@ -625,7 +625,12 @@ func (c *libsqlConn) execHTTP(ctx context.Context, stmt *hranaStmt, closeStream 
 			c.httpBaton = ""
 		}
 		if pResp.BaseURL != nil && strings.TrimSpace(*pResp.BaseURL) != "" {
-			c.httpStreamURL = normalizePipelineURL(strings.TrimSpace(*pResp.BaseURL))
+			if validated, err := validateLibSQLBaseURL(c.target.httpEndpoint, strings.TrimSpace(*pResp.BaseURL)); err == nil {
+				c.httpStreamURL = normalizePipelineURL(validated)
+			} else {
+				c.resetHTTPStream()
+				return nil, err
+			}
 		}
 	}
 
@@ -766,4 +771,32 @@ func (r *libsqlRows) Next(dest []driver.Value) error {
 		dest[i] = v
 	}
 	return nil
+}
+
+// validateLibSQLBaseURL ensures a Hrana server-supplied base_url stays on the configured
+// endpoint's host (or a subdomain of it) and never downgrades HTTPS to HTTP, preventing
+// Bearer auth token exfiltration to an attacker-controlled host.
+func validateLibSQLBaseURL(configuredEndpoint, rawBaseURL string) (string, error) {
+	orig, err := url.Parse(configuredEndpoint)
+	if err != nil || orig.Hostname() == "" {
+		return "", errors.New("invalid configured libsql endpoint")
+	}
+	cand, err := url.Parse(rawBaseURL)
+	if err != nil || cand.Hostname() == "" || cand.User != nil {
+		return "", fmt.Errorf("invalid libsql base_url %q", rawBaseURL)
+	}
+	origScheme := strings.ToLower(orig.Scheme)
+	candScheme := strings.ToLower(cand.Scheme)
+	if candScheme != "https" && candScheme != "http" {
+		return "", fmt.Errorf("unsupported libsql base_url scheme %q", cand.Scheme)
+	}
+	if origScheme == "https" && candScheme != "https" {
+		return "", errors.New("refusing libsql base_url scheme downgrade from https to http")
+	}
+	origHost := strings.ToLower(strings.TrimSuffix(orig.Hostname(), "."))
+	candHost := strings.ToLower(strings.TrimSuffix(cand.Hostname(), "."))
+	if candHost != origHost && !strings.HasSuffix(candHost, "."+origHost) {
+		return "", fmt.Errorf("refusing libsql base_url host redirect from %q to %q", origHost, candHost)
+	}
+	return cand.String(), nil
 }

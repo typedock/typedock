@@ -91,6 +91,7 @@ func TestSandboxHTTPTimeoutPausedDuringDNSAndSlowIO(t *testing.T) {
 
 func TestSandboxTimeoutStillCatchesInfiniteLoopAfterIO(t *testing.T) {
 	mgr, cfg, _ := setupPluginTestEnv(t)
+	cfg.AppDebug = true
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
@@ -449,6 +450,7 @@ func TestFormPluginWebhookSyncQueueTestButtonAndSubmittedEvent(t *testing.T) {
 
 func TestSandboxWallClockCeilingBoundsHTTPAndDNS(t *testing.T) {
 	mgr, cfg, _ := setupPluginTestEnv(t)
+	cfg.AppDebug = true
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -542,6 +544,7 @@ func TestSandboxWallClockCeilingBoundsHTTPAndDNS(t *testing.T) {
 
 func TestSandboxWallClockCeilingBoundsRepeatedDBQueries(t *testing.T) {
 	mgr, cfg, _ := setupPluginTestEnv(t)
+	cfg.AppDebug = true
 
 	writeJSPlugin(t, cfg.PluginsDir, "wall-cap-db", `{
 		"slug": "wall-cap-db",
@@ -550,12 +553,10 @@ func TestSandboxWallClockCeilingBoundsRepeatedDBQueries(t *testing.T) {
 		"entry": "plugin.js"
 	}`, `
 		function boot(ctx) {
-			var tbl = ctx.db().table("items");
-			ctx.db().exec("CREATE TABLE IF NOT EXISTS " + tbl + " (id TEXT PRIMARY KEY, val TEXT)");
-			ctx.db().exec("INSERT INTO " + tbl + " (id, val) VALUES (?, ?)", "1", "ok");
+			ctx.kv.set("item:1", "ok");
 			ctx.registerRoute("GET", "/spin-db", function(req) {
 				while (true) {
-					ctx.db().query("SELECT id, val FROM " + tbl + " WHERE id = ?", "1");
+					ctx.kv.get("item:1");
 				}
 			});
 		}
@@ -581,12 +582,12 @@ func TestSandboxWallClockCeilingBoundsRepeatedDBQueries(t *testing.T) {
 		t.Fatalf("DB loop took too long to hit wall-clock cap: %v", elapsed)
 	}
 
-	// Verify ScopedDB.QueryContext respects already-canceled contexts directly.
+	// Verify PluginKV.Get respects already-canceled contexts directly.
 	canceledCtx, cancel := context.WithCancel(context.Background())
 	cancel()
-	scoped := NewScopedDB(mgr.DB, "wall-cap-db")
-	if _, err := scoped.QueryContext(canceledCtx, "SELECT id FROM "+scoped.Table("items")); err == nil {
-		t.Fatalf("expected error from canceled QueryContext, got nil")
+	kv := NewPluginKV(mgr.DB, "wall-cap-db")
+	if _, _, err := kv.Get(canceledCtx, "item:1"); err == nil {
+		t.Fatalf("expected error from canceled PluginKV.Get, got nil")
 	}
 }
 
@@ -680,7 +681,8 @@ func TestEventBusReentrancyChainABANoDeadlock(t *testing.T) {
 		"slug": "chain-a",
 		"name": "Chain A",
 		"version": "1.0.0",
-		"entry": "plugin.js"
+		"entry": "plugin.js",
+		"provides": ["cap-a"]
 	}`, `
 		function boot(ctx) {
 			ctx.registerCapability("cap-a", function(p) {
@@ -764,6 +766,7 @@ func TestEventBusReentrancyChainABANoDeadlock(t *testing.T) {
 
 func TestSandboxWallClockPropagatesToSetOptionEventMailAndQueue(t *testing.T) {
 	mgr, cfg, database := setupPluginTestEnv(t)
+	cfg.AppDebug = true
 
 	slowSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		select {

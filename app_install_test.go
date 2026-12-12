@@ -106,7 +106,7 @@ func TestInstallerExternalStorageAndHotReload(t *testing.T) {
 		t.Fatalf("unexpected test-db response: %+v", testRes)
 	}
 
-	// 5. Submit install with external storage -> writes config.json + hot-reloads + auto-logins
+	// 5. Submit install with external storage -> writes split config.json + hot-reloads + auto-logins
 	resp, err = client.PostForm(ts.URL+"/admin/install", url.Values{
 		"_csrf_token":            {csrf},
 		"storage_mode":           {"external"},
@@ -130,9 +130,22 @@ func TestInstallerExternalStorageAndHotReload(t *testing.T) {
 		t.Fatalf("expected auto-login redirect to Dashboard after hot-reload, got:\n%s", string(dashBody)[:min(len(dashBody), 500)])
 	}
 
-	// 6. Verify config.json and external cms.db + .secrets.json exist
-	if _, err := os.Stat(filepath.Join(webRoot, "config.json")); err != nil {
-		t.Fatalf("expected config.json to be written: %v", err)
+	// 6. Verify split config.json (pointer only in webRoot, full config in external storage) and external cms.db + .secrets.json exist
+	pointerBytes, err := os.ReadFile(filepath.Join(webRoot, "config.json"))
+	if err != nil {
+		t.Fatalf("expected pointer config.json to be written: %v", err)
+	}
+	pointerStr := string(pointerBytes)
+	if !strings.Contains(pointerStr, wantSuggested) {
+		t.Fatalf("expected pointer config.json to reference %s, got:\n%s", wantSuggested, pointerStr)
+	}
+	for _, forbidden := range []string{"session_secret", "app_key", "db_pass", "db_token"} {
+		if strings.Contains(pointerStr, forbidden) {
+			t.Fatalf("pointer config.json under webRoot must not contain secret field %q:\n%s", forbidden, pointerStr)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(wantSuggested, "config.json")); err != nil {
+		t.Fatalf("expected private config.json at %s: %v", wantSuggested, err)
 	}
 	if _, err := os.Stat(filepath.Join(wantSuggested, "cms.db")); err != nil {
 		t.Fatalf("expected external cms.db at %s: %v", wantSuggested, err)

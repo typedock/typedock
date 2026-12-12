@@ -2,15 +2,6 @@ import { Node } from '@tiptap/core'
 import { isolateFromProseMirror } from '../ui/dom-isolation.js'
 import { adminUrl, isSafeHttpUrl } from '../ui/base-path.js'
 
-function escapeHtml(str) {
-  return String(str ?? '')
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;')
-}
-
 export const Bookmark = Node.create({
   name: 'bookmark',
   group: 'block',
@@ -102,8 +93,8 @@ export const Bookmark = Node.create({
             url,
             title: ogp.title || url,
             description: ogp.description || null,
-            thumbnail: ogp.image || null,
-            favicon: ogp.favicon || null,
+            thumbnail: ogp.image && isSafeHttpUrl(ogp.image) ? ogp.image : null,
+            favicon: ogp.favicon && isSafeHttpUrl(ogp.favicon) ? ogp.favicon : null,
           })
         } catch (err) {
           applyAttrs({ url, title: url })
@@ -143,53 +134,97 @@ export const Bookmark = Node.create({
       )
 
       const renderCard = (attrs) => {
-        dom.innerHTML = ''
-        const link = document.createElement('a')
-        link.href = attrs.url
-        link.target = '_blank'
-        link.rel = 'noopener noreferrer'
-        link.className = 'bookmark-link'
+        dom.replaceChildren()
+        const rawUrl = String(attrs.url || '').trim()
+        const safeUrl = isSafeHttpUrl(rawUrl) ? rawUrl : ''
 
-        let html = ''
-        if (attrs.thumbnail) {
-          html += `<img src="${escapeHtml(attrs.thumbnail)}" class="bookmark-thumb" loading="lazy" alt="">`
+        const container = safeUrl ? document.createElement('a') : document.createElement('div')
+        if (safeUrl) {
+          container.href = safeUrl
+          container.target = '_blank'
+          container.rel = 'noopener noreferrer'
         }
-        html += `<div class="bookmark-info">`
-        html += `<div class="bookmark-title">${escapeHtml(attrs.title || attrs.url)}</div>`
+        container.className = 'bookmark-link'
+
+        if (attrs.thumbnail && isSafeHttpUrl(attrs.thumbnail)) {
+          const thumb = document.createElement('img')
+          thumb.src = attrs.thumbnail
+          thumb.className = 'bookmark-thumb'
+          thumb.loading = 'lazy'
+          thumb.alt = ''
+          container.appendChild(thumb)
+        }
+
+        const info = document.createElement('div')
+        info.className = 'bookmark-info'
+
+        const titleEl = document.createElement('div')
+        titleEl.className = 'bookmark-title'
+        titleEl.textContent = attrs.title || rawUrl
+        info.appendChild(titleEl)
+
         if (attrs.description) {
-          html += `<div class="bookmark-desc">${escapeHtml(attrs.description)}</div>`
+          const descEl = document.createElement('div')
+          descEl.className = 'bookmark-desc'
+          descEl.textContent = attrs.description
+          info.appendChild(descEl)
         }
-        html += `<div class="bookmark-url">`
-        if (attrs.favicon) {
-          html += `<img src="${escapeHtml(attrs.favicon)}" class="bookmark-favicon" alt="">`
+
+        const urlEl = document.createElement('div')
+        urlEl.className = 'bookmark-url'
+        if (attrs.favicon && isSafeHttpUrl(attrs.favicon)) {
+          const fav = document.createElement('img')
+          fav.src = attrs.favicon
+          fav.className = 'bookmark-favicon'
+          fav.alt = ''
+          urlEl.appendChild(fav)
         }
-        let host = attrs.url
+        let host = rawUrl
         try {
-          host = new URL(attrs.url).hostname
+          host = new URL(rawUrl).hostname
         } catch (_) {}
-        html += escapeHtml(host)
-        html += `</div></div>`
-        link.innerHTML = html
-        dom.appendChild(link)
+        urlEl.appendChild(document.createTextNode(host))
+        info.appendChild(urlEl)
+
+        container.appendChild(info)
+        dom.appendChild(container)
 
         const del = document.createElement('button')
         del.type = 'button'
         del.className = 'bookmark-delete'
         del.textContent = '×'
         del.title = 'Remove'
-        del.addEventListener('click', remove)
         dom.appendChild(del)
       }
 
       const renderInput = (attrs) => {
-        dom.innerHTML = `
-          <div class="bookmark-input">
-            <input type="url" placeholder="Paste a URL and click Bookmark" value="${escapeHtml(attrs.url || '')}" data-bookmark-input>
-            <button type="button" class="btn btn-primary bookmark-confirm" data-bookmark-confirm>Bookmark</button>
-            <button type="button" class="bookmark-cancel" title="Remove">×</button>
-          </div>
-        `
-        const input = dom.querySelector('[data-bookmark-input]')
+        dom.replaceChildren()
+        const box = document.createElement('div')
+        box.className = 'bookmark-input'
+
+        const input = document.createElement('input')
+        input.type = 'url'
+        input.placeholder = 'Paste a URL and click Bookmark'
+        input.value = attrs.url || ''
+        input.setAttribute('data-bookmark-input', '')
+
+        const confirmBtn = document.createElement('button')
+        confirmBtn.type = 'button'
+        confirmBtn.className = 'btn btn-primary bookmark-confirm'
+        confirmBtn.setAttribute('data-bookmark-confirm', '')
+        confirmBtn.textContent = 'Bookmark'
+
+        const cancelBtn = document.createElement('button')
+        cancelBtn.type = 'button'
+        cancelBtn.className = 'bookmark-cancel'
+        cancelBtn.title = 'Remove'
+        cancelBtn.textContent = '×'
+
+        box.appendChild(input)
+        box.appendChild(confirmBtn)
+        box.appendChild(cancelBtn)
+        dom.appendChild(box)
+
         isolateFromProseMirror(input)
         requestAnimationFrame(() => {
           requestAnimationFrame(() => {
@@ -210,16 +245,10 @@ export const Bookmark = Node.create({
 
       return {
         dom,
-        // Same rationale as Embed: PM must leave NodeView-internal events
-        // alone, otherwise typing into the URL input loses focus and Enter
-        // bubbles up to the surrounding form.
         stopEvent: () => true,
         ignoreMutation: () => true,
         update: (updatedNode) => {
           if (updatedNode.type.name !== 'bookmark') return false
-          // Re-render only when the visible shape actually changes (input
-          // mode ↔ resolved card). Stable identity preserves event
-          // listeners on the live <input>.
           if (
             updatedNode.attrs.url === lastAttrs.url &&
             updatedNode.attrs.title === lastAttrs.title &&

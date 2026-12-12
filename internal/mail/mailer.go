@@ -15,12 +15,14 @@ import (
 	"mime"
 	"net"
 	"net/smtp"
+	"os"
 	"os/exec"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/typedock/typedock/internal/content"
+	"github.com/typedock/typedock/internal/core"
 )
 
 const (
@@ -34,6 +36,37 @@ const (
 
 	encPrefix = "v1:"
 )
+
+// AllowedSendmailPaths lists the fixed set of standard sendmail binaries selectable
+// from the web UI. Operators needing a custom path can set SENDMAIL_PATH in the
+// server environment so web-level access cannot execute arbitrary binaries.
+var AllowedSendmailPaths = []string{
+	"/usr/sbin/sendmail",
+	"/usr/bin/sendmail",
+	"/sbin/sendmail",
+	"sendmail",
+}
+
+// ResolveSendmailPath returns the safe sendmail binary path to execute.
+// The server-level SENDMAIL_PATH env var takes precedence over DB settings.
+func ResolveSendmailPath(configured string) (string, error) {
+	if envPath := strings.TrimSpace(os.Getenv("SENDMAIL_PATH")); envPath != "" {
+		if strings.ContainsAny(envPath, " \t\r\n;|&$`") {
+			return "", errors.New("invalid SENDMAIL_PATH environment variable")
+		}
+		return envPath, nil
+	}
+	p := strings.TrimSpace(configured)
+	if p == "" {
+		return "/usr/sbin/sendmail", nil
+	}
+	for _, allowed := range AllowedSendmailPaths {
+		if p == allowed {
+			return p, nil
+		}
+	}
+	return "", fmt.Errorf("sendmail path %q is not in the allowed list; set SENDMAIL_PATH on the server to use a custom path", p)
+}
 
 // Settings holds persisted site-wide mail transport settings.
 type Settings struct {
@@ -81,6 +114,9 @@ func (s *Service) LoadSettings() Settings {
 		SendmailPath:   "/usr/sbin/sendmail",
 	}
 	if s == nil || s.Site == nil {
+		if p, err := ResolveSendmailPath(st.SendmailPath); err == nil {
+			st.SendmailPath = p
+		}
 		return st
 	}
 	if v := strings.TrimSpace(s.Site.GetString("mail.driver", "")); v != "" {
@@ -106,8 +142,9 @@ func (s *Service) LoadSettings() Settings {
 			st.SMTPPassword = dec
 		}
 	}
-	if sp := strings.TrimSpace(s.Site.GetString("mail.sendmail_path", "")); sp != "" {
-		st.SendmailPath = sp
+	sp := strings.TrimSpace(s.Site.GetString("mail.sendmail_path", ""))
+	if resolved, err := ResolveSendmailPath(sp); err == nil {
+		st.SendmailPath = resolved
 	}
 	return st
 }
@@ -139,6 +176,17 @@ func (s *Service) SaveSettings(in Settings, newPassword string, clearPassword bo
 	sendmailPath := strings.TrimSpace(in.SendmailPath)
 	if sendmailPath == "" {
 		sendmailPath = "/usr/sbin/sendmail"
+	} else {
+		valid := false
+		for _, allowed := range AllowedSendmailPaths {
+			if sendmailPath == allowed {
+				valid = true
+				break
+			}
+		}
+		if !valid {
+			return fmt.Errorf("unsupported sendmail path %q (allowed: %s)", sendmailPath, strings.Join(AllowedSendmailPaths, ", "))
+		}
 	}
 
 	kv := map[string]string{
@@ -306,6 +354,9 @@ func IsValidEmail(addr string) bool {
 	if addr == "" || len(addr) > 254 || strings.ContainsAny(addr, " \t\r\n<>") {
 		return false
 	}
+	if strings.HasPrefix(addr, "-") {
+		return false
+	}
 	at := strings.IndexByte(addr, '@')
 	if at <= 0 || at != strings.LastIndexByte(addr, '@') {
 		return false
@@ -360,16 +411,55 @@ func BuildMIMEMessage(fromName, fromEmail string, msg Message) []byte {
 	return b.Bytes()
 }
 
+// resolveSafeSMTPDialIP validates an SMTP host against SSRF while allowing
+// explicit loopback relays (localhost/127.0.0.1/::1) or SMTP_ALLOW_PRIVATE=1.
+func resolveSafeSMTPDialIP(ctx context.Context, host string) (string, error) {
+	host = strings.TrimSpace(strings.TrimSuffix(host, "."))
+	if host == "" {
+		return "", errors.New("SMTP host is required")
+	}
+	allowPrivate := os.Getenv("SMTP_ALLOW_PRIVATE") == "1" || strings.EqualFold(os.Getenv("SMTP_ALLOW_PRIVATE"), "true")
+	lower := strings.ToLower(host)
+	isLocalAlias := lower == "localhost"
+
+	if ip := net.ParseIP(host); ip != nil {
+		if ip.IsLoopback() || allowPrivate {
+			return ip.String(), nil
+		}
+		if core.IsPrivateOrReservedIP(ip) {
+			return "", fmt.Errorf("SMTP host blocked: %w", core.ErrDisallowedIP)
+		}
+		return ip.String(), nil
+	}
+
+	ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+	if err != nil || len(ips) == 0 {
+		return "", fmt.Errorf("cannot resolve SMTP host %q", host)
+	}
+	for _, ipa := range ips {
+		if allowPrivate || (isLocalAlias && ipa.IP.IsLoopback()) {
+			continue
+		}
+		if core.IsPrivateOrReservedIP(ipa.IP) {
+			return "", fmt.Errorf("SMTP host blocked: %w", core.ErrDisallowedIP)
+		}
+	}
+	return ips[0].IP.String(), nil
+}
+
 func sendSMTPContext(ctx context.Context, st Settings, recipients []string, raw []byte) error {
 	if st.SMTPHost == "" {
 		return errors.New("SMTP host is required")
 	}
-	addr := net.JoinHostPort(st.SMTPHost, strconv.Itoa(st.SMTPPort))
+	dialIP, err := resolveSafeSMTPDialIP(ctx, st.SMTPHost)
+	if err != nil {
+		return err
+	}
+	addr := net.JoinHostPort(dialIP, strconv.Itoa(st.SMTPPort))
 	dialer := &net.Dialer{Timeout: 15 * time.Second}
 	tlsCfg := &tls.Config{ServerName: st.SMTPHost, MinVersion: tls.VersionTLS12}
 
 	var conn net.Conn
-	var err error
 	if st.SMTPEncryption == EncTLS {
 		tlsDialer := &tls.Dialer{NetDialer: dialer, Config: tlsCfg}
 		conn, err = tlsDialer.DialContext(ctx, "tcp", addr)
@@ -377,7 +467,7 @@ func sendSMTPContext(ctx context.Context, st Settings, recipients []string, raw 
 		conn, err = dialer.DialContext(ctx, "tcp", addr)
 	}
 	if err != nil {
-		return fmt.Errorf("SMTP connect %s: %w", addr, err)
+		return fmt.Errorf("SMTP connect %s: %w", st.SMTPHost, err)
 	}
 	deadline := time.Now().Add(20 * time.Second)
 	if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
@@ -409,10 +499,12 @@ func sendSMTPContext(ctx context.Context, st Settings, recipients []string, raw 
 	defer client.Close()
 
 	if st.SMTPEncryption == EncStartTLS {
-		if ok, _ := client.Extension("STARTTLS"); ok {
-			if err := client.StartTLS(tlsCfg); err != nil {
-				return fmt.Errorf("SMTP STARTTLS: %w", err)
-			}
+		ok, _ := client.Extension("STARTTLS")
+		if !ok {
+			return errors.New("SMTP server does not advertise STARTTLS; refusing plaintext downgrade")
+		}
+		if err := client.StartTLS(tlsCfg); err != nil {
+			return fmt.Errorf("SMTP STARTTLS: %w", err)
 		}
 	}
 
@@ -420,7 +512,11 @@ func sendSMTPContext(ctx context.Context, st Settings, recipients []string, raw 
 		auth := smtp.PlainAuth("", st.SMTPUsername, st.SMTPPassword, st.SMTPHost)
 		if err := client.Auth(auth); err != nil {
 			// Fallback to AUTH LOGIN for servers that do not advertise PLAIN
-			if err2 := client.Auth(&loginAuth{username: st.SMTPUsername, password: st.SMTPPassword}); err2 != nil {
+			if err2 := client.Auth(&loginAuth{
+				username:       st.SMTPUsername,
+				password:       st.SMTPPassword,
+				allowPlaintext: st.SMTPEncryption == EncNone,
+			}); err2 != nil {
 				return fmt.Errorf("SMTP auth failed: %w", err)
 			}
 		}
@@ -450,12 +546,12 @@ func sendSMTPContext(ctx context.Context, st Settings, recipients []string, raw 
 }
 
 func sendSendmailContext(ctx context.Context, st Settings, raw []byte) error {
-	path := strings.TrimSpace(st.SendmailPath)
-	if path == "" {
-		path = "/usr/sbin/sendmail"
+	path, err := ResolveSendmailPath(st.SendmailPath)
+	if err != nil {
+		return err
 	}
-	if strings.ContainsAny(path, " \t\r\n;|&$`") {
-		return errors.New("invalid sendmail path")
+	if !IsValidEmail(st.FromEmail) {
+		return errors.New("invalid From Email for sendmail")
 	}
 	cmd := exec.CommandContext(ctx, path, "-t", "-i", "-f", st.FromEmail)
 	cmd.Stdin = bytes.NewReader(raw)
@@ -474,9 +570,13 @@ func sendSendmailContext(ctx context.Context, st Settings, raw []byte) error {
 // loginAuth implements SMTP AUTH LOGIN for servers that require it over PLAIN.
 type loginAuth struct {
 	username, password string
+	allowPlaintext     bool
 }
 
 func (a *loginAuth) Start(server *smtp.ServerInfo) (string, []byte, error) {
+	if (server == nil || !server.TLS) && !a.allowPlaintext {
+		return "", nil, errors.New("refusing SMTP AUTH LOGIN over unencrypted connection")
+	}
 	return "LOGIN", nil, nil
 }
 

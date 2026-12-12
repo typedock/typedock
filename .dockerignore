@@ -13,3 +13,6 @@ config.json
 .env
 *.out
 *.exe
+
+# WordPress WXR export dumps (may contain private drafts/emails)
+*.WordPress.*.xml

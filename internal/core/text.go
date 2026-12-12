@@ -21,16 +21,28 @@ func NullIfBlank(s string) any {
 }
 
 // IsLocalPath reports whether p is a same-origin absolute path such as "/admin".
-// Protocol-relative "//host" and "/\host" (which browsers treat as "//host") are rejected,
-// so the result is safe to use as a redirect target or a site-relative link.
+// Protocol-relative "//host", "/\host", control characters (tabs/CR/LF that browsers
+// strip before URL normalization), and backslashes are rejected so the result is safe
+// to use as a redirect target or a site-relative link.
 func IsLocalPath(p string) bool {
-	return strings.HasPrefix(p, "/") && !strings.HasPrefix(p, "//") && !strings.HasPrefix(p, `/\`)
+	if !strings.HasPrefix(p, "/") {
+		return false
+	}
+	for i := 0; i < len(p); i++ {
+		if p[i] < 0x20 || p[i] == 0x7f || p[i] == '\\' {
+			return false
+		}
+	}
+	return !strings.HasPrefix(p, "//")
 }
 
 // SanitizeLinkURL keeps http(s) URLs and same-origin paths (see IsLocalPath) and returns ""
-// for anything else (javascript:, protocol-relative URLs, bare words).
+// for anything else (javascript:, data:, protocol-relative URLs, control-char obfuscation, bare words).
 func SanitizeLinkURL(raw string) string {
-	s := strings.TrimSpace(raw)
+	s := SanitizeSafeURL(raw, false)
+	if s == "" {
+		return ""
+	}
 	if strings.HasPrefix(s, "https://") || strings.HasPrefix(s, "http://") || IsLocalPath(s) {
 		return s
 	}

@@ -1,7 +1,6 @@
 package frontend
 
 import (
-	"fmt"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -9,6 +8,7 @@ import (
 
 	"github.com/typedock/typedock/internal/component"
 	"github.com/typedock/typedock/internal/content"
+	"github.com/typedock/typedock/internal/core"
 	"github.com/typedock/typedock/internal/external"
 )
 
@@ -39,7 +39,7 @@ func (h *Handler) tryServeExternalSource(w http.ResponseWriter, r *http.Request,
 		if mode == external.ModeCollection && !hasFilters {
 			_, col, colErr := h.External.FetchCollectionContext(r.Context(), src.Slug)
 			if colErr != nil {
-				http.Error(w, fmt.Sprintf("External source error: %v", colErr), http.StatusBadGateway)
+				http.Error(w, core.PublicError(h.Config, "External source temporarily unavailable", colErr), http.StatusBadGateway)
 				return true
 			}
 			if col != nil {
@@ -65,7 +65,7 @@ func (h *Handler) tryServeExternalSource(w http.ResponseWriter, r *http.Request,
 	if mode == external.ModeCollection {
 		_, col, colErr := h.External.FetchCollectionContext(r.Context(), src.Slug)
 		if colErr != nil {
-			http.Error(w, fmt.Sprintf("External source error: %v", colErr), http.StatusBadGateway)
+			http.Error(w, core.PublicError(h.Config, "External source temporarily unavailable", colErr), http.StatusBadGateway)
 			return true
 		}
 		if col != nil {
@@ -84,7 +84,7 @@ func (h *Handler) tryServeExternalSource(w http.ResponseWriter, r *http.Request,
 		// 3c. Fallback to direct FetchDetail (e.g. provider serves unlisted paths)
 		_, detail, detErr := h.External.FetchDetailContext(r.Context(), src.Slug, cleanRem)
 		if detErr != nil {
-			http.Error(w, fmt.Sprintf("External source error: %v", detErr), http.StatusBadGateway)
+			http.Error(w, core.PublicError(h.Config, "External source temporarily unavailable", detErr), http.StatusBadGateway)
 			return true
 		}
 		if detail == nil {
@@ -98,7 +98,7 @@ func (h *Handler) tryServeExternalSource(w http.ResponseWriter, r *http.Request,
 	// Query mode subpath -> on-demand FetchDetail
 	_, detail, detErr := h.External.FetchDetailContext(r.Context(), src.Slug, cleanRem)
 	if detErr != nil {
-		http.Error(w, fmt.Sprintf("External source error: %v", detErr), http.StatusBadGateway)
+		http.Error(w, core.PublicError(h.Config, "External source temporarily unavailable", detErr), http.StatusBadGateway)
 		return true
 	}
 	if detail == nil {
@@ -116,7 +116,7 @@ func (h *Handler) serveExternalSourceMarkdown(w http.ResponseWriter, r *http.Req
 	}
 	_, item, err := h.External.FetchDetailContext(r.Context(), src.Slug, clean)
 	if err != nil {
-		http.Error(w, fmt.Sprintf("External source error: %v", err), http.StatusBadGateway)
+		http.Error(w, core.PublicError(h.Config, "External source temporarily unavailable", err), http.StatusBadGateway)
 		return
 	}
 	if item == nil || strings.TrimSpace(item.Markdown) == "" {
@@ -132,7 +132,7 @@ func (h *Handler) serveExternalSourceMarkdown(w http.ResponseWriter, r *http.Req
 func (h *Handler) serveExternalSourceDetailFromCollection(w http.ResponseWriter, r *http.Request, src *external.Source, col *external.ListResult, colItem *external.Item) {
 	_, detail, err := h.External.FetchDetailContext(r.Context(), src.Slug, colItem.EffectivePath())
 	if err != nil {
-		http.Error(w, fmt.Sprintf("External source error: %v", err), http.StatusBadGateway)
+		http.Error(w, core.PublicError(h.Config, "External source temporarily unavailable", err), http.StatusBadGateway)
 		return
 	}
 	if detail == nil {
@@ -174,7 +174,7 @@ func (h *Handler) renderExternalSourceList(w http.ResponseWriter, r *http.Reques
 
 	_, res, err := h.External.FetchQueryContext(r.Context(), src.Slug, q)
 	if err != nil {
-		http.Error(w, fmt.Sprintf("External source error: %v", err), http.StatusBadGateway)
+		http.Error(w, core.PublicError(h.Config, "External source temporarily unavailable", err), http.StatusBadGateway)
 		return
 	}
 	if res == nil {
@@ -444,10 +444,10 @@ func buildSourceItemView(src *external.Source, it external.Item, rc *component.R
 		"date":          shortDate,
 		"author":        it.Author,
 		"author_name":   it.Author,
-		"image_url":     it.ImageURL,
-		"thumbnail":     it.ImageURL,
+		"image_url":     core.SanitizeSafeURL(it.ImageURL, false),
+		"thumbnail":     core.SanitizeSafeURL(it.ImageURL, false),
 		"url":           rc.URL(pubPath),
-		"external_url":  it.URL,
+		"external_url":  core.SanitizeSafeURL(it.URL, false),
 		"group":         it.Group,
 		"group_label":   it.GroupLabel,
 		"order":         it.Order,

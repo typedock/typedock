@@ -2,6 +2,7 @@ package admin
 
 import (
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
 
@@ -26,11 +27,13 @@ func (h *Handler) handleSettingsMailGet(w http.ResponseWriter, r *http.Request) 
 		providerSlug, providerName, hasProvider = h.Mail.ActiveProvider()
 	}
 	h.render(w, r, "settings_mail.html", "mail", map[string]any{
-		"mail":               st,
-		"configured":         h.Mail != nil && h.Mail.IsConfigured(),
-		"mail_provider_slug": providerSlug,
-		"mail_provider_name": providerName,
-		"has_mail_provider":  hasProvider,
+		"mail":                   st,
+		"configured":             h.Mail != nil && h.Mail.IsConfigured(),
+		"mail_provider_slug":     providerSlug,
+		"mail_provider_name":     providerName,
+		"has_mail_provider":      hasProvider,
+		"allowed_sendmail_paths": mail.AllowedSendmailPaths,
+		"sendmail_env_override":  strings.TrimSpace(os.Getenv("SENDMAIL_PATH")) != "",
 	})
 }
 
@@ -55,7 +58,7 @@ func (h *Handler) handleSettingsMailPost(w http.ResponseWriter, r *http.Request)
 	clearPass := r.FormValue("clear_password") == "1"
 
 	if err := h.Mail.SaveSettings(in, newPass, clearPass); err != nil {
-		setFlash(w, r, "error", "Failed to save mail settings: "+err.Error())
+		setFlash(w, r, "error", "Failed to save mail settings: "+core.PublicError(h.Config, "invalid settings", err))
 	} else {
 		setFlash(w, r, "success", "Mail settings saved.")
 	}
@@ -82,7 +85,7 @@ func (h *Handler) handleSettingsMailTest(w http.ResponseWriter, r *http.Request)
 		Body:    "This is a test email from " + siteName + " (TypeDock).\n\nIf you received this message, your mail transport is working properly.",
 	})
 	if err != nil {
-		setFlash(w, r, "error", "Test email failed: "+err.Error())
+		setFlash(w, r, "error", "Test email failed: "+core.PublicError(h.Config, "check SMTP/sendmail configuration and server logs", err))
 	} else {
 		target := to
 		if target == "" {

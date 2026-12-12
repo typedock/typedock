@@ -357,16 +357,34 @@ func TestAdminSecurityHardeningE2E(t *testing.T) {
 		t.Fatalf("2FA was disabled with wrong password!")
 	}
 
-	// Providing valid current password disables 2FA cleanly.
-	rDisOK, err := adminClient.PostForm(srv.URL+"/admin/settings/security/2fa/disable", url.Values{
+	// Providing only current password without TOTP code must FAIL.
+	rDisPwdOnly, err := adminClient.PostForm(srv.URL+"/admin/settings/security/2fa/disable", url.Values{
 		"_csrf_token": {adminCSRF},
 		"password":    {"adminpass123"},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
+	rDisPwdOnly.Body.Close()
+	if _, enabled, _ := authSvc.GetTOTPSecret(adminUser.ID); !enabled {
+		t.Fatalf("2FA was disabled with password alone without TOTP confirmation!")
+	}
+
+	// Providing valid current password AND a non-replayed TOTP code disables 2FA cleanly.
+	nextCode, err := auth.TOTPCode(secret, time.Now().UTC().Add(30*time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rDisOK, err := adminClient.PostForm(srv.URL+"/admin/settings/security/2fa/disable", url.Values{
+		"_csrf_token": {adminCSRF},
+		"password":    {"adminpass123"},
+		"code":        {nextCode},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	rDisOK.Body.Close()
 	if _, enabled, _ := authSvc.GetTOTPSecret(adminUser.ID); enabled {
-		t.Fatalf("expected 2FA to be disabled after valid password confirmation")
+		t.Fatalf("expected 2FA to be disabled after valid password + TOTP confirmation")
 	}
 }

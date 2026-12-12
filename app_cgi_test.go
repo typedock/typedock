@@ -167,8 +167,8 @@ func TestCGISubprocessEndToEnd(t *testing.T) {
 	if !strings.Contains(healthOut, "Strict-Transport-Security:") {
 		t.Fatalf("expected HSTS header when HTTPS=on in CGI, got:\n%s", healthOut)
 	}
-	if !strings.Contains(healthOut, `"status":"ok"`) || !strings.Contains(healthOut, `"base_path":"/blog"`) {
-		t.Fatalf("expected healthz JSON with base_path /blog, got:\n%s", healthOut)
+	if !strings.Contains(healthOut, `{"status":"ok"}`) || strings.Contains(healthOut, `"version"`) {
+		t.Fatalf("expected minimal healthz JSON without version disclosure, got:\n%s", healthOut)
 	}
 
 	homeOut := runCGI("/blog/")

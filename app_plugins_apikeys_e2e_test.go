@@ -201,7 +201,12 @@ func TestPluginsAPIKeysAndUsersE2E(t *testing.T) {
 	if len(secretMatch) < 2 {
 		t.Fatalf("pending TOTP secret not found on security page")
 	}
+	sigMatch := regexp.MustCompile(`name="secret_sig" value="([^"]+)"`).FindStringSubmatch(string(secHTML))
+	if len(sigMatch) < 2 {
+		t.Fatalf("pending TOTP secret_sig not found on security page")
+	}
 	totpSecret := secretMatch[1]
+	totpSecretSig := sigMatch[1]
 	code, err := auth.TOTPCode(totpSecret, time.Now().UTC())
 	if err != nil {
 		t.Fatalf("TOTPCode: %v", err)
@@ -211,6 +216,7 @@ func TestPluginsAPIKeysAndUsersE2E(t *testing.T) {
 	resp, err = client.PostForm(base+"/admin/settings/security/2fa/enable", url.Values{
 		"_csrf_token": {csrf},
 		"secret":      {totpSecret},
+		"secret_sig":  {totpSecretSig},
 		"code":        {code},
 	})
 	if err != nil || resp.StatusCode != 200 {
@@ -260,8 +266,8 @@ func TestPluginsAPIKeysAndUsersE2E(t *testing.T) {
 		t.Fatalf("expected unverified 2FA session redirected to /sub/admin/login/2fa, got %d %q", resp.StatusCode, resp.Header.Get("Location"))
 	}
 
-	// Submit valid TOTP code -> dashboard
-	code, _ = auth.TOTPCode(totpSecret, time.Now().UTC())
+	// Submit valid non-replayed TOTP code (next 30s step within +1 skew) -> dashboard
+	code, _ = auth.TOTPCode(totpSecret, time.Now().UTC().Add(30*time.Second))
 	resp, err = client.PostForm(base+"/admin/login/2fa", url.Values{
 		"_csrf_token": {csrf},
 		"code":        {code},

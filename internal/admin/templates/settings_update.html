@@ -18,6 +18,14 @@
         <div><strong>Runtime Mode:</strong> <code>{{ runtime_mode }}</code></div>
         <div><strong>Database Driver:</strong> <code>{{ db_driver }}</code></div>
         <div><strong>Update Source:</strong> <code>{{ effective_source }}</code></div>
+        <div>
+            <strong>Trusted Minisign Keyring:</strong>
+            {% if has_public_keys %}
+            <code>{{ keyring_count }} key(s) active</code>{% if keyring_ids %} <span class="text-xs text-slate-500">(Key IDs: <code>{{ keyring_ids }}</code>)</span>{% endif %}
+            {% else %}
+            <span class="text-amber-700">No minisign public key configured (SHA-256 verification required)</span>
+            {% endif %}
+        </div>
         {% if is_docker %}
         <div class="mt-3 p-3 rounded bg-amber-50 border border-amber-200 text-amber-900 text-xs">
             Running inside Docker. Updating the container image (e.g. <code>docker pull ghcr.io/typedock/typedock:latest</code>) is recommended over in-container binary replacement.
@@ -46,14 +54,14 @@
         <p class="mt-1 text-xs text-slate-500">
             Artifact: <code>{{ check_result.Asset.Filename }}</code>
             &nbsp;|&nbsp; Verification:
-            {% if public_key %}<code>Minisign + SHA-256</code>{% elif check_result.Asset.SHA256 or check_result.Asset.ChecksumURL %}<code>SHA-256 (checksums.txt)</code>{% else %}<code>HTTPS</code>{% endif %}
+            {% if has_public_keys %}<code>Minisign (Keyring) + SHA-256</code>{% elif check_result.Asset.SHA256 or check_result.Asset.ChecksumURL %}<code>SHA-256 (checksums.txt)</code>{% else %}<code>Blocked (unverified)</code>{% endif %}
         </p>
         {% endif %}
         {% if check_result.Notes %}
         <pre class="mt-3 p-3 rounded bg-slate-50 border border-slate-200 text-xs whitespace-pre-wrap overflow-auto" style="max-height:16rem">{{ check_result.Notes }}</pre>
         {% endif %}
         {% if check_result.UpdateAvailable %}
-        <form method="post" action="{{ url('/admin/settings/update/apply') }}" class="mt-4" onsubmit="return confirm('Download release {{ check_result.LatestVersion }}, verify checksum, backup DB/binary, and apply update?')">
+        <form method="post" action="{{ url('/admin/settings/update/apply') }}" class="mt-4" onsubmit="return confirm('Download the verified release, backup DB/binary, and apply update?')">
             <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
             <button type="submit" class="btn btn-primary">Download &amp; Apply Update ({{ check_result.LatestVersion }})</button>
         </form>
@@ -68,32 +76,17 @@
 {% endif %}
 
 <div class="card max-w-2xl mb-6">
-    <details {% if has_custom_cfg %}open{% endif %}>
-        <summary class="card-header cursor-pointer select-none flex items-center justify-between">
-            <h2 class="text-base font-semibold">Advanced: Custom Update Source &amp; Minisign (Optional)</h2>
-            <span class="text-xs text-slate-500">Optional</span>
-        </summary>
-        <div class="card-body">
-            <p class="text-xs text-slate-500 mb-4">
-                Leave both fields blank to update directly from official GitHub Releases with automatic SHA-256 verification (<code>checksums.txt</code>).
-            </p>
-            <form method="post" action="{{ url('/admin/settings/update/config') }}">
-                <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
-
-                <div class="form-group mb-4">
-                    <label class="form-label" for="manifest_url">Custom Release Manifest / GitHub Releases API URL</label>
-                    <input id="manifest_url" name="manifest_url" type="url" value="{{ manifest_url }}" class="form-input" placeholder="{{ default_source }}">
-                </div>
-
-                <div class="form-group mb-4">
-                    <label class="form-label" for="public_key">Minisign Public Key (Optional, <code>RW...</code>)</label>
-                    <textarea id="public_key" name="public_key" rows="3" class="form-input" placeholder="Leave blank to verify via SHA-256 only">{{ public_key }}</textarea>
-                </div>
-
-                <button type="submit" class="btn btn-secondary">Save Update Configuration</button>
-            </form>
-        </div>
-    </details>
+    <div class="card-header">
+        <h2 class="text-base font-semibold">Trust Anchor &amp; Key Rotation Policy</h2>
+    </div>
+    <div class="card-body text-xs text-slate-600" style="line-height:1.8">
+        <p class="mb-2">
+            For security, the update source URL and trusted Minisign public keys are <strong>read-only in the web UI</strong> and cannot be overridden via the database.
+        </p>
+        <p>
+            To customize the release source or rotate signing keys, configure <code>UPDATE_MANIFEST_URL</code> and <code>UPDATE_PUBLIC_KEYS</code> (comma-separated Minisign public keys) in your server environment or outside-webroot <code>config.json</code>.
+        </p>
+    </div>
 </div>
 
 {% if has_prev_binary %}

@@ -2,14 +2,17 @@ package native
 
 import (
 	"bytes"
+	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
 	"html"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"sort"
 	"strings"
 	"time"
@@ -37,15 +40,71 @@ type S3Client struct {
 	Now        func() time.Time
 }
 
+func newSafeS3HTTPClient(timeout time.Duration) *http.Client {
+	dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
+	allowPrivate := strings.TrimSpace(os.Getenv("S3_ALLOW_PRIVATE")) == "1"
+	transport := &http.Transport{
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			host, port, err := net.SplitHostPort(addr)
+			if err != nil {
+				return nil, err
+			}
+			if allowPrivate {
+				return dialer.DialContext(ctx, network, addr)
+			}
+			ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+			if err != nil || len(ips) == 0 {
+				return nil, fmt.Errorf("resolve s3 host %q: %w", host, err)
+			}
+			lowerHost := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+			allowLoopback := lowerHost == "localhost" || lowerHost == "127.0.0.1" || lowerHost == "::1"
+			var safeIP net.IP
+			for _, ipa := range ips {
+				if allowLoopback && ipa.IP.IsLoopback() {
+					safeIP = ipa.IP
+					break
+				}
+				if !core.IsPrivateOrReservedIP(ipa.IP) {
+					safeIP = ipa.IP
+					break
+				}
+			}
+			if safeIP == nil {
+				return nil, fmt.Errorf("s3 endpoint %q resolves to blocked private/metadata address (set S3_ALLOW_PRIVATE=1 to allow private S3 endpoints)", host)
+			}
+			return dialer.DialContext(ctx, network, net.JoinHostPort(safeIP.String(), port))
+		},
+	}
+	return &http.Client{
+		Timeout:   timeout,
+		Transport: transport,
+		// Never follow redirects on SigV4-signed requests to prevent Authorization header leakage.
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+}
+
 func NewS3Client(cfg S3Config) *S3Client {
 	if cfg.Region == "" {
 		cfg.Region = "auto"
 	}
 	return &S3Client{
 		Cfg:        cfg,
-		HTTPClient: &http.Client{Timeout: 15 * time.Second},
+		HTTPClient: newSafeS3HTTPClient(15 * time.Second),
 		Now:        func() time.Time { return time.Now().UTC() },
 	}
+}
+
+func validateS3BucketName(bucket string) error {
+	bucket = strings.TrimSpace(bucket)
+	if bucket == "" {
+		return fmt.Errorf("s3 bucket is required")
+	}
+	if strings.ContainsAny(bucket, "/?#@\\ \t\r\n") || strings.Contains(bucket, "..") {
+		return fmt.Errorf("invalid s3 bucket name %q", bucket)
+	}
+	return nil
 }
 
 func (c *S3Client) objectURL(key string) (string, error) {
@@ -53,12 +112,22 @@ func (c *S3Client) objectURL(key string) (string, error) {
 	if base == "" {
 		return "", fmt.Errorf("s3 endpoint is required")
 	}
+	if err := validateS3BucketName(c.Cfg.Bucket); err != nil {
+		return "", err
+	}
 	if !strings.HasPrefix(base, "http://") && !strings.HasPrefix(base, "https://") {
 		base = "https://" + base
 	}
 	u, err := url.Parse(base)
 	if err != nil {
 		return "", err
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return "", fmt.Errorf("unsupported s3 endpoint scheme %q", u.Scheme)
+	}
+	if u.Hostname() == "" || u.User != nil {
+		return "", fmt.Errorf("invalid s3 endpoint URL")
 	}
 	cleanKey := strings.TrimLeft(key, "/")
 	if c.Cfg.PathStyle || strings.Contains(u.Host, "localhost") || strings.Contains(u.Host, "127.0.0.1") || strings.Contains(u.Host, "r2.cloudflarestorage.com") {
