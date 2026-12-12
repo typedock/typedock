@@ -19,6 +19,12 @@ import (
 	"github.com/typedock/typedock/internal/plugin"
 )
 
+const (
+	// Hard upper bounds enforced before decoding pixels to defend against decompression bombs (OOM DoS).
+	maxImageDimension = 16384
+	maxImagePixels    = 40_000_000 // 40 megapixels (~160 MiB RGBA peak)
+)
+
 // OptimizeStats reports the outcome of a batch image optimization run.
 type OptimizeStats struct {
 	Scanned    int
@@ -95,6 +101,21 @@ func OptimizeFile(filePath string, maxWidth, jpegQuality int) (int, int, int64, 
 		return 0, 0, 0, false, err
 	}
 	origSize := int64(len(raw))
+
+	// Decode header dimensions first to reject decompression bombs before allocating pixel buffers.
+	cfg, cfgFormat, err := image.DecodeConfig(bytes.NewReader(raw))
+	if err != nil {
+		return 0, 0, 0, false, err
+	}
+	if cfg.Width <= 0 || cfg.Height <= 0 ||
+		cfg.Width > maxImageDimension || cfg.Height > maxImageDimension ||
+		int64(cfg.Width)*int64(cfg.Height) > maxImagePixels {
+		return 0, 0, 0, false, fmt.Errorf("image dimensions %dx%d exceed safety limits", cfg.Width, cfg.Height)
+	}
+	if cfgFormat != "jpeg" && cfgFormat != "png" {
+		return cfg.Width, cfg.Height, 0, false, nil
+	}
+
 	img, format, err := image.Decode(bytes.NewReader(raw))
 	if err != nil {
 		return 0, 0, 0, false, err
@@ -110,6 +131,9 @@ func OptimizeFile(filePath string, maxWidth, jpegQuality int) (int, int, int64, 
 		newH := int(float64(h) * (float64(maxWidth) / float64(w)))
 		if newH < 1 {
 			newH = 1
+		}
+		if newH > maxImageDimension {
+			newH = maxImageDimension
 		}
 		img = resizeBilinear(img, maxWidth, newH)
 		w, h = maxWidth, newH
@@ -285,7 +309,11 @@ func (p *ImageOptimizerPlugin) handleOptimizeAll(w http.ResponseWriter, r *http.
 	base := core.URL(r.Context(), "/admin/plugins/image-optimizer/_frame/")
 	stats, err := p.OptimizeAll()
 	if err != nil {
-		redirectWithMsg(w, r, base, "err", "Error: "+err.Error())
+		var cfg *core.Config
+		if p.ctx != nil {
+			cfg = p.ctx.Config
+		}
+		redirectWithMsg(w, r, base, "err", core.PublicError(cfg, "Batch optimization failed", err))
 		return
 	}
 	msg := fmt.Sprintf("Optimized %d/%d images (saved %.1f KB)", stats.Optimized, stats.Scanned, float64(stats.BytesSaved)/1024.0)

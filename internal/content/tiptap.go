@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"strings"
 
+	"github.com/typedock/typedock/internal/core"
 	"github.com/yuin/goldmark"
 	"github.com/yuin/goldmark/extension"
 )
@@ -30,9 +31,8 @@ type TiptapRenderer struct {
 }
 
 var (
-	unsafeSchemeRe = regexp.MustCompile(`(?i)^\s*(javascript|data|vbscript):`)
-	cssIdentRe     = regexp.MustCompile(`[^a-zA-Z0-9_-]`)
-	multiSpaceRe   = regexp.MustCompile(`[ \t\r\n]+`)
+	cssIdentRe   = regexp.MustCompile(`[^a-zA-Z0-9_-]`)
+	multiSpaceRe = regexp.MustCompile(`[ \t\r\n]+`)
 )
 
 // NewTiptapRenderer creates a TiptapRenderer with an optional component callback.
@@ -304,8 +304,8 @@ func (r *TiptapRenderer) renderCodeBlock(node map[string]any) string {
 
 func (r *TiptapRenderer) renderImage(node map[string]any) string {
 	attrs := mapVal(node["attrs"])
-	src := strVal(attrs["src"])
-	if src == "" || unsafeSchemeRe.MatchString(src) {
+	src := core.SanitizeSafeURL(strVal(attrs["src"]), false)
+	if src == "" {
 		return ""
 	}
 	alt := strVal(attrs["alt"])
@@ -333,8 +333,8 @@ func (r *TiptapRenderer) renderImage(node map[string]any) string {
 
 func (r *TiptapRenderer) renderBookmark(node map[string]any) string {
 	attrs := mapVal(node["attrs"])
-	rawURL := strVal(attrs["url"])
-	if rawURL == "" || unsafeSchemeRe.MatchString(rawURL) {
+	rawURL := core.SanitizeSafeURL(strVal(attrs["url"]), false)
+	if rawURL == "" {
 		return ""
 	}
 	title := strVal(attrs["title"])
@@ -342,11 +342,11 @@ func (r *TiptapRenderer) renderBookmark(node map[string]any) string {
 		title = rawURL
 	}
 	desc := strVal(attrs["description"])
-	thumb := strVal(attrs["thumbnail"])
+	thumb := core.SanitizeSafeURL(strVal(attrs["thumbnail"]), false)
 	if thumb == "" {
-		thumb = strVal(attrs["image"])
+		thumb = core.SanitizeSafeURL(strVal(attrs["image"]), false)
 	}
-	fav := strVal(attrs["favicon"])
+	fav := core.SanitizeSafeURL(strVal(attrs["favicon"]), false)
 	host := rawURL
 	if u, err := url.Parse(rawURL); err == nil && u.Host != "" {
 		host = u.Host
@@ -354,7 +354,7 @@ func (r *TiptapRenderer) renderBookmark(node map[string]any) string {
 
 	var b strings.Builder
 	b.WriteString(`<a href="` + html.EscapeString(rawURL) + `" class="block block-bookmark bookmark-card" target="_blank" rel="noopener noreferrer">`)
-	if thumb != "" && !unsafeSchemeRe.MatchString(thumb) {
+	if thumb != "" {
 		b.WriteString(`<img src="` + html.EscapeString(thumb) + `" class="bookmark-thumb" alt="" loading="lazy">`)
 	}
 	b.WriteString(`<div class="bookmark-info">`)
@@ -363,7 +363,7 @@ func (r *TiptapRenderer) renderBookmark(node map[string]any) string {
 		b.WriteString(`<p class="bookmark-desc">` + html.EscapeString(desc) + `</p>`)
 	}
 	b.WriteString(`<span class="bookmark-url">`)
-	if fav != "" && !unsafeSchemeRe.MatchString(fav) {
+	if fav != "" {
 		b.WriteString(`<img src="` + html.EscapeString(fav) + `" class="bookmark-favicon" alt="">`)
 	}
 	b.WriteString(html.EscapeString(host) + `</span></div></a>`)
@@ -372,7 +372,7 @@ func (r *TiptapRenderer) renderBookmark(node map[string]any) string {
 
 func (r *TiptapRenderer) renderEmbed(node map[string]any) string {
 	attrs := mapVal(node["attrs"])
-	rawURL := strVal(attrs["url"])
+	rawURL := core.SanitizeSafeURL(strVal(attrs["url"]), false)
 	embedHTML := strVal(attrs["html"])
 	if embedHTML != "" {
 		// Only permit iframe embeds from allowlisted providers.
@@ -380,7 +380,7 @@ func (r *TiptapRenderer) renderEmbed(node map[string]any) string {
 			return `<div class="block block-embed"><div class="embed-wrapper">` + sanitized + `</div></div>`
 		}
 	}
-	if rawURL == "" || unsafeSchemeRe.MatchString(rawURL) {
+	if rawURL == "" {
 		return ""
 	}
 	return `<div class="block block-embed"><a href="` + html.EscapeString(rawURL) + `" target="_blank" rel="noopener noreferrer">` + html.EscapeString(rawURL) + `</a></div>`
@@ -463,7 +463,7 @@ func ParseEmbedAllowedHosts(raw string) []string {
 }
 
 func (r *TiptapRenderer) isAllowedEmbedHost(host string) bool {
-	host = strings.ToLower(strings.TrimSpace(host))
+	host = strings.TrimRight(strings.ToLower(strings.TrimSpace(host)), ".")
 	if host == "" {
 		return false
 	}
@@ -472,7 +472,7 @@ func (r *TiptapRenderer) isAllowedEmbedHost(host string) bool {
 	}
 	if r != nil {
 		for _, extra := range r.ExtraEmbedHosts {
-			if strings.EqualFold(strings.TrimSpace(extra), host) {
+			if strings.EqualFold(strings.TrimRight(strings.TrimSpace(extra), "."), host) {
 				return true
 			}
 		}
@@ -485,8 +485,12 @@ func (r *TiptapRenderer) sanitizeEmbedHTML(raw string) string {
 	if len(m) < 2 {
 		return ""
 	}
-	u, err := url.Parse(m[1])
-	if err != nil || (u.Scheme != "https" && u.Scheme != "http") {
+	safeSrc := core.SanitizeSafeURL(m[1], false)
+	if safeSrc == "" {
+		return ""
+	}
+	u, err := url.Parse(safeSrc)
+	if err != nil || (strings.ToLower(u.Scheme) != "https" && strings.ToLower(u.Scheme) != "http") {
 		return ""
 	}
 	if !r.isAllowedEmbedHost(u.Hostname()) {
@@ -623,8 +627,8 @@ func wrapMark(mark map[string]any, text string) string {
 	case "superscript":
 		return "<sup>" + text + "</sup>"
 	case "link":
-		href := strVal(attrs["href"])
-		if href == "" || unsafeSchemeRe.MatchString(href) {
+		href := core.SanitizeSafeURL(strVal(attrs["href"]), true)
+		if href == "" {
 			return text
 		}
 		target := strVal(attrs["target"])
@@ -668,9 +672,16 @@ func renderMarkdownFallback(md string) string {
 	return buf.String()
 }
 
-// UnsafeBlockFilter strips componentBlock nodes whose required capability the current user lacks.
-// capabilityForComponent returns the required capability (e.g. "content:unfiltered_html") or "" if safe.
+// FilterUnsafeBlocks strips componentBlock nodes whose required capability the current user lacks,
+// and sanitizes embed/oembed node attrs.html & attrs.url against the built-in allowlist.
 func FilterUnsafeBlocks(bodyJSON string, capabilityForComponent func(compType string) string, userCan func(cap string) bool) (string, []string) {
+	return FilterUnsafeBlocksWithHosts(bodyJSON, capabilityForComponent, userCan, nil)
+}
+
+// FilterUnsafeBlocksWithHosts strips disallowed componentBlock nodes and sanitizes embed/oembed
+// nodes' attrs.html (allowing only allowlisted iframe hosts including extraEmbedHosts) so untrusted
+// scripts/event handlers can never be persisted in Tiptap JSON.
+func FilterUnsafeBlocksWithHosts(bodyJSON string, capabilityForComponent func(compType string) string, userCan func(cap string) bool, extraEmbedHosts []string) (string, []string) {
 	if strings.TrimSpace(bodyJSON) == "" {
 		return bodyJSON, nil
 	}
@@ -678,6 +689,7 @@ func FilterUnsafeBlocks(bodyJSON string, capabilityForComponent func(compType st
 	if err := json.Unmarshal([]byte(bodyJSON), &doc); err != nil {
 		return bodyJSON, nil
 	}
+	embedRenderer := &TiptapRenderer{ExtraEmbedHosts: extraEmbedHosts}
 	var removed []string
 	seenRemoved := map[string]bool{}
 
@@ -689,7 +701,8 @@ func FilterUnsafeBlocks(bodyJSON string, capabilityForComponent func(compType st
 			if !ok {
 				continue
 			}
-			if strVal(m["type"]) == "componentBlock" {
+			nodeType := strVal(m["type"])
+			if nodeType == "componentBlock" {
 				compType := strVal(mapVal(m["attrs"])["component"])
 				if compType != "" && capabilityForComponent != nil {
 					if reqCap := capabilityForComponent(compType); reqCap != "" {
@@ -700,6 +713,16 @@ func FilterUnsafeBlocks(bodyJSON string, capabilityForComponent func(compType st
 							}
 							continue
 						}
+					}
+				}
+			}
+			if nodeType == "embed" || nodeType == "oembed" {
+				if attrs, ok := m["attrs"].(map[string]any); ok {
+					if rawHTML := strVal(attrs["html"]); rawHTML != "" {
+						attrs["html"] = embedRenderer.sanitizeEmbedHTML(rawHTML)
+					}
+					if rawURL := strVal(attrs["url"]); rawURL != "" {
+						attrs["url"] = core.SanitizeSafeURL(rawURL, false)
 					}
 				}
 			}

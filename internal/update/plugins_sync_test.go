@@ -93,6 +93,7 @@ func TestUpdaterBundledPluginsVersionGatedSyncAndRollback(t *testing.T) {
 
 	upd := NewUpdater(cfg)
 	upd.HTTPClient = srv.Client()
+	upd.AllowInsecureHTTP = true
 	upd.Platform = "linux/amd64"
 
 	check, err := upd.CheckLatest(context.Background(), "")
@@ -205,6 +206,7 @@ func TestUpdaterBundledPluginsZipAndFailurePreservesState(t *testing.T) {
 	}
 	upd := NewUpdater(cfg)
 	upd.HTTPClient = srv.Client()
+	upd.AllowInsecureHTTP = true
 	upd.Platform = "linux/amd64"
 
 	check, err := upd.CheckLatest(context.Background(), "")

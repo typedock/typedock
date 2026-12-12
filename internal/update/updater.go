@@ -32,12 +32,14 @@ import (
 const DefaultManifestURL = "https://api.github.com/repos/typedock/typedock/releases/latest"
 
 const (
-	maxManifestBytes  = 2 << 20   // 2 MiB
-	maxChecksumBytes  = 1 << 20   // 1 MiB
-	maxSignatureBytes = 64 << 10  // 64 KiB
-	maxDownloadBytes  = 128 << 20 // 128 MiB
-	maxBinaryBytes    = 128 << 20 // 128 MiB
-	maxAssetFileBytes = 20 << 20  // 20 MiB
+	maxManifestBytes     = 2 << 20   // 2 MiB
+	maxChecksumBytes     = 1 << 20   // 1 MiB
+	maxSignatureBytes    = 64 << 10  // 64 KiB
+	maxDownloadBytes     = 128 << 20 // 128 MiB
+	maxBinaryBytes       = 128 << 20 // 128 MiB
+	maxAssetFileBytes    = 20 << 20  // 20 MiB
+	maxArchiveTotalBytes = 256 << 20 // 256 MiB aggregate cap (anti zip-bomb)
+	maxArchiveFiles      = 2000      // max archive entries processed
 )
 
 var (
@@ -128,9 +130,11 @@ type extractedArchive struct {
 // Updater handles single-binary self-updates (GitHub Releases or custom manifest)
 // with SHA-256 verification, optional minisign verification, automatic backups, and rollback.
 type Updater struct {
-	Config     *core.Config
-	HTTPClient *http.Client
-	Platform   string // defaults to runtime.GOOS + "/" + runtime.GOARCH
+	Config            *core.Config
+	HTTPClient        *http.Client
+	Platform          string // defaults to runtime.GOOS + "/" + runtime.GOARCH
+	AllowInsecureHTTP bool   // tests only; production enforces HTTPS-only downloads
+	AllowDowngrade    bool   // tests only; production refuses same/older versions
 }
 
 func NewUpdater(cfg *core.Config) *Updater {
@@ -219,7 +223,7 @@ func (u *Updater) CheckLatest(ctx context.Context, manifestURL string) (*CheckRe
 		UpdateAvailable: isNewerVersion(core.Version, m.Version),
 		PublishedAt:     m.PublishedAt,
 		Notes:           m.Notes,
-		ReleaseURL:      m.ReleaseURL,
+		ReleaseURL:      core.SanitizeSafeURL(m.ReleaseURL, false),
 		Source:          resolvedURL,
 		Platform:        plat,
 		Asset:           asset,
@@ -286,7 +290,7 @@ func (u *Updater) parseGitHubRelease(gh *githubRelease, plat, sourceURL string) 
 		UpdateAvailable: isNewerVersion(core.Version, gh.TagName),
 		PublishedAt:     gh.PublishedAt,
 		Notes:           gh.Body,
-		ReleaseURL:      gh.HTMLURL,
+		ReleaseURL:      core.SanitizeSafeURL(gh.HTMLURL, false),
 		Source:          sourceURL,
 		Platform:        plat,
 		Asset:           asset,
@@ -302,10 +306,10 @@ func (u *Updater) Apply(ctx context.Context, check *CheckResult, pubKey, targetB
 	if check == nil {
 		return nil, errors.New("check result is required")
 	}
-	pubKey = strings.TrimSpace(pubKey)
-	if pubKey == "" && u.Config != nil {
-		pubKey = strings.TrimSpace(u.Config.UpdatePublicKey)
+	if !u.AllowDowngrade && check.LatestVersion != "" && check.CurrentVersion != "" && !isNewerVersion(check.CurrentVersion, check.LatestVersion) {
+		return nil, fmt.Errorf("refusing downgrade or same-version update (%s -> %s)", check.CurrentVersion, check.LatestVersion)
 	}
+	trustedKeys := ResolveTrustedPublicKeys(u.Config, pubKey)
 	if check.Asset.URL == "" {
 		return nil, errors.New("release asset URL is empty")
 	}
@@ -335,15 +339,18 @@ func (u *Updater) Apply(ctx context.Context, check *CheckResult, pubKey, targetB
 		wantSHA = parsed
 	}
 
-	// 2. Stream download to a temp file next to targetBinary while computing SHA-256.
-	dlPath := targetBinary + ".download"
-	_ = os.Remove(dlPath)
+	// 2. Stream download to a private random temp file next to targetBinary while computing SHA-256.
+	dlTmp, err := os.CreateTemp(filepath.Dir(targetBinary), ".typedock-dl-*")
+	if err != nil {
+		return nil, fmt.Errorf("create temp download file: %w", err)
+	}
+	dlPath := dlTmp.Name()
+	_ = dlTmp.Close()
+	defer os.Remove(dlPath)
 	sumHex, dlSize, err := u.downloadToFile(ctx, check.Asset.URL, dlPath, maxDownloadBytes)
 	if err != nil {
-		_ = os.Remove(dlPath)
 		return nil, fmt.Errorf("download release artifact: %w", err)
 	}
-	defer os.Remove(dlPath)
 	if dlSize == 0 {
 		return nil, errors.New("downloaded artifact is empty")
 	}
@@ -357,14 +364,14 @@ func (u *Updater) Apply(ctx context.Context, check *CheckResult, pubKey, targetB
 		verifiedSHA = true
 	}
 
-	// 4. Optional strict minisign Ed25519 verification when a public key is configured.
+	// 4. Strict minisign Ed25519 verification against the trusted keyring (supports key rotation).
 	var trustedComment string
 	verifiedMinisig := false
-	if pubKey != "" {
+	if len(trustedKeys) > 0 {
 		sigText := strings.TrimSpace(check.Asset.Minisig)
 		if sigText == "" {
 			if check.Asset.MinisigURL == "" {
-				return nil, errors.New("release asset missing minisign signature (public key is configured)")
+				return nil, errors.New("release asset missing minisign signature (trusted public keys are configured)")
 			}
 			sigBytes, err := u.fetchBytes(ctx, check.Asset.MinisigURL, maxSignatureBytes)
 			if err != nil {
@@ -376,11 +383,15 @@ func (u *Updater) Apply(ctx context.Context, check *CheckResult, pubKey, targetB
 		if err != nil {
 			return nil, fmt.Errorf("read downloaded artifact for minisign verification: %w", err)
 		}
-		trustedComment, err = VerifyMinisign(pubKey, sigText, dlBytes)
+		_, trustedComment, err = VerifyMinisignAny(trustedKeys, sigText, dlBytes)
 		if err != nil {
 			return nil, fmt.Errorf("signature verification failed: %w", err)
 		}
 		verifiedMinisig = true
+	}
+
+	if !verifiedMinisig && !verifiedSHA && os.Getenv("UPDATE_ALLOW_UNVERIFIED") != "1" {
+		return nil, errors.New("refusing unverified update: release provides neither minisign signature nor SHA-256 checksum")
 	}
 
 	verification := "unverified"
@@ -393,8 +404,13 @@ func (u *Updater) Apply(ctx context.Context, check *CheckResult, pubKey, targetB
 		verification = "sha256"
 	}
 
-	// 5. Stage binary (extracting from .tar.gz / .zip if needed) before touching live files.
-	stagedPath := targetBinary + ".new"
+	// 5. Stage binary (extracting from .tar.gz / .zip if needed) to a random temp file before touching live files.
+	stageTmp, err := os.CreateTemp(filepath.Dir(targetBinary), ".typedock-stage-*")
+	if err != nil {
+		return nil, fmt.Errorf("create temp stage file: %w", err)
+	}
+	stagedPath := stageTmp.Name()
+	_ = stageTmp.Close()
 	_ = os.Remove(stagedPath)
 	defer os.Remove(stagedPath)
 
@@ -717,12 +733,20 @@ func (u *Updater) pluginsBackupDir(targetBinary string) string {
 }
 
 func (u *Updater) newRequest(ctx context.Context, rawURL string) (*http.Request, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	parsed, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return nil, fmt.Errorf("invalid update URL: %w", err)
+	}
+	scheme := strings.ToLower(parsed.Scheme)
+	if scheme != "https" && !(u.AllowInsecureHTTP && scheme == "http") {
+		return nil, fmt.Errorf("update URL must use https:// (got %q)", parsed.Scheme)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, parsed.String(), nil)
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("User-Agent", "TypeDock-Updater/"+core.Version)
-	if parsed, err := url.Parse(rawURL); err == nil && strings.EqualFold(parsed.Hostname(), "api.github.com") {
+	if strings.EqualFold(parsed.Hostname(), "api.github.com") {
 		req.Header.Set("Accept", "application/vnd.github+json")
 	}
 	return req, nil
@@ -893,6 +917,8 @@ func extractTarGz(archivePath, binaryDst string) (extractedArchive, error) {
 
 	tr := tar.NewReader(gzr)
 	foundBin := false
+	var totalExtracted int64
+	fileCount := 0
 
 	for {
 		hdr, err := tr.Next()
@@ -904,6 +930,10 @@ func extractTarGz(archivePath, binaryDst string) (extractedArchive, error) {
 		}
 		if hdr.Typeflag != tar.TypeReg {
 			continue
+		}
+		fileCount++
+		if fileCount > maxArchiveFiles {
+			return out, fmt.Errorf("archive exceeds maximum allowed file count (%d)", maxArchiveFiles)
 		}
 		cleanPath, ok := cleanArchivePath(hdr.Name)
 		if !ok {
@@ -923,6 +953,10 @@ func extractTarGz(archivePath, binaryDst string) (extractedArchive, error) {
 			if err != nil {
 				return out, fmt.Errorf("extract admin asset %s: %w", cleanPath, err)
 			}
+			totalExtracted += int64(len(data))
+			if totalExtracted > maxArchiveTotalBytes {
+				return out, fmt.Errorf("archive exceeds maximum total extracted size (%d bytes)", maxArchiveTotalBytes)
+			}
 			out.AdminAssets[rel] = data
 			continue
 		}
@@ -931,6 +965,10 @@ func extractTarGz(archivePath, binaryDst string) (extractedArchive, error) {
 			data, err := readLimitedBytes(tr, maxAssetFileBytes)
 			if err != nil {
 				return out, fmt.Errorf("extract bundled plugin %s: %w", cleanPath, err)
+			}
+			totalExtracted += int64(len(data))
+			if totalExtracted > maxArchiveTotalBytes {
+				return out, fmt.Errorf("archive exceeds maximum total extracted size (%d bytes)", maxArchiveTotalBytes)
 			}
 			if out.Plugins[slug] == nil {
 				out.Plugins[slug] = make(map[string][]byte)
@@ -956,7 +994,11 @@ func extractZip(archivePath, binaryDst string) (extractedArchive, error) {
 	}
 	defer zr.Close()
 
+	if len(zr.File) > maxArchiveFiles {
+		return out, fmt.Errorf("zip archive exceeds maximum allowed file count (%d)", maxArchiveFiles)
+	}
 	foundBin := false
+	var totalExtracted int64
 
 	for _, zf := range zr.File {
 		if zf.FileInfo().IsDir() || (zf.Mode()&os.ModeSymlink) != 0 {
@@ -991,6 +1033,10 @@ func extractZip(archivePath, binaryDst string) (extractedArchive, error) {
 			if rErr != nil {
 				return out, fmt.Errorf("extract admin asset %s: %w", cleanPath, rErr)
 			}
+			totalExtracted += int64(len(data))
+			if totalExtracted > maxArchiveTotalBytes {
+				return out, fmt.Errorf("zip archive exceeds maximum total extracted size (%d bytes)", maxArchiveTotalBytes)
+			}
 			out.AdminAssets[rel] = data
 			continue
 		}
@@ -1004,6 +1050,10 @@ func extractZip(archivePath, binaryDst string) (extractedArchive, error) {
 			_ = rc.Close()
 			if rErr != nil {
 				return out, fmt.Errorf("extract bundled plugin %s: %w", cleanPath, rErr)
+			}
+			totalExtracted += int64(len(data))
+			if totalExtracted > maxArchiveTotalBytes {
+				return out, fmt.Errorf("zip archive exceeds maximum total extracted size (%d bytes)", maxArchiveTotalBytes)
 			}
 			if out.Plugins[slug] == nil {
 				out.Plugins[slug] = make(map[string][]byte)

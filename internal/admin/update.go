@@ -9,7 +9,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/typedock/typedock/internal/content"
 	"github.com/typedock/typedock/internal/core"
 	"github.com/typedock/typedock/internal/update"
 )
@@ -25,16 +24,16 @@ func (h *Handler) registerUpdateRoutes(
 	mux.Handle("POST /admin/settings/update/rollback", requirePerm("settings:manage", h.handleSettingsUpdateRollback))
 }
 
-func (h *Handler) resolveUpdateSettings() (manifestURL, pubKey string) {
-	manifestURL = strings.TrimSpace(h.Site.GetString("update.manifest_url", ""))
-	if manifestURL == "" && h.Config != nil {
+// resolveUpdateSettings resolves the update manifest URL and trusted minisign keyring
+// strictly from server-side configuration / environment variables / compiled-in keys.
+// Database (site_options) overrides are intentionally ignored so an admin UI or DB compromise
+// cannot redirect self-updates to an attacker-controlled server or replace the signing key.
+func (h *Handler) resolveUpdateSettings() (manifestURL string, trustedKeys []string) {
+	if h.Config != nil {
 		manifestURL = strings.TrimSpace(h.Config.UpdateManifestURL)
 	}
-	pubKey = strings.TrimSpace(h.Site.GetString("update.public_key", ""))
-	if pubKey == "" && h.Config != nil {
-		pubKey = strings.TrimSpace(h.Config.UpdatePublicKey)
-	}
-	return manifestURL, pubKey
+	trustedKeys = update.ResolveTrustedPublicKeys(h.Config)
+	return manifestURL, trustedKeys
 }
 
 func detectRuntimeMode() (mode string, isDocker bool) {
@@ -50,7 +49,7 @@ func detectRuntimeMode() (mode string, isDocker bool) {
 	return "Standalone HTTP", false
 }
 
-func (h *Handler) updateTemplateData(manifestURL, pubKey string, checkResult *update.CheckResult) map[string]any {
+func (h *Handler) updateTemplateData(manifestURL string, trustedKeys []string, checkResult *update.CheckResult) map[string]any {
 	exe, _ := os.Executable()
 	hasPrev := false
 	if exe != "" {
@@ -63,6 +62,7 @@ func (h *Handler) updateTemplateData(manifestURL, pubKey string, checkResult *up
 	if effectiveSource == "" {
 		effectiveSource = update.DefaultManifestURL
 	}
+	keyIDs := update.KeyringIDs(trustedKeys)
 	data := map[string]any{
 		"current_version":  core.Version,
 		"platform":         runtime.GOOS + "/" + runtime.GOARCH,
@@ -72,8 +72,9 @@ func (h *Handler) updateTemplateData(manifestURL, pubKey string, checkResult *up
 		"manifest_url":     manifestURL,
 		"effective_source": effectiveSource,
 		"default_source":   update.DefaultManifestURL,
-		"public_key":       pubKey,
-		"has_custom_cfg":   manifestURL != "" || pubKey != "",
+		"has_public_keys":  len(trustedKeys) > 0,
+		"keyring_count":    len(trustedKeys),
+		"keyring_ids":      strings.Join(keyIDs, ", "),
 		"has_prev_binary":  hasPrev,
 	}
 	if checkResult != nil {
@@ -83,51 +84,49 @@ func (h *Handler) updateTemplateData(manifestURL, pubKey string, checkResult *up
 }
 
 func (h *Handler) handleSettingsUpdateGet(w http.ResponseWriter, r *http.Request) {
-	manifestURL, pubKey := h.resolveUpdateSettings()
-	h.render(w, r, "settings_update.html", "update", h.updateTemplateData(manifestURL, pubKey, nil))
+	manifestURL, trustedKeys := h.resolveUpdateSettings()
+	h.render(w, r, "settings_update.html", "update", h.updateTemplateData(manifestURL, trustedKeys, nil))
 }
 
 func (h *Handler) handleSettingsUpdateConfig(w http.ResponseWriter, r *http.Request) {
-	err := h.Site.SetMany("update", []content.Option{
-		{Key: "update.manifest_url", Value: strings.TrimSpace(r.FormValue("manifest_url"))},
-		{Key: "update.public_key", Value: strings.TrimSpace(r.FormValue("public_key"))},
-	})
-	if err != nil {
-		setFlash(w, r, "error", "Failed to save update settings: "+err.Error())
-	} else {
-		setFlash(w, r, "success", "Update settings saved.")
-	}
+	// For security, update source URL and minisign public keys cannot be modified via the web UI or database.
+	setFlash(w, r, "error", "For security, update source URL and minisign public keys must be configured via server environment variables (UPDATE_MANIFEST_URL, UPDATE_PUBLIC_KEYS) or config.json outside webroot.")
 	http.Redirect(w, r, core.URL(r.Context(), "/admin/settings/update"), http.StatusFound)
 }
 
 func (h *Handler) handleSettingsUpdateCheck(w http.ResponseWriter, r *http.Request) {
-	manifestURL, pubKey := h.resolveUpdateSettings()
+	manifestURL, trustedKeys := h.resolveUpdateSettings()
 	upd := update.NewUpdater(h.Config)
 	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
 	defer cancel()
 	check, err := upd.CheckLatest(ctx, manifestURL)
 	if err != nil {
-		setFlash(w, r, "error", fmt.Sprintf("Update check failed: %v", err))
+		setFlash(w, r, "error", "Update check failed: "+core.PublicError(h.Config, "unable to reach update source", err))
 		http.Redirect(w, r, core.URL(r.Context(), "/admin/settings/update"), http.StatusFound)
 		return
 	}
-	h.render(w, r, "settings_update.html", "update", h.updateTemplateData(manifestURL, pubKey, check))
+	h.render(w, r, "settings_update.html", "update", h.updateTemplateData(manifestURL, trustedKeys, check))
 }
 
 func (h *Handler) handleSettingsUpdateApply(w http.ResponseWriter, r *http.Request) {
-	manifestURL, pubKey := h.resolveUpdateSettings()
+	manifestURL, _ := h.resolveUpdateSettings()
 	upd := update.NewUpdater(h.Config)
 	ctx, cancel := context.WithTimeout(r.Context(), 120*time.Second)
 	defer cancel()
 	check, err := upd.CheckLatest(ctx, manifestURL)
 	if err != nil {
-		setFlash(w, r, "error", fmt.Sprintf("Update check failed: %v", err))
+		setFlash(w, r, "error", "Update check failed: "+core.PublicError(h.Config, "unable to reach update source", err))
 		http.Redirect(w, r, core.URL(r.Context(), "/admin/settings/update"), http.StatusFound)
 		return
 	}
-	res, err := upd.Apply(ctx, check, pubKey, "")
+	if !check.UpdateAvailable {
+		setFlash(w, r, "info", fmt.Sprintf("Already up to date (%s).", check.CurrentVersion))
+		http.Redirect(w, r, core.URL(r.Context(), "/admin/settings/update"), http.StatusFound)
+		return
+	}
+	res, err := upd.Apply(ctx, check, "", "")
 	if err != nil {
-		setFlash(w, r, "error", fmt.Sprintf("Self-update failed: %v", err))
+		setFlash(w, r, "error", "Self-update failed: "+core.PublicError(h.Config, "verification or installation failed", err))
 		http.Redirect(w, r, core.URL(r.Context(), "/admin/settings/update"), http.StatusFound)
 		return
 	}
@@ -156,7 +155,7 @@ func (h *Handler) handleSettingsUpdateApply(w http.ResponseWriter, r *http.Reque
 
 func (h *Handler) handleSettingsUpdateRollback(w http.ResponseWriter, r *http.Request) {
 	if err := update.NewUpdater(h.Config).Rollback(""); err != nil {
-		setFlash(w, r, "error", fmt.Sprintf("Rollback failed: %v", err))
+		setFlash(w, r, "error", "Rollback failed: "+core.PublicError(h.Config, "unable to restore previous binary", err))
 		http.Redirect(w, r, core.URL(r.Context(), "/admin/settings/update"), http.StatusFound)
 		return
 	}

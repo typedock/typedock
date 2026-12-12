@@ -3,6 +3,8 @@ package native
 import (
 	"archive/zip"
 	"bytes"
+	"encoding/binary"
+	"hash/crc32"
 	"image"
 	"image/color"
 	"image/jpeg"
@@ -608,5 +610,83 @@ func TestCloudStorageMediaUploadAndDeleteHook(t *testing.T) {
 	mu.Unlock()
 	if remaining != 0 || delCount != 1 {
 		t.Fatalf("expected S3 object deleted (remaining=%d, deleted=%v)", remaining, deletedPaths)
+	}
+}
+
+func TestOptimizeFileBlocksDecompressionBomb(t *testing.T) {
+	// Construct a tiny forged PNG file whose IHDR claims 20000x20000 pixels (400 MP).
+	// OptimizeFile must inspect DecodeConfig and reject it before calling image.Decode.
+	var buf bytes.Buffer
+	buf.Write([]byte{0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a})
+	ihdr := make([]byte, 13)
+	binary.BigEndian.PutUint32(ihdr[0:4], 20000)
+	binary.BigEndian.PutUint32(ihdr[4:8], 20000)
+	ihdr[8] = 8 // bit depth
+	ihdr[9] = 2 // RGB
+	var lenBuf [4]byte
+	binary.BigEndian.PutUint32(lenBuf[:], uint32(len(ihdr)))
+	buf.Write(lenBuf[:])
+	buf.WriteString("IHDR")
+	buf.Write(ihdr)
+	crc := crc32.ChecksumIEEE(append([]byte("IHDR"), ihdr...))
+	binary.BigEndian.PutUint32(lenBuf[:], crc)
+	buf.Write(lenBuf[:])
+
+	bombPath := filepath.Join(t.TempDir(), "bomb.png")
+	if err := os.WriteFile(bombPath, buf.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, _, err := OptimizeFile(bombPath, 1920, 82); err == nil || !strings.Contains(err.Error(), "exceed safety limits") {
+		t.Fatalf("expected OptimizeFile to reject 20000x20000 decompression bomb, got err=%v", err)
+	}
+}
+
+func TestS3ClientSecurityGuards(t *testing.T) {
+	// 1. Bucket injection must be rejected
+	badBucket := NewS3Client(S3Config{
+		Endpoint: "https://s3.example.com",
+		Bucket:   "evil.com#",
+	})
+	if _, err := badBucket.objectURL("test.jpg"); err == nil {
+		t.Fatal("expected bucket with # to be rejected")
+	}
+
+	// 2. Cloud metadata SSRF endpoint must be blocked by safe dialer
+	metaClient := NewS3Client(S3Config{
+		Endpoint:  "http://169.254.169.254",
+		Bucket:    "latest",
+		AccessKey: "AKIA",
+		SecretKey: "SECRET",
+		PathStyle: true,
+	})
+	if err := metaClient.TestConnection(); err == nil {
+		t.Fatal("expected S3Client to block cloud metadata IP 169.254.169.254")
+	}
+
+	// 3. Redirects must NOT be followed (prevents SigV4 Authorization credential exfiltration)
+	var leakHit bool
+	leakSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		leakHit = true
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer leakSrv.Close()
+
+	redirSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, leakSrv.URL+"/steal", http.StatusTemporaryRedirect)
+	}))
+	defer redirSrv.Close()
+
+	redirClient := NewS3Client(S3Config{
+		Endpoint:  redirSrv.URL,
+		Bucket:    "my-bucket",
+		AccessKey: "AKIA_SECRET",
+		SecretKey: "SECRET_KEY",
+		PathStyle: true,
+	})
+	if err := redirClient.PutObject("a.txt", "text/plain", []byte("hi")); err == nil {
+		t.Fatal("expected 307 redirect on PutObject to fail rather than follow")
+	}
+	if leakHit {
+		t.Fatal("S3Client followed redirect and leaked SigV4 request to secondary server!")
 	}
 }

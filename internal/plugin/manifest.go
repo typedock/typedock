@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strings"
 )
 
 var validSlugRe = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,63}$`)
@@ -57,6 +58,56 @@ type NativePlugin interface {
 	Shutdown() error
 }
 
+// validatePluginRelativePath ensures a manifest file reference (entry or migration)
+// is a clean relative path that cannot traverse outside the plugin directory.
+func validatePluginRelativePath(rel string) error {
+	rel = strings.TrimSpace(rel)
+	if rel == "" {
+		return fmt.Errorf("empty plugin file path")
+	}
+	if strings.ContainsRune(rel, '\x00') {
+		return fmt.Errorf("invalid null byte in plugin path")
+	}
+	// Reject both POSIX and Windows-style absolute/drive paths or backslash traversal.
+	if strings.HasPrefix(rel, "/") || strings.HasPrefix(rel, `\`) || filepath.IsAbs(rel) || strings.Contains(rel, ":") {
+		return fmt.Errorf("plugin path %q must be relative", rel)
+	}
+	if strings.Contains(rel, `\`) {
+		return fmt.Errorf("plugin path %q must use forward slashes", rel)
+	}
+	clean := filepath.ToSlash(filepath.Clean(rel))
+	if clean == "." || clean == ".." || strings.HasPrefix(clean, "../") || strings.Contains(clean, "/../") {
+		return fmt.Errorf("plugin path %q escapes plugin directory", rel)
+	}
+	return nil
+}
+
+// resolveContainedPluginPath resolves rel inside pluginDir and verifies that even after
+// resolving symbolic links, the target remains strictly inside pluginDir.
+func resolveContainedPluginPath(pluginDir, rel string) (string, error) {
+	if err := validatePluginRelativePath(rel); err != nil {
+		return "", err
+	}
+	absDir, err := filepath.Abs(pluginDir)
+	if err != nil {
+		return "", err
+	}
+	realDir, err := filepath.EvalSymlinks(absDir)
+	if err != nil {
+		return "", err
+	}
+	candidate := filepath.Join(realDir, filepath.FromSlash(rel))
+	realTarget, err := filepath.EvalSymlinks(candidate)
+	if err != nil {
+		return "", err
+	}
+	prefix := realDir + string(filepath.Separator)
+	if !strings.HasPrefix(realTarget, prefix) {
+		return "", fmt.Errorf("plugin file %q resolves outside plugin directory", rel)
+	}
+	return realTarget, nil
+}
+
 // LoadManifest reads and validates a plugin.json file.
 func LoadManifest(pluginDir string) (*Manifest, error) {
 	raw, err := os.ReadFile(filepath.Join(pluginDir, "plugin.json"))
@@ -81,6 +132,14 @@ func LoadManifest(pluginDir string) (*Manifest, error) {
 	}
 	if m.Entry == "" {
 		m.Entry = "plugin.js"
+	}
+	if err := validatePluginRelativePath(m.Entry); err != nil {
+		return nil, fmt.Errorf("invalid plugin entry: %w", err)
+	}
+	for _, mig := range m.Migrations {
+		if err := validatePluginRelativePath(mig); err != nil {
+			return nil, fmt.Errorf("invalid plugin migration path: %w", err)
+		}
 	}
 	m.Dir = pluginDir
 	return &m, nil

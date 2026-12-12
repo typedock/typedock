@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/typedock/typedock/internal/content"
+	"github.com/typedock/typedock/internal/core"
 )
 
 // SettingsService manages per-theme settings persisted in site_options["theme.settings.<slug>"].
@@ -141,8 +142,7 @@ func renderCSSScalar(v any) (string, bool) {
 	case float64:
 		return fmt.Sprintf("%g", x), true
 	case string:
-		s := strings.NewReplacer("\r", " ", "\n", " ", ";", " ", "}", " ", "{", " ").Replace(x)
-		s = strings.TrimSpace(s)
+		s := core.SanitizeCSSValue(x)
 		if s == "" {
 			return "", false
 		}

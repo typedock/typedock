@@ -1,9 +1,12 @@
 package db
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/url"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/typedock/typedock/internal/core"
 )
@@ -592,6 +595,24 @@ func allMigrations() []Migration {
 				`CREATE INDEX ix_posts_parent_sort ON posts (parent_id, sort_order)`,
 			},
 		},
+		{
+			Version: "20240001000028",
+			Name:    "CreatePluginKV",
+			SQL: []string{
+				`CREATE TABLE plugin_kv (
+					plugin_slug VARCHAR(64) NOT NULL,
+					k VARCHAR(255) NOT NULL,
+					v TEXT NOT NULL,
+					updated_at DATETIME NOT NULL,
+					PRIMARY KEY (plugin_slug, k)
+				)`,
+			},
+		},
+		{
+			Version: "20240001000029",
+			Name:    "MigrateLegacyPluginTablesToKV",
+			Fn:      migrateLegacyPluginTablesToKV,
+		},
 	}
 }
 
@@ -666,4 +687,178 @@ func decodeTermSlugs(d *DB) error {
 		}
 	}
 	return nil
+}
+
+// migrateLegacyPluginTablesToKV performs a one-time, non-destructive copy of legacy
+// raw-SQL plugin tables (plugin_redirect_rules, plugin_form_forms, plugin_form_submissions)
+// into the isolated plugin_kv table. Missing legacy tables are skipped silently.
+func migrateLegacyPluginTablesToKV(d *DB) error {
+	now := core.NowUTC()
+
+	// 1. Legacy redirect plugin rules -> plugin_slug="redirect", key="rule:<id>"
+	for _, r := range readLegacyTableRows(d, "plugin_redirect_rules") {
+		id := strings.TrimSpace(r["id"])
+		if id == "" {
+			id = core.NewID()
+		}
+		statusCode := parseLegacyInt(r["status_code"], 301)
+		if statusCode < 300 || statusCode > 399 {
+			statusCode = 301
+		}
+		isRegex := parseLegacyInt(r["is_regex"], 0) != 0 || strings.EqualFold(r["is_regex"], "true")
+		hits := parseLegacyInt(r["hits"], 0)
+		createdAt := strings.TrimSpace(r["created_at"])
+		if createdAt == "" {
+			createdAt = now
+		}
+		payload := map[string]any{
+			"id":          id,
+			"source_path": r["source_path"],
+			"target_url":  r["target_url"],
+			"status_code": statusCode,
+			"is_regex":    isRegex,
+			"hits":        hits,
+			"created_at":  createdAt,
+		}
+		if err := insertPluginKVIfMissing(d, "redirect", "rule:"+id, payload, now); err != nil {
+			return err
+		}
+	}
+
+	// 2. Legacy form plugin definitions -> plugin_slug="form", key="form:<slug>"
+	for _, r := range readLegacyTableRows(d, "plugin_form_forms") {
+		slug := strings.TrimSpace(r["slug"])
+		if slug == "" {
+			continue
+		}
+		id := strings.TrimSpace(r["id"])
+		if id == "" {
+			id = core.NewID()
+		}
+		createdAt := strings.TrimSpace(r["created_at"])
+		if createdAt == "" {
+			createdAt = now
+		}
+		webhookMode := strings.TrimSpace(r["webhook_mode"])
+		if webhookMode == "" {
+			webhookMode = "sync"
+		}
+		payload := map[string]any{
+			"id":              id,
+			"slug":            slug,
+			"title":           r["title"],
+			"fields_json":     r["fields_json"],
+			"success_message": r["success_message"],
+			"redirect_url":    r["redirect_url"],
+			"notify_email":    r["notify_email"],
+			"webhook_url":     r["webhook_url"],
+			"webhook_mode":    webhookMode,
+			"created_at":      createdAt,
+		}
+		if err := insertPluginKVIfMissing(d, "form", "form:"+slug, payload, now); err != nil {
+			return err
+		}
+	}
+
+	// 3. Legacy form plugin submissions -> plugin_slug="form", key="sub:<created_at>:<id>"
+	for _, r := range readLegacyTableRows(d, "plugin_form_submissions") {
+		id := strings.TrimSpace(r["id"])
+		if id == "" {
+			id = core.NewID()
+		}
+		createdAt := strings.TrimSpace(r["created_at"])
+		if createdAt == "" {
+			createdAt = "0000-00-00T00:00:00Z"
+		}
+		payload := map[string]any{
+			"id":             id,
+			"form_slug":      r["form_slug"],
+			"payload_json":   r["payload_json"],
+			"ip":             r["ip"],
+			"mail_status":    r["mail_status"],
+			"webhook_status": r["webhook_status"],
+			"created_at":     createdAt,
+		}
+		if err := insertPluginKVIfMissing(d, "form", "sub:"+createdAt+":"+id, payload, now); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+func readLegacyTableRows(d *DB, table string) []map[string]string {
+	rows, err := d.Query("SELECT * FROM " + table)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+
+	cols, err := rows.Columns()
+	if err != nil || len(cols) == 0 {
+		return nil
+	}
+	var out []map[string]string
+	for rows.Next() {
+		raw := make([]any, len(cols))
+		ptrs := make([]any, len(cols))
+		for i := range raw {
+			ptrs[i] = &raw[i]
+		}
+		if err := rows.Scan(ptrs...); err != nil {
+			continue
+		}
+		rec := make(map[string]string, len(cols))
+		for i, c := range cols {
+			rec[strings.ToLower(c)] = legacyValToString(raw[i])
+		}
+		out = append(out, rec)
+	}
+	return out
+}
+
+func legacyValToString(v any) string {
+	switch tv := v.(type) {
+	case nil:
+		return ""
+	case []byte:
+		return string(tv)
+	case string:
+		return tv
+	case time.Time:
+		return tv.UTC().Format(time.RFC3339)
+	default:
+		return fmt.Sprint(tv)
+	}
+}
+
+func parseLegacyInt(raw string, def int) int {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return def
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil {
+		return def
+	}
+	return n
+}
+
+func insertPluginKVIfMissing(d *DB, slug, key string, val any, updatedAt string) error {
+	if len(key) == 0 || len(key) > 255 {
+		return nil
+	}
+	var exists int
+	if err := d.QueryRow(`SELECT 1 FROM plugin_kv WHERE plugin_slug = ? AND k = ? LIMIT 1`, slug, key).Scan(&exists); err == nil && exists == 1 {
+		return nil
+	}
+	encoded, err := json.Marshal(val)
+	if err != nil {
+		return err
+	}
+	_, err = d.Exec(
+		`INSERT INTO plugin_kv (plugin_slug, k, v, updated_at) VALUES (?, ?, ?, ?)`,
+		slug, key, string(encoded), updatedAt,
+	)
+	return err
 }

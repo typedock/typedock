@@ -11,8 +11,8 @@ Options -Indexes
     RewriteCond %{HTTP:Authorization} ^(.*)
     RewriteRule .* - [E=HTTP_AUTHORIZATION:%1]
 
-    # Block direct web access to runtime data, backups, config, and hidden dotfiles
-    RewriteRule ^(storage|config\.json|\.secrets\.json|\.git)(/|$) - [F,L]
+    # Block direct web access to runtime data, backups, config (including temp/backup files), and hidden dotfiles
+    RewriteRule ^(storage|config\.json(\..+)?|\.secrets\.json|\.git)(/|$) - [F,L]
 
     # Never rewrite app.fcgi onto itself
     RewriteRule ^app\.fcgi(/.*)?$ - [L]
@@ -26,7 +26,7 @@ Options -Indexes
     RewriteRule ^(.*)$ app.fcgi/$1 [QSA,L]
 </IfModule>
 
-<FilesMatch "^(\.env.*|\..*|config\.json|.*\.(sql|db|db-wal|db-shm|sqlite|sh|log|ini|bak|swp|prev))$">
+<FilesMatch "^(\.env.*|\..*|config\.json.*|.*\.(sql|db|db-wal|db-shm|sqlite|sh|log|ini|bak|swp|prev|tmp|download|new|sha256|zip))$">
     <IfModule mod_authz_core.c>
         Require all denied
     </IfModule>

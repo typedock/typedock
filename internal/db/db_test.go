@@ -1,6 +1,7 @@
 package db
 
 import (
+	"encoding/json"
 	"testing"
 
 	"github.com/typedock/typedock/internal/core"
@@ -20,9 +21,9 @@ func TestOpenAndMigrate(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Migrate() error: %v", err)
 	}
-	if len(res.Applied) != 26 {
-		// TypeDock migrations skip number 09 (1..8, 10..26 = 25 migrations)
-		t.Fatalf("applied migrations = %d, want 26: %v", len(res.Applied), res.Applied)
+	if len(res.Applied) != 28 {
+		// TypeDock migrations skip number 09 (1..8, 10..29 = 28 migrations)
+		t.Fatalf("applied migrations = %d, want 28: %v", len(res.Applied), res.Applied)
 	}
 
 	// Re-running Migrate must be a no-op
@@ -80,5 +81,119 @@ func TestOpenAndMigrate(t *testing.T) {
 	_ = d.QueryRow(`SELECT COUNT(*) FROM slot_placements WHERE slot_name = 'after_content' AND component_type = 'custom_banner'`).Scan(&customMoved)
 	if afterPostCount != 0 || afterContentAuthorCount != 1 || customMoved != 1 {
 		t.Fatalf("legacy migration result mismatch: after_post=%d author=%d custom=%d", afterPostCount, afterContentAuthorCount, customMoved)
+	}
+}
+
+func TestMigrateLegacyPluginTablesToKV(t *testing.T) {
+	cfg := core.DefaultConfig(t.TempDir())
+	cfg.DBSQLitePath = ":memory:"
+
+	d, err := Open(cfg)
+	if err != nil {
+		t.Fatalf("Open() error: %v", err)
+	}
+	defer d.Close()
+
+	// Seed legacy tables BEFORE running Migrate() to simulate an upgrade from a pre-KV version.
+	legacyDDL := []string{
+		`CREATE TABLE plugin_redirect_rules (id TEXT PRIMARY KEY, source_path TEXT NOT NULL, target_url TEXT NOT NULL, status_code INTEGER NOT NULL DEFAULT 301, is_regex INTEGER NOT NULL DEFAULT 0, hits INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL)`,
+		`CREATE TABLE plugin_form_forms (id TEXT PRIMARY KEY, slug TEXT NOT NULL UNIQUE, title TEXT NOT NULL, fields_json TEXT NOT NULL, success_message TEXT NOT NULL, redirect_url TEXT NOT NULL DEFAULT '', notify_email TEXT NOT NULL DEFAULT '', webhook_url TEXT NOT NULL DEFAULT '', webhook_mode TEXT NOT NULL DEFAULT 'sync', created_at TEXT NOT NULL)`,
+		`CREATE TABLE plugin_form_submissions (id TEXT PRIMARY KEY, form_slug TEXT NOT NULL, payload_json TEXT NOT NULL, ip TEXT NOT NULL, mail_status TEXT NOT NULL DEFAULT '', webhook_status TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL)`,
+	}
+	for _, q := range legacyDDL {
+		if _, err := d.Exec(q); err != nil {
+			t.Fatalf("create legacy table: %v", err)
+		}
+	}
+	if _, err := d.Exec(`INSERT INTO plugin_redirect_rules (id, source_path, target_url, status_code, is_regex, hits, created_at) VALUES ('r1', '/old', '/new', 301, 0, 7, '2026-01-01T00:00:00Z')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Exec(`INSERT INTO plugin_form_forms (id, slug, title, fields_json, success_message, redirect_url, notify_email, webhook_url, webhook_mode, created_at) VALUES ('f1', 'contact', 'Legacy Contact', '[]', 'Done!', '/thanks', 'ops@example.com', '', 'sync', '2026-01-01T00:00:00Z')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Exec(`INSERT INTO plugin_form_submissions (id, form_slug, payload_json, ip, mail_status, webhook_status, created_at) VALUES ('s1', 'contact', '{"name":"LegacyUser"}', '127.0.0.1', 'sent', 'skipped', '2026-01-02T03:04:05Z')`); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := d.Migrate(); err != nil {
+		t.Fatalf("Migrate() error: %v", err)
+	}
+
+	// Verify redirect rule copied
+	var ruleRaw string
+	if err := d.QueryRow(`SELECT v FROM plugin_kv WHERE plugin_slug = 'redirect' AND k = 'rule:r1'`).Scan(&ruleRaw); err != nil {
+		t.Fatalf("expected migrated redirect rule: %v", err)
+	}
+	var rule map[string]any
+	if err := json.Unmarshal([]byte(ruleRaw), &rule); err != nil {
+		t.Fatalf("unmarshal rule: %v", err)
+	}
+	if rule["source_path"] != "/old" || rule["target_url"] != "/new" || rule["hits"] != float64(7) {
+		t.Fatalf("unexpected migrated rule: %#v", rule)
+	}
+
+	// Verify form copied
+	var formRaw string
+	if err := d.QueryRow(`SELECT v FROM plugin_kv WHERE plugin_slug = 'form' AND k = 'form:contact'`).Scan(&formRaw); err != nil {
+		t.Fatalf("expected migrated form: %v", err)
+	}
+	var formObj map[string]any
+	if err := json.Unmarshal([]byte(formRaw), &formObj); err != nil {
+		t.Fatalf("unmarshal form: %v", err)
+	}
+	if formObj["title"] != "Legacy Contact" || formObj["redirect_url"] != "/thanks" {
+		t.Fatalf("unexpected migrated form: %#v", formObj)
+	}
+
+	// Verify submission copied
+	var subRaw string
+	if err := d.QueryRow(`SELECT v FROM plugin_kv WHERE plugin_slug = 'form' AND k = 'sub:2026-01-02T03:04:05Z:s1'`).Scan(&subRaw); err != nil {
+		t.Fatalf("expected migrated submission: %v", err)
+	}
+	var subObj map[string]any
+	if err := json.Unmarshal([]byte(subRaw), &subObj); err != nil {
+		t.Fatalf("unmarshal submission: %v", err)
+	}
+	if subObj["form_slug"] != "contact" || subObj["mail_status"] != "sent" {
+		t.Fatalf("unexpected migrated submission: %#v", subObj)
+	}
+
+	// Idempotency: modifying KV row and re-running migration must NOT overwrite existing KV entry
+	if _, err := d.Exec(`UPDATE plugin_kv SET v = '{"title":"Updated"}' WHERE plugin_slug = 'form' AND k = 'form:contact'`); err != nil {
+		t.Fatal(err)
+	}
+	if err := migrateLegacyPluginTablesToKV(d); err != nil {
+		t.Fatalf("second migrateLegacyPluginTablesToKV: %v", err)
+	}
+	if err := d.QueryRow(`SELECT v FROM plugin_kv WHERE plugin_slug = 'form' AND k = 'form:contact'`).Scan(&formRaw); err != nil {
+		t.Fatal(err)
+	}
+	if formRaw != `{"title":"Updated"}` {
+		t.Fatalf("expected existing KV entry to be preserved, got: %s", formRaw)
+	}
+}
+
+func TestValidateLibSQLBaseURL(t *testing.T) {
+	configured := "https://mydb-org.turso.io/v2/pipeline"
+	// Same host and regional replica subdomain are allowed
+	for _, okURL := range []string{
+		"https://mydb-org.turso.io",
+		"https://iad.mydb-org.turso.io",
+	} {
+		if _, err := validateLibSQLBaseURL(configured, okURL); err != nil {
+			t.Errorf("expected %q to be allowed, got error: %v", okURL, err)
+		}
+	}
+	// Cross-host redirect, HTTPS->HTTP downgrade, userinfo, and non-HTTP schemes must be rejected
+	for _, badURL := range []string{
+		"https://evil.example/steal",
+		"https://mydb-org.turso.io.evil.example",
+		"http://mydb-org.turso.io",
+		"https://user:pass@mydb-org.turso.io",
+		"file:///etc/passwd",
+	} {
+		if _, err := validateLibSQLBaseURL(configured, badURL); err == nil {
+			t.Errorf("expected %q to be rejected", badURL)
+		}
 	}
 }

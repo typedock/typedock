@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"golang.org/x/crypto/bcrypt"
@@ -18,10 +19,11 @@ import (
 )
 
 const (
-	SessionCookieName = "typedock_session"
-	SessionLifetime   = 7 * 24 * time.Hour
-	MaxLoginAttempts  = 5
-	LockoutDuration   = 15 * time.Minute
+	SessionCookieName         = "typedock_session"
+	SessionLifetime           = 7 * 24 * time.Hour
+	Pending2FASessionLifetime = 15 * time.Minute
+	MaxLoginAttempts          = 5
+	LockoutDuration           = 15 * time.Minute
 )
 
 var (
@@ -32,13 +34,27 @@ var (
 
 // Service manages user accounts, password hashing, lockout, and DB-backed sessions.
 type Service struct {
-	db     *db.DB
-	secret string
+	db            *db.DB
+	secret        string
+	encryptionKey string
+
+	totpMu        sync.Mutex
+	usedTOTPSteps map[string]int64
 }
 
 // NewService creates a new auth.Service.
 func NewService(database *db.DB, sessionSecret string) *Service {
-	return &Service{db: database, secret: sessionSecret}
+	return &Service{
+		db:            database,
+		secret:        sessionSecret,
+		usedTOTPSteps: make(map[string]int64),
+	}
+}
+
+// SetEncryptionKey configures the key material used to encrypt TOTP secrets at rest.
+// When unset, the service derives an encryption key from sessionSecret.
+func (s *Service) SetEncryptionKey(key string) {
+	s.encryptionKey = strings.TrimSpace(key)
 }
 
 // HashPassword hashes a plaintext password with bcrypt.
@@ -167,6 +183,7 @@ func (s *Service) CreateSession(w http.ResponseWriter, r *http.Request, userID s
 }
 
 // CreateSessionWith2FA inserts a new session row with explicit two_factor_verified state.
+// Unverified pre-2FA sessions are restricted to Pending2FASessionLifetime (15 minutes).
 func (s *Service) CreateSessionWith2FA(w http.ResponseWriter, r *http.Request, userID string, twoFactorVerified bool) (string, error) {
 	rawToken, err := randomHex(32)
 	if err != nil {
@@ -174,15 +191,17 @@ func (s *Service) CreateSessionWith2FA(w http.ResponseWriter, r *http.Request, u
 	}
 	tokenHash := hashToken(rawToken)
 	now := time.Now().UTC()
-	expiresAt := now.Add(SessionLifetime)
+	lifetime := Pending2FASessionLifetime
+	verifiedInt := 0
+	if twoFactorVerified {
+		lifetime = SessionLifetime
+		verifiedInt = 1
+	}
+	expiresAt := now.Add(lifetime)
 
 	ua := r.UserAgent()
 	if len(ua) > 500 {
 		ua = ua[:500]
-	}
-	verifiedInt := 0
-	if twoFactorVerified {
-		verifiedInt = 1
 	}
 
 	_, err = s.db.Exec(`
@@ -193,17 +212,56 @@ func (s *Service) CreateSessionWith2FA(w http.ResponseWriter, r *http.Request, u
 		return "", fmt.Errorf("create session: %w", err)
 	}
 
-	s.setSessionCookie(w, r, rawToken, expiresAt)
+	s.setSessionCookie(w, r, rawToken, expiresAt, lifetime)
 	return rawToken, nil
 }
 
 // MarkSession2FAVerified upgrades the current cookie session to two_factor_verified = 1.
+// Prefer CompleteSession2FA in HTTP handlers to also rotate the session token.
 func (s *Service) MarkSession2FAVerified(r *http.Request) error {
 	cookie, err := r.Cookie(SessionCookieName)
 	if err != nil || cookie.Value == "" {
 		return errors.New("no active session")
 	}
-	_, err = s.db.Exec(`UPDATE sessions SET two_factor_verified = 1 WHERE token_hash = ?`, hashToken(cookie.Value))
+	expiresAt := time.Now().UTC().Add(SessionLifetime)
+	_, err = s.db.Exec(
+		`UPDATE sessions SET two_factor_verified = 1, expires_at = ? WHERE token_hash = ?`,
+		core.FormatTime(expiresAt), hashToken(cookie.Value),
+	)
+	return err
+}
+
+// CompleteSession2FA upgrades the current session to two_factor_verified = 1, rotates the
+// session token to prevent session fixation, extends its TTL to SessionLifetime, and reissues the cookie.
+func (s *Service) CompleteSession2FA(w http.ResponseWriter, r *http.Request) error {
+	cookie, err := r.Cookie(SessionCookieName)
+	if err != nil || cookie.Value == "" {
+		return errors.New("no active session")
+	}
+	newRawToken, err := randomHex(32)
+	if err != nil {
+		return err
+	}
+	newHash := hashToken(newRawToken)
+	oldHash := hashToken(cookie.Value)
+	expiresAt := time.Now().UTC().Add(SessionLifetime)
+	res, err := s.db.Exec(
+		`UPDATE sessions SET token_hash = ?, two_factor_verified = 1, expires_at = ? WHERE token_hash = ?`,
+		newHash, core.FormatTime(expiresAt), oldHash,
+	)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return errors.New("session not found")
+	}
+	s.setSessionCookie(w, r, newRawToken, expiresAt, SessionLifetime)
+	return nil
+}
+
+// RevokeUserSessions deletes all active sessions belonging to userID.
+func (s *Service) RevokeUserSessions(userID string) error {
+	_, err := s.db.Exec(`DELETE FROM sessions WHERE user_id = ?`, userID)
 	return err
 }
 
@@ -263,7 +321,7 @@ func (s *Service) PruneExpiredSessions() error {
 	return err
 }
 
-func (s *Service) setSessionCookie(w http.ResponseWriter, r *http.Request, value string, expires time.Time) {
+func (s *Service) setSessionCookie(w http.ResponseWriter, r *http.Request, value string, expires time.Time, lifetime time.Duration) {
 	cookiePath := core.BasePath(r.Context())
 	if cookiePath == "" {
 		cookiePath = "/"
@@ -273,7 +331,7 @@ func (s *Service) setSessionCookie(w http.ResponseWriter, r *http.Request, value
 		Value:    value,
 		Path:     cookiePath,
 		Expires:  expires,
-		MaxAge:   int(SessionLifetime.Seconds()),
+		MaxAge:   int(lifetime.Seconds()),
 		HttpOnly: true,
 		Secure:   core.IsHTTPS(r),
 		SameSite: http.SameSiteLaxMode,
@@ -382,11 +440,17 @@ func (s *Service) CreateUser(email, name, password, role, slug string) (*User, e
 }
 
 // UpdateUser updates profile, role, and optionally password.
+// When the password or role changes, all active sessions for the user are revoked.
 func (s *Service) UpdateUser(id string, name, displayName, email, slug, role, bio, websiteURL, newPassword string) error {
 	now := core.NowUTC()
 	if !IsValidRole(role) {
 		role = "contributor"
 	}
+	var prevRole string
+	if prev, err := s.GetUserByID(id); err == nil && prev != nil {
+		prevRole = prev.Role
+	}
+
 	if newPassword != "" {
 		if len(newPassword) < 8 {
 			return errors.New("password must be at least 8 characters")
@@ -399,13 +463,23 @@ func (s *Service) UpdateUser(id string, name, displayName, email, slug, role, bi
 			UPDATE users SET name = ?, display_name = ?, email = ?, slug = ?, role = ?, bio = ?, website_url = ?, password_hash = ?, updated_at = ?
 			WHERE id = ?
 		`, name, core.NullIfBlank(displayName), strings.ToLower(strings.TrimSpace(email)), core.NullIfBlank(slug), role, core.NullIfBlank(bio), core.NullIfBlank(websiteURL), hash, now, id)
-		return err
+		if err != nil {
+			return err
+		}
+		_ = s.RevokeUserSessions(id)
+		return nil
 	}
 	_, err := s.db.Exec(`
 		UPDATE users SET name = ?, display_name = ?, email = ?, slug = ?, role = ?, bio = ?, website_url = ?, updated_at = ?
 		WHERE id = ?
 	`, name, core.NullIfBlank(displayName), strings.ToLower(strings.TrimSpace(email)), core.NullIfBlank(slug), role, core.NullIfBlank(bio), core.NullIfBlank(websiteURL), now, id)
-	return err
+	if err != nil {
+		return err
+	}
+	if prevRole != "" && prevRole != role {
+		_ = s.RevokeUserSessions(id)
+	}
+	return nil
 }
 
 // DeleteUser removes a user by ID.

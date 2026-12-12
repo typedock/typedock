@@ -95,8 +95,17 @@
                 <h3 class="text-sm font-semibold mb-2">Local sendmail</h3>
                 <div class="form-group">
                     <label>{{ t('mail.sendmail_path') }}</label>
-                    <input type="text" name="sendmail_path" value="{{ mail.SendmailPath|default:'/usr/sbin/sendmail' }}">
-                    <div class="text-xs text-slate-500 mt-1">{{ t('mail.sendmail_hint') }}</div>
+                    {% if sendmail_env_override %}
+                    <input type="text" value="{{ mail.SendmailPath }}" readonly disabled>
+                    <div class="text-xs text-slate-500 mt-1">Controlled by server environment variable <code>SENDMAIL_PATH</code>.</div>
+                    {% else %}
+                    <select name="sendmail_path">
+                        {% for p in allowed_sendmail_paths %}
+                        <option value="{{ p }}" {% if mail.SendmailPath == p %}selected{% endif %}>{{ p }}</option>
+                        {% endfor %}
+                    </select>
+                    <div class="text-xs text-slate-500 mt-1">{{ t('mail.sendmail_hint') }} (Custom paths can be set via <code>SENDMAIL_PATH</code> on the server.)</div>
+                    {% endif %}
                 </div>
             </div>
 

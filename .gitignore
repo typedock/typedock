@@ -30,3 +30,6 @@
 # Workspace tooling & internal planning notes
 /skills/
 /docs-internal/
+
+# WordPress WXR export dumps (may contain private drafts/emails)
+*.WordPress.*.xml

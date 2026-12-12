@@ -63,7 +63,7 @@ func (h *Handler) handleAPIMediaList(w http.ResponseWriter, r *http.Request) {
 	}
 	items, total, err := h.Media.List(q, mediaType, perPage, (page-1)*perPage, core.BasePath(r.Context()))
 	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": core.PublicError(h.Config, "Failed to list media", err)})
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -104,7 +104,7 @@ func (h *Handler) handleAPIAutosave(w http.ResponseWriter, r *http.Request) {
 		payload.Title = post.Title
 	}
 	if err := h.Posts.Autosave(id, payload.Title, filteredBody, payload.Excerpt, u.ID); err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": core.PublicError(h.Config, "Autosave failed", err)})
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "saved_at": core.NowUTC()})

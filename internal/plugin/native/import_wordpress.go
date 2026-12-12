@@ -28,6 +28,8 @@ type WordPressImportOptions struct {
 	SourceName    string
 	DownloadMedia bool
 	BasePath      string
+	// FilterUnsafeBlocks strips capability-gated blocks (such as custom_html) and sanitizes embeds.
+	FilterUnsafeBlocks bool
 	// HTTPClient optionally overrides the HTTP client used when DownloadMedia is true (mainly for tests).
 	HTTPClient *http.Client
 }
@@ -283,6 +285,20 @@ func (p *WordPressImportPlugin) ImportWXRWithOptions(r io.Reader, authorID strin
 
 		status := mapWPStatus(item.Status)
 		bodyJSON := content.HTMLToTiptapJSON(item.ContentHTML)
+		if opts.FilterUnsafeBlocks {
+			var extraHosts []string
+			if p.ctx != nil && p.ctx.Site != nil {
+				extraHosts = content.ParseEmbedAllowedHosts(p.ctx.Site.Info().EmbedAllowedHosts)
+			}
+			reqCap := func(compType string) string {
+				if compType == "custom_html" {
+					return "content:unfiltered_html"
+				}
+				return ""
+			}
+			hasCap := func(cap string) bool { return false }
+			bodyJSON, _ = content.FilterUnsafeBlocksWithHosts(bodyJSON, reqCap, hasCap, extraHosts)
+		}
 		ogImageID := ""
 
 		if opts.DownloadMedia && p.ctx.Media != nil {
@@ -784,8 +800,10 @@ func (p *WordPressImportPlugin) handleImport(w http.ResponseWriter, r *http.Requ
 	defer f.Close()
 
 	authorID := ""
+	filterUnsafe := true
 	if u := auth.CurrentUser(r.Context()); u != nil {
 		authorID = u.ID
+		filterUnsafe = !auth.Can(u, "content:unfiltered_html")
 	}
 	downloadMedia := r.FormValue("download_media") == "1"
 	srcName := ""
@@ -793,12 +811,13 @@ func (p *WordPressImportPlugin) handleImport(w http.ResponseWriter, r *http.Requ
 		srcName = hdr.Filename
 	}
 	report, err := p.ImportWXRWithOptions(f, authorID, WordPressImportOptions{
-		SourceName:    srcName,
-		DownloadMedia: downloadMedia,
-		BasePath:      core.BasePath(r.Context()),
+		SourceName:         srcName,
+		DownloadMedia:      downloadMedia,
+		BasePath:           core.BasePath(r.Context()),
+		FilterUnsafeBlocks: filterUnsafe,
 	})
 	if err != nil {
-		redirectWithMsg(w, r, base, "err", err.Error())
+		redirectWithMsg(w, r, base, "err", core.PublicError(p.ctx.Config, "Import failed", err))
 		return
 	}
 	summary := fmt.Sprintf("Imported %d items (%d skipped, %d media imported, %d errors)",

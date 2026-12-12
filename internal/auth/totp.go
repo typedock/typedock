@@ -1,17 +1,23 @@
 package auth
 
 import (
+	"crypto/aes"
+	"crypto/cipher"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha1"
+	"crypto/sha256"
 	"crypto/subtle"
 	"database/sql"
 	"encoding/base32"
 	"encoding/base64"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -21,8 +27,10 @@ import (
 )
 
 const (
-	totpPeriodSeconds = 30
-	totpDigits        = 6
+	totpPeriodSeconds       = 30
+	totpDigits              = 6
+	totpEncPrefix           = "enc:v1:"
+	pendingTOTPSecretMaxAge = 15 * time.Minute
 )
 
 // GenerateTOTPSecret generates a cryptographically random 160-bit Base32 secret (RFC 6238).
@@ -94,23 +102,112 @@ func TOTPCode(secret string, at time.Time) (string, error) {
 
 // VerifyTOTP validates a 6-digit TOTP code allowing ±1 time step (30s) clock skew.
 func VerifyTOTP(secret, code string, at time.Time) bool {
-	code = strings.ReplaceAll(strings.ReplaceAll(strings.TrimSpace(code), " ", ""), "-", "")
-	if len(code) != totpDigits {
-		return false
-	}
-	for _, delta := range []time.Duration{-totpPeriodSeconds * time.Second, 0, totpPeriodSeconds * time.Second} {
-		expected, err := TOTPCode(secret, at.Add(delta))
-		if err != nil {
-			return false
-		}
-		if subtle.ConstantTimeCompare([]byte(code), []byte(expected)) == 1 {
-			return true
-		}
-	}
-	return false
+	_, ok := verifyTOTPWithStep(secret, code, at)
+	return ok
 }
 
-// GetTOTPSecret loads a user's stored TOTP secret and enabled flag.
+func verifyTOTPWithStep(secret, code string, at time.Time) (int64, bool) {
+	code = strings.ReplaceAll(strings.ReplaceAll(strings.TrimSpace(code), " ", ""), "-", "")
+	if len(code) != totpDigits {
+		return 0, false
+	}
+	for _, delta := range []time.Duration{-totpPeriodSeconds * time.Second, 0, totpPeriodSeconds * time.Second} {
+		t := at.UTC().Add(delta)
+		expected, err := TOTPCode(secret, t)
+		if err != nil {
+			return 0, false
+		}
+		if subtle.ConstantTimeCompare([]byte(code), []byte(expected)) == 1 {
+			return t.Unix() / totpPeriodSeconds, true
+		}
+	}
+	return 0, false
+}
+
+func (s *Service) totpAESKey() []byte {
+	material := s.encryptionKey
+	if material == "" {
+		material = s.secret
+	}
+	sum := sha256.Sum256([]byte("typedock:totp:v1:" + material))
+	return sum[:]
+}
+
+func (s *Service) encryptTOTPSecret(plain string) (string, error) {
+	block, err := aes.NewCipher(s.totpAESKey())
+	if err != nil {
+		return "", err
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return "", err
+	}
+	nonce := make([]byte, gcm.NonceSize())
+	if _, err := io.ReadFull(rand.Reader, nonce); err != nil {
+		return "", err
+	}
+	ciphertext := gcm.Seal(nonce, nonce, []byte(plain), nil)
+	return totpEncPrefix + base64.StdEncoding.EncodeToString(ciphertext), nil
+}
+
+func (s *Service) decryptTOTPSecret(stored string) (string, error) {
+	if !strings.HasPrefix(stored, totpEncPrefix) {
+		// Legacy plaintext secret: transparently supported on upgrade.
+		return stored, nil
+	}
+	raw, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(stored, totpEncPrefix))
+	if err != nil {
+		return "", err
+	}
+	block, err := aes.NewCipher(s.totpAESKey())
+	if err != nil {
+		return "", err
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return "", err
+	}
+	ns := gcm.NonceSize()
+	if len(raw) < ns {
+		return "", errors.New("corrupted encrypted totp secret")
+	}
+	plain, err := gcm.Open(nil, raw[:ns], raw[ns:], nil)
+	if err != nil {
+		return "", err
+	}
+	return string(plain), nil
+}
+
+// SignPendingTOTPSecret creates a time-limited HMAC token binding a server-generated
+// pending TOTP secret to userID so clients cannot supply arbitrary secrets during setup.
+func (s *Service) SignPendingTOTPSecret(userID, secret string) string {
+	exp := time.Now().UTC().Add(pendingTOTPSecretMaxAge).Unix()
+	expStr := strconv.FormatInt(exp, 10)
+	return expStr + "." + s.computePendingTOTPMAC(userID, strings.ToUpper(strings.TrimSpace(secret)), expStr)
+}
+
+// VerifyPendingTOTPSecret validates the HMAC signature produced by SignPendingTOTPSecret.
+func (s *Service) VerifyPendingTOTPSecret(userID, secret, sig string) bool {
+	parts := strings.SplitN(strings.TrimSpace(sig), ".", 2)
+	if len(parts) != 2 {
+		return false
+	}
+	exp, err := strconv.ParseInt(parts[0], 10, 64)
+	if err != nil || time.Now().UTC().Unix() > exp {
+		return false
+	}
+	expected := s.computePendingTOTPMAC(userID, strings.ToUpper(strings.TrimSpace(secret)), parts[0])
+	return hmac.Equal([]byte(parts[1]), []byte(expected))
+}
+
+func (s *Service) computePendingTOTPMAC(userID, secret, expStr string) string {
+	mac := hmac.New(sha256.New, []byte(s.secret))
+	mac.Write([]byte("totp-setup:" + userID + ":" + secret + ":" + expStr))
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+// GetTOTPSecret loads a user's stored TOTP secret (decrypting enc:v1: values transparently)
+// and enabled flag.
 func (s *Service) GetTOTPSecret(userID string) (string, bool, error) {
 	var sec sql.NullString
 	var enabled int
@@ -118,23 +215,48 @@ func (s *Service) GetTOTPSecret(userID string) (string, bool, error) {
 	if err != nil {
 		return "", false, err
 	}
-	return sec.String, enabled != 0, nil
+	if !sec.Valid || sec.String == "" {
+		return "", enabled != 0, nil
+	}
+	plain, err := s.decryptTOTPSecret(sec.String)
+	if err != nil {
+		return "", enabled != 0, err
+	}
+	return plain, enabled != 0, nil
 }
 
-// EnableTOTP verifies code against secret and activates 2FA on the user account.
+// EnableTOTP verifies code against secret, encrypts secret at rest, and activates 2FA on the user account.
+// Refuses to overwrite an already-enabled 2FA secret without disabling first.
 func (s *Service) EnableTOTP(userID, secret, code string) error {
 	secret = strings.ToUpper(strings.TrimSpace(secret))
 	if secret == "" {
 		return errors.New("totp secret is required")
 	}
-	if !VerifyTOTP(secret, code, time.Now().UTC()) {
+	if _, alreadyEnabled, err := s.GetTOTPSecret(userID); err == nil && alreadyEnabled {
+		return errors.New("two-factor authentication is already enabled; disable it first")
+	}
+	step, ok := verifyTOTPWithStep(secret, code, time.Now().UTC())
+	if !ok {
 		return errors.New("invalid 6-digit verification code")
 	}
-	_, err := s.db.Exec(
+	encrypted, err := s.encryptTOTPSecret(secret)
+	if err != nil {
+		return fmt.Errorf("encrypt totp secret: %w", err)
+	}
+	_, err = s.db.Exec(
 		`UPDATE users SET two_factor_secret = ?, two_factor_enabled = 1, updated_at = ? WHERE id = ?`,
-		secret, core.NowUTC(), userID,
+		encrypted, core.NowUTC(), userID,
 	)
-	return err
+	if err != nil {
+		return err
+	}
+	s.totpMu.Lock()
+	if s.usedTOTPSteps == nil {
+		s.usedTOTPSteps = make(map[string]int64)
+	}
+	s.usedTOTPSteps[userID] = step
+	s.totpMu.Unlock()
+	return nil
 }
 
 // DisableTOTP removes the user's TOTP secret and disables 2FA.
@@ -143,14 +265,33 @@ func (s *Service) DisableTOTP(userID string) error {
 		`UPDATE users SET two_factor_secret = NULL, two_factor_enabled = 0, updated_at = ? WHERE id = ?`,
 		core.NowUTC(), userID,
 	)
+	if err == nil {
+		s.totpMu.Lock()
+		delete(s.usedTOTPSteps, userID)
+		s.totpMu.Unlock()
+	}
 	return err
 }
 
-// VerifyUserTOTP checks code against the user's enabled TOTP secret.
+// VerifyUserTOTP checks code against the user's enabled TOTP secret and blocks replay
+// of codes from the same or earlier 30-second time step.
 func (s *Service) VerifyUserTOTP(userID, code string) bool {
 	secret, enabled, err := s.GetTOTPSecret(userID)
 	if err != nil || !enabled || secret == "" {
 		return false
 	}
-	return VerifyTOTP(secret, code, time.Now().UTC())
+	step, ok := verifyTOTPWithStep(secret, code, time.Now().UTC())
+	if !ok {
+		return false
+	}
+	s.totpMu.Lock()
+	defer s.totpMu.Unlock()
+	if s.usedTOTPSteps == nil {
+		s.usedTOTPSteps = make(map[string]int64)
+	}
+	if last, exists := s.usedTOTPSteps[userID]; exists && step <= last {
+		return false
+	}
+	s.usedTOTPSteps[userID] = step
+	return true
 }

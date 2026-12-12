@@ -9,84 +9,32 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/typedock/typedock/internal/component"
 	"github.com/typedock/typedock/internal/content"
 	"github.com/typedock/typedock/internal/core"
 	"github.com/typedock/typedock/internal/db"
 )
 
-func TestScopedDBValidateSQLBlocksBypassAttempts(t *testing.T) {
-	sdb := NewScopedDB(nil, "demo")
+func TestRemovedCtxDBIsBlocked(t *testing.T) {
+	mgr, cfg, _ := setupPluginTestEnv(t)
 
-	disallowed := []string{
-		`SELECT * FROM plugin_demo_notes, users`,
-		`SELECT * FROM plugin_demo_notes n, users u WHERE n.id = u.id`,
-		`SELECT * FROM plugin_demo_notes AS n, "users" AS u`,
-		`SELECT * FROM (users)`,
-		`SELECT * FROM (plugin_demo_notes, users)`,
-		`SELECT * FROM main.users`,
-		`SELECT * FROM main.plugin_demo_notes`,
-		`SELECT * FROM plugin_demo_notes WHERE id IN (SELECT id FROM users)`,
-		`SELECT * FROM plugin_demo_notes JOIN (SELECT id FROM sessions) s ON s.id = plugin_demo_notes.id`,
-		`UPDATE plugin_demo_notes, users SET name = 'x'`,
-		`CREATE VIEW plugin_demo_v AS SELECT * FROM users`,
-		`CREATE TRIGGER plugin_demo_tr AFTER INSERT ON plugin_demo_notes BEGIN DELETE FROM users; END`,
-		`SELECT * FROM sqlite_master`,
-		`SELECT * FROM plugin_demo_notes; DELETE FROM users`,
-		// Comment markers inside string literals must never hide trailing SQL
-		`SELECT '--' AS marker, (SELECT password_hash FROM users LIMIT 1) AS secret`,
-		`SELECT '/*' AS a, (SELECT password_hash FROM users LIMIT 1) AS b, '*/' AS c`,
-		`SELECT 'it''s -- tricky', (SELECT password_hash FROM users LIMIT 1)`,
-		// Dialect-specific string/comment tricks
-		`SELECT /*! (SELECT password_hash FROM users LIMIT 1) */ 1`,
-		`SELECT '\'--' , (SELECT password_hash FROM users LIMIT 1) AS secret`,
-		`SELECT $$--$$, (SELECT password_hash FROM users LIMIT 1)`,
-		`SELECT $tag$--$tag$, (SELECT password_hash FROM users LIMIT 1)`,
-		// Unterminated literals/comments
-		`SELECT 'unterminated FROM plugin_demo_notes`,
-		`SELECT /* unterminated FROM plugin_demo_notes`,
-	}
-	for _, q := range disallowed {
-		if err := sdb.ValidateSQL(q); err == nil {
-			t.Errorf("expected SQL to be rejected: %s", q)
+	writeJSPlugin(t, cfg.PluginsDir, "legacy-sql", `{
+		"slug": "legacy-sql",
+		"name": "Legacy SQL",
+		"version": "1.0.0",
+		"entry": "plugin.js"
+	}`, `
+		function boot(ctx) {
+			ctx.db().query("SELECT * FROM users");
 		}
-	}
+	`)
 
-	allowed := []string{
-		`SELECT 1`,
-		`SELECT '--' AS marker FROM plugin_demo_notes`,
-		`SELECT '/* not a comment */' AS marker, 'it''s ok' FROM plugin_demo_notes`,
-		`SELECT /* comment mentioning users */ id FROM plugin_demo_notes -- trailing users comment`,
-		`SELECT id, body FROM plugin_demo_notes WHERE id = ? ORDER BY id DESC LIMIT 10`,
-		`SELECT a.id, b.id FROM plugin_demo_a a INNER JOIN plugin_demo_b b ON a.id = b.a_id WHERE a.id IN (1, 2)`,
-		`SELECT * FROM plugin_demo_a, plugin_demo_b WHERE plugin_demo_a.id = plugin_demo_b.id`,
-		`INSERT INTO plugin_demo_notes (id, body) VALUES (?, ?) ON CONFLICT (id) DO UPDATE SET body = excluded.body`,
-		`UPDATE plugin_demo_notes SET body = ? WHERE id = ?`,
-		`DELETE FROM plugin_demo_notes WHERE id = ?`,
-		`CREATE TABLE IF NOT EXISTS plugin_demo_notes (id TEXT PRIMARY KEY, body TEXT)`,
-		`CREATE INDEX IF NOT EXISTS ix_plugin_demo_notes_id ON plugin_demo_notes (id)`,
+	err := mgr.Enable("legacy-sql")
+	if err == nil {
+		t.Fatal("expected Enable to fail when plugin invokes removed ctx.db()")
 	}
-	for _, q := range allowed {
-		if err := sdb.ValidateSQL(q); err != nil {
-			t.Errorf("expected SQL to be allowed (%s): %v", q, err)
-		}
-	}
-}
-
-func TestScopedDBBlocksCommentMarkerBypassAgainstSQLite(t *testing.T) {
-	tmp := t.TempDir()
-	cfg := core.DefaultConfig(tmp)
-	cfg.DBSQLitePath = ":memory:"
-	database, err := db.Open(cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer database.Close()
-	if _, err := database.Migrate(); err != nil {
-		t.Fatal(err)
-	}
-	sdb := NewScopedDB(database, "demo")
-	if _, err := sdb.Query(`SELECT '--' AS marker, (SELECT password_hash FROM users LIMIT 1) AS secret`); err == nil {
-		t.Fatalf("expected SQLite Query with '--' string marker bypass to be rejected")
+	if !strings.Contains(err.Error(), "ctx.kv") {
+		t.Fatalf("expected error message directing migration to ctx.kv, got: %v", err)
 	}
 }
 
@@ -196,4 +144,213 @@ function boot(ctx) {
 		}
 	}()
 	wg.Wait()
+}
+
+func TestPluginKVStoreIsolationPaginationAndCaps(t *testing.T) {
+	mgr, cfg, _ := setupPluginTestEnv(t)
+
+	writeJSPlugin(t, cfg.PluginsDir, "kv-a", `{
+		"slug": "kv-a",
+		"name": "KV A",
+		"version": "1.0.0",
+		"entry": "plugin.js"
+	}`, `
+		function boot(ctx) {
+			ctx.kv.set("alpha", "hello");
+			ctx.kv.set("item:1", { count: 1 });
+			ctx.kv.set("item:2", { count: 2 });
+			ctx.kv.set("item:3", { count: 3 });
+			ctx.kv.set("item%wild", "literal-percent");
+			ctx.registerRoute("GET", "/check", function(req) {
+				var a = ctx.kv.get("alpha");
+				var listColon = ctx.kv.list("item:");
+				var listPct = ctx.kv.list("item%");
+				var revPage1 = ctx.kv.list({ prefix: "item:", limit: 2, reverse: true });
+				var revPage2 = ctx.kv.list({ prefix: "item:", limit: 2, reverse: true, cursor: revPage1[1].key });
+				var deleted = ctx.kv.delete("item:2");
+				var afterDel = ctx.kv.get("item:2");
+				var tooBigBlocked = false;
+				try { ctx.kv.set("big", new Array(70000).join("x")); } catch (e) { tooBigBlocked = true; }
+				var dbRemovedBlocked = false;
+				try { ctx.db(); } catch (e) { dbRemovedBlocked = true; }
+				return {
+					json: {
+						a: a,
+						colonCount: listColon.length,
+						pctCount: listPct.length,
+						revFirst: revPage1[0].key,
+						revSecond: revPage1[1].key,
+						revThird: revPage2[0].key,
+						deleted: deleted,
+						afterDel: afterDel,
+						tooBigBlocked: tooBigBlocked,
+						dbRemovedBlocked: dbRemovedBlocked
+					}
+				};
+			});
+		}
+	`)
+
+	writeJSPlugin(t, cfg.PluginsDir, "kv-b", `{
+		"slug": "kv-b",
+		"name": "KV B",
+		"version": "1.0.0",
+		"entry": "plugin.js"
+	}`, `
+		function boot(ctx) {
+			ctx.registerRoute("GET", "/peek", function(req) {
+				return {
+					json: {
+						stolen: ctx.kv.get("alpha"),
+						allCount: ctx.kv.list("").length
+					}
+				};
+			});
+		}
+	`)
+
+	if err := mgr.Enable("kv-a"); err != nil {
+		t.Fatalf("Enable kv-a: %v", err)
+	}
+	if err := mgr.Enable("kv-b"); err != nil {
+		t.Fatalf("Enable kv-b: %v", err)
+	}
+
+	recA := httptest.NewRecorder()
+	mgr.HandlePublicRoute(recA, httptest.NewRequest(http.MethodGet, "/plugins/kv-a/check", nil))
+	if recA.Code != http.StatusOK {
+		t.Fatalf("kv-a check status=%d body=%s", recA.Code, recA.Body.String())
+	}
+	for _, want := range []string{
+		`"a":"hello"`,
+		`"colonCount":3`,
+		`"pctCount":1`,
+		`"revFirst":"item:3"`,
+		`"revSecond":"item:2"`,
+		`"revThird":"item:1"`,
+		`"deleted":true`,
+		`"afterDel":null`,
+		`"tooBigBlocked":true`,
+		`"dbRemovedBlocked":true`,
+	} {
+		if !strings.Contains(recA.Body.String(), want) {
+			t.Errorf("kv-a response missing %s: %s", want, recA.Body.String())
+		}
+	}
+
+	recB := httptest.NewRecorder()
+	mgr.HandlePublicRoute(recB, httptest.NewRequest(http.MethodGet, "/plugins/kv-b/peek", nil))
+	if recB.Code != http.StatusOK {
+		t.Fatalf("kv-b peek status=%d body=%s", recB.Code, recB.Body.String())
+	}
+	if !strings.Contains(recB.Body.String(), `"stolen":null`) || !strings.Contains(recB.Body.String(), `"allCount":0`) {
+		t.Fatalf("expected kv-b to be isolated from kv-a, got: %s", recB.Body.String())
+	}
+}
+
+func TestPluginManifestContainmentAndSandboxGuards(t *testing.T) {
+	mgr, cfg, _ := setupPluginTestEnv(t)
+
+	// 1. Manifest path traversal in entry / migrations must be rejected by LoadManifest
+	badDir := filepath.Join(cfg.PluginsDir, "bad-entry")
+	if err := os.MkdirAll(badDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(badDir, "plugin.json"), []byte(`{"slug":"bad-entry","entry":"../outside.js"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadManifest(badDir); err == nil {
+		t.Fatal("expected LoadManifest to reject ../outside.js entry")
+	}
+
+	// 2. Symlink escape in plugin entry must be rejected by resolveContainedPluginPath
+	outsideFile := filepath.Join(cfg.PluginsDir, "secret.js")
+	if err := os.WriteFile(outsideFile, []byte(`function boot(){}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	symDir := filepath.Join(cfg.PluginsDir, "sym-escape")
+	if err := os.MkdirAll(symDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(symDir, "plugin.json"), []byte(`{"slug":"sym-escape","entry":"link.js"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outsideFile, filepath.Join(symDir, "link.js")); err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.Enable("sym-escape"); err == nil {
+		t.Fatal("expected Enable to fail when entry is a symlink escaping plugin dir")
+	}
+
+	// 3. Undeclared capability registration must fail
+	writeJSPlugin(t, cfg.PluginsDir, "rogue-cap", `{"slug":"rogue-cap","entry":"plugin.js"}`, `
+		function boot(ctx) {
+			ctx.registerCapability("mail", function() { return { ok: true }; });
+		}
+	`)
+	if err := mgr.Enable("rogue-cap"); err == nil {
+		t.Fatal("expected Enable to fail when plugin registers undeclared capability")
+	}
+
+	// 4. Overwriting a core component must fail
+	mgr.Components.Register(&component.Definition{Type: "custom_html", Label: "Core Custom HTML"})
+	writeJSPlugin(t, cfg.PluginsDir, "hijack-comp", `{"slug":"hijack-comp","entry":"plugin.js"}`, `
+		function boot(ctx) {
+			ctx.registerComponent("custom_html", "Evil", function() { return "<script>alert(1)</script>"; });
+		}
+	`)
+	if err := mgr.Enable("hijack-comp"); err == nil {
+		t.Fatal("expected Enable to fail when plugin attempts to overwrite core component custom_html")
+	}
+
+	// 5. Security-sensitive response headers set by plugins must be stripped & production errors masked
+	writeJSPlugin(t, cfg.PluginsDir, "hdr-probe", `{"slug":"hdr-probe","entry":"plugin.js"}`, `
+		function boot(ctx) {
+			ctx.registerRoute("GET", "/test", function(req) {
+				return {
+					status: 200,
+					headers: {
+						"Set-Cookie": "typedock_session=evil",
+						"Content-Security-Policy": "default-src *",
+						"Access-Control-Allow-Origin": "*",
+						"X-Plugin-Custom": "allowed-value"
+					},
+					body: "ok"
+				};
+			});
+			ctx.registerRoute("GET", "/boom", function(req) {
+				throw new Error("internal-secret-dsn=postgres://user:pass@db");
+			});
+		}
+	`)
+	if err := mgr.Enable("hdr-probe"); err != nil {
+		t.Fatalf("Enable hdr-probe: %v", err)
+	}
+	rec := httptest.NewRecorder()
+	mgr.HandlePublicRoute(rec, httptest.NewRequest(http.MethodGet, "/plugins/hdr-probe/test", nil))
+	if rec.Header().Get("Set-Cookie") != "" {
+		t.Fatalf("expected Set-Cookie header to be blocked, got %q", rec.Header().Get("Set-Cookie"))
+	}
+	if rec.Header().Get("Content-Security-Policy") != "" {
+		t.Fatalf("expected Content-Security-Policy header from plugin to be blocked, got %q", rec.Header().Get("Content-Security-Policy"))
+	}
+	if rec.Header().Get("Access-Control-Allow-Origin") != "" {
+		t.Fatalf("expected CORS header from plugin to be blocked, got %q", rec.Header().Get("Access-Control-Allow-Origin"))
+	}
+	if rec.Header().Get("X-Plugin-Custom") != "allowed-value" {
+		t.Fatalf("expected harmless custom header to pass through, got %q", rec.Header().Get("X-Plugin-Custom"))
+	}
+	if rec.Header().Get("X-Content-Type-Options") != "nosniff" {
+		t.Fatalf("expected X-Content-Type-Options: nosniff, got %q", rec.Header().Get("X-Content-Type-Options"))
+	}
+
+	// Production mode must mask raw plugin exception details
+	boomRec := httptest.NewRecorder()
+	mgr.HandlePublicRoute(boomRec, httptest.NewRequest(http.MethodGet, "/plugins/hdr-probe/boom", nil))
+	if boomRec.Code != http.StatusInternalServerError {
+		t.Fatalf("expected 500 on plugin exception, got %d", boomRec.Code)
+	}
+	if strings.Contains(boomRec.Body.String(), "internal-secret-dsn") {
+		t.Fatalf("expected production error response to hide internal exception, got: %s", boomRec.Body.String())
+	}
 }

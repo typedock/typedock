@@ -2,6 +2,12 @@
 {% block title %}{{ t('dash.title') }}{% endblock %}
 {% block page_title %}{{ t('dash.title') }}{% endblock %}
 {% block content %}
+{% if config_secrets_exposed %}
+<div class="alert alert-warning mb-4" style="background:#fef3c7;border:1px solid #f59e0b;color:#92400e;padding:12px 16px;border-radius:8px;font-size:13px">
+    <strong>Security notice:</strong> Database credentials or secret keys are currently stored inside webroot <code>config.json</code>.
+    For safer operation, move the full <code>config.json</code> into your private <code>data_dir</code> (with <code>0600</code> permissions) and leave only <code>{"data_dir":"..."}</code> in the public root <code>config.json</code>.
+</div>
+{% endif %}
 <div class="stats-grid" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:1rem;margin-bottom:1.5rem">
     <div class="card" style="padding:1.25rem">
         <div style="color:#64748b;font-size:.875rem">{{ t('dash.published_posts') }}</div>
