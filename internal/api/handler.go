@@ -3,9 +3,12 @@ package api
 import (
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/typedock/typedock/internal/auth"
 	"github.com/typedock/typedock/internal/component"
@@ -18,6 +21,8 @@ import (
 
 // Handler serves the TypeDock-compatible REST API v1 (/api/v1/*).
 type Handler struct {
+	Config      *core.Config
+	Logger      *slog.Logger
 	Auth        *auth.Service
 	Site        *content.SiteService
 	Posts       *content.PostService
@@ -30,22 +35,45 @@ type Handler struct {
 	// MediaImportHTTPClient optionally overrides the HTTP client for POST /api/v1/media/import (tests only).
 	// When nil (default), SSRF protection and core.NewSafeHTTPClient are always enforced.
 	MediaImportHTTPClient *http.Client
+
+	limiterOnce       sync.Once
+	revalidateLimiter *core.RateLimiter
+}
+
+func (h *Handler) getRevalidateLimiter() *core.RateLimiter {
+	h.limiterOnce.Do(func() {
+		h.revalidateLimiter = core.NewRateLimiter(30, time.Minute)
+	})
+	return h.revalidateLimiter
+}
+
+func (h *Handler) writeInternalError(w http.ResponseWriter, status int, fallback string, err error) {
+	if err != nil {
+		if h.Logger != nil {
+			h.Logger.Error(fallback, "err", err)
+		} else {
+			slog.Error(fallback, "err", err)
+		}
+	}
+	writeJSONError(w, status, core.PublicError(h.Config, fallback, err))
 }
 
 // Register mounts all /api/v1/* endpoints onto mux.
 func (h *Handler) Register(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/v1", h.handleRoot)
-	mux.HandleFunc("GET /api/v1/manifest", h.handleManifest)
+	// /api/v1/manifest exposes CMS version, theme, templates, components, and embed hosts;
+	// require a valid Bearer API key (or authenticated admin session) so automated scanners cannot fingerprint it.
+	mux.HandleFunc("GET /api/v1/manifest", h.withAPIKeyOrSession(h.handleManifest))
 
 	// Posts
 	mux.HandleFunc("GET /api/v1/posts", h.withAPIKey("posts:read", func(w http.ResponseWriter, r *http.Request, u *auth.User, k *auth.APIKey) {
-		h.handleContentList(w, r, "post")
+		h.handleContentList(w, r, u, "post")
 	}))
 	mux.HandleFunc("POST /api/v1/posts", h.withAPIKey("posts:create", func(w http.ResponseWriter, r *http.Request, u *auth.User, k *auth.APIKey) {
 		h.handleContentCreate(w, r, u, k, "post")
 	}))
 	mux.HandleFunc("GET /api/v1/posts/{id}", h.withAPIKey("posts:read", func(w http.ResponseWriter, r *http.Request, u *auth.User, k *auth.APIKey) {
-		h.handleContentGet(w, r, "post")
+		h.handleContentGet(w, r, u, "post")
 	}))
 	mux.HandleFunc("PUT /api/v1/posts/{id}", h.withAPIKey("", func(w http.ResponseWriter, r *http.Request, u *auth.User, k *auth.APIKey) {
 		h.handleContentUpdate(w, r, u, k, "post")
@@ -59,13 +87,13 @@ func (h *Handler) Register(mux *http.ServeMux) {
 
 	// Pages
 	mux.HandleFunc("GET /api/v1/pages", h.withAPIKey("pages:read", func(w http.ResponseWriter, r *http.Request, u *auth.User, k *auth.APIKey) {
-		h.handleContentList(w, r, "page")
+		h.handleContentList(w, r, u, "page")
 	}))
 	mux.HandleFunc("POST /api/v1/pages", h.withAPIKey("pages:create", func(w http.ResponseWriter, r *http.Request, u *auth.User, k *auth.APIKey) {
 		h.handleContentCreate(w, r, u, k, "page")
 	}))
 	mux.HandleFunc("GET /api/v1/pages/{id}", h.withAPIKey("pages:read", func(w http.ResponseWriter, r *http.Request, u *auth.User, k *auth.APIKey) {
-		h.handleContentGet(w, r, "page")
+		h.handleContentGet(w, r, u, "page")
 	}))
 	mux.HandleFunc("PUT /api/v1/pages/{id}", h.withAPIKey("", func(w http.ResponseWriter, r *http.Request, u *auth.User, k *auth.APIKey) {
 		h.handleContentUpdate(w, r, u, k, "page")
@@ -114,11 +142,26 @@ func (h *Handler) withAPIKey(perm string, fn authedHandler) http.HandlerFunc {
 	}
 }
 
+func (h *Handler) withAPIKeyOrSession(fn http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if h.Auth != nil {
+			if u, key, err := h.Auth.AuthenticateBearerRequest(r); err == nil && u != nil && key != nil {
+				fn(w, r)
+				return
+			}
+			if u, _, verified, err := h.Auth.AuthenticateRequestFull(r); err == nil && u != nil && (!u.TwoFactorEnabled || verified) {
+				fn(w, r)
+				return
+			}
+		}
+		writeJSONError(w, http.StatusUnauthorized, "Authentication required")
+	}
+}
+
 func (h *Handler) handleRoot(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"name":    "TypeDock REST API",
 		"version": "v1",
-		"runtime": core.Version,
 		"endpoints": map[string]string{
 			"manifest":     core.URL(r.Context(), "/api/v1/manifest"),
 			"posts":        core.URL(r.Context(), "/api/v1/posts"),
@@ -225,7 +268,20 @@ type contentPayload struct {
 	ExternalURL     *string  `json:"external_url"`
 }
 
-func (h *Handler) handleContentList(w http.ResponseWriter, r *http.Request, postType string) {
+func canReadPost(u *auth.User, postType string, p *content.Post) bool {
+	if p == nil {
+		return false
+	}
+	if p.Status == "published" {
+		return true
+	}
+	if auth.CanEditContent(u, postType, p.AuthorID) {
+		return true
+	}
+	return p.AuthorID != "" && p.AuthorID == u.ID
+}
+
+func (h *Handler) handleContentList(w http.ResponseWriter, r *http.Request, u *auth.User, postType string) {
 	q := r.URL.Query()
 	limit, _ := strconv.Atoi(q.Get("limit"))
 	if limit <= 0 || limit > 100 {
@@ -242,11 +298,11 @@ func (h *Handler) handleContentList(w http.ResponseWriter, r *http.Request, post
 	if extSrc != "" && extID != "" {
 		p, err := h.Posts.GetByExternalID(extSrc, extID)
 		if err != nil {
-			writeJSONError(w, http.StatusInternalServerError, err.Error())
+			h.writeInternalError(w, http.StatusInternalServerError, "failed to load content", err)
 			return
 		}
 		items := []*content.Post{}
-		if p != nil && p.PostType == postType {
+		if p != nil && p.PostType == postType && canReadPost(u, postType, p) {
 			items = append(items, p)
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
@@ -260,11 +316,11 @@ func (h *Handler) handleContentList(w http.ResponseWriter, r *http.Request, post
 	if slug := strings.Trim(strings.TrimSpace(q.Get("slug")), "/"); slug != "" {
 		p, err := h.Posts.GetBySlug(slug, postType, false)
 		if err != nil {
-			writeJSONError(w, http.StatusInternalServerError, err.Error())
+			h.writeInternalError(w, http.StatusInternalServerError, "failed to load content", err)
 			return
 		}
 		items := []*content.Post{}
-		if p != nil {
+		if p != nil && canReadPost(u, postType, p) {
 			items = append(items, p)
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
@@ -276,16 +332,22 @@ func (h *Handler) handleContentList(w http.ResponseWriter, r *http.Request, post
 
 	offset := (page - 1) * limit
 	status := strings.TrimSpace(q.Get("status"))
+	authorID := ""
+	// Non-editor users can only list their own non-published content
+	if !auth.Can(u, postType+"s:edit_any") && status != "published" {
+		authorID = u.ID
+	}
 
 	items, total, err := h.Posts.List(content.PostFilter{
 		PostType: postType,
 		Status:   status,
+		AuthorID: authorID,
 		Query:    strings.TrimSpace(q.Get("q")),
 		Limit:    limit,
 		Offset:   offset,
 	})
 	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		h.writeInternalError(w, http.StatusInternalServerError, "failed to list content", err)
 		return
 	}
 	if items == nil {
@@ -301,14 +363,14 @@ func (h *Handler) handleContentList(w http.ResponseWriter, r *http.Request, post
 	})
 }
 
-func (h *Handler) handleContentGet(w http.ResponseWriter, r *http.Request, postType string) {
+func (h *Handler) handleContentGet(w http.ResponseWriter, r *http.Request, u *auth.User, postType string) {
 	id := r.PathValue("id")
 	p, err := h.Posts.GetByID(id)
 	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		h.writeInternalError(w, http.StatusInternalServerError, "failed to load "+postType, err)
 		return
 	}
-	if p == nil || p.PostType != postType {
+	if p == nil || p.PostType != postType || !canReadPost(u, postType, p) {
 		writeJSONError(w, http.StatusNotFound, postType+" not found")
 		return
 	}
@@ -326,7 +388,7 @@ func (h *Handler) resolvePageParentID(payload *contentPayload, fallback string) 
 		}
 		parent, err := h.Posts.GetBySlug(ps, "page", false)
 		if err != nil {
-			return "", http.StatusInternalServerError, err.Error()
+			return "", http.StatusInternalServerError, core.PublicError(h.Config, "failed to resolve parent page", err)
 		}
 		if parent == nil {
 			return "", http.StatusUnprocessableEntity, "parent_slug not found: " + ps
@@ -336,11 +398,26 @@ func (h *Handler) resolvePageParentID(payload *contentPayload, fallback string) 
 	return fallback, 0, ""
 }
 
-func (h *Handler) filterBodyForUser(u *auth.User, body string) string {
-	if !auth.Can(u, "content:unfiltered_html") && h.Components != nil {
-		body, _ = content.FilterUnsafeBlocks(body, h.Components.RequiredCapability, func(cap string) bool {
-			return auth.Can(u, cap)
-		})
+func (h *Handler) filterBodyForUser(u *auth.User, k *auth.APIKey, body string) string {
+	hasCap := func(cap string) bool {
+		if !auth.Can(u, cap) {
+			return false
+		}
+		if k != nil && !k.Allows(cap) {
+			return false
+		}
+		return true
+	}
+	if !hasCap("content:unfiltered_html") {
+		var lookup func(string) string
+		if h.Components != nil {
+			lookup = h.Components.RequiredCapability
+		}
+		var allowedHosts []string
+		if h.Site != nil {
+			allowedHosts = content.ParseEmbedAllowedHosts(h.Site.Info().EmbedAllowedHosts)
+		}
+		body, _ = content.FilterUnsafeBlocksWithHosts(body, lookup, hasCap, allowedHosts)
 	}
 	return body
 }
@@ -348,7 +425,7 @@ func (h *Handler) filterBodyForUser(u *auth.User, body string) string {
 func (h *Handler) handleContentCreate(w http.ResponseWriter, r *http.Request, u *auth.User, k *auth.APIKey, postType string) {
 	var payload contentPayload
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<20)).Decode(&payload); err != nil {
-		writeJSONError(w, http.StatusBadRequest, "invalid JSON payload: "+err.Error())
+		writeJSONError(w, http.StatusBadRequest, core.PublicError(h.Config, "invalid JSON payload", err))
 		return
 	}
 
@@ -358,7 +435,7 @@ func (h *Handler) handleContentCreate(w http.ResponseWriter, r *http.Request, u 
 	if extSrc != "" && extID != "" {
 		existing, err := h.Posts.GetByExternalID(extSrc, extID)
 		if err != nil {
-			writeJSONError(w, http.StatusInternalServerError, err.Error())
+			h.writeInternalError(w, http.StatusInternalServerError, "failed to check existing content", err)
 			return
 		}
 		if existing != nil {
@@ -383,12 +460,15 @@ func (h *Handler) handleContentCreate(w http.ResponseWriter, r *http.Request, u 
 	if (status == "published" || status == "scheduled") && (!auth.CanPublishContent(u, postType) || !k.Allows(postType+"s:publish")) {
 		status = "draft"
 	}
+	if status == "trash" {
+		status = "draft"
+	}
 
 	body := strVal(payload.Body)
 	if strings.TrimSpace(body) == "" && payload.BodyHTML != nil && strings.TrimSpace(*payload.BodyHTML) != "" {
 		body = content.HTMLToTiptapJSON(*payload.BodyHTML)
 	}
-	body = h.filterBodyForUser(u, body)
+	body = h.filterBodyForUser(u, k, body)
 
 	parentID := ""
 	if postType == "page" {
@@ -441,14 +521,14 @@ func (h *Handler) handleContentCreate(w http.ResponseWriter, r *http.Request, u 
 		h.applyContentUpdate(w, u, k, postType, dupErr.Existing, &payload, true)
 		return
 	}
-	writePostSaveResponse(w, http.StatusCreated, created, err)
+	h.writePostSaveResponse(w, http.StatusCreated, created, err)
 }
 
 func (h *Handler) handleContentUpdate(w http.ResponseWriter, r *http.Request, u *auth.User, k *auth.APIKey, postType string) {
 	id := r.PathValue("id")
 	existing, err := h.Posts.GetByID(id)
 	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		h.writeInternalError(w, http.StatusInternalServerError, "failed to load "+postType, err)
 		return
 	}
 	if existing == nil || existing.PostType != postType {
@@ -458,7 +538,7 @@ func (h *Handler) handleContentUpdate(w http.ResponseWriter, r *http.Request, u 
 
 	var payload contentPayload
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<20)).Decode(&payload); err != nil {
-		writeJSONError(w, http.StatusBadRequest, "invalid JSON payload: "+err.Error())
+		writeJSONError(w, http.StatusBadRequest, core.PublicError(h.Config, "invalid JSON payload", err))
 		return
 	}
 	h.applyContentUpdate(w, u, k, postType, existing, &payload, false)
@@ -492,7 +572,7 @@ func (h *Handler) applyContentUpdate(w http.ResponseWriter, u *auth.User, k *aut
 	} else if payload.BodyHTML != nil {
 		body = content.HTMLToTiptapJSON(*payload.BodyHTML)
 	}
-	body = h.filterBodyForUser(u, body)
+	body = h.filterBodyForUser(u, k, body)
 
 	bodyMarkdown := existing.BodyMarkdown
 	if payload.BodyMarkdown != nil {
@@ -538,6 +618,16 @@ func (h *Handler) applyContentUpdate(w http.ResponseWriter, u *auth.User, k *aut
 		if (nextStatus == "published" || nextStatus == "scheduled") && (!auth.CanPublishContent(u, postType) || !k.Allows(postType+"s:publish")) {
 			writeJSONError(w, http.StatusForbidden, "cannot publish "+postType)
 			return
+		}
+		if nextStatus == "trash" && existing.Status != "trash" {
+			delPerm := postType + "s:delete_any"
+			if existing.AuthorID == u.ID && postType == "post" {
+				delPerm = "posts:delete_own"
+			}
+			if !auth.CanDeleteContent(u, postType, existing.AuthorID) || (!k.Allows(delPerm) && !k.Allows(postType+"s:delete_any")) {
+				writeJSONError(w, http.StatusForbidden, "cannot trash this "+postType)
+				return
+			}
 		}
 		status = nextStatus
 	}
@@ -586,23 +676,21 @@ func (h *Handler) applyContentUpdate(w http.ResponseWriter, u *auth.User, k *aut
 			strVal(payload.ExternalID),
 			core.SanitizeLinkURL(strVal(payload.ExternalURL)),
 		); refErr != nil {
-			writeJSONError(w, http.StatusConflict, "failed to update external reference: "+refErr.Error())
+			h.writeInternalError(w, http.StatusConflict, "failed to update external reference", refErr)
 			return
 		}
 	}
-	writePostSaveResponseWithUpsert(w, http.StatusOK, updated, err, isUpsert)
+	h.writePostSaveResponseWithUpsert(w, http.StatusOK, updated, err, isUpsert)
 }
 
-// A partial save is a persisted resource, not a failed creation to retry. Keep
-// its ID available even when the final reload could not populate data.
-func writePostSaveResponse(w http.ResponseWriter, status int, post *content.Post, err error) {
-	writePostSaveResponseWithUpsert(w, status, post, err, false)
+func (h *Handler) writePostSaveResponse(w http.ResponseWriter, status int, post *content.Post, err error) {
+	h.writePostSaveResponseWithUpsert(w, status, post, err, false)
 }
 
-func writePostSaveResponseWithUpsert(w http.ResponseWriter, status int, post *content.Post, err error, upserted bool) {
+func (h *Handler) writePostSaveResponseWithUpsert(w http.ResponseWriter, status int, post *content.Post, err error, upserted bool) {
 	var partial *content.PartialPostSaveError
 	if err != nil && !errors.As(err, &partial) {
-		writeJSONError(w, http.StatusBadRequest, err.Error())
+		h.writeInternalError(w, http.StatusBadRequest, "failed to save content", err)
 		return
 	}
 	response := map[string]any{"data": post}
@@ -611,7 +699,7 @@ func writePostSaveResponseWithUpsert(w http.ResponseWriter, status int, post *co
 	}
 	if partial != nil {
 		response["saved_id"] = partial.PostID
-		response["warnings"] = []string{partial.Error()}
+		response["warnings"] = []string{core.PublicError(h.Config, "content saved with partial reload warning", partial)}
 	}
 	writeJSON(w, status, response)
 }
@@ -620,7 +708,7 @@ func (h *Handler) handleContentDelete(w http.ResponseWriter, r *http.Request, u 
 	id := r.PathValue("id")
 	existing, err := h.Posts.GetByID(id)
 	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		h.writeInternalError(w, http.StatusInternalServerError, "failed to load "+postType, err)
 		return
 	}
 	if existing == nil || existing.PostType != postType {
@@ -646,7 +734,7 @@ func (h *Handler) handleContentDelete(w http.ResponseWriter, r *http.Request, u 
 		err = h.Posts.Trash(id)
 	}
 	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		h.writeInternalError(w, http.StatusInternalServerError, "failed to delete "+postType, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"deleted": true, "id": id})
@@ -660,11 +748,11 @@ type categoryPayload struct {
 	SortOrder   int    `json:"sort_order"`
 }
 
-func writeTermList[T any](w http.ResponseWriter, r *http.Request, getBySlug func(string) (*T, error), listAll func() ([]*T, error)) {
+func writeTermList[T any](h *Handler, w http.ResponseWriter, r *http.Request, getBySlug func(string) (*T, error), listAll func() ([]*T, error)) {
 	if slug := strings.TrimSpace(r.URL.Query().Get("slug")); slug != "" {
 		item, err := getBySlug(slug)
 		if err != nil {
-			writeJSONError(w, http.StatusInternalServerError, err.Error())
+			h.writeInternalError(w, http.StatusInternalServerError, "failed to load term", err)
 			return
 		}
 		items := []*T{}
@@ -676,7 +764,7 @@ func writeTermList[T any](w http.ResponseWriter, r *http.Request, getBySlug func
 	}
 	items, err := listAll()
 	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		h.writeInternalError(w, http.StatusInternalServerError, "failed to list terms", err)
 		return
 	}
 	if items == nil {
@@ -685,11 +773,11 @@ func writeTermList[T any](w http.ResponseWriter, r *http.Request, getBySlug func
 	writeJSON(w, http.StatusOK, map[string]any{"data": items})
 }
 
-func writeTermDelete[T any](w http.ResponseWriter, r *http.Request, label string, getByID func(string) (*T, error), del func(string) error) {
+func writeTermDelete[T any](h *Handler, w http.ResponseWriter, r *http.Request, label string, getByID func(string) (*T, error), del func(string) error) {
 	id := r.PathValue("id")
 	existing, err := getByID(id)
 	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		h.writeInternalError(w, http.StatusInternalServerError, "failed to load "+label, err)
 		return
 	}
 	if existing == nil {
@@ -697,7 +785,7 @@ func writeTermDelete[T any](w http.ResponseWriter, r *http.Request, label string
 		return
 	}
 	if err := del(id); err != nil {
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		h.writeInternalError(w, http.StatusInternalServerError, "failed to delete "+label, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"deleted": true, "id": id})
@@ -708,7 +796,7 @@ func (h *Handler) handleCategoryList(w http.ResponseWriter, r *http.Request, u *
 		writeJSON(w, http.StatusOK, map[string]any{"data": []*content.Category{}})
 		return
 	}
-	writeTermList(w, r, h.Categories.GetBySlug, h.Categories.List)
+	writeTermList(h, w, r, h.Categories.GetBySlug, h.Categories.List)
 }
 
 func (h *Handler) handleCategoryCreate(w http.ResponseWriter, r *http.Request, u *auth.User, k *auth.APIKey) {
@@ -718,7 +806,7 @@ func (h *Handler) handleCategoryCreate(w http.ResponseWriter, r *http.Request, u
 	}
 	var payload categoryPayload
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&payload); err != nil {
-		writeJSONError(w, http.StatusBadRequest, "invalid JSON payload: "+err.Error())
+		writeJSONError(w, http.StatusBadRequest, core.PublicError(h.Config, "invalid JSON payload", err))
 		return
 	}
 	name := strings.TrimSpace(payload.Name)
@@ -737,7 +825,7 @@ func (h *Handler) handleCategoryCreate(w http.ResponseWriter, r *http.Request, u
 	}
 	created, err := h.Categories.Create(name, slug, strings.TrimSpace(payload.Description), strings.TrimSpace(payload.ParentID), payload.SortOrder)
 	if err != nil {
-		writeJSONError(w, http.StatusBadRequest, err.Error())
+		h.writeInternalError(w, http.StatusBadRequest, "failed to create category", err)
 		return
 	}
 	writeJSON(w, http.StatusCreated, map[string]any{"data": created})
@@ -748,7 +836,7 @@ func (h *Handler) handleCategoryDelete(w http.ResponseWriter, r *http.Request, u
 		writeJSONError(w, http.StatusNotFound, "categories service unavailable")
 		return
 	}
-	writeTermDelete(w, r, "category", h.Categories.GetByID, h.Categories.Delete)
+	writeTermDelete(h, w, r, "category", h.Categories.GetByID, h.Categories.Delete)
 }
 
 type tagPayload struct {
@@ -761,7 +849,7 @@ func (h *Handler) handleTagList(w http.ResponseWriter, r *http.Request, u *auth.
 		writeJSON(w, http.StatusOK, map[string]any{"data": []*content.Tag{}})
 		return
 	}
-	writeTermList(w, r, h.Tags.GetBySlug, h.Tags.List)
+	writeTermList(h, w, r, h.Tags.GetBySlug, h.Tags.List)
 }
 
 func (h *Handler) handleTagCreate(w http.ResponseWriter, r *http.Request, u *auth.User, k *auth.APIKey) {
@@ -771,7 +859,7 @@ func (h *Handler) handleTagCreate(w http.ResponseWriter, r *http.Request, u *aut
 	}
 	var payload tagPayload
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&payload); err != nil {
-		writeJSONError(w, http.StatusBadRequest, "invalid JSON payload: "+err.Error())
+		writeJSONError(w, http.StatusBadRequest, core.PublicError(h.Config, "invalid JSON payload", err))
 		return
 	}
 	name := strings.TrimSpace(payload.Name)
@@ -790,7 +878,7 @@ func (h *Handler) handleTagCreate(w http.ResponseWriter, r *http.Request, u *aut
 	}
 	created, err := h.Tags.Create(name, slug)
 	if err != nil {
-		writeJSONError(w, http.StatusBadRequest, err.Error())
+		h.writeInternalError(w, http.StatusBadRequest, "failed to create tag", err)
 		return
 	}
 	writeJSON(w, http.StatusCreated, map[string]any{"data": created})
@@ -801,7 +889,7 @@ func (h *Handler) handleTagDelete(w http.ResponseWriter, r *http.Request, u *aut
 		writeJSONError(w, http.StatusNotFound, "tags service unavailable")
 		return
 	}
-	writeTermDelete(w, r, "tag", h.Tags.GetByID, h.Tags.Delete)
+	writeTermDelete(h, w, r, "tag", h.Tags.GetByID, h.Tags.Delete)
 }
 
 func (h *Handler) handleMediaList(w http.ResponseWriter, r *http.Request, u *auth.User, k *auth.APIKey) {
@@ -816,7 +904,7 @@ func (h *Handler) handleMediaList(w http.ResponseWriter, r *http.Request, u *aut
 	}
 	items, total, err := h.Media.List(q.Get("q"), q.Get("type"), limit, (page-1)*limit, core.BasePath(r.Context()))
 	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		h.writeInternalError(w, http.StatusInternalServerError, "failed to list media", err)
 		return
 	}
 	if items == nil {
@@ -831,7 +919,7 @@ func (h *Handler) handleMediaList(w http.ResponseWriter, r *http.Request, u *aut
 func (h *Handler) handleMediaGet(w http.ResponseWriter, r *http.Request, u *auth.User, k *auth.APIKey) {
 	item, err := h.Media.GetByID(r.PathValue("id"), core.BasePath(r.Context()))
 	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		h.writeInternalError(w, http.StatusInternalServerError, "failed to load media", err)
 		return
 	}
 	if item == nil {
@@ -860,7 +948,7 @@ func (h *Handler) handleMediaUpload(w http.ResponseWriter, r *http.Request, u *a
 
 	item, err := h.Media.Upload(hdr.Filename, f, u.ID, core.BasePath(r.Context()))
 	if err != nil {
-		writeJSONError(w, http.StatusBadRequest, err.Error())
+		h.writeInternalError(w, http.StatusBadRequest, "media upload failed", err)
 		return
 	}
 	writeJSON(w, http.StatusCreated, map[string]any{"data": item})
@@ -878,7 +966,7 @@ type mediaImportPayload struct {
 func (h *Handler) handleMediaImport(w http.ResponseWriter, r *http.Request, u *auth.User, k *auth.APIKey) {
 	var payload mediaImportPayload
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&payload); err != nil {
-		writeJSONError(w, http.StatusBadRequest, "invalid JSON payload: "+err.Error())
+		writeJSONError(w, http.StatusBadRequest, core.PublicError(h.Config, "invalid JSON payload", err))
 		return
 	}
 	if strings.TrimSpace(payload.SourceURL) == "" {
@@ -897,7 +985,7 @@ func (h *Handler) handleMediaImport(w http.ResponseWriter, r *http.Request, u *a
 		HTTPClient:     h.MediaImportHTTPClient,
 	})
 	if err != nil {
-		writeJSONError(w, http.StatusBadRequest, err.Error())
+		h.writeInternalError(w, http.StatusBadRequest, "media import failed", err)
 		return
 	}
 	status := http.StatusCreated
@@ -914,7 +1002,7 @@ func (h *Handler) handleMediaDelete(w http.ResponseWriter, r *http.Request, u *a
 	id := r.PathValue("id")
 	item, err := h.Media.GetByID(id, core.BasePath(r.Context()))
 	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		h.writeInternalError(w, http.StatusInternalServerError, "failed to load media", err)
 		return
 	}
 	if item == nil {
@@ -928,7 +1016,7 @@ func (h *Handler) handleMediaDelete(w http.ResponseWriter, r *http.Request, u *a
 		return
 	}
 	if err := h.Media.Delete(id); err != nil {
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		h.writeInternalError(w, http.StatusInternalServerError, "failed to delete media", err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"deleted": true, "id": id})
@@ -960,8 +1048,12 @@ func coalescePtr(p *string, fallback string) string {
 
 // handleSourceRevalidate invalidates (and optionally warms) a single external source cache.
 // Authenticated by the per-source revalidate_secret via Authorization: Bearer, X-Revalidate-Secret,
-// X-Webhook-Secret, or ?secret=.
+// or X-Webhook-Secret headers (query-string ?secret= is intentionally disallowed to prevent log/Referer leaks).
 func (h *Handler) handleSourceRevalidate(w http.ResponseWriter, r *http.Request) {
+	if !h.getRevalidateLimiter().Allow(core.ClientIP(r)) {
+		writeJSONError(w, http.StatusTooManyRequests, "Too many requests")
+		return
+	}
 	if h.External == nil {
 		writeJSONError(w, http.StatusNotFound, "External sources service unavailable")
 		return
@@ -969,21 +1061,13 @@ func (h *Handler) handleSourceRevalidate(w http.ResponseWriter, r *http.Request)
 	slug := strings.TrimSpace(r.PathValue("slug"))
 	src, err := h.External.GetBySlug(slug)
 	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, "Failed to load external source")
+		h.writeInternalError(w, http.StatusInternalServerError, "Failed to load external source", err)
 		return
 	}
-	if src == nil {
-		writeJSONError(w, http.StatusNotFound, "External source not found")
-		return
-	}
-	if !src.HasRevalidateSecret() {
-		writeJSONError(w, http.StatusForbidden, "Webhook revalidation is not enabled for this source")
-		return
-	}
-
+	// Unified 401 response for missing slug, disabled webhook, or invalid secret to prevent source enumeration.
 	provided := extractRevalidateSecret(r)
-	if !external.VerifyRevalidateSecret(src, provided) {
-		writeJSONError(w, http.StatusUnauthorized, "Invalid revalidate secret")
+	if src == nil || !src.HasRevalidateSecret() || !external.VerifyRevalidateSecret(src, provided) {
+		writeJSONError(w, http.StatusUnauthorized, "Unauthorized")
 		return
 	}
 
@@ -1000,7 +1084,7 @@ func (h *Handler) handleSourceRevalidate(w http.ResponseWriter, r *http.Request)
 	if warm {
 		count, warmErr := h.External.WarmSourceContext(r.Context(), src.Slug)
 		if warmErr != nil {
-			writeJSONError(w, http.StatusBadGateway, "Revalidate warm failed: "+warmErr.Error())
+			h.writeInternalError(w, http.StatusBadGateway, "Revalidate warm failed", warmErr)
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
@@ -1032,5 +1116,5 @@ func extractRevalidateSecret(r *http.Request) string {
 	if v := strings.TrimSpace(r.Header.Get("X-Webhook-Secret")); v != "" {
 		return v
 	}
-	return strings.TrimSpace(r.URL.Query().Get("secret"))
+	return ""
 }

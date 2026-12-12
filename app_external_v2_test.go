@@ -369,13 +369,13 @@ This is version 2 documentation.
 	}
 
 	// 7. Webhook Revalidate endpoint: POST /api/v1/sources/{slug}/revalidate
-	// 7a. Source without secret -> 403
-	req403, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/sources/docs/revalidate", nil)
-	r403, err := http.DefaultClient.Do(req403)
-	if err != nil || r403.StatusCode != 403 {
-		t.Fatalf("expected 403 for source without revalidate_secret, got %v %d", err, r403.StatusCode)
+	// 7a. Source without secret -> unified 401 (prevents source slug/webhook enumeration)
+	req401NoSecret, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/sources/docs/revalidate", nil)
+	r401NoSecret, err := http.DefaultClient.Do(req401NoSecret)
+	if err != nil || r401NoSecret.StatusCode != 401 {
+		t.Fatalf("expected unified 401 for source without revalidate_secret, got %v %d", err, r401NoSecret.StatusCode)
 	}
-	r403.Body.Close()
+	r401NoSecret.Body.Close()
 
 	// 7b. Wrong secret -> 401
 	req401, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/sources/shop/revalidate", nil)

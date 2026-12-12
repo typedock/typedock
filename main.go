@@ -173,7 +173,7 @@ func main() {
 		dataDir   = flag.String("data", "", "Override storage/data directory")
 		cliCmd    = flag.String("cli", "", "Run CLI command: migrate, seed, queue-work, check-update, update, rollback, version")
 		seedEmail = flag.String("email", "admin@example.com", "Admin email for -cli seed")
-		seedPass  = flag.String("password", "typedock-admin-123", "Admin password for -cli seed")
+		seedPass  = flag.String("password", "", "Admin password for -cli seed (defaults to TYPEDOCK_ADMIN_PASSWORD or a generated random password)")
 		seedDemo  = flag.Bool("demo", true, "Include demo content for -cli seed")
 	)
 	flag.Parse()
@@ -290,12 +290,15 @@ func buildApp(
 	onReload func() (*auth.Service, error),
 	disablePiggyback bool,
 ) (http.Handler, *queue.Queue, *auth.Service, error) {
+	core.ConfigureTrustedProxies(cfg.TrustedProxies)
+
 	siteSvc := content.NewSiteService(database)
 	postSvc := content.NewPostService(database)
 	catSvc := content.NewCategoryService(database)
 	tagSvc := content.NewTagService(database)
 	menuSvc := content.NewMenuService(database, siteSvc)
 	authSvc := auth.NewService(database, cfg.SessionSecret)
+	authSvc.SetEncryptionKey(cfg.AppKey)
 	mediaSvc := media.NewService(database, cfg.UploadsDir(), cfg.UploadMaxBytes)
 	slotSvc := component.NewSlotService(database)
 
@@ -414,7 +417,7 @@ func buildApp(
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = fmt.Fprintf(w, `{"status":"ok","version":%q,"base_path":%q}`, core.Version, core.BasePath(r.Context()))
+		_, _ = w.Write([]byte(`{"status":"ok"}`))
 	})
 
 	// Plugin public routes (/plugins/{slug}/...)
@@ -424,6 +427,8 @@ func buildApp(
 	}
 
 	apiHandler := &api.Handler{
+		Config:      cfg,
+		Logger:      logger,
 		Auth:        authSvc,
 		Site:        siteSvc,
 		Posts:       postSvc,
@@ -485,7 +490,15 @@ func runCLI(cmd string, cfg *core.Config, database *db.DB, email, pass string, d
 			SiteDescription: "Fast, declarative CMS powered by Go",
 			WithDemo:        demo,
 		}
+		generatedPass := false
 		if !hasUsers {
+			if pass == "" {
+				pass = os.Getenv("TYPEDOCK_ADMIN_PASSWORD")
+			}
+			if pass == "" {
+				pass = core.GenerateKey()[:24]
+				generatedPass = true
+			}
 			opts.AdminEmail = email
 			opts.AdminName = "Admin"
 			opts.AdminPassword = pass
@@ -496,6 +509,9 @@ func runCLI(cmd string, cfg *core.Config, database *db.DB, email, pass string, d
 		}
 		if id != "" {
 			fmt.Printf("Seeded initial site & admin user (%s)\n", email)
+			if generatedPass {
+				fmt.Printf("Generated initial admin password (save now, shown once): %s\n", pass)
+			}
 		} else {
 			fmt.Println("Seeded site options & demo content (admin user already exists)")
 		}
@@ -539,12 +555,10 @@ func runCLI(cmd string, cfg *core.Config, database *db.DB, email, pass string, d
 		if _, err := database.Migrate(); err != nil {
 			return err
 		}
-		siteSvc := content.NewSiteService(database)
-		manifestURL := siteSvc.GetString("update.manifest_url", cfg.UpdateManifestURL)
 		upd := update.NewUpdater(cfg)
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
-		chk, err := upd.CheckLatest(ctx, manifestURL)
+		chk, err := upd.CheckLatest(ctx, cfg.UpdateManifestURL)
 		if err != nil {
 			return err
 		}
@@ -555,13 +569,10 @@ func runCLI(cmd string, cfg *core.Config, database *db.DB, email, pass string, d
 		if _, err := database.Migrate(); err != nil {
 			return err
 		}
-		siteSvc := content.NewSiteService(database)
-		manifestURL := siteSvc.GetString("update.manifest_url", cfg.UpdateManifestURL)
-		pubKey := siteSvc.GetString("update.public_key", cfg.UpdatePublicKey)
 		upd := update.NewUpdater(cfg)
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		defer cancel()
-		chk, err := upd.CheckLatest(ctx, manifestURL)
+		chk, err := upd.CheckLatest(ctx, cfg.UpdateManifestURL)
 		if err != nil {
 			return err
 		}
@@ -569,7 +580,7 @@ func runCLI(cmd string, cfg *core.Config, database *db.DB, email, pass string, d
 			fmt.Printf("Already up to date (%s)\n", chk.CurrentVersion)
 			return nil
 		}
-		res, err := upd.Apply(ctx, chk, pubKey, "")
+		res, err := upd.Apply(ctx, chk, "", "")
 		if err != nil {
 			return err
 		}

@@ -68,6 +68,7 @@ func setupAPITestWithHandler(t *testing.T) (*Handler, http.Handler, *auth.Servic
 	}
 
 	h := &Handler{
+		Config:     cfg,
 		Auth:       authSvc,
 		Site:       siteSvc,
 		Posts:      postSvc,
@@ -89,11 +90,25 @@ func setupAPITest(t *testing.T) (http.Handler, *auth.Service, *auth.User, string
 func TestRESTAPIv1PostsPagesMediaCRUD(t *testing.T) {
 	handler, authSvc, _, adminKey := setupAPITest(t)
 
-	// 1. Root & Manifest (public)
+	// 1. Root has no runtime version; Manifest requires authentication
 	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1", nil))
+	if rec.Code != http.StatusOK || strings.Contains(rec.Body.String(), `"runtime"`) {
+		t.Fatalf("api root should not expose runtime version: %d %s", rec.Code, rec.Body.String())
+	}
+
+	rec = httptest.NewRecorder()
 	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/manifest", nil))
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for unauthenticated /api/v1/manifest, got %d %s", rec.Code, rec.Body.String())
+	}
+
+	manifestReq := httptest.NewRequest(http.MethodGet, "/api/v1/manifest", nil)
+	manifestReq.Header.Set("Authorization", "Bearer "+adminKey)
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, manifestReq)
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"TypeDock"`) {
-		t.Fatalf("manifest failed: %d %s", rec.Code, rec.Body.String())
+		t.Fatalf("authenticated manifest failed: %d %s", rec.Code, rec.Body.String())
 	}
 
 	// 2. Unauthorized without Bearer key
@@ -222,6 +237,73 @@ func TestRESTAPIv1PostsPagesMediaCRUD(t *testing.T) {
 	}
 }
 
+func TestRESTAPIv1SecurityHardening(t *testing.T) {
+	_, handler, authSvc, adminUser, adminKey := setupAPITestWithHandler(t)
+
+	doJSON := func(method, path, key, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, path, strings.NewReader(body))
+		if key != "" {
+			req.Header.Set("Authorization", "Bearer "+key)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 1. Scoped admin API key without content:unfiltered_html must still strip custom_html
+	scopedAdminKey, _, err := authSvc.CreateAPIKey(adminUser.ID, "Scoped", []string{"posts:create", "posts:read"}, "")
+	if err != nil {
+		t.Fatalf("CreateAPIKey: %v", err)
+	}
+	rec := doJSON(http.MethodPost, "/api/v1/posts", scopedAdminKey, `{
+		"title": "Scoped Admin Post",
+		"body": "{\"type\":\"doc\",\"content\":[{\"type\":\"componentBlock\",\"attrs\":{\"component\":\"custom_html\",\"params\":{\"html\":\"<script>alert(1)</script>\"}}}]}",
+		"status": "draft"
+	}`)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("scoped create failed: %d %s", rec.Code, rec.Body.String())
+	}
+	if strings.Contains(rec.Body.String(), "custom_html") {
+		t.Fatalf("scoped API key without content:unfiltered_html should strip custom_html: %s", rec.Body.String())
+	}
+
+	// 2. Non-editor cannot read another user's draft
+	rec = doJSON(http.MethodPost, "/api/v1/posts", adminKey, `{"title":"Secret Admin Draft","status":"draft"}`)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("admin draft create failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var adminDraft struct {
+		Data content.Post `json:"data"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &adminDraft)
+
+	contrib, _ := authSvc.CreateUser("sec-contrib@example.com", "SecContrib", "password123", "contributor", "seccontrib")
+	contribKey, _, _ := authSvc.CreateAPIKey(contrib.ID, "SecContrib Key", nil, "")
+	rec = doJSON(http.MethodGet, "/api/v1/posts/"+adminDraft.Data.ID, contribKey, "")
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 when contributor fetches admin's draft, got %d %s", rec.Code, rec.Body.String())
+	}
+	rec = doJSON(http.MethodGet, "/api/v1/posts?status=draft", contribKey, "")
+	if rec.Code != http.StatusOK || strings.Contains(rec.Body.String(), "Secret Admin Draft") {
+		t.Fatalf("contributor draft list must not leak other users' drafts: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// 3. Contributor cannot trash their own post via PATCH status="trash" (lacks posts:delete)
+	rec = doJSON(http.MethodPost, "/api/v1/posts", contribKey, `{"title":"Own Draft","status":"draft"}`)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("contrib draft create failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var ownDraft struct {
+		Data content.Post `json:"data"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &ownDraft)
+	rec = doJSON(http.MethodPatch, "/api/v1/posts/"+ownDraft.Data.ID, contribKey, `{"status":"trash"}`)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 when contributor patches status=trash, got %d %s", rec.Code, rec.Body.String())
+	}
+}
+
 func TestRESTAPIv1MigrationTaxonomiesUpsertBodyHTMLMediaImportAndManifest(t *testing.T) {
 	h, handler, authSvc, _, adminKey := setupAPITestWithHandler(t)
 	_ = h.Site.Set("content.embed_allowed_hosts", "www.docswell.com\nexample.org", "general")
@@ -237,8 +319,8 @@ func TestRESTAPIv1MigrationTaxonomiesUpsertBodyHTMLMediaImportAndManifest(t *tes
 		return rec
 	}
 
-	// 1. Rich manifest includes component_schemas, embed_allowed_hosts, and new endpoints.
-	rec := doJSON(http.MethodGet, "/api/v1/manifest", "", "")
+	// 1. Rich manifest requires auth and includes component_schemas, embed_allowed_hosts, and new endpoints.
+	rec := doJSON(http.MethodGet, "/api/v1/manifest", adminKey, "")
 	if rec.Code != http.StatusOK {
 		t.Fatalf("manifest status = %d: %s", rec.Code, rec.Body.String())
 	}
