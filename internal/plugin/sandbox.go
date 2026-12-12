@@ -12,7 +12,7 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
-	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -66,7 +66,7 @@ type RouteHandler func(w http.ResponseWriter, r *http.Request)
 type JSRuntime struct {
 	manifest *Manifest
 	manager  *Manager
-	scopedDB *ScopedDB
+	kv       *PluginKV
 	timeout  time.Duration
 	maxWall  time.Duration
 	logger   *slog.Logger
@@ -94,7 +94,7 @@ func newJSRuntime(m *Manifest, mgr *Manager, timeout time.Duration) *JSRuntime {
 	return &JSRuntime{
 		manifest: m,
 		manager:  mgr,
-		scopedDB: NewScopedDB(mgr.DB, m.Slug),
+		kv:       NewPluginKV(mgr.DB, m.Slug),
 		timeout:  timeout,
 		maxWall:  DefaultMaxWallTime,
 		logger:   mgr.Logger,
@@ -384,28 +384,17 @@ func (rt *JSRuntime) pauseTimerDuring(fn func()) {
 
 // Load reads and executes the plugin's JS entrypoint and calls `init(ctx)` / `boot(ctx)` if exported.
 func (rt *JSRuntime) Load() error {
-	entryPath := filepath.Join(rt.manifest.Dir, filepath.FromSlash(rt.manifest.Entry))
+	entryPath, err := resolveContainedPluginPath(rt.manifest.Dir, rt.manifest.Entry)
+	if err != nil {
+		return fmt.Errorf("invalid plugin entry %s: %w", rt.manifest.Entry, err)
+	}
 	src, err := os.ReadFile(entryPath)
 	if err != nil {
 		return fmt.Errorf("read plugin entry %s: %w", entryPath, err)
 	}
 
-	// Run declared SQL migrations (strictly enforced by ScopedDB!)
-	for _, migFile := range rt.manifest.Migrations {
-		migPath := filepath.Join(rt.manifest.Dir, filepath.FromSlash(migFile))
-		rawSQL, err := os.ReadFile(migPath)
-		if err != nil {
-			return fmt.Errorf("read migration %s: %w", migFile, err)
-		}
-		for _, stmt := range strings.Split(string(rawSQL), ";") {
-			stmt = strings.TrimSpace(stmt)
-			if stmt == "" {
-				continue
-			}
-			if _, err := rt.scopedDB.Exec(stmt); err != nil {
-				return fmt.Errorf("migration %s failed: %w", migFile, err)
-			}
-		}
+	if len(rt.manifest.Migrations) > 0 && rt.logger != nil {
+		rt.logger.Warn("ignoring deprecated plugin SQL migrations; use ctx.kv instead", "plugin", rt.manifest.Slug)
 	}
 
 	rt.vm = goja.New()
@@ -482,55 +471,151 @@ func (rt *JSRuntime) buildContextObject() *goja.Object {
 	_ = obj.Set("escapeHtml", func(s string) string { return html.EscapeString(s) })
 	_ = obj.Set("renderMarkdown", RenderSafeMarkdown)
 
-	// ctx.db() (pauses CPU timeout during DB I/O)
-	_ = obj.Set("db", func() map[string]any {
-		return map[string]any{
-			"prefix": rt.scopedDB.Prefix(),
-			"table": func(name string) string {
-				return rt.scopedDB.Table(name)
-			},
-			"query": func(query string, args ...any) []map[string]any {
-				var rows []map[string]any
-				var err error
-				rt.pauseTimerDuring(func() {
-					dbCtx, cancel, _, ok := rt.ioContext(defaultPluginDBTimeout)
-					if !ok {
-						return
-					}
-					defer cancel()
-					rows, err = rt.scopedDB.QueryContext(dbCtx, query, args...)
-				})
-				if rt.interrupted.Load() {
-					return []map[string]any{}
-				}
-				if err != nil {
-					panic(rt.vm.NewGoError(err))
-				}
-				if rows == nil {
-					return []map[string]any{}
-				}
-				return rows
-			},
-			"exec": func(query string, args ...any) int64 {
-				var n int64
-				var err error
-				rt.pauseTimerDuring(func() {
-					dbCtx, cancel, _, ok := rt.ioContext(defaultPluginDBTimeout)
-					if !ok {
-						return
-					}
-					defer cancel()
-					n, err = rt.scopedDB.ExecContext(dbCtx, query, args...)
-				})
-				if rt.interrupted.Load() {
-					return 0
-				}
-				if err != nil {
-					panic(rt.vm.NewGoError(err))
-				}
-				return n
-			},
+	// ctx.db() has been removed for security; plugins must use ctx.kv for isolated persistent storage.
+	_ = obj.Set("db", func() any {
+		if rt.logger != nil {
+			rt.logger.Warn("plugin attempted to use removed ctx.db(); migrate to ctx.kv", "plugin", slug)
 		}
+		panic(rt.vm.NewGoError(errors.New("ctx.db() has been removed for security; use ctx.kv instead")))
+	})
+
+	// ctx.kv — parameterized, per-plugin isolated persistent key-value store (recommended over raw SQL)
+	kvDelete := func(key string) bool {
+		var deleted bool
+		var err error
+		rt.pauseTimerDuring(func() {
+			dbCtx, cancel, _, ok := rt.ioContext(defaultPluginDBTimeout)
+			if !ok {
+				return
+			}
+			defer cancel()
+			deleted, err = rt.kv.Delete(dbCtx, key)
+		})
+		if rt.interrupted.Load() {
+			return false
+		}
+		if err != nil {
+			panic(rt.vm.NewGoError(err))
+		}
+		return deleted
+	}
+	_ = obj.Set("kv", map[string]any{
+		"get": func(key string) any {
+			var val string
+			var found bool
+			var err error
+			rt.pauseTimerDuring(func() {
+				dbCtx, cancel, _, ok := rt.ioContext(defaultPluginDBTimeout)
+				if !ok {
+					return
+				}
+				defer cancel()
+				val, found, err = rt.kv.Get(dbCtx, key)
+			})
+			if rt.interrupted.Load() {
+				return nil
+			}
+			if err != nil {
+				panic(rt.vm.NewGoError(err))
+			}
+			if !found {
+				return nil
+			}
+			return val
+		},
+		"set": func(key string, val any) {
+			var strVal string
+			switch v := val.(type) {
+			case nil:
+				strVal = ""
+			case string:
+				strVal = v
+			default:
+				b, mErr := json.Marshal(v)
+				if mErr != nil {
+					panic(rt.vm.NewGoError(mErr))
+				}
+				strVal = string(b)
+			}
+			var err error
+			rt.pauseTimerDuring(func() {
+				dbCtx, cancel, _, ok := rt.ioContext(defaultPluginDBTimeout)
+				if !ok {
+					return
+				}
+				defer cancel()
+				err = rt.kv.Set(dbCtx, key, strVal)
+			})
+			if rt.interrupted.Load() {
+				return
+			}
+			if err != nil {
+				panic(rt.vm.NewGoError(err))
+			}
+		},
+		"delete": kvDelete,
+		"del":    kvDelete,
+		"list": func(args ...any) []map[string]any {
+			opts := KVListOptions{Limit: DefaultKVLimit}
+			applyListOpts := func(m map[string]any) {
+				if v, ok := m["prefix"]; ok && v != nil {
+					opts.Prefix = fmt.Sprint(v)
+				}
+				if v, ok := m["limit"]; ok {
+					if n, ok := toInt(v); ok && n > 0 {
+						opts.Limit = n
+					}
+				}
+				if v, ok := m["reverse"].(bool); ok && v {
+					opts.Reverse = true
+				}
+				if v, ok := m["desc"].(bool); ok && v {
+					opts.Reverse = true
+				}
+				if v, ok := m["cursor"]; ok && v != nil {
+					opts.Cursor = fmt.Sprint(v)
+				}
+			}
+			if len(args) >= 1 && args[0] != nil {
+				if m, ok := args[0].(map[string]any); ok {
+					applyListOpts(m)
+				} else {
+					opts.Prefix = fmt.Sprint(args[0])
+				}
+			}
+			if len(args) >= 2 && args[1] != nil {
+				if m, ok := args[1].(map[string]any); ok {
+					applyListOpts(m)
+				} else if n, ok := toInt(args[1]); ok && n > 0 {
+					opts.Limit = n
+				}
+			}
+			var entries []KVEntry
+			var err error
+			rt.pauseTimerDuring(func() {
+				dbCtx, cancel, _, ok := rt.ioContext(defaultPluginDBTimeout)
+				if !ok {
+					return
+				}
+				defer cancel()
+				entries, err = rt.kv.ListWithOptions(dbCtx, opts)
+			})
+			if rt.interrupted.Load() {
+				return []map[string]any{}
+			}
+			if err != nil {
+				panic(rt.vm.NewGoError(err))
+			}
+			out := make([]map[string]any, 0, len(entries))
+			for _, e := range entries {
+				out = append(out, map[string]any{
+					"key":        e.Key,
+					"value":      e.Value,
+					"updated_at": e.UpdatedAt,
+				})
+			}
+			return out
+		},
 	})
 
 	// ctx.http() — SSRF-guarded via core.NewSafeHTTPClient (URL DNS check + HTTP I/O both run with CPU timer paused)
@@ -712,7 +797,13 @@ func (rt *JSRuntime) buildContextObject() *goja.Object {
 		return rt.manager.HasCapability(name)
 	})
 	regCap := func(name string, fn goja.Callable) {
-		rt.manager.registerCapabilityHandlerContext(slug, name, rt.wrapPayloadCallable(fn))
+		capName := strings.TrimSpace(name)
+		if !slices.Contains(rt.manifest.Provides, capName) {
+			panic(rt.vm.NewGoError(fmt.Errorf("plugin %q must declare capability %q in plugin.json provides", slug, capName)))
+		}
+		if err := rt.manager.registerCapabilityHandlerContext(slug, capName, rt.wrapPayloadCallable(fn)); err != nil {
+			panic(rt.vm.NewGoError(err))
+		}
 	}
 	_ = obj.Set("registerCapabilityHandler", regCap)
 	_ = obj.Set("registerCapability", regCap)
@@ -839,7 +930,9 @@ func (rt *JSRuntime) buildContextObject() *goja.Object {
 				applyPluginComponentMeta(def, meta)
 			}
 		}
-		rt.manager.addComponent(slug, def)
+		if err := rt.manager.addComponent(slug, def); err != nil {
+			panic(rt.vm.NewGoError(err))
+		}
 		return goja.Undefined()
 	}
 	_ = obj.Set("registerComponent", registerComp)
@@ -1288,9 +1381,14 @@ func (rt *JSRuntime) wrapHTTPCallable(fn goja.Callable, isAdmin bool) RouteHandl
 			if rt.logger != nil {
 				rt.logger.Error("plugin route error", "plugin", rt.manifest.Slug, "path", r.URL.Path, "err", err)
 			}
-			http.Error(w, "Plugin execution error: "+err.Error(), http.StatusInternalServerError)
+			var cfg *core.Config
+			if rt.manager != nil {
+				cfg = rt.manager.Config
+			}
+			http.Error(w, core.PublicError(cfg, "Plugin execution error", err), http.StatusInternalServerError)
 			return
 		}
+		w.Header().Set("X-Content-Type-Options", "nosniff")
 		if isAdmin {
 			csp := rt.manifest.AdminCSP
 			if csp == "" {
@@ -1310,11 +1408,13 @@ func buildJSRequest(w http.ResponseWriter, r *http.Request) map[string]any {
 		}
 	}
 	formMap := map[string]string{}
+	filesMap := map[string]map[string]any{}
 	var rawBody string
 	var jsonBody any
 
 	if r.Body != nil && (r.Method == http.MethodPost || r.Method == http.MethodPut || r.Method == http.MethodPatch) {
 		const maxPluginBody = 2 << 20
+		const maxPluginFile = 1 << 20
 		r.Body = http.MaxBytesReader(w, r.Body, maxPluginBody)
 		ct := r.Header.Get("Content-Type")
 		if strings.HasPrefix(ct, "multipart/form-data") {
@@ -1322,6 +1422,25 @@ func buildJSRequest(w http.ResponseWriter, r *http.Request) map[string]any {
 			for k, vals := range r.Form {
 				if len(vals) > 0 {
 					formMap[k] = vals[0]
+				}
+			}
+			if r.MultipartForm != nil {
+				for field, headers := range r.MultipartForm.File {
+					if len(headers) == 0 {
+						continue
+					}
+					fh := headers[0]
+					f, err := fh.Open()
+					if err != nil {
+						continue
+					}
+					data, _ := io.ReadAll(io.LimitReader(f, maxPluginFile))
+					_ = f.Close()
+					filesMap[field] = map[string]any{
+						"name": fh.Filename,
+						"size": len(data),
+						"text": string(data),
+					}
 				}
 			}
 		} else if strings.HasPrefix(ct, "application/x-www-form-urlencoded") {
@@ -1357,6 +1476,7 @@ func buildJSRequest(w http.ResponseWriter, r *http.Request) map[string]any {
 		"path":      r.URL.Path,
 		"query":     queryMap,
 		"form":      formMap,
+		"files":     filesMap,
 		"body":      rawBody,
 		"json":      jsonBody,
 		"headers":   headers,
@@ -1388,15 +1508,23 @@ func writeJSResponse(w http.ResponseWriter, r *http.Request, val goja.Value) {
 
 	if hdrs, ok := m["headers"].(map[string]any); ok {
 		for k, v := range hdrs {
-			w.Header().Set(k, fmt.Sprint(v))
+			if !isAllowedPluginResponseHeader(k) {
+				continue
+			}
+			valStr := strings.ReplaceAll(strings.ReplaceAll(fmt.Sprint(v), "\r", ""), "\n", "")
+			w.Header().Set(k, valStr)
 		}
 	}
 	if redir, ok := m["redirect"].(string); ok && redir != "" {
+		safeRedir := core.SanitizeSafeURL(redir, true)
+		if safeRedir == "" {
+			safeRedir = "/"
+		}
 		status := http.StatusFound
 		if sc, ok := toInt(m["status"]); ok && sc >= 300 && sc < 400 {
 			status = sc
 		}
-		http.Redirect(w, r, redir, status)
+		http.Redirect(w, r, safeRedir, status)
 		return
 	}
 	status := http.StatusOK
@@ -1434,3 +1562,32 @@ func toInt(v any) (int, bool) {
 }
 
 var ErrProvidesConflict = errors.New("plugin provides capability already owned by another active plugin")
+
+func isAllowedPluginResponseHeader(name string) bool {
+	lk := strings.ToLower(strings.TrimSpace(name))
+	if lk == "" || strings.ContainsAny(lk, "\r\n: ") {
+		return false
+	}
+	switch lk {
+	case "set-cookie",
+		"content-security-policy",
+		"content-security-policy-report-only",
+		"x-frame-options",
+		"strict-transport-security",
+		"x-content-type-options",
+		"referrer-policy",
+		"permissions-policy",
+		"cross-origin-opener-policy",
+		"cross-origin-embedder-policy",
+		"cross-origin-resource-policy",
+		"location",
+		"transfer-encoding",
+		"content-length",
+		"host":
+		return false
+	}
+	if strings.HasPrefix(lk, "access-control-") {
+		return false
+	}
+	return true
+}

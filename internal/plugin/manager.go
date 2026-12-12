@@ -79,7 +79,7 @@ func (nc *NativeContext) RegisterAdminMenu(label string) {
 }
 
 func (nc *NativeContext) RegisterComponent(def *component.Definition) {
-	nc.Manager.addComponent(nc.Slug, def)
+	_ = nc.Manager.addComponent(nc.Slug, def)
 }
 
 func (nc *NativeContext) AddRedirectResolver(fn RedirectResolver) {
@@ -452,19 +452,23 @@ func (m *Manager) RegisterCapabilityHandler(slug, capability string, fn Capabili
 	if fn == nil {
 		return
 	}
-	m.registerCapabilityHandlerContext(slug, capability, func(_ context.Context, payload map[string]any) (any, error) {
+	_ = m.registerCapabilityHandlerContext(slug, capability, func(_ context.Context, payload map[string]any) (any, error) {
 		return fn(payload)
 	})
 }
 
-func (m *Manager) registerCapabilityHandlerContext(slug, capability string, fn contextPayloadHandler) {
+func (m *Manager) registerCapabilityHandlerContext(slug, capability string, fn contextPayloadHandler) error {
 	capability = strings.TrimSpace(capability)
 	if capability == "" || fn == nil {
-		return
+		return errors.New("capability name and handler are required")
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if existing, exists := m.capabilities[capability]; exists && existing.pluginSlug != "" && existing.pluginSlug != slug {
+		return fmt.Errorf("%w: capability %q is already owned by %q", ErrProvidesConflict, capability, existing.pluginSlug)
+	}
 	m.capabilities[capability] = registeredCapability{pluginSlug: slug, fn: fn}
+	return nil
 }
 
 // HasCapability reports whether an active plugin has registered a handler for the named capability.
@@ -689,13 +693,22 @@ func (m *Manager) addAdminMenu(item AdminMenuItem) {
 	m.adminMenus = append(m.adminMenus, item)
 }
 
-func (m *Manager) addComponent(slug string, def *component.Definition) {
+func (m *Manager) addComponent(slug string, def *component.Definition) error {
+	if def == nil || strings.TrimSpace(def.Type) == "" {
+		return errors.New("component type is required")
+	}
 	if m.Components != nil {
+		if existing := m.Components.Get(def.Type); existing != nil && !m.ownsComponent(slug, def.Type) {
+			return fmt.Errorf("plugin %q cannot overwrite existing component %q", slug, def.Type)
+		}
 		m.Components.Register(def)
 	}
 	m.mu.Lock()
-	m.pluginCompKeys[slug] = append(m.pluginCompKeys[slug], def.Type)
+	if !slices.Contains(m.pluginCompKeys[slug], def.Type) {
+		m.pluginCompKeys[slug] = append(m.pluginCompKeys[slug], def.Type)
+	}
 	m.mu.Unlock()
+	return nil
 }
 
 func (m *Manager) addRedirectResolver(slug string, fn RedirectResolver) {

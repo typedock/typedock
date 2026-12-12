@@ -1,6 +1,8 @@
 package plugin
 
 import (
+	"bytes"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -392,5 +394,174 @@ func TestFormBlockMailRedirectAndCSV(t *testing.T) {
 		!strings.Contains(csvBody, "山田太郎") {
 		t.Fatalf("unexpected CSV export: code=%d ct=%q cd=%q body=%q",
 			rec.Code, rec.Header().Get("Content-Type"), rec.Header().Get("Content-Disposition"), csvBody)
+	}
+}
+
+func TestLegacyFormAndRedirectDataMigratesToKVOnUpgrade(t *testing.T) {
+	tmp := t.TempDir()
+	repoRoot, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatalf("abs repoRoot: %v", err)
+	}
+	cfg, err := core.LoadConfig(repoRoot, filepath.Join(tmp, "storage"))
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	if err := cfg.EnsureDirs(); err != nil {
+		t.Fatalf("EnsureDirs: %v", err)
+	}
+	database, err := db.Open(cfg)
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = database.Close() })
+
+	// Create legacy plugin SQL tables before running Migrate()
+	for _, ddl := range []string{
+		`CREATE TABLE plugin_redirect_rules (id TEXT PRIMARY KEY, source_path TEXT NOT NULL, target_url TEXT NOT NULL, status_code INTEGER NOT NULL DEFAULT 301, is_regex INTEGER NOT NULL DEFAULT 0, hits INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL)`,
+		`CREATE TABLE plugin_form_forms (id TEXT PRIMARY KEY, slug TEXT NOT NULL UNIQUE, title TEXT NOT NULL, fields_json TEXT NOT NULL, success_message TEXT NOT NULL, redirect_url TEXT NOT NULL DEFAULT '', notify_email TEXT NOT NULL DEFAULT '', webhook_url TEXT NOT NULL DEFAULT '', webhook_mode TEXT NOT NULL DEFAULT 'sync', created_at TEXT NOT NULL)`,
+		`CREATE TABLE plugin_form_submissions (id TEXT PRIMARY KEY, form_slug TEXT NOT NULL, payload_json TEXT NOT NULL, ip TEXT NOT NULL, mail_status TEXT NOT NULL DEFAULT '', webhook_status TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL)`,
+	} {
+		if _, err := database.Exec(ddl); err != nil {
+			t.Fatalf("create legacy table: %v", err)
+		}
+	}
+	_, err = database.Exec(`INSERT INTO plugin_redirect_rules (id, source_path, target_url, status_code, is_regex, hits, created_at) VALUES ('legacy-r1', '/old-promo', '/new-promo', 301, 0, 5, '2026-01-01T00:00:00Z')`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = database.Exec(`INSERT INTO plugin_form_forms (id, slug, title, fields_json, success_message, redirect_url, notify_email, webhook_url, webhook_mode, created_at) VALUES ('legacy-f1', 'sales', 'Sales Inquiry', '[{"name":"company","label":"Company","type":"text","required":true}]', 'Thanks Sales!', '', '', '', 'sync', '2026-01-01T00:00:00Z')`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = database.Exec(`INSERT INTO plugin_form_submissions (id, form_slug, payload_json, ip, mail_status, webhook_status, created_at) VALUES ('legacy-s1', 'sales', '{"company":"Acme Corp"}', '203.0.113.5', 'sent', 'skipped', '2026-01-02T00:00:00Z')`)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Run core migrations -> copies legacy plugin tables into plugin_kv once
+	if _, err := database.Migrate(); err != nil {
+		t.Fatalf("Migrate: %v", err)
+	}
+
+	site := content.NewSiteService(database)
+	comps := component.NewRegistry()
+	mgr := NewManager(cfg, database, site, nil, nil, nil, nil, comps, nil)
+
+	if err := mgr.Enable("redirect"); err != nil {
+		t.Fatalf("Enable redirect: %v", err)
+	}
+	if err := mgr.Enable("form"); err != nil {
+		t.Fatalf("Enable form: %v", err)
+	}
+
+	// 1. Migrated redirect rule works and increments hits from 5 -> 6
+	mw := mgr.RedirectMiddleware()(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	rec := httptest.NewRecorder()
+	mw.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/old-promo", nil))
+	if rec.Code != http.StatusMovedPermanently || rec.Header().Get("Location") != "/new-promo" {
+		t.Fatalf("migrated redirect failed: %d %q", rec.Code, rec.Header().Get("Location"))
+	}
+	rec = httptest.NewRecorder()
+	mgr.HandleAdminFrame(rec, httptest.NewRequest(http.MethodGet, "/admin/plugins/redirect/_frame/", nil))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "/old-promo") || !strings.Contains(rec.Body.String(), "<td>6</td>") {
+		t.Fatalf("expected migrated redirect rule with hit count 6 in admin UI: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// 2. Migrated form definition & submission appear in admin UI
+	rec = httptest.NewRecorder()
+	mgr.HandleAdminFrame(rec, httptest.NewRequest(http.MethodGet, "/admin/plugins/form/_frame/?form=sales", nil))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "Sales Inquiry") || !strings.Contains(rec.Body.String(), "Acme Corp") {
+		t.Fatalf("expected migrated form and submission in admin UI: %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestRedirectPluginCSVImportAndExport(t *testing.T) {
+	mgr := setupRealPluginsTestEnv(t)
+	if err := mgr.Enable("redirect"); err != nil {
+		t.Fatalf("Enable redirect: %v", err)
+	}
+
+	// 1. Multipart CSV file upload with UTF-8 BOM, header, valid + invalid/unsafe rows
+	csvContent := "\uFEFFsource_path,target_url,status_code,is_regex\r\n" +
+		"# comment line\r\n" +
+		"/promo-2025,/campaigns/2026,301,0\r\n" +
+		"old-no-slash,https://example.com/target,302,false\r\n" +
+		"^/news/([0-9]+)$,/articles/$1,307,1\r\n" +
+		"/evil-js,javascript:alert(1),301,0\r\n" +
+		"/evil-proto,//evil.example/phish,301,0\r\n" +
+		"[unclosed-regex,/broken,301,1\r\n"
+
+	var body bytes.Buffer
+	mw := multipart.NewWriter(&body)
+	fw, err := mw.CreateFormFile("csv_file", "redirects.csv")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = fw.Write([]byte(csvContent))
+	_ = mw.WriteField("duplicate_mode", "skip")
+	_ = mw.Close()
+
+	req := httptest.NewRequest(http.MethodPost, "/admin/plugins/redirect/_frame/import", &body)
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	rec := httptest.NewRecorder()
+	mgr.HandleAdminFrame(rec, req)
+	if rec.Code != http.StatusFound {
+		t.Fatalf("import status = %d, want 302: %s", rec.Code, rec.Body.String())
+	}
+	loc, _ := url.QueryUnescape(rec.Header().Get("Location"))
+	if !strings.Contains(loc, "3 added, 0 updated, 3 skipped") {
+		t.Fatalf("unexpected import summary redirect: %q", loc)
+	}
+
+	// 2. Verify imported rules work via RedirectMiddleware (and unsafe ones were not stored)
+	handler := mgr.RedirectMiddleware()(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	for _, tc := range []struct {
+		path   string
+		status int
+		target string
+	}{
+		{"/promo-2025", http.StatusMovedPermanently, "/campaigns/2026"},
+		{"/old-no-slash", http.StatusFound, "https://example.com/target"},
+		{"/news/42", http.StatusTemporaryRedirect, "/articles/42"},
+		{"/evil-js", http.StatusOK, ""},
+		{"/evil-proto", http.StatusOK, ""},
+	} {
+		r := httptest.NewRecorder()
+		handler.ServeHTTP(r, httptest.NewRequest(http.MethodGet, tc.path, nil))
+		if r.Code != tc.status || r.Header().Get("Location") != tc.target {
+			t.Errorf("GET %s => %d %q, want %d %q", tc.path, r.Code, r.Header().Get("Location"), tc.status, tc.target)
+		}
+	}
+
+	// 3. Re-import via csv_text with duplicate_mode=overwrite updates existing rule while keeping hits
+	rec = httptest.NewRecorder()
+	mgr.HandleAdminFrame(rec, postForm("/admin/plugins/redirect/_frame/import", url.Values{
+		"csv_text":       {"/promo-2025,/campaigns/2027,308,0\n/brand-new,/dest,301,0"},
+		"duplicate_mode": {"overwrite"},
+	}))
+	if rec.Code != http.StatusFound {
+		t.Fatalf("overwrite import status = %d", rec.Code)
+	}
+	loc2, _ := url.QueryUnescape(rec.Header().Get("Location"))
+	if !strings.Contains(loc2, "1 added, 1 updated, 0 skipped") {
+		t.Fatalf("unexpected overwrite summary: %q", loc2)
+	}
+	rCheck := httptest.NewRecorder()
+	handler.ServeHTTP(rCheck, httptest.NewRequest(http.MethodGet, "/promo-2025", nil))
+	if rCheck.Code != http.StatusPermanentRedirect || rCheck.Header().Get("Location") != "/campaigns/2027" {
+		t.Fatalf("expected overwritten 308 -> /campaigns/2027, got %d %q", rCheck.Code, rCheck.Header().Get("Location"))
+	}
+
+	// 4. Verify CSV export returns UTF-8 BOM CSV with updated rules
+	rec = httptest.NewRecorder()
+	mgr.HandleAdminFrame(rec, httptest.NewRequest(http.MethodGet, "/admin/plugins/redirect/_frame/export.csv", nil))
+	exportBody := rec.Body.String()
+	if rec.Code != http.StatusOK || !strings.HasPrefix(exportBody, "\uFEFFsource_path,target_url,status_code,is_regex") || !strings.Contains(exportBody, "/promo-2025,/campaigns/2027,308,0") {
+		t.Fatalf("unexpected export.csv: code=%d body=%q", rec.Code, exportBody)
 	}
 }
