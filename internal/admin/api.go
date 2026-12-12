@@ -97,9 +97,9 @@ func (h *Handler) handleAPIAutosave(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	filteredBody, _ := content.FilterUnsafeBlocks(payload.Body, h.Components.RequiredCapability, func(cap string) bool {
+	filteredBody, _ := content.FilterUnsafeBlocksWithHosts(payload.Body, h.componentRequiredCapability(), func(cap string) bool {
 		return auth.Can(u, cap)
-	})
+	}, h.allowedEmbedHosts())
 	if payload.Title == "" {
 		payload.Title = post.Title
 	}

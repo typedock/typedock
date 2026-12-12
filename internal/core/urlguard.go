@@ -124,10 +124,6 @@ func IsPrivateOrReservedIP(ip net.IP) bool {
 	return false
 }
 
-func isPrivateOrReservedIP(ip net.IP) bool {
-	return IsPrivateOrReservedIP(ip)
-}
-
 // ValidateExternalHostContext resolves host (IP or domain) and verifies none of its IPs are private/reserved.
 func ValidateExternalHostContext(ctx context.Context, host string) (net.IP, error) {
 	if ctx == nil {

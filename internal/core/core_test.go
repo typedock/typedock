@@ -332,8 +332,11 @@ func TestSanitizeHTMLAndURLs(t *testing.T) {
 
 func TestRateLimiter(t *testing.T) {
 	rl := NewRateLimiter(2, time.Minute)
-	if !rl.Allow("1.2.3.4") || !rl.Allow("1.2.3.4") {
-		t.Fatal("first 2 requests should be allowed")
+	if !rl.Allow("1.2.3.4") {
+		t.Fatal("1st request should be allowed")
+	}
+	if !rl.Allow("1.2.3.4") {
+		t.Fatal("2nd request should be allowed")
 	}
 	if rl.Allow("1.2.3.4") {
 		t.Fatal("3rd request should be rate-limited")
@@ -366,4 +369,59 @@ func TestSecurityHeadersCSPSplit(t *testing.T) {
 	if !strings.Contains(admCSP, "script-src 'self' 'unsafe-inline';") {
 		t.Fatalf("expected strict admin CSP, got: %s", admCSP)
 	}
+}
+
+func TestLoadConfigPreservesExplicitSQLitePath(t *testing.T) {
+	root := t.TempDir()
+	extDir := filepath.Join(root, "external")
+	explicitDB := filepath.Join(root, "storage", "existing.db")
+
+	// 1. Explicit DB_SQLITE_PATH under <root>/storage must NOT be overridden when TYPEDOCK_DATA_DIR differs.
+	t.Run("env_explicit_path", func(t *testing.T) {
+		t.Setenv("TYPEDOCK_DATA_DIR", extDir)
+		t.Setenv("DB_SQLITE_PATH", explicitDB)
+		cfg, err := LoadConfig(root, "")
+		if err != nil {
+			t.Fatalf("LoadConfig: %v", err)
+		}
+		if cfg.DataDir != extDir {
+			t.Fatalf("DataDir = %q, want %q", cfg.DataDir, extDir)
+		}
+		if cfg.DBSQLitePath != explicitDB {
+			t.Fatalf("DBSQLitePath = %q, want %q (explicit DB_SQLITE_PATH was clobbered)", cfg.DBSQLitePath, explicitDB)
+		}
+	})
+
+	// 2. Explicit db_sqlite_path in config.json must NOT be overridden when TYPEDOCK_DATA_DIR differs.
+	t.Run("json_explicit_path", func(t *testing.T) {
+		jsonRoot := t.TempDir()
+		jsonExt := filepath.Join(jsonRoot, "external")
+		if err := os.WriteFile(filepath.Join(jsonRoot, "config.json"), []byte(`{"db_sqlite_path":"storage/existing.db"}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("TYPEDOCK_DATA_DIR", jsonExt)
+		t.Setenv("DB_SQLITE_PATH", "")
+		cfg, err := LoadConfig(jsonRoot, "")
+		if err != nil {
+			t.Fatalf("LoadConfig: %v", err)
+		}
+		want := filepath.Join(jsonRoot, "storage", "existing.db")
+		if cfg.DBSQLitePath != want {
+			t.Fatalf("DBSQLitePath = %q, want %q (explicit JSON db_sqlite_path was clobbered)", cfg.DBSQLitePath, want)
+		}
+	})
+
+	// 3. Implicit default SQLite path still relocates to <DataDir>/cms.db when TYPEDOCK_DATA_DIR is set.
+	t.Run("implicit_default_relocates", func(t *testing.T) {
+		t.Setenv("TYPEDOCK_DATA_DIR", extDir)
+		t.Setenv("DB_SQLITE_PATH", "")
+		cfg, err := LoadConfig(root, "")
+		if err != nil {
+			t.Fatalf("LoadConfig: %v", err)
+		}
+		want := filepath.Join(extDir, "cms.db")
+		if cfg.DBSQLitePath != want {
+			t.Fatalf("DBSQLitePath = %q, want %q", cfg.DBSQLitePath, want)
+		}
+	})
 }

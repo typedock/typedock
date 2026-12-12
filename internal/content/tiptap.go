@@ -12,6 +12,8 @@ import (
 	"github.com/typedock/typedock/internal/core"
 	"github.com/yuin/goldmark"
 	"github.com/yuin/goldmark/extension"
+	xhtml "golang.org/x/net/html"
+	"golang.org/x/net/html/atom"
 )
 
 // ComponentRenderFunc renders a named component block with params.
@@ -387,7 +389,6 @@ func (r *TiptapRenderer) renderEmbed(node map[string]any) string {
 }
 
 var (
-	iframeSrcRe = regexp.MustCompile(`(?i)<iframe[^>]+src=["']([^"']+)["']`)
 	embedHostRe = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$`)
 	ytWatchRe   = regexp.MustCompile(`(?:youtube\.com/watch\?.*v=|youtu\.be/|youtube\.com/shorts/|youtube\.com/embed/|youtube-nocookie\.com/embed/)([A-Za-z0-9_-]{11})`)
 	vimeoRe     = regexp.MustCompile(`vimeo\.com/(?:video/)?(\d+)`)
@@ -480,12 +481,42 @@ func (r *TiptapRenderer) isAllowedEmbedHost(host string) bool {
 	return false
 }
 
-func (r *TiptapRenderer) sanitizeEmbedHTML(raw string) string {
-	m := iframeSrcRe.FindStringSubmatch(raw)
-	if len(m) < 2 {
+func extractIframeSrc(raw string) string {
+	ctx := &xhtml.Node{Type: xhtml.ElementNode, DataAtom: atom.Body, Data: "body"}
+	nodes, err := xhtml.ParseFragment(strings.NewReader(raw), ctx)
+	if err != nil {
 		return ""
 	}
-	safeSrc := core.SanitizeSafeURL(m[1], false)
+	var walk func(*xhtml.Node) string
+	walk = func(n *xhtml.Node) string {
+		if n.Type == xhtml.ElementNode && strings.EqualFold(n.Data, "iframe") {
+			for _, a := range n.Attr {
+				if strings.EqualFold(a.Key, "src") {
+					return a.Val
+				}
+			}
+		}
+		for c := n.FirstChild; c != nil; c = c.NextSibling {
+			if src := walk(c); src != "" {
+				return src
+			}
+		}
+		return ""
+	}
+	for _, n := range nodes {
+		if src := walk(n); src != "" {
+			return src
+		}
+	}
+	return ""
+}
+
+func (r *TiptapRenderer) sanitizeEmbedHTML(raw string) string {
+	rawSrc := extractIframeSrc(raw)
+	if rawSrc == "" {
+		return ""
+	}
+	safeSrc := core.SanitizeSafeURL(rawSrc, false)
 	if safeSrc == "" {
 		return ""
 	}

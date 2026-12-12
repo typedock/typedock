@@ -555,3 +555,27 @@ func TestPostCreateAtomicExternalRefRejectsDuplicate(t *testing.T) {
 		t.Fatalf("expected exactly 1 page in DB after duplicate Create, got total=%d err=%v", total, err)
 	}
 }
+
+func TestEmbedIframeSanitizationIsIdempotent(t *testing.T) {
+	initialDoc := `{"type":"doc","content":[{"type":"embed","attrs":{"url":"https://www.youtube.com/watch?v=abc","html":"<iframe src=\"https://www.youtube.com/embed/abc?start=5&end=20\" onload=\"alert(1)\"></iframe>"}}]}`
+	renderer := NewTiptapRenderer(nil)
+
+	doc := initialDoc
+	for cycle := 1; cycle <= 3; cycle++ {
+		var removed []string
+		doc, removed = FilterUnsafeBlocksWithHosts(doc, nil, nil, nil)
+		if len(removed) != 0 {
+			t.Fatalf("cycle %d: unexpected removed blocks: %v", cycle, removed)
+		}
+		rendered := renderer.Render(doc)
+		if strings.Contains(rendered, "&amp;amp;") {
+			t.Fatalf("cycle %d: iframe query string was double-escaped: %s", cycle, rendered)
+		}
+		if !strings.Contains(rendered, `src="https://www.youtube.com/embed/abc?start=5&amp;end=20"`) {
+			t.Fatalf("cycle %d: expected single-escaped iframe query string, got: %s", cycle, rendered)
+		}
+		if strings.Contains(rendered, "onload") {
+			t.Fatalf("cycle %d: unsafe onload attribute survived: %s", cycle, rendered)
+		}
+	}
+}

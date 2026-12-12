@@ -99,6 +99,9 @@ func DefaultConfig(rootDir string) *Config {
 func LoadConfig(rootDir, dataDirOverride string) (*Config, error) {
 	cfg := DefaultConfig(rootDir)
 
+	explicitSQLitePath := false
+	tier2ExplicitSQLite := false
+
 	primaryCfgPath := strings.TrimSpace(os.Getenv("TYPEDOCK_CONFIG"))
 	if primaryCfgPath == "" {
 		primaryCfgPath = filepath.Join(cfg.RootDir, "config.json")
@@ -106,6 +109,9 @@ func LoadConfig(rootDir, dataDirOverride string) (*Config, error) {
 	if raw, err := os.ReadFile(primaryCfgPath); err == nil {
 		if err := json.Unmarshal(raw, cfg); err != nil {
 			return nil, err
+		}
+		if jsonHasNonEmptyString(raw, "db_sqlite_path") {
+			explicitSQLitePath = true
 		}
 	}
 
@@ -130,6 +136,10 @@ func LoadConfig(rootDir, dataDirOverride string) (*Config, error) {
 			if err := json.Unmarshal(raw, cfg); err != nil {
 				return nil, fmt.Errorf("parse %s: %w", dataCfgPath, err)
 			}
+			if jsonHasNonEmptyString(raw, "db_sqlite_path") {
+				explicitSQLitePath = true
+				tier2ExplicitSQLite = true
+			}
 			// Re-apply explicit dataDirOverride if caller passed one
 			if dataDirOverride != "" {
 				if absData, err := filepath.Abs(dataDirOverride); err == nil {
@@ -141,8 +151,9 @@ func LoadConfig(rootDir, dataDirOverride string) (*Config, error) {
 		}
 	}
 
-	if dataDirOverride != "" && os.Getenv("DB_SQLITE_PATH") == "" {
+	if dataDirOverride != "" && os.Getenv("DB_SQLITE_PATH") == "" && !tier2ExplicitSQLite {
 		cfg.DBSQLitePath = filepath.Join(cfg.DataDir, "cms.db")
+		explicitSQLitePath = false
 	}
 
 	// Environment overrides
@@ -171,6 +182,7 @@ func LoadConfig(rootDir, dataDirOverride string) (*Config, error) {
 	}
 	if v := os.Getenv("DB_SQLITE_PATH"); v != "" {
 		cfg.DBSQLitePath = v
+		explicitSQLitePath = true
 	}
 	if v := os.Getenv("DB_HOST"); v != "" {
 		cfg.DBHost = v
@@ -209,7 +221,7 @@ func LoadConfig(rootDir, dataDirOverride string) (*Config, error) {
 	}
 	if v := os.Getenv("TYPEDOCK_DATA_DIR"); v != "" && dataDirOverride == "" {
 		cfg.DataDir = v
-		if os.Getenv("DB_SQLITE_PATH") == "" {
+		if !explicitSQLitePath {
 			cfg.DBSQLitePath = filepath.Join(cfg.DataDir, "cms.db")
 		}
 	}
@@ -247,7 +259,7 @@ func LoadConfig(rootDir, dataDirOverride string) (*Config, error) {
 	} else if !filepath.IsAbs(cfg.EmbedsDir) {
 		cfg.EmbedsDir = filepath.Join(cfg.RootDir, cfg.EmbedsDir)
 	}
-	if cfg.DBSQLitePath == "" || (cfg.DBDriver == "sqlite" && filepath.Dir(cfg.DBSQLitePath) == filepath.Join(cfg.RootDir, "storage") && cfg.DataDir != filepath.Join(cfg.RootDir, "storage")) {
+	if cfg.DBSQLitePath == "" || !explicitSQLitePath {
 		cfg.DBSQLitePath = filepath.Join(cfg.DataDir, "cms.db")
 	} else if !filepath.IsAbs(cfg.DBSQLitePath) && cfg.DBSQLitePath != ":memory:" && !strings.HasPrefix(cfg.DBSQLitePath, "file:") {
 		cfg.DBSQLitePath = filepath.Join(cfg.RootDir, cfg.DBSQLitePath)
@@ -260,6 +272,19 @@ func LoadConfig(rootDir, dataDirOverride string) (*Config, error) {
 	ConfigureTrustedProxies(cfg.TrustedProxies)
 
 	return cfg, nil
+}
+
+func jsonHasNonEmptyString(raw []byte, key string) bool {
+	var m map[string]any
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return false
+	}
+	v, ok := m[key]
+	if !ok {
+		return false
+	}
+	s, ok := v.(string)
+	return ok && strings.TrimSpace(s) != ""
 }
 
 func splitCSVOrLines(raw string) []string {

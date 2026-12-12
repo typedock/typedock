@@ -67,6 +67,20 @@ func (h *Handler) allowAuthRate(r *http.Request, bucket string) bool {
 	return limiter.Allow(bucket + ":" + core.ClientIP(r))
 }
 
+func (h *Handler) allowedEmbedHosts() []string {
+	if h.Site == nil {
+		return nil
+	}
+	return content.ParseEmbedAllowedHosts(h.Site.Info().EmbedAllowedHosts)
+}
+
+func (h *Handler) componentRequiredCapability() func(string) string {
+	if h.Components == nil {
+		return nil
+	}
+	return h.Components.RequiredCapability
+}
+
 func safeScriptJSON(v any) string {
 	b, _ := json.Marshal(v)
 	s := string(b)
@@ -536,9 +550,9 @@ func (h *Handler) parsePostForm(r *http.Request, u *auth.User, forcedPostType st
 	pubAt := core.LocalInputToUTC(r.FormValue("published_at"), siteInfo.Timezone)
 
 	rawBody := r.FormValue("body")
-	filteredBody, removed := content.FilterUnsafeBlocks(rawBody, h.Components.RequiredCapability, func(cap string) bool {
+	filteredBody, removed := content.FilterUnsafeBlocksWithHosts(rawBody, h.componentRequiredCapability(), func(cap string) bool {
 		return auth.Can(u, cap)
-	})
+	}, h.allowedEmbedHosts())
 
 	catIDs := r.Form["category_ids[]"]
 	if catIDs == nil {
@@ -622,12 +636,9 @@ func (h *Handler) handlePostRevisionRestore(w http.ResponseWriter, r *http.Reque
 	id := p.ID
 	var removed []string
 	filterFn := func(rawBody string) string {
-		if h.Components == nil {
-			return rawBody
-		}
-		filtered, rem := content.FilterUnsafeBlocks(rawBody, h.Components.RequiredCapability, func(cap string) bool {
+		filtered, rem := content.FilterUnsafeBlocksWithHosts(rawBody, h.componentRequiredCapability(), func(cap string) bool {
 			return auth.Can(u, cap)
-		})
+		}, h.allowedEmbedHosts())
 		removed = rem
 		return filtered
 	}

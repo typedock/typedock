@@ -1,6 +1,7 @@
 package admin
 
 import (
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -55,4 +56,106 @@ func TestPostPartialSaveRedirectsToExistingEditor(t *testing.T) {
 	if err != nil || total != 1 || posts[0].ID != postID || posts[0].Title != "Completed" || changes != 2 {
 		t.Fatalf("resubmit changed identity or skipped notification: posts=%+v total=%d changes=%d err=%v", posts, total, changes, err)
 	}
+}
+
+func TestAdminPostSaveAutosaveAndRevisionRestoreRespectConfiguredEmbedHosts(t *testing.T) {
+	h, user, _ := setupTagPickerAdminHandler(t)
+	if err := h.Site.Set("content.embed_allowed_hosts", "www.docswell.com", "content"); err != nil {
+		t.Fatalf("configure embed.allowed_hosts: %v", err)
+	}
+	h.Site.InvalidateCache()
+
+	embedBody := `{"type":"doc","content":[{"type":"embed","attrs":{"url":"https://www.docswell.com/s/test","html":"<iframe src=\"https://www.docswell.com/slide/123/embed?page=1&mode=full\"></iframe>"}}]}`
+
+	// 1. Admin post create preserves configured embed host iframe
+	form := url.Values{
+		"title":  {"Docswell Post"},
+		"body":   {embedBody},
+		"status": {"published"},
+	}
+	req := httptest.NewRequest(http.MethodPost, "/admin/posts", strings.NewReader(form.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req = req.WithContext(auth.WithUser(req.Context(), user))
+	rec := httptest.NewRecorder()
+	h.handlePostCreate(rec, req)
+	if rec.Code != http.StatusFound {
+		t.Fatalf("handlePostCreate status = %d", rec.Code)
+	}
+	posts, _, err := h.Posts.List(content.PostFilter{Limit: 10})
+	if err != nil || len(posts) != 1 {
+		t.Fatalf("list posts: len=%d err=%v", len(posts), err)
+	}
+	postID := posts[0].ID
+	renderer := content.NewTiptapRenderer(nil)
+	renderer.ExtraEmbedHosts = []string{"www.docswell.com"}
+	checkEmbed := func(label, body string) {
+		t.Helper()
+		rendered := renderer.Render(body)
+		if !strings.Contains(rendered, `src="https://www.docswell.com/slide/123/embed?page=1&amp;mode=full"`) || strings.Contains(rendered, "&amp;amp;") {
+			t.Fatalf("%s stripped or double-escaped configured embed iframe: body=%s rendered=%s", label, body, rendered)
+		}
+	}
+	checkEmbed("post create", posts[0].Body)
+
+	// 2. Admin autosave preserves configured embed host iframe
+	autosaveBytes, err := json.Marshal(map[string]any{
+		"title":   "Docswell Post",
+		"body":    embedBody,
+		"excerpt": "",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	asReq := httptest.NewRequest(http.MethodPost, "/admin/api/posts/"+postID+"/autosave", strings.NewReader(string(autosaveBytes)))
+	asReq.Header.Set("Content-Type", "application/json")
+	asReq.SetPathValue("id", postID)
+	asReq = asReq.WithContext(auth.WithUser(asReq.Context(), user))
+	asRec := httptest.NewRecorder()
+	h.handleAPIAutosave(asRec, asReq)
+	if asRec.Code != http.StatusOK {
+		t.Fatalf("handleAPIAutosave status = %d body=%s", asRec.Code, asRec.Body.String())
+	}
+	autosavedPost, err := h.Posts.GetByID(postID)
+	if err != nil || autosavedPost == nil {
+		t.Fatalf("GetByID after autosave: post=%v err=%v", autosavedPost, err)
+	}
+	checkEmbed("autosave", autosavedPost.Body)
+
+	// 3. Revision restore preserves configured embed host iframe
+	form.Set("body", `{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"updated"}]}]}`)
+	updReq := httptest.NewRequest(http.MethodPost, "/admin/posts/"+postID, strings.NewReader(form.Encode()))
+	updReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	updReq.SetPathValue("id", postID)
+	updReq = updReq.WithContext(auth.WithUser(updReq.Context(), user))
+	updRec := httptest.NewRecorder()
+	h.handlePostUpdate(updRec, updReq)
+
+	revs, err := h.Posts.ListRevisions(postID, 20)
+	if err != nil || len(revs) == 0 {
+		t.Fatalf("ListRevisions: len=%d err=%v", len(revs), err)
+	}
+	var docswellRevID string
+	for _, rv := range revs {
+		if strings.Contains(rv.Body, "www.docswell.com/slide/123/embed") {
+			docswellRevID = rv.ID
+			break
+		}
+	}
+	if docswellRevID == "" {
+		t.Fatalf("expected revision containing docswell iframe, got %+v", revs)
+	}
+	restReq := httptest.NewRequest(http.MethodPost, "/admin/posts/"+postID+"/revisions/"+docswellRevID+"/restore", nil)
+	restReq.SetPathValue("id", postID)
+	restReq.SetPathValue("rev_id", docswellRevID)
+	restReq = restReq.WithContext(auth.WithUser(restReq.Context(), user))
+	restRec := httptest.NewRecorder()
+	h.handlePostRevisionRestore(restRec, restReq)
+	if restRec.Code != http.StatusFound {
+		t.Fatalf("handlePostRevisionRestore status = %d", restRec.Code)
+	}
+	restored, err := h.Posts.GetByID(postID)
+	if err != nil || restored == nil {
+		t.Fatalf("GetByID after restore: %v", err)
+	}
+	checkEmbed("revision restore", restored.Body)
 }
