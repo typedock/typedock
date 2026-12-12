@@ -223,6 +223,12 @@ func NormalizeItem(it Item) Item {
 		parts := strings.Split(it.Path, "/")
 		it.Slug = parts[len(parts)-1]
 	}
+	if it.URL != "" {
+		it.URL = core.SanitizeSafeURL(it.URL, false)
+	}
+	if it.ImageURL != "" {
+		it.ImageURL = core.SanitizeSafeURL(it.ImageURL, false)
+	}
 	return it
 }
 
@@ -428,7 +434,7 @@ func (p genericJSONProvider) mapObject(m map[string]any, mapping map[string]stri
 		Path:        itemPath,
 		Title:       title,
 		Excerpt:     strFromMap(m, mapping["excerpt"], "excerpt"),
-		BodyHTML:    body,
+		BodyHTML:    core.SanitizeHTML(body),
 		Markdown:    rawMD,
 		URL:         strFromMap(m, mapping["url"], "url"),
 		Author:      strFromMap(m, mapping["author"], "author"),

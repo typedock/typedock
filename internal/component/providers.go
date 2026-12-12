@@ -6,6 +6,7 @@ import (
 
 	"github.com/typedock/typedock/internal/auth"
 	"github.com/typedock/typedock/internal/content"
+	"github.com/typedock/typedock/internal/core"
 )
 
 // ProviderDeps bundles services required by the core TypeDock component providers.
@@ -234,7 +235,7 @@ func RegisterCoreComponents(reg *Registry, deps ProviderDeps) {
 					"name":        author.EffectiveName(),
 					"slug":        author.Slug,
 					"bio":         author.Bio,
-					"website_url": author.WebsiteURL,
+					"website_url": core.SanitizeSafeURL(author.WebsiteURL, false),
 					"avatar_url":  avatarURL,
 					"url":         authorURL,
 				},
@@ -368,10 +369,11 @@ func RegisterCoreComponents(reg *Registry, deps ProviderDeps) {
 					if m, ok := item.(map[string]any); ok {
 						u, _ := m["url"].(string)
 						lbl, _ := m["label"].(string)
-						if lbl != "" {
+						safeU := core.SanitizeSafeURL(u, true)
+						if lbl != "" && safeU != "" {
 							links = append(links, map[string]any{
 								"label": lbl,
-								"url":   ctx.URL(u),
+								"url":   ctx.URL(safeU),
 							})
 						}
 					}

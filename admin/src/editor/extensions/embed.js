@@ -2,13 +2,16 @@ import { Node } from '@tiptap/core'
 import { isolateFromProseMirror } from '../ui/dom-isolation.js'
 import { adminUrl, isSafeHttpUrl } from '../ui/base-path.js'
 
-function escapeHtml(str) {
-  return String(str ?? '')
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;')
+function providerLabel(attrs) {
+  if (attrs.provider) {
+    return String(attrs.provider).toUpperCase()
+  }
+  if (attrs.url) {
+    try {
+      return new URL(attrs.url).hostname
+    } catch (_) {}
+  }
+  return 'EMBED'
 }
 
 export const Embed = Node.create({
@@ -71,18 +74,9 @@ export const Embed = Node.create({
           .run()
       }
 
-      // Delegated handlers on the NodeView root. Surviving across re-renders
-      // matters because dom.innerHTML = '...' inside render() replaces every
-      // child node — anything attached to a specific child would be lost.
-      // Use capture phase + stopImmediatePropagation so the click never gets
-      // a chance to bubble to the surrounding form (which would trip an
-      // implicit submit).
       // Capture phase + stopImmediatePropagation so neither ProseMirror's
       // own DOM listeners nor the surrounding <form>'s implicit submit
-      // pathway ever sees these events. Earlier we tried plain
-      // stopPropagation, but PM has same-element click listeners that the
-      // bubble path didn't shield us from, and clicks on the Confirm
-      // button were ending up triggering an implicit form submit.
+      // pathway ever sees these events.
       dom.addEventListener(
         'click',
         (e) => {
@@ -113,12 +107,73 @@ export const Embed = Node.create({
         true,
       )
 
+      // Render a safe, WordPress-style placeholder card in the admin editor instead of
+      // injecting untrusted embed HTML via innerHTML. Full sanitized embed playback is
+      // rendered server-side on Preview and published pages.
       const renderEmbed = (attrs) => {
-        dom.innerHTML = `
-          <div class="embed-wrapper">${attrs.html}</div>
-          <button type="button" class="embed-delete" title="Remove">×</button>
-        `
-        dom.querySelector('.embed-delete').addEventListener('click', remove)
+        dom.replaceChildren()
+
+        const wrapper = document.createElement('div')
+        wrapper.className = 'embed-wrapper embed-placeholder-card'
+        wrapper.style.display = 'flex'
+        wrapper.style.flexDirection = 'column'
+        wrapper.style.gap = '6px'
+        wrapper.style.padding = '14px 16px'
+        wrapper.style.border = '1px solid #cbd5e1'
+        wrapper.style.borderRadius = '8px'
+        wrapper.style.background = '#f8fafc'
+
+        const header = document.createElement('div')
+        header.style.display = 'flex'
+        header.style.alignItems = 'center'
+        header.style.gap = '8px'
+
+        const badge = document.createElement('span')
+        badge.className = 'embed-provider-badge'
+        badge.textContent = providerLabel(attrs)
+        badge.style.display = 'inline-block'
+        badge.style.padding = '2px 8px'
+        badge.style.borderRadius = '999px'
+        badge.style.fontSize = '11px'
+        badge.style.fontWeight = '600'
+        badge.style.background = '#e2e8f0'
+        badge.style.color = '#334155'
+        header.appendChild(badge)
+
+        const status = document.createElement('span')
+        status.textContent = 'Embedded media (rendered on Preview / Public page)'
+        status.style.fontSize = '12px'
+        status.style.color = '#64748b'
+        header.appendChild(status)
+        wrapper.appendChild(header)
+
+        const rawUrl = String(attrs.url || '').trim()
+        if (rawUrl && isSafeHttpUrl(rawUrl)) {
+          const link = document.createElement('a')
+          link.href = rawUrl
+          link.target = '_blank'
+          link.rel = 'noopener noreferrer'
+          link.textContent = rawUrl
+          link.style.fontSize = '13px'
+          link.style.color = '#0369a1'
+          link.style.wordBreak = 'break-all'
+          wrapper.appendChild(link)
+        } else if (rawUrl) {
+          const invalid = document.createElement('span')
+          invalid.textContent = rawUrl
+          invalid.style.fontSize = '13px'
+          invalid.style.color = '#64748b'
+          wrapper.appendChild(invalid)
+        }
+
+        dom.appendChild(wrapper)
+
+        const delBtn = document.createElement('button')
+        delBtn.type = 'button'
+        delBtn.className = 'embed-delete'
+        delBtn.title = 'Remove'
+        delBtn.textContent = '×'
+        dom.appendChild(delBtn)
       }
 
       const submitUrl = async (rawUrl) => {
@@ -148,7 +203,7 @@ export const Embed = Node.create({
           applyAttrs({
             url,
             provider: data.provider_name?.toLowerCase() || null,
-            html: data.html || `<a href="${escapeHtml(url)}" target="_blank" rel="noopener">${escapeHtml(url)}</a>`,
+            html: typeof data.html === 'string' && data.html.trim() ? data.html : null,
             width: data.width || null,
             height: data.height || null,
           })
@@ -156,22 +211,41 @@ export const Embed = Node.create({
           console.error('[embed] oEmbed fetch failed', err)
           applyAttrs({
             url,
-            html: `<a href="${escapeHtml(url)}" target="_blank" rel="noopener">${escapeHtml(url)}</a>`,
+            provider: null,
+            html: null,
           })
         }
       }
 
       const renderInput = (attrs) => {
-        dom.innerHTML = `
-          <div class="embed-input">
-            <input type="url" placeholder="Paste a YouTube / Vimeo / Twitter URL and click Embed" value="${escapeHtml(attrs.url || '')}" data-embed-input>
-            <button type="button" class="btn btn-primary embed-confirm" data-embed-confirm>Embed</button>
-            <button type="button" class="embed-cancel" title="Remove">×</button>
-          </div>
-        `
-        isolateFromProseMirror(dom.querySelector('[data-embed-input]'))
-        // Focus after PM finishes its post-insert selection sync. setTimeout
-        // sometimes fires inside that sync; double-RAF lands cleanly after.
+        dom.replaceChildren()
+        const box = document.createElement('div')
+        box.className = 'embed-input'
+
+        const input = document.createElement('input')
+        input.type = 'url'
+        input.placeholder = 'Paste a YouTube / Vimeo / Twitter URL and click Embed'
+        input.value = attrs.url || ''
+        input.setAttribute('data-embed-input', '')
+
+        const confirmBtn = document.createElement('button')
+        confirmBtn.type = 'button'
+        confirmBtn.className = 'btn btn-primary embed-confirm'
+        confirmBtn.setAttribute('data-embed-confirm', '')
+        confirmBtn.textContent = 'Embed'
+
+        const cancelBtn = document.createElement('button')
+        cancelBtn.type = 'button'
+        cancelBtn.className = 'embed-cancel'
+        cancelBtn.title = 'Remove'
+        cancelBtn.textContent = '×'
+
+        box.appendChild(input)
+        box.appendChild(confirmBtn)
+        box.appendChild(cancelBtn)
+        dom.appendChild(box)
+
+        isolateFromProseMirror(input)
         requestAnimationFrame(() => {
           requestAnimationFrame(() => {
             dom.querySelector('[data-embed-input]')?.focus()
@@ -180,24 +254,18 @@ export const Embed = Node.create({
       }
 
       const render = (attrs) => {
-        if (attrs.html) renderEmbed(attrs)
+        if (attrs.html || (attrs.url && attrs.provider)) renderEmbed(attrs)
+        else if (attrs.url && isSafeHttpUrl(attrs.url) && attrs.html === null && lastAttrs !== attrs) renderEmbed(attrs)
         else renderInput(attrs)
       }
 
       render(node.attrs)
       return {
         dom,
-        // Tell PM to leave events that originate inside this NodeView alone.
-        // Without this PM intercepts mousedown/keydown and creates a
-        // NodeSelection that surfaces the floating toolbar and mis-routes
-        // paste into the editor body.
         stopEvent: () => true,
         ignoreMutation: () => true,
         update: (updatedNode) => {
           if (updatedNode.type.name !== 'embed') return false
-          // Skip re-render when the visible shape is unchanged. innerHTML
-          // replacement would orphan the live <input> and break the
-          // delegated handlers' targeting.
           const same =
             updatedNode.attrs.html === lastAttrs.html &&
             updatedNode.attrs.url === lastAttrs.url &&

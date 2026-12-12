@@ -438,7 +438,7 @@ func normalizeFeedEntry(e rawFeedEntry, idx int, usedSlugs map[string]int) Item 
 	excerptSource := core.FirstNonEmpty(e.mediaDescription, e.summary, e.description, e.contentHTML)
 	excerpt := truncateText(collapseWhitespace(stripBasicTags(excerptSource)), 180)
 
-	// Build safe BodyHTML (escape plain text like YouTube descriptions; strip dangerous tags from HTML)
+	// Build safe BodyHTML (escape plain text like YouTube descriptions; AST-sanitize HTML)
 	bodyHTML := ""
 	if rawBody != "" {
 		if strings.Contains(rawBody, "<") && strings.Contains(rawBody, ">") {
@@ -502,13 +502,7 @@ func looksLikeImageURL(u string) bool {
 	return false
 }
 
-var (
-	reImgSrc       = regexp.MustCompile(`(?is)<img\b[^>]*\bsrc\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s"'=<>` + "`" + `]+))`)
-	reDangerousTag = regexp.MustCompile(`(?is)<\s*(script|iframe|object|embed|style|form)\b[^>]*>.*?<\s*/\s*(script|iframe|object|embed|style|form)\s*>`)
-	reDangerousSgl = regexp.MustCompile(`(?is)<\s*(script|iframe|object|embed|style|form)\b[^>]*/?\s*>`)
-	reEventAttr    = regexp.MustCompile(`(?is)\s+on[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)`)
-	reJSProto      = regexp.MustCompile(`(?is)(href|src)\s*=\s*(?:"\s*javascript:[^"]*"|'\s*javascript:[^']*')`)
-)
+var reImgSrc = regexp.MustCompile(`(?is)<img\b[^>]*\bsrc\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s"'=<>` + "`" + `]+))`)
 
 func extractFirstImgSrc(htmlStr string) string {
 	if htmlStr == "" {
@@ -527,11 +521,7 @@ func extractFirstImgSrc(htmlStr string) string {
 }
 
 func sanitizeFeedHTML(s string) string {
-	s = reDangerousTag.ReplaceAllString(s, "")
-	s = reDangerousSgl.ReplaceAllString(s, "")
-	s = reEventAttr.ReplaceAllString(s, "")
-	s = reJSProto.ReplaceAllString(s, `$1="#"`)
-	return strings.TrimSpace(s)
+	return core.SanitizeHTML(s)
 }
 
 func plainTextToParagraphs(s string) string {

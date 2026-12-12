@@ -304,7 +304,7 @@ func (e *Engine) RenderLayout(layoutName string, data map[string]any, compRender
 			"url":           rc.URL("/themes/" + m.Slug),
 			"settings":      mergedSettings,
 			"css_vars":      cssVars,
-			"custom_css":    LookupSetting(mergedSettings, "advanced.custom_css", ""),
+			"custom_css":    core.SanitizeCSS(fmt.Sprint(LookupSetting(mergedSettings, "advanced.custom_css", ""))),
 			"font_family":   LookupSetting(mergedSettings, "typography.font_family", "serif"),
 			"sidebar":       LookupSetting(mergedSettings, "layout.sidebar", "right"),
 			"width":         LookupSetting(mergedSettings, "layout.content_width", "normal"),
