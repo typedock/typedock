@@ -1,6 +1,7 @@
 package admin
 
 import (
+	"log/slog"
 	"net/http"
 	"strings"
 
@@ -94,7 +95,9 @@ func (h *Handler) handleLogin2FAPost(w http.ResponseWriter, r *http.Request) {
 	}
 	_ = h.Auth.ClearLoginAttempts(u.ID)
 	if err := h.Auth.CompleteSession2FA(w, r); err != nil {
-		_ = h.Auth.MarkSession2FAVerified(r)
+		if markErr := h.Auth.MarkSession2FAVerified(r); markErr != nil {
+			slog.Warn("failed to mark session 2FA verified", "user_id", u.ID, "err", markErr)
+		}
 	}
 	http.Redirect(w, r, core.URL(r.Context(), "/admin/dashboard"), http.StatusFound)
 }
@@ -152,7 +155,9 @@ func (h *Handler) handleSettings2FAEnable(w http.ResponseWriter, r *http.Request
 		setFlash(w, r, "error", err.Error())
 	} else {
 		if err := h.Auth.CompleteSession2FA(w, r); err != nil {
-			_ = h.Auth.MarkSession2FAVerified(r)
+			if markErr := h.Auth.MarkSession2FAVerified(r); markErr != nil {
+				slog.Warn("failed to mark session 2FA verified", "user_id", u.ID, "err", markErr)
+			}
 		}
 		setFlash(w, r, "success", "Two-factor authentication (TOTP) enabled.")
 	}

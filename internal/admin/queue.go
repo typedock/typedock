@@ -28,8 +28,7 @@ func (h *Handler) handleAPIQueueTick(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	res, err := h.Queue.Tick(ctx, 10)
 	if err != nil {
-		w.WriteHeader(http.StatusInternalServerError)
-		_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": core.PublicError(h.Config, "Queue tick failed", err)})
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": core.PublicError(h.Config, "Queue tick failed", err)})
 		return
 	}
 	_ = json.NewEncoder(w).Encode(map[string]any{

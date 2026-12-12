@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"slices"
 	"strings"
@@ -123,7 +124,9 @@ func (s *Service) AuthenticateAPIKey(rawKey string) (*User, *APIKey, error) {
 			if permsStr.Valid && strings.TrimSpace(permsStr.String) != "" {
 				// Fail closed on corrupted permission JSON rather than degrading to wildcard [].
 				if err := json.Unmarshal([]byte(permsStr.String), &k.Permissions); err != nil {
-					_ = rows.Close()
+					if closeErr := rows.Close(); closeErr != nil {
+						slog.Debug("close api key rows failed", "err", closeErr)
+					}
 					return nil, nil, ErrInvalidAPIKey
 				}
 			}

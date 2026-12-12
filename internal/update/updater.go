@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"os"
@@ -345,8 +346,14 @@ func (u *Updater) Apply(ctx context.Context, check *CheckResult, pubKey, targetB
 		return nil, fmt.Errorf("create temp download file: %w", err)
 	}
 	dlPath := dlTmp.Name()
-	_ = dlTmp.Close()
-	defer os.Remove(dlPath)
+	if err := dlTmp.Close(); err != nil {
+		return nil, fmt.Errorf("close temp download file: %w", err)
+	}
+	defer func() {
+		if rmErr := os.Remove(dlPath); rmErr != nil && !os.IsNotExist(rmErr) {
+			slog.Debug("remove temp download file failed", "path", dlPath, "err", rmErr)
+		}
+	}()
 	sumHex, dlSize, err := u.downloadToFile(ctx, check.Asset.URL, dlPath, maxDownloadBytes)
 	if err != nil {
 		return nil, fmt.Errorf("download release artifact: %w", err)
@@ -410,9 +417,17 @@ func (u *Updater) Apply(ctx context.Context, check *CheckResult, pubKey, targetB
 		return nil, fmt.Errorf("create temp stage file: %w", err)
 	}
 	stagedPath := stageTmp.Name()
-	_ = stageTmp.Close()
-	_ = os.Remove(stagedPath)
-	defer os.Remove(stagedPath)
+	if err := stageTmp.Close(); err != nil {
+		return nil, fmt.Errorf("close temp stage file: %w", err)
+	}
+	if err := os.Remove(stagedPath); err != nil && !os.IsNotExist(err) {
+		return nil, fmt.Errorf("clear temp stage path: %w", err)
+	}
+	defer func() {
+		if rmErr := os.Remove(stagedPath); rmErr != nil && !os.IsNotExist(rmErr) {
+			slog.Debug("remove temp stage file failed", "path", stagedPath, "err", rmErr)
+		}
+	}()
 
 	var extracted extractedArchive
 	kind := detectArtifactKind(check.Asset.Filename, check.Asset.URL, dlPath)

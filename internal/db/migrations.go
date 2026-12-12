@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/url"
 	"strconv"
 	"strings"
@@ -835,7 +836,11 @@ func readLegacyTableRows(d *DB, table string) ([]map[string]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil {
+			slog.Debug("close legacy table rows failed", "table", table, "err", closeErr)
+		}
+	}()
 
 	cols, err := rows.Columns()
 	if err != nil {

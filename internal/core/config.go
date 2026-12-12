@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -380,9 +381,12 @@ func loadOrPersistSecrets(cfg *Config) {
 		}
 	}
 	if changed && cfg.DataDir != "" {
-		_ = os.MkdirAll(cfg.DataDir, 0o700)
-		if b, err := json.MarshalIndent(stored, "", "  "); err == nil {
-			_ = writeFileAtomic(secPath, b, 0o600)
+		if err := os.MkdirAll(cfg.DataDir, 0o700); err != nil {
+			slog.Warn("failed to create data dir for secrets", "dir", cfg.DataDir, "err", err)
+		} else if b, err := json.MarshalIndent(stored, "", "  "); err == nil {
+			if err := writeFileAtomic(secPath, b, 0o600); err != nil {
+				slog.Warn("failed to persist secrets file", "path", secPath, "err", err)
+			}
 		}
 	}
 }
@@ -395,29 +399,37 @@ func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
 		return err
 	}
 	tmp := f.Name()
+	closed := false
+	committed := false
+	defer func() {
+		if !closed {
+			if closeErr := f.Close(); closeErr != nil {
+				slog.Debug("close temp config file failed", "path", tmp, "err", closeErr)
+			}
+		}
+		if !committed {
+			if rmErr := os.Remove(tmp); rmErr != nil && !os.IsNotExist(rmErr) {
+				slog.Debug("remove temp config file failed", "path", tmp, "err", rmErr)
+			}
+		}
+	}()
 	if err := f.Chmod(perm); err != nil {
-		_ = f.Close()
-		_ = os.Remove(tmp)
 		return err
 	}
 	if _, err := f.Write(data); err != nil {
-		_ = f.Close()
-		_ = os.Remove(tmp)
 		return err
 	}
 	if err := f.Sync(); err != nil {
-		_ = f.Close()
-		_ = os.Remove(tmp)
 		return err
 	}
+	closed = true
 	if err := f.Close(); err != nil {
-		_ = os.Remove(tmp)
 		return err
 	}
 	if err := os.Rename(tmp, path); err != nil {
-		_ = os.Remove(tmp)
 		return err
 	}
+	committed = true
 	return nil
 }
 

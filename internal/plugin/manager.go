@@ -79,7 +79,9 @@ func (nc *NativeContext) RegisterAdminMenu(label string) {
 }
 
 func (nc *NativeContext) RegisterComponent(def *component.Definition) {
-	_ = nc.Manager.addComponent(nc.Slug, def)
+	if err := nc.Manager.addComponent(nc.Slug, def); err != nil {
+		slog.Warn("native plugin component registration failed", "plugin", nc.Slug, "err", err)
+	}
 }
 
 func (nc *NativeContext) AddRedirectResolver(fn RedirectResolver) {
@@ -452,9 +454,11 @@ func (m *Manager) RegisterCapabilityHandler(slug, capability string, fn Capabili
 	if fn == nil {
 		return
 	}
-	_ = m.registerCapabilityHandlerContext(slug, capability, func(_ context.Context, payload map[string]any) (any, error) {
+	if err := m.registerCapabilityHandlerContext(slug, capability, func(_ context.Context, payload map[string]any) (any, error) {
 		return fn(payload)
-	})
+	}); err != nil {
+		slog.Warn("plugin capability registration failed", "plugin", slug, "capability", capability, "err", err)
+	}
 }
 
 func (m *Manager) registerCapabilityHandlerContext(slug, capability string, fn contextPayloadHandler) error {

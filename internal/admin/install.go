@@ -248,8 +248,7 @@ func (h *Handler) handleInstallTestDB(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	installed, dbErr := h.checkAlreadyInstalled()
 	if dbErr != nil {
-		w.WriteHeader(http.StatusServiceUnavailable)
-		_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "database temporarily unavailable"})
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ok": false, "error": "database temporarily unavailable"})
 		return
 	}
 	if installed {
@@ -280,8 +279,7 @@ func (h *Handler) handleInstallTestDB(w http.ResponseWriter, r *http.Request) {
 		testDB, err := db.Open(newCfg)
 		if err != nil {
 			slog.Error("install test-db connection failed", "driver", newCfg.DBDriver, "err", err)
-			w.WriteHeader(http.StatusBadRequest)
-			_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": core.PublicError(h.Config, "database connection failed", err)})
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": core.PublicError(h.Config, "database connection failed", err)})
 			return
 		}
 		_ = testDB.Close()
@@ -392,7 +390,9 @@ func (h *Handler) handleInstallPost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if createdNewDataDir {
-		_ = os.Chmod(newCfg.DataDir, 0o700)
+		if err := os.Chmod(newCfg.DataDir, 0o700); err != nil {
+			slog.Warn("install chmod data dir failed", "dir", newCfg.DataDir, "err", err)
+		}
 	}
 
 	// Persist stable secrets into the new DataDir as well

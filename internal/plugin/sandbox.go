@@ -472,12 +472,14 @@ func (rt *JSRuntime) buildContextObject() *goja.Object {
 	_ = obj.Set("renderMarkdown", RenderSafeMarkdown)
 
 	// ctx.db() has been removed for security; plugins must use ctx.kv for isolated persistent storage.
-	_ = obj.Set("db", func() any {
+	if err := obj.Set("db", func() any {
 		if rt.logger != nil {
 			rt.logger.Warn("plugin attempted to use removed ctx.db(); migrate to ctx.kv", "plugin", slug)
 		}
 		panic(rt.vm.NewGoError(errors.New("ctx.db() has been removed for security; use ctx.kv instead")))
-	})
+	}); err != nil {
+		slog.Warn("failed to bind ctx.db guard", "plugin", slug, "err", err)
+	}
 
 	// ctx.kv — parameterized, per-plugin isolated persistent key-value store (recommended over raw SQL)
 	kvDelete := func(key string) bool {
@@ -499,7 +501,7 @@ func (rt *JSRuntime) buildContextObject() *goja.Object {
 		}
 		return deleted
 	}
-	_ = obj.Set("kv", map[string]any{
+	if err := obj.Set("kv", map[string]any{
 		"get": func(key string) any {
 			var val string
 			var found bool
@@ -616,7 +618,9 @@ func (rt *JSRuntime) buildContextObject() *goja.Object {
 			}
 			return out
 		},
-	})
+	}); err != nil {
+		slog.Warn("failed to bind ctx.kv", "plugin", slug, "err", err)
+	}
 
 	// ctx.http() — SSRF-guarded via core.NewSafeHTTPClient (URL DNS check + HTTP I/O both run with CPU timer paused)
 	_ = obj.Set("http", func() map[string]any {
@@ -1434,8 +1438,13 @@ func buildJSRequest(w http.ResponseWriter, r *http.Request) map[string]any {
 					if err != nil {
 						continue
 					}
-					data, _ := io.ReadAll(io.LimitReader(f, maxPluginFile))
-					_ = f.Close()
+					data, readErr := io.ReadAll(io.LimitReader(f, maxPluginFile))
+					if closeErr := f.Close(); closeErr != nil {
+						slog.Debug("close uploaded plugin file failed", "err", closeErr)
+					}
+					if readErr != nil {
+						continue
+					}
 					filesMap[field] = map[string]any{
 						"name": fh.Filename,
 						"size": len(data),

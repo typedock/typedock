@@ -252,7 +252,11 @@ func (s *Service) CompleteSession2FA(w http.ResponseWriter, r *http.Request) err
 	if err != nil {
 		return err
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
 		return errors.New("session not found")
 	}
 	s.setSessionCookie(w, r, newRawToken, expiresAt, SessionLifetime)
@@ -466,8 +470,7 @@ func (s *Service) UpdateUser(id string, name, displayName, email, slug, role, bi
 		if err != nil {
 			return err
 		}
-		_ = s.RevokeUserSessions(id)
-		return nil
+		return s.RevokeUserSessions(id)
 	}
 	_, err := s.db.Exec(`
 		UPDATE users SET name = ?, display_name = ?, email = ?, slug = ?, role = ?, bio = ?, website_url = ?, updated_at = ?
@@ -477,7 +480,9 @@ func (s *Service) UpdateUser(id string, name, displayName, email, slug, role, bi
 		return err
 	}
 	if prevRole != "" && prevRole != role {
-		_ = s.RevokeUserSessions(id)
+		if err := s.RevokeUserSessions(id); err != nil {
+			return err
+		}
 	}
 	return nil
 }

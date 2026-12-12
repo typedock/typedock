@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 
 	"github.com/typedock/typedock/internal/core"
@@ -195,7 +196,10 @@ func (kv *PluginKV) Delete(ctx context.Context, key string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	n, _ := res.RowsAffected()
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
 	return n > 0, nil
 }
 
@@ -253,7 +257,11 @@ func (kv *PluginKV) ListWithOptions(ctx context.Context, opts KVListOptions) ([]
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil {
+			slog.Debug("close plugin_kv rows failed", "plugin", kv.slug, "err", closeErr)
+		}
+	}()
 
 	out := make([]KVEntry, 0)
 	for rows.Next() {

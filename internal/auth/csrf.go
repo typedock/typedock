@@ -5,6 +5,7 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
+	"log/slog"
 	"mime"
 	"net/http"
 	"strings"
@@ -92,7 +93,9 @@ func writeCSRFError(w http.ResponseWriter, r *http.Request) {
 	if strings.HasPrefix(r.URL.Path, "/admin/api/") || strings.Contains(r.Header.Get("Accept"), "application/json") {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(419)
-		_, _ = w.Write([]byte(`{"error":"CSRF token mismatch"}`))
+		if _, err := w.Write([]byte(`{"error":"CSRF token mismatch"}`)); err != nil {
+			slog.Debug("write csrf error response failed", "err", err)
+		}
 		return
 	}
 	http.Error(w, "CSRF token mismatch", 419)
@@ -241,10 +244,14 @@ func verifyCSRFRequest(w http.ResponseWriter, r *http.Request, cookieToken strin
 			switch strings.ToLower(mediaType) {
 			case "multipart/form-data":
 				r.Body = http.MaxBytesReader(w, r.Body, maxCSRFMultipartBytes)
-				_ = r.ParseMultipartForm(8 << 20)
+				if err := r.ParseMultipartForm(8 << 20); err != nil {
+					return false
+				}
 			case "application/x-www-form-urlencoded":
 				r.Body = http.MaxBytesReader(w, r.Body, maxCSRFFormBytes)
-				_ = r.ParseForm()
+				if err := r.ParseForm(); err != nil {
+					return false
+				}
 			}
 		}
 		// Only accept `_csrf_token` from POST body, never URL query strings.
