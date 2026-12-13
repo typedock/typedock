@@ -3,7 +3,7 @@
 TypeDock uses a **two-tier plugin architecture**:
 
 1. **Native Go Core Modules** (bundled in the binary, toggled from Admin): high-I/O modules such as `backup`, `import-wordpress`, `image-optimizer`, and `cloud-storage`.
-2. **Drop-in JavaScript Plugins** (`plugins/<slug>/`): executed inside an isolated [`goja`](https://github.com/dop251/goja) ES sandbox with strict two-layer execution timeouts (**200ms** JS CPU budget + **15s** hard total wall-clock ceiling across JS, SQL, HTTP, mail, and event dispatch; **2s** CPU / **60s** wall-clock for External Source providers), exception isolation, and no Go recompilation required.
+2. **Drop-in JavaScript Plugins** (`plugins/<slug>/`): executed inside an isolated [`goja`](https://github.com/dop251/goja) ES sandbox with strict two-layer execution timeouts (**200ms** JS CPU budget + **15s** hard total wall-clock ceiling across JS, KV, HTTP, mail, and event dispatch; **2s** CPU / **60s** wall-clock for External Source providers), exception isolation, and no Go recompilation required.
 
 ## Directory Structure
 
@@ -13,7 +13,7 @@ plugins/<slug>/
 └── plugin.js      # JavaScript entrypoint (default: plugin.js)
 ```
 
-Valid slugs match `^[a-z0-9][a-z0-9_-]{0,63}$`.
+Valid slugs match `^[a-z0-9][a-z0-9_-]{0,63}$`. Symlinks escaping the plugin directory are rejected.
 
 ## `plugin.json` Manifest
 
@@ -30,24 +30,55 @@ Valid slugs match `^[a-z0-9][a-z0-9_-]{0,63}$`.
 }
 ```
 
-- **`provides`**: Optional list of exclusive capability contracts (e.g. `["captcha"]`, `["mail"]`). TypeDock prevents conflicting plugins from claiming the same capability simultaneously.
+- **`provides`**: Optional list of exclusive capability contracts (e.g. `["captcha"]`, `["mail"]`). TypeDock prevents conflicting plugins from claiming the same capability simultaneously, and blocks plugins from registering a capability they did not declare in `provides`.
 - **`admin_csp`**: Optional Content-Security-Policy string applied to the plugin's sandboxed admin iframe.
 
 ## Host API (`ctx`)
 
 Your `plugin.js` runs with a global `ctx` object providing scoped host capabilities:
 
-- **Identity & Utilities**: `ctx.slug`, `ctx.newId()`, `ctx.now()`, `ctx.escapeHtml(s)`, `ctx.base64Encode(s)`, `ctx.base64Decode(s)`
-- **Options**: `ctx.getOption(key, def)`, `ctx.setOption(key, val)`, `ctx.getSiteOption(key, def)`, `ctx.setSiteOption(key, val)`
-- **Data & Caching**: `ctx.db` (guarded SQL queries, 5s per-query timeout bounded by the remaining 15s wall-clock ceiling), `ctx.cache`, `ctx.log`
+- **Identity & Utilities**: `ctx.slug`, `ctx.newId()`, `ctx.now()`, `ctx.escapeHtml(s)`, `ctx.base64Encode(s)`, `ctx.base64Decode(s)`, `ctx.renderMarkdown(text)`
+- **Options**: `ctx.getOption(key, def)`, `ctx.setOption(key, val)`, `ctx.getSiteOption(key, def)` (restricted to public `site.*`, `seo.*`, and own `plugin.<slug>.*` keys), `ctx.setSiteOption(key, val)`
+- **Isolated KV Store & Caching**: `ctx.kv` (`get`, `set`, `delete`/`del`, `list` — plugin-scoped persistent key-value store backed by `plugin_kv`; 5s per-operation timeout bounded by the remaining 15s wall-clock ceiling), `ctx.cache`, `ctx.log`
 - **Outbound HTTP**: `ctx.http()` (`get`, `post`, `request({ method, url, body, headers, timeoutMs })` — SSRF-guarded client with `TypeDock-Plugin/<slug>` User-Agent; CPU timeout pauses during DNS validation and HTTP I/O, while each request is capped at 10s default / 15s max and bounded by the remaining 15s total wall-clock ceiling)
-- **Routing & Admin UI**: `ctx.registerRoute(method, subPath, fn)`, `ctx.registerAdminRoute(method, subPath, fn)`, `ctx.registerAdminMenu(label, subPath)`
-- **Components & Blocks**: `ctx.registerComponent(...)` / `ctx.registerBlock(...)`
+- **Routing & Admin UI**: `ctx.registerRoute(method, subPath, fn)`, `ctx.registerAdminRoute(method, subPath, fn)`, `ctx.registerAdminMenu(label, subPath)` (sensitive response headers such as `Set-Cookie`, `Access-Control-*`, and `Content-Security-Policy` are stripped automatically)
+- **Components & Blocks**: `ctx.registerComponent(...)` / `ctx.registerBlock(...)` (cannot override built-in core component types)
 - **Slots**: `ctx.listThemeSlots()`, `ctx.listSlotPlacements(compType)`, `ctx.addToSlot(...)`, `ctx.removeFromSlot(id)`
 - **Redirects**: `ctx.addRedirectResolver(fn)`
+- **External Source Providers**: `ctx.registerSourceProvider(key, spec)`
 - **Capabilities & Mail (1-to-1 exclusive)**: `ctx.hasCapability(name)`, `ctx.registerCapability(name, fn)`, `ctx.callCapability(name, payload)`, `ctx.mailConfigured()`, `ctx.defaultNotifyEmail()`, `ctx.sendMail(opts)`
 - **Event Bus (1-to-N multi-subscriber)**: `ctx.on(event, fn)`, `ctx.emit(event, payload)`, `ctx.listListeners(event)`
 - **Background Webhook Queue**: `ctx.queueAvailable()`, `ctx.enqueueWebhook({ url, headers, body })` (enqueues a persistent `webhook:dispatch` job with up to 3 retries)
+
+### Persistent Storage (`ctx.kv`)
+
+Raw SQL access (`ctx.db`) and `plugin.json` SQL `migrations` were removed in v0.4.0. Plugins persist structured data through `ctx.kv`, which strictly isolates keys by plugin slug with built-in quotas:
+
+- **Methods**:
+  - `ctx.kv.get(key)` — returns the stored string value, or `null` if not found.
+  - `ctx.kv.set(key, value)` — stores a string, or automatically JSON-encodes objects/arrays.
+  - `ctx.kv.delete(key)` (alias `ctx.kv.del(key)`) — deletes a key.
+  - `ctx.kv.list({ prefix, limit, reverse, cursor })` — returns an array of `{ key, value, updated_at }` entries ordered lexicographically (or descending when `reverse: true`). Pass the last returned `key` as `cursor` to paginate beyond one page.
+- **Quotas**: Key max `255` bytes, value max `64 KiB`, up to `10,000` keys per plugin, and `list` returns up to `100` entries by default (`500` max per call).
+
+```js
+// Store and paginate plugin records with ctx.kv
+ctx.kv.set("item:" + id, { title: "Hello", created_at: ctx.now() });
+
+var raw = ctx.kv.get("item:" + id);
+var item = raw ? JSON.parse(raw) : null;
+
+var all = [];
+var cursor = "";
+while (true) {
+  var page = ctx.kv.list({ prefix: "item:", limit: 200, reverse: true, cursor: cursor });
+  for (var i = 0; i < page.length; i++) {
+    all.push(JSON.parse(page[i].value));
+  }
+  if (page.length < 200) break;
+  cursor = page[page.length - 1].key;
+}
+```
 
 ### Subscribing to Form Submissions (`form.submitted`)
 
@@ -70,7 +101,7 @@ function boot(ctx) {
 
 For simple webhook endpoints (Google Apps Script, Slack, Zapier, n8n), you can also configure a **Webhook URL** directly inside **Admin → Form Block → Edit**, with a **Send Test Webhook** button and selectable **Sync** (default, works in CGI without cron) or **Queue** (background with retries) delivery.
 
-For an end-to-end capability example, see [Mail Provider Plugin Specification](mail-provider.md) and the bundled reference plugins under `plugins/`.
+For an end-to-end capability example, see [Mail Provider Plugin Specification](mail-provider.md) and the bundled reference plugins under `plugins/` (such as `plugins/form/` and `plugins/redirect/`).
 
 ## Installing a Plugin
 

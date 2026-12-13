@@ -38,10 +38,11 @@ Content-Type: application/json
 
 ### Step 1: Discover Site Capabilities (`GET /api/v1/manifest`)
 
-Start by fetching the public manifest so the agent knows which components, parameter schemas, custom templates, and embed hosts are active on the target TypeDock instance:
+Start by fetching the authenticated site manifest so the agent knows which components, parameter schemas, custom templates, and embed hosts are active on the target TypeDock instance:
 
 ```bash
-curl -s https://your-site.example/api/v1/manifest
+curl -s -H "Authorization: Bearer $API_KEY" \
+  https://your-site.example/api/v1/manifest
 ```
 
 Key fields returned under `data`:
@@ -167,7 +168,7 @@ Useful lookup queries during migration or verification:
 You can pass this file alongside your WXR export to an AI coding agent with a prompt like:
 
 > Read `docs/ai/wordpress-migration.md` and analyze `./export.xml`.
-> 1. Fetch `GET $TYPEDOCK_URL/api/v1/manifest` to inspect available components and templates.
+> 1. Fetch `GET $TYPEDOCK_URL/api/v1/manifest` (with `Authorization: Bearer $API_KEY`) to inspect available components and templates.
 > 2. Propose a mapping plan (custom post types -> pages/posts, hierarchy, `sort_order`, theme-specific blocks -> `data-td-component`, and any unconvertible shortcodes or extra embed hosts).
 > 3. After I approve the plan, write an idempotent migration script that imports images via `POST /api/v1/media/import`, rewrites image URLs, and upserts all content via `/api/v1/pages` and `/api/v1/posts` using `external_source: "wordpress"` and `external_id`.
 > 4. Print a final summary with any failed images, unmapped shortcodes, and URL changes requiring redirects.
@@ -179,5 +180,5 @@ You can pass this file alongside your WXR export to an AI coding agent with a pr
 - [ ] **No leftover external image URLs**: Confirm migrated Tiptap bodies reference `/uploads/...` (or your configured CDN URL), not the legacy WordPress domain.
 - [ ] **Page hierarchy & ordering**: Check parent/child URLs and `sort_order` in Admin and on hub pages (`page_tree` / `child_pages`).
 - [ ] **Embedded iframes & shortcodes**: Verify third-party embeds render (check `content.embed_allowed_hosts`) and replace any legacy form/widget shortcodes (e.g., HubSpot/Contact Form 7) with TypeDock Forms or native components.
-- [ ] **301 Redirects**: If any legacy URLs changed path (e.g., custom post type archives or trailing-slash differences), register 301 rules using the bundled `redirect` plugin (`plugins/redirect/`).
+- [ ] **301 Redirects**: If any legacy URLs changed path (e.g., custom post type archives or trailing-slash differences), register 301 rules using the bundled `redirect` plugin (`plugins/redirect/` — supports bulk CSV import/export in Admin).
 - [ ] **Draft / Private review**: Verify draft and private WordPress items were imported as `draft` and not accidentally published.

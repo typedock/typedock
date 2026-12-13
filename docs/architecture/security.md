@@ -6,6 +6,7 @@ TypeDock is built for a world where automated scanners and AI agents continuousl
 
 - Compiled as a single static Go binary (`CGO_ENABLED=0`) with no PHP interpreter, no runtime package manager, and no `eval`-based plugin loader.
 - Upgrading core means replacing one binary and running migrations — no transitive dependency tree to patch on production hosts.
+- Self-updates verify release archives against SHA-256 checksums and multi-key Minisign public keyrings (`UPDATE_PUBLIC_KEYS`) configured strictly via server environment variables or outside-webroot config (never overridable from the database or Admin UI).
 
 ## 2. Declarative Themes with Zero Code Execution
 
@@ -15,19 +16,19 @@ TypeDock is built for a world where automated scanners and AI agents continuousl
 
 ## 3. Sandboxed JavaScript Plugins (`goja`)
 
-- Drop-in plugins run inside an isolated [`goja`](https://github.com/dop251/goja) ES runtime — never with direct OS, filesystem, or unrestricted SQL access.
-- Every plugin invocation is bounded by a strict execution timeout and panic/exception isolation so a faulty plugin cannot crash the host process.
-- Database access is guarded by `db_guard`, HTTP requests go through a controlled client, capability conflicts are caught via manifest `provides` declarations, and plugin admin pages render inside sandboxed iframes with configurable CSP (`admin_csp`).
+- Drop-in plugins run inside an isolated [`goja`](https://github.com/dop251/goja) ES runtime — never with direct OS, filesystem, or raw SQL access.
+- Every plugin invocation is bounded by a two-layer execution timeout (**200ms** CPU budget + **15s** total wall-clock ceiling) and panic/exception isolation so a faulty plugin cannot crash the host process.
+- Persistent plugin data is isolated per plugin inside the quota-bounded `plugin_kv` store (`ctx.kv`), outbound HTTP requests go through an SSRF-guarded client, undeclared capabilities and core component overrides are blocked, sensitive HTTP response headers are stripped, symlink escapes are rejected, and plugin admin pages render inside sandboxed iframes with configurable CSP (`admin_csp`).
 
 ## 4. Structured Content AST (No Raw HTML Storage)
 
 - Editorial content is stored as structured Tiptap 3 JSON rather than arbitrary pasted HTML.
-- Server-side `TiptapRenderer`, `BlockRenderer`, and `UnsafeBlockFilter` convert JSON into sanitized HTML and clean Markdown (`/{postsSlug}/{slug}.md`).
+- Server-side `TiptapRenderer`, `BlockRenderer`, `UnsafeBlockFilter`, and AST-based HTML/CSS/URL sanitizers convert JSON into sanitized HTML and clean Markdown (`/{postsSlug}/{slug}.md`), with idempotent iframe sanitization against the site's allowed embed hosts.
 
 ## 5. Authentication, Sessions & Transport Hardening
 
-- **RBAC**: Four built-in roles with granular permission checks across admin routes and REST API endpoints.
-- **TOTP 2FA**: Built-in authenticator app enrollment (with QR code) and verification.
-- **Brute-force protection**: Login lockout policies and CSRF token verification on all state-changing admin forms.
-- **HTTPS awareness**: Automatic `Secure` cookie flags behind TLS, Cloudflare (`Cf-Visitor`), reverse proxies (`X-Forwarded-Proto`), FastCGI, and CGI (`HTTPS=on` / `REQUEST_SCHEME=https`).
-- **Storage isolation**: In FastCGI and CGI modes, `.htaccess` returns `403 Forbidden` for `storage/`, `config.json`, `.secrets.json`, `.git`, and database/backup files, and the installer recommends storing data outside `public_html/` whenever writable.
+- **RBAC & Fail-Closed API Auth**: Four built-in roles with granular permission checks across admin routes and REST API endpoints; `GET /api/v1/manifest` requires authentication, and API keys fail closed when permissions are missing or invalid.
+- **TOTP 2FA**: Built-in authenticator app enrollment (with QR code), AES-256-GCM encrypted secret storage, TOTP replay protection, HMAC-signed pending setup tokens, 15-minute pending-2FA sessions with token rotation, and password + TOTP re-verification on disable.
+- **Brute-force & CSRF protection**: IP rate limiting, account lockout policies, session revocation on password/role change, and pre-parse CSRF cookie/token verification on all state-changing admin forms.
+- **Trusted Proxy Controls**: Forwarded headers (`X-Forwarded-For`, `CF-Connecting-IP`, `X-Forwarded-Proto`, `Cf-Visitor`) are only honored from trusted peers (`TRUSTED_PROXIES` / `trusted_proxies` — defaulting to loopback/private reverse-proxy peers and FastCGI/CGI gateways) so public clients cannot spoof client IPs or HTTPS flags.
+- **Storage & Secret Isolation**: Runtime configuration supports a two-tier split layout keeping DB credentials and keys outside the web root in `<DataDir>/config.json` (`0600`) with only a secret-free pointer in `<root>/config.json` (plus an Admin dashboard warning if secrets remain inside the web root). In FastCGI and CGI modes, `.htaccess` also returns `403 Forbidden` for `storage/`, `config.json`, `.secrets.json`, `.git`, and database/backup files.

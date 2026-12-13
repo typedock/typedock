@@ -46,13 +46,13 @@ volumes:
 Download `typedock_<version>_<os>_<arch>.tar.gz` (or `.zip` on Windows) from [GitHub Releases](https://github.com/typedock/typedock/releases):
 
 ```bash
-tar -xzf typedock_0.1.0_linux_amd64.tar.gz
+tar -xzf typedock_0.4.0_linux_amd64.tar.gz
 ./typedock -http :8080
 ```
 
 - Visit `http://localhost:8080/admin/install` to complete the 3-step browser setup wizard.
 - Or pass `TYPEDOCK_ADMIN_EMAIL` and `TYPEDOCK_ADMIN_PASSWORD` to bootstrap headlessly.
-- Place behind Caddy, Nginx, or Cloudflare for TLS termination; TypeDock automatically honors `X-Forwarded-Proto` and `Cf-Visitor` for secure cookies.
+- Place behind Caddy, Nginx, or Cloudflare for TLS termination. By default, TypeDock trusts forwarded headers (`X-Forwarded-Proto`, `X-Forwarded-For`, `CF-Connecting-IP`, `Cf-Visitor`) from loopback and private-network proxy peers (e.g. local Nginx/Caddy or Docker bridge). If TypeDock is exposed directly to an external CDN such as Cloudflare without a local reverse proxy in front, configure `TRUSTED_PROXIES` (or `trusted_proxies` in `config.json`) with the CDN's published IP ranges.
 
 ---
 
@@ -69,7 +69,7 @@ TypeDock detects FastCGI automatically when launched by Apache `mod_fcgid`.
    chmod 755 app.fcgi
    chmod 700 storage
    ```
-4. Open your site URL in a browser and follow the 3-step installer. TypeDock detects your subdirectory base path automatically and suggests an external storage directory outside `public_html/` when writable.
+4. Open your site URL in a browser and follow the 3-step installer. TypeDock detects your subdirectory base path automatically, suggests an external storage directory outside `public_html/` when writable, and splits secrets into `<data_dir>/config.json` (`0600`) so DB credentials do not sit inside the webroot.
 
 ### Scheduled Jobs (Cron) on Shared Hosting
 

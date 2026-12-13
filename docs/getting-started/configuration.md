@@ -1,6 +1,14 @@
 # Configuration & Environment Variables
 
-TypeDock loads configuration from `<root>/config.json` (when present) and applies environment variable overrides on top. **Environment variables always take precedence over `config.json`.**
+TypeDock loads configuration from `<root>/config.json` (when present), optionally merges secrets from `<data_dir>/config.json`, and applies environment variable overrides on top. **Environment variables always take precedence over `config.json`.**
+
+### Two-Tier Split `config.json` (Recommended for Shared Hosting)
+
+When `<data_dir>` is placed outside the web root (for example `/home/user/typedock-data`), the installer automatically splits configuration into two files:
+- `<root>/config.json`: Secret-free pointer containing only non-sensitive settings such as `data_dir`.
+- `<data_dir>/config.json` (`0600`): Sensitive credentials (`db`, `app_key`, mail/storage secrets).
+
+If secrets remain inside a web-accessible `<root>/config.json`, TypeDock displays a warning banner on the Admin dashboard.
 
 ---
 
@@ -8,11 +16,12 @@ TypeDock loads configuration from `<root>/config.json` (when present) and applie
 
 | Variable | Default | Description |
 |---|---|---|
-| `APP_ENV` | `production` | Runtime environment (`production` or `development`). |
+| `APP_ENV` | `production` | Runtime environment (`production` or `development`). In `production`, detailed internal errors are hidden from HTTP responses. |
 | `APP_DEBUG` | `false` | Enable verbose debug details (`true` / `1`). |
 | `APP_URL` | `""` | Canonical public site URL (e.g. `https://example.com`). |
 | `APP_BASE_PATH` | auto-detected | Subdirectory mount path (e.g. `/blog`). Auto-detected under FastCGI and CGI. |
 | `TYPEDOCK_HTTP_ADDR` | `:8080` | Standalone HTTP listen address (`-http` flag takes precedence). Also falls back to `PORT`. |
+| `TRUSTED_PROXIES` | *(loopback & private IPs)* | Comma-separated proxy IPs/CIDRs allowed to supply `X-Forwarded-For`, `X-Real-IP`, `CF-Connecting-IP`, `X-Forwarded-Proto`, and `Cf-Visitor` (`trusted_proxies` in `config.json`). Supports `none` (never trust), `*` (trust all), or explicit CIDRs (e.g. Cloudflare IP ranges). FastCGI/CGI gateways are always trusted. |
 | `TYPEDOCK_SKIP_STARTUP_INIT` | `false` | Skip `EnsureDirs()`, `Migrate()`, and env-bootstrap checks on boot (`skip_startup_init` in `config.json`). Useful for CGI mode after initial setup; run `-cli migrate` manually on upgrades. |
 | `APP_KEY` | auto-generated | 256-bit app key (`base64:...`). Auto-persisted to `storage/.secrets.json` if omitted. |
 | `SESSION_SECRET` | auto-generated | 256-bit session signing key. Auto-persisted to `storage/.secrets.json` if omitted. |
@@ -21,7 +30,7 @@ TypeDock loads configuration from `<root>/config.json` (when present) and applie
 
 | Variable | Default | Description |
 |---|---|---|
-| `TYPEDOCK_DATA_DIR` | `<root>/storage` | Runtime data directory (SQLite DB, sessions, cache, logs, backups). |
+| `TYPEDOCK_DATA_DIR` | `<root>/storage` | Runtime data directory (split `config.json`, SQLite DB, sessions, cache, logs, backups). |
 | `TYPEDOCK_PUBLIC_DIR` | `<root>/public` (or `<root>` in flat FastCGI/CGI) | Public assets and uploads directory. |
 | `TYPEDOCK_THEMES_DIR` | `<root>/themes` | Themes directory. |
 | `TYPEDOCK_PLUGINS_DIR` | `<root>/plugins` | Drop-in JS plugins directory. |
@@ -64,7 +73,10 @@ Once at least one user exists in the database, bootstrap variables are ignored s
 
 ## Signed Binary Self-Update (Optional)
 
+Update trust anchors (`UPDATE_MANIFEST_URL`, `UPDATE_PUBLIC_KEYS`) must be configured via server environment variables or outside-webroot `config.json` and cannot be overridden from the Admin UI or database.
+
 | Variable | Default | Description |
 |---|---|---|
-| `UPDATE_MANIFEST_URL` | `""` | URL to a signed release manifest JSON. |
-| `UPDATE_PUBLIC_KEY` | `""` | Minisign public key (`RW...`) used to verify update payloads. |
+| `UPDATE_MANIFEST_URL` | `""` | HTTPS URL to a release manifest JSON (defaults to official GitHub Releases). |
+| `UPDATE_PUBLIC_KEYS` | `""` | Comma-separated Minisign public keys (`RW...`) for verifying update payloads and enabling zero-downtime key rotation. |
+| `UPDATE_PUBLIC_KEY` | `""` | Single Minisign public key (`RW...`, legacy shorthand merged into the keyring). |
