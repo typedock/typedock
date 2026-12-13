@@ -114,6 +114,23 @@ archives:
 checksum:
   name_template: "checksums.txt"
 
+signs:
+  - id: hybrid-pqc
+    artifacts: checksum
+    signature: "${artifact}.sig"
+    cmd: go
+    args:
+      - "run"
+      - "./cmd/tdsign"
+      - "sign"
+      - "-in"
+      - "${artifact}"
+      - "-out"
+      - "${signature}"
+      - "-comment"
+      - "typedock {{ .Tag }}"
+    output: true
+
 changelog:
   sort: asc
   filters:

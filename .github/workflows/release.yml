@@ -22,13 +22,34 @@ jobs:
           go-version-file: go.mod
           cache: true
 
+      - name: Verify release signing keyring
+        id: keyring
+        env:
+          TYPEDOCK_SIGNING_KEY: ${{ secrets.TYPEDOCK_SIGNING_KEY }}
+        run: |
+          status=$(go run ./cmd/tdsign check-keyring)
+          echo "$status"
+          if echo "$status" | grep -q "SIGNING_MODE=skip"; then
+            echo "goreleaser_args=release --clean --skip=sign" >> "$GITHUB_OUTPUT"
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "goreleaser_args=release --clean" >> "$GITHUB_OUTPUT"
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Run GoReleaser
         uses: goreleaser/goreleaser-action@v6
         with:
           version: "~> v2"
-          args: release --clean
+          args: ${{ steps.keyring.outputs.goreleaser_args }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TYPEDOCK_SIGNING_KEY: ${{ secrets.TYPEDOCK_SIGNING_KEY }}
+
+      - name: Verify generated hybrid signature against embedded keyring
+        if: steps.keyring.outputs.signed == 'true'
+        run: |
+          go run ./cmd/tdsign verify -in dist/checksums.txt -sig dist/checksums.txt.sig
 
   docker:
     runs-on: ubuntu-latest

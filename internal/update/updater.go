@@ -50,12 +50,14 @@ var (
 
 // Asset describes a platform-specific release artifact (archive or raw binary) in the update manifest.
 type Asset struct {
-	URL         string `json:"url"`
-	Filename    string `json:"filename,omitempty"`
-	MinisigURL  string `json:"minisig_url,omitempty"`
-	Minisig     string `json:"minisig,omitempty"`
-	SHA256      string `json:"sha256,omitempty"`
-	ChecksumURL string `json:"checksum_url,omitempty"`
+	URL            string `json:"url"`
+	Filename       string `json:"filename,omitempty"`
+	ChecksumURL    string `json:"checksum_url,omitempty"`
+	ChecksumSigURL string `json:"checksum_sig_url,omitempty"`
+	ChecksumSig    string `json:"checksum_sig,omitempty"`
+	SigURL         string `json:"sig_url,omitempty"`
+	Sig            string `json:"sig,omitempty"`
+	SHA256         string `json:"sha256,omitempty"`
 }
 
 // Manifest is the JSON update manifest served by a custom release endpoint.
@@ -66,12 +68,14 @@ type Manifest struct {
 	ReleaseURL  string           `json:"release_url,omitempty"`
 	Assets      map[string]Asset `json:"assets,omitempty"`
 	// Optional flat single-asset fields for simple deployments
-	URL         string `json:"url,omitempty"`
-	Filename    string `json:"filename,omitempty"`
-	MinisigURL  string `json:"minisig_url,omitempty"`
-	Minisig     string `json:"minisig,omitempty"`
-	SHA256      string `json:"sha256,omitempty"`
-	ChecksumURL string `json:"checksum_url,omitempty"`
+	URL            string `json:"url,omitempty"`
+	Filename       string `json:"filename,omitempty"`
+	ChecksumURL    string `json:"checksum_url,omitempty"`
+	ChecksumSigURL string `json:"checksum_sig_url,omitempty"`
+	ChecksumSig    string `json:"checksum_sig,omitempty"`
+	SigURL         string `json:"sig_url,omitempty"`
+	Sig            string `json:"sig,omitempty"`
+	SHA256         string `json:"sha256,omitempty"`
 }
 
 type githubRelease struct {
@@ -108,6 +112,7 @@ type ApplyResult struct {
 	TargetBinary   string   `json:"target_binary"`
 	PreviousBinary string   `json:"previous_binary"`
 	DBBackupPath   string   `json:"db_backup_path,omitempty"`
+	KeyID          string   `json:"key_id,omitempty"`
 	TrustedComment string   `json:"trusted_comment,omitempty"`
 	Verification   string   `json:"verification"`
 	SHA256         string   `json:"sha256"`
@@ -129,7 +134,7 @@ type extractedArchive struct {
 }
 
 // Updater handles single-binary self-updates (GitHub Releases or custom manifest)
-// with SHA-256 verification, optional minisign verification, automatic backups, and rollback.
+// with SHA-256 verification, hybrid Ed25519+ML-DSA-65 signature verification, automatic backups, and rollback.
 type Updater struct {
 	Config            *core.Config
 	HTTPClient        *http.Client
@@ -203,12 +208,14 @@ func (u *Updater) CheckLatest(ctx context.Context, manifestURL string) (*CheckRe
 	if !ok {
 		if m.URL != "" {
 			asset = Asset{
-				URL:         m.URL,
-				Filename:    m.Filename,
-				MinisigURL:  m.MinisigURL,
-				Minisig:     m.Minisig,
-				SHA256:      m.SHA256,
-				ChecksumURL: m.ChecksumURL,
+				URL:            m.URL,
+				Filename:       m.Filename,
+				ChecksumURL:    m.ChecksumURL,
+				ChecksumSigURL: m.ChecksumSigURL,
+				ChecksumSig:    m.ChecksumSig,
+				SigURL:         m.SigURL,
+				Sig:            m.Sig,
+				SHA256:         m.SHA256,
 			}
 		} else {
 			return nil, fmt.Errorf("no release asset for platform %s", plat)
@@ -281,8 +288,11 @@ func (u *Updater) parseGitHubRelease(gh *githubRelease, plat, sourceURL string) 
 	if cs, ok := assetByName["checksums.txt"]; ok && cs.BrowserDownloadURL != "" {
 		asset.ChecksumURL = cs.BrowserDownloadURL
 	}
-	if sig, ok := assetByName[matched.Name+".minisig"]; ok && sig.BrowserDownloadURL != "" {
-		asset.MinisigURL = sig.BrowserDownloadURL
+	if csSig, ok := assetByName["checksums.txt.sig"]; ok && csSig.BrowserDownloadURL != "" {
+		asset.ChecksumSigURL = csSig.BrowserDownloadURL
+	}
+	if sig, ok := assetByName[matched.Name+".sig"]; ok && sig.BrowserDownloadURL != "" {
+		asset.SigURL = sig.BrowserDownloadURL
 	}
 
 	return &CheckResult{
@@ -298,8 +308,8 @@ func (u *Updater) parseGitHubRelease(gh *githubRelease, plat, sourceURL string) 
 	}, nil
 }
 
-// Apply downloads the release artifact (archive or raw binary), verifies its SHA-256 checksum
-// (and minisign signature if a public key is configured), stages binary, admin assets, and
+// Apply downloads the release artifact (archive or raw binary), verifies its hybrid
+// Ed25519+ML-DSA-65 signature (when trusted keys are configured) and SHA-256 checksum, stages binary, admin assets, and
 // version-newer bundled JS plugins before mutating live files, backs up the DB, current binary
 // (`.prev`), current admin assets, and updated bundled plugins, and atomically swaps them into
 // place. On any failure, live files and previous `.prev` backups remain intact.
@@ -322,12 +332,38 @@ func (u *Updater) Apply(ctx context.Context, check *CheckResult, pubKey, targetB
 		targetBinary = exe
 	}
 
-	// 1. Resolve expected SHA-256 (from manifest/digest or checksums.txt).
+	// 1. Resolve expected SHA-256 and verify detached checksums.txt.sig BEFORE downloading the archive.
 	wantSHA := strings.ToLower(strings.TrimSpace(check.Asset.SHA256))
-	if wantSHA == "" && strings.TrimSpace(check.Asset.ChecksumURL) != "" {
+	hasChecksumSig := strings.TrimSpace(check.Asset.ChecksumSig) != "" || strings.TrimSpace(check.Asset.ChecksumSigURL) != ""
+	hasArtifactSig := strings.TrimSpace(check.Asset.Sig) != "" || strings.TrimSpace(check.Asset.SigURL) != ""
+
+	var trustedComment string
+	var matchedKeyID string
+	verifiedSig := false
+
+	needChecksums := strings.TrimSpace(check.Asset.ChecksumURL) != "" &&
+		(wantSHA == "" || (len(trustedKeys) > 0 && hasChecksumSig))
+	if needChecksums {
 		csBytes, err := u.fetchBytes(ctx, check.Asset.ChecksumURL, maxChecksumBytes)
 		if err != nil {
 			return nil, fmt.Errorf("download checksums.txt: %w", err)
+		}
+		if len(trustedKeys) > 0 && hasChecksumSig {
+			sigText := strings.TrimSpace(check.Asset.ChecksumSig)
+			if sigText == "" {
+				sigBytes, err := u.fetchBytes(ctx, check.Asset.ChecksumSigURL, maxSignatureBytes)
+				if err != nil {
+					return nil, fmt.Errorf("download checksums.txt.sig: %w", err)
+				}
+				sigText = string(sigBytes)
+			}
+			keyID, sigEnv, err := VerifyHybridAny(trustedKeys, sigText, csBytes)
+			if err != nil {
+				return nil, fmt.Errorf("checksums signature verification failed: %w", err)
+			}
+			matchedKeyID = keyID
+			trustedComment = sigEnv.Comment
+			verifiedSig = true
 		}
 		fname := check.Asset.Filename
 		if fname == "" {
@@ -337,7 +373,14 @@ func (u *Updater) Apply(ctx context.Context, check *CheckResult, pubKey, targetB
 		if !ok {
 			return nil, fmt.Errorf("checksum entry for %q not found in checksums.txt", fname)
 		}
+		if wantSHA != "" && wantSHA != parsed {
+			return nil, fmt.Errorf("checksum mismatch between release metadata (%s) and checksums.txt (%s)", wantSHA, parsed)
+		}
 		wantSHA = parsed
+	}
+
+	if len(trustedKeys) > 0 && !verifiedSig && !hasArtifactSig {
+		return nil, errors.New("release missing hybrid signature (checksums.txt.sig or artifact .sig); trusted public keys are configured")
 	}
 
 	// 2. Stream download to a private random temp file next to targetBinary while computing SHA-256.
@@ -371,42 +414,39 @@ func (u *Updater) Apply(ctx context.Context, check *CheckResult, pubKey, targetB
 		verifiedSHA = true
 	}
 
-	// 4. Strict minisign Ed25519 verification against the trusted keyring (supports key rotation).
-	var trustedComment string
-	verifiedMinisig := false
-	if len(trustedKeys) > 0 {
-		sigText := strings.TrimSpace(check.Asset.Minisig)
+	// 4. Direct per-artifact hybrid Ed25519+ML-DSA-65 verification when checksums.txt.sig was not used.
+	if len(trustedKeys) > 0 && !verifiedSig {
+		sigText := strings.TrimSpace(check.Asset.Sig)
 		if sigText == "" {
-			if check.Asset.MinisigURL == "" {
-				return nil, errors.New("release asset missing minisign signature (trusted public keys are configured)")
-			}
-			sigBytes, err := u.fetchBytes(ctx, check.Asset.MinisigURL, maxSignatureBytes)
+			sigBytes, err := u.fetchBytes(ctx, check.Asset.SigURL, maxSignatureBytes)
 			if err != nil {
-				return nil, fmt.Errorf("download minisign signature: %w", err)
+				return nil, fmt.Errorf("download artifact signature: %w", err)
 			}
 			sigText = string(sigBytes)
 		}
 		dlBytes, err := os.ReadFile(dlPath)
 		if err != nil {
-			return nil, fmt.Errorf("read downloaded artifact for minisign verification: %w", err)
+			return nil, fmt.Errorf("read downloaded artifact for signature verification: %w", err)
 		}
-		_, trustedComment, err = VerifyMinisignAny(trustedKeys, sigText, dlBytes)
+		keyID, sigEnv, err := VerifyHybridAny(trustedKeys, sigText, dlBytes)
 		if err != nil {
 			return nil, fmt.Errorf("signature verification failed: %w", err)
 		}
-		verifiedMinisig = true
+		matchedKeyID = keyID
+		trustedComment = sigEnv.Comment
+		verifiedSig = true
 	}
 
-	if !verifiedMinisig && !verifiedSHA && os.Getenv("UPDATE_ALLOW_UNVERIFIED") != "1" {
-		return nil, errors.New("refusing unverified update: release provides neither minisign signature nor SHA-256 checksum")
+	if !verifiedSig && !verifiedSHA && os.Getenv("UPDATE_ALLOW_UNVERIFIED") != "1" {
+		return nil, errors.New("refusing unverified update: release provides neither hybrid signature nor SHA-256 checksum")
 	}
 
 	verification := "unverified"
 	switch {
-	case verifiedMinisig && verifiedSHA:
-		verification = "minisign+sha256"
-	case verifiedMinisig:
-		verification = "minisign"
+	case verifiedSig && verifiedSHA:
+		verification = HybridAlgorithm + "+sha256"
+	case verifiedSig:
+		verification = HybridAlgorithm
 	case verifiedSHA:
 		verification = "sha256"
 	}
@@ -640,6 +680,7 @@ func (u *Updater) Apply(ctx context.Context, check *CheckResult, pubKey, targetB
 		TargetBinary:   targetBinary,
 		PreviousBinary: prevPath,
 		DBBackupPath:   dbBackupPath,
+		KeyID:          matchedKeyID,
 		TrustedComment: trustedComment,
 		Verification:   verification,
 		SHA256:         sumHex,

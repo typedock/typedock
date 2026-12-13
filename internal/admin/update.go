@@ -24,7 +24,7 @@ func (h *Handler) registerUpdateRoutes(
 	mux.Handle("POST /admin/settings/update/rollback", requirePerm("settings:manage", h.handleSettingsUpdateRollback))
 }
 
-// resolveUpdateSettings resolves the update manifest URL and trusted minisign keyring
+// resolveUpdateSettings resolves the update manifest URL and trusted hybrid signing keyring
 // strictly from server-side configuration / environment variables / compiled-in keys.
 // Database (site_options) overrides are intentionally ignored so an admin UI or DB compromise
 // cannot redirect self-updates to an attacker-controlled server or replace the signing key.
@@ -89,8 +89,8 @@ func (h *Handler) handleSettingsUpdateGet(w http.ResponseWriter, r *http.Request
 }
 
 func (h *Handler) handleSettingsUpdateConfig(w http.ResponseWriter, r *http.Request) {
-	// For security, update source URL and minisign public keys cannot be modified via the web UI or database.
-	setFlash(w, r, "error", "For security, update source URL and minisign public keys must be configured via server environment variables (UPDATE_MANIFEST_URL, UPDATE_PUBLIC_KEYS) or config.json outside webroot.")
+	// For security, update source URL and hybrid signing public keys cannot be modified via the web UI or database.
+	setFlash(w, r, "error", "For security, update source URL and release signing public keys must be configured via server environment variables (UPDATE_MANIFEST_URL, UPDATE_PUBLIC_KEYS) or config.json outside webroot.")
 	http.Redirect(w, r, core.URL(r.Context(), "/admin/settings/update"), http.StatusFound)
 }
 

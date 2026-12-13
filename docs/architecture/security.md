@@ -6,7 +6,7 @@ TypeDock is built for a world where automated scanners and AI agents continuousl
 
 - Compiled as a single static Go binary (`CGO_ENABLED=0`) with no PHP interpreter, no runtime package manager, and no `eval`-based plugin loader.
 - Upgrading core means replacing one binary and running migrations — no transitive dependency tree to patch on production hosts.
-- Self-updates verify release archives against SHA-256 checksums and multi-key Minisign public keyrings (`UPDATE_PUBLIC_KEYS`) configured strictly via server environment variables or outside-webroot config (never overridable from the database or Admin UI).
+- Self-updates verify `checksums.txt` against a **Pure-Go Hybrid Post-Quantum Signature (`Ed25519 + ML-DSA-65`, NIST FIPS 204)** before downloading release archives, using an embedded official public keyring (`internal/update/release_keyring.json`) with zero-downtime key rotation. Update trust anchors (`UPDATE_MANIFEST_URL`, `UPDATE_PUBLIC_KEYS`) can only be overridden via server environment variables or outside-webroot config — never via the database or Admin UI.
 
 ## 2. Declarative Themes with Zero Code Execution
 
@@ -18,7 +18,7 @@ TypeDock is built for a world where automated scanners and AI agents continuousl
 
 - Drop-in plugins run inside an isolated [`goja`](https://github.com/dop251/goja) ES runtime — never with direct OS, filesystem, or raw SQL access.
 - Every plugin invocation is bounded by a two-layer execution timeout (**200ms** CPU budget + **15s** total wall-clock ceiling) and panic/exception isolation so a faulty plugin cannot crash the host process.
-- Persistent plugin data is isolated per plugin inside the quota-bounded `plugin_kv` store (`ctx.kv`), outbound HTTP requests go through an SSRF-guarded client, undeclared capabilities and core component overrides are blocked, sensitive HTTP response headers are stripped, symlink escapes are rejected, and plugin admin pages render inside sandboxed iframes with configurable CSP (`admin_csp`).
+- Persistent plugin data is isolated per plugin inside the quota-bounded `plugin_kv` store (`ctx.kv`), outbound HTTP requests go through an SSRF-guarded client (negotiating `X25519MLKEM768` FIPS 203 hybrid TLS key exchange by default on Go 1.27), undeclared capabilities and core component overrides are blocked, sensitive HTTP response headers are stripped, symlink escapes are rejected, and plugin admin pages render inside sandboxed iframes with configurable CSP (`admin_csp`).
 
 ## 4. Structured Content AST (No Raw HTML Storage)
 
