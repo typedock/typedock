@@ -50,8 +50,8 @@ func printUsage(w io.Writer) {
 
 Usage:
   tdsign keygen [-label <label>]
-  tdsign sign -in <file> -out <file.sig> [-comment <text>] [-key-file <path>]
-  tdsign verify -in <file> -sig <file.sig> [-pub <tdpk1:...>] [-keyring <path>]
+  tdsign sign -in <file> -out <file.sig> -version <tag> [-comment <text>] [-key-file <path>]
+  tdsign verify -in <file> -sig <file.sig> [-version <tag>] [-pub <tdpk1:...>] [-keyring <path>]
   tdsign check-keyring [-keyring <path>] [-key-file <path>]`); err != nil {
 		return
 	}
@@ -115,13 +115,17 @@ func runSign(args []string, stdout io.Writer) error {
 	fs := flag.NewFlagSet("sign", flag.ContinueOnError)
 	inPath := fs.String("in", "", "Input file to sign (e.g. checksums.txt)")
 	outPath := fs.String("out", "", "Output signature file (defaults to <in>.sig)")
-	comment := fs.String("comment", "", "Optional comment embedded in signature envelope")
+	releaseVersion := fs.String("version", "", "Release version tag bound into signature (e.g. v0.5.0)")
+	comment := fs.String("comment", "", "Optional authenticated comment embedded in signature envelope")
 	keyFile := fs.String("key-file", "", "Optional path to file containing tdsk1:... secret key (defaults to TYPEDOCK_SIGNING_KEY env)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if strings.TrimSpace(*inPath) == "" {
 		return errors.New("-in is required")
+	}
+	if strings.TrimSpace(*releaseVersion) == "" {
+		return errors.New("-version is required (e.g. -version v0.5.0)")
 	}
 	targetOut := strings.TrimSpace(*outPath)
 	if targetOut == "" {
@@ -135,14 +139,15 @@ func runSign(args []string, stdout io.Writer) error {
 	if err != nil {
 		return fmt.Errorf("read input file: %w", err)
 	}
-	sigText, err := update.SignHybrid(priv, data, *comment)
+	sigText, err := update.SignHybrid(priv, data, *releaseVersion, *comment)
 	if err != nil {
 		return err
 	}
 	if err := os.WriteFile(targetOut, []byte(sigText), 0o644); err != nil {
 		return fmt.Errorf("write signature file: %w", err)
 	}
-	_, err = fmt.Fprintf(stdout, "Signed %s -> %s (algorithm=%s key_id=%s)\n", *inPath, targetOut, update.HybridAlgorithm, priv.KeyID)
+	_, err = fmt.Fprintf(stdout, "Signed %s -> %s (algorithm=%s key_id=%s version=%s)\n",
+		*inPath, targetOut, update.HybridAlgorithm, priv.KeyID, strings.TrimSpace(*releaseVersion))
 	return err
 }
 
@@ -169,6 +174,7 @@ func runVerify(args []string, stdout io.Writer) error {
 	fs := flag.NewFlagSet("verify", flag.ContinueOnError)
 	inPath := fs.String("in", "", "Signed file path (e.g. checksums.txt)")
 	sigPath := fs.String("sig", "", "Detached signature file path (defaults to <in>.sig)")
+	wantVersion := fs.String("version", "", "Expected release_version tag (e.g. v0.5.0)")
 	pub := fs.String("pub", "", "Comma/newline-separated tdpk1:... public keys (defaults to keyring)")
 	keyringPath := fs.String("keyring", "", "Optional release_keyring.json path (defaults to embedded keyring)")
 	if err := fs.Parse(args); err != nil {
@@ -202,8 +208,13 @@ func runVerify(args []string, stdout io.Writer) error {
 	if err != nil {
 		return err
 	}
-	_, err = fmt.Fprintf(stdout, "Verified %s (algorithm=%s key_id=%s context=%s signed_at=%s)\n",
-		*inPath, env.Algorithm, keyID, env.Context, env.SignedAt)
+	if strings.TrimSpace(*wantVersion) != "" {
+		if update.NormalizeReleaseVersion(env.ReleaseVersion) != update.NormalizeReleaseVersion(*wantVersion) {
+			return fmt.Errorf("signature release_version %q does not match expected %q", env.ReleaseVersion, strings.TrimSpace(*wantVersion))
+		}
+	}
+	_, err = fmt.Fprintf(stdout, "Verified %s (algorithm=%s key_id=%s version=%s context=%s signed_at=%s)\n",
+		*inPath, env.Algorithm, keyID, env.ReleaseVersion, env.Context, env.SignedAt)
 	return err
 }
 

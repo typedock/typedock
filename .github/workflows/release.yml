@@ -76,9 +76,9 @@ jobs:
         run: |
           : "${TYPEDOCK_SIGNING_KEY:?Missing release environment secret}"
           "$RUNNER_TEMP/tdsign" check-keyring | grep '^SIGNING_MODE=sign '
-          "$RUNNER_TEMP/tdsign" sign -in checksums.txt -comment "typedock $GITHUB_REF_NAME"
+          "$RUNNER_TEMP/tdsign" sign -in checksums.txt -version "$GITHUB_REF_NAME" -comment "typedock $GITHUB_REF_NAME"
       - name: Verify signature before publication
-        run: '"$RUNNER_TEMP/tdsign" verify -in dist/checksums.txt -sig dist/checksums.txt.sig'
+        run: '"$RUNNER_TEMP/tdsign" verify -in dist/checksums.txt -sig dist/checksums.txt.sig -version "$GITHUB_REF_NAME"'
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: release-signature

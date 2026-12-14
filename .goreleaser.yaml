@@ -127,6 +127,8 @@ signs:
       - "${artifact}"
       - "-out"
       - "${signature}"
+      - "-version"
+      - "{{ .Tag }}"
       - "-comment"
       - "typedock {{ .Tag }}"
     output: true

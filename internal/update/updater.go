@@ -136,11 +136,12 @@ type extractedArchive struct {
 // Updater handles single-binary self-updates (GitHub Releases or custom manifest)
 // with SHA-256 verification, hybrid Ed25519+ML-DSA-65 signature verification, automatic backups, and rollback.
 type Updater struct {
-	Config            *core.Config
-	HTTPClient        *http.Client
-	Platform          string // defaults to runtime.GOOS + "/" + runtime.GOARCH
-	AllowInsecureHTTP bool   // tests only; production enforces HTTPS-only downloads
-	AllowDowngrade    bool   // tests only; production refuses same/older versions
+	Config                 *core.Config
+	HTTPClient             *http.Client
+	Platform               string // defaults to runtime.GOOS + "/" + runtime.GOARCH
+	AllowInsecureHTTP      bool   // tests only; production enforces HTTPS-only downloads
+	AllowDowngrade         bool   // tests only; production refuses same/older versions
+	DisableEmbeddedKeyring bool   // tests only; simulates a build without release_keyring.json
 }
 
 func NewUpdater(cfg *core.Config) *Updater {
@@ -320,7 +321,10 @@ func (u *Updater) Apply(ctx context.Context, check *CheckResult, pubKey, targetB
 	if !u.AllowDowngrade && check.LatestVersion != "" && check.CurrentVersion != "" && !isNewerVersion(check.CurrentVersion, check.LatestVersion) {
 		return nil, fmt.Errorf("refusing downgrade or same-version update (%s -> %s)", check.CurrentVersion, check.LatestVersion)
 	}
-	trustedKeys := ResolveTrustedPublicKeys(u.Config, pubKey)
+	trustedKeys, err := resolveTrustedPublicKeys(u.Config, embeddedReleaseKeyringJSON, !u.DisableEmbeddedKeyring, pubKey)
+	if err != nil {
+		return nil, fmt.Errorf("resolve trusted update keyring: %w", err)
+	}
 	if check.Asset.URL == "" {
 		return nil, errors.New("release asset URL is empty")
 	}
@@ -360,6 +364,9 @@ func (u *Updater) Apply(ctx context.Context, check *CheckResult, pubKey, targetB
 			keyID, sigEnv, err := VerifyHybridAny(trustedKeys, sigText, csBytes)
 			if err != nil {
 				return nil, fmt.Errorf("checksums signature verification failed: %w", err)
+			}
+			if err := verifySignedReleaseVersion(sigEnv, check, u.AllowDowngrade); err != nil {
+				return nil, err
 			}
 			matchedKeyID = keyID
 			trustedComment = sigEnv.Comment
@@ -431,6 +438,9 @@ func (u *Updater) Apply(ctx context.Context, check *CheckResult, pubKey, targetB
 		keyID, sigEnv, err := VerifyHybridAny(trustedKeys, sigText, dlBytes)
 		if err != nil {
 			return nil, fmt.Errorf("signature verification failed: %w", err)
+		}
+		if err := verifySignedReleaseVersion(sigEnv, check, u.AllowDowngrade); err != nil {
+			return nil, err
 		}
 		matchedKeyID = keyID
 		trustedComment = sigEnv.Comment
@@ -687,6 +697,28 @@ func (u *Updater) Apply(ctx context.Context, check *CheckResult, pubKey, targetB
 		AssetsUpdated:  assetsUpdated,
 		PluginsUpdated: pluginsToSync,
 	}, nil
+}
+
+// verifySignedReleaseVersion ensures the cryptographically authenticated release_version
+// in sigEnv matches the advertised target release and is not a replay/downgrade.
+func verifySignedReleaseVersion(sigEnv *HybridSignature, check *CheckResult, allowDowngrade bool) error {
+	if sigEnv == nil {
+		return errors.New("missing hybrid signature envelope")
+	}
+	signedVer := strings.TrimSpace(sigEnv.ReleaseVersion)
+	if signedVer == "" {
+		return errors.New("hybrid signature missing authenticated release_version")
+	}
+	if check != nil {
+		wantVer := strings.TrimSpace(check.LatestVersion)
+		if wantVer != "" && NormalizeReleaseVersion(signedVer) != NormalizeReleaseVersion(wantVer) {
+			return fmt.Errorf("signed release_version %q does not match manifest version %q", signedVer, wantVer)
+		}
+		if !allowDowngrade && strings.TrimSpace(check.CurrentVersion) != "" && !isNewerVersion(check.CurrentVersion, signedVer) {
+			return fmt.Errorf("refusing downgrade or same-version signed release (%s -> %s)", check.CurrentVersion, signedVer)
+		}
+	}
+	return nil
 }
 
 // Rollback restores `<targetBinary>.prev` back over `targetBinary` and, when matching

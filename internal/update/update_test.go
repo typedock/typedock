@@ -52,7 +52,11 @@ func TestHybridSignAndVerifyBothAlgorithmsRequired(t *testing.T) {
 	}
 
 	payload := []byte("0123456789abcdef  typedock_0.5.0_linux_amd64.tar.gz\n")
-	sigStr, err := SignHybrid(priv, payload, "typedock v0.5.0")
+	if _, err := SignHybrid(priv, payload, "", "missing version"); err == nil {
+		t.Fatal("expected SignHybrid without release version to fail")
+	}
+
+	sigStr, err := SignHybrid(priv, payload, "v0.5.0", "typedock v0.5.0")
 	if err != nil {
 		t.Fatalf("SignHybrid: %v", err)
 	}
@@ -61,7 +65,7 @@ func TestHybridSignAndVerifyBothAlgorithmsRequired(t *testing.T) {
 	if err != nil {
 		t.Fatalf("VerifyHybrid: %v", err)
 	}
-	if env.Algorithm != HybridAlgorithm || env.Context != ReleaseSignatureContext || env.Comment != "typedock v0.5.0" {
+	if env.Algorithm != HybridAlgorithm || env.Context != ReleaseSignatureContext || env.ReleaseVersion != "v0.5.0" || env.Comment != "typedock v0.5.0" {
 		t.Fatalf("unexpected signature envelope: %+v", env)
 	}
 
@@ -120,6 +124,45 @@ func TestHybridSignAndVerifyBothAlgorithmsRequired(t *testing.T) {
 		t.Fatal("expected context mismatch to fail verification")
 	}
 
+	// Tampered Comment must fail (metadata is cryptographically authenticated)
+	if err := json.Unmarshal([]byte(sigStr), &envCopy); err != nil {
+		t.Fatalf("unmarshal sig: %v", err)
+	}
+	envCopy.Comment = "forged comment"
+	tamperedCommentJSON, err := json.Marshal(envCopy)
+	if err != nil {
+		t.Fatalf("marshal tampered comment: %v", err)
+	}
+	if _, err := VerifyHybrid(pubStr, string(tamperedCommentJSON), payload); err == nil {
+		t.Fatal("expected tampered comment to fail verification")
+	}
+
+	// Tampered SignedAt must fail (metadata is cryptographically authenticated)
+	if err := json.Unmarshal([]byte(sigStr), &envCopy); err != nil {
+		t.Fatalf("unmarshal sig: %v", err)
+	}
+	envCopy.SignedAt = "2099-01-01T00:00:00Z"
+	tamperedTimeJSON, err := json.Marshal(envCopy)
+	if err != nil {
+		t.Fatalf("marshal tampered signed_at: %v", err)
+	}
+	if _, err := VerifyHybrid(pubStr, string(tamperedTimeJSON), payload); err == nil {
+		t.Fatal("expected tampered signed_at to fail verification")
+	}
+
+	// Tampered ReleaseVersion must fail (version binding is cryptographically authenticated)
+	if err := json.Unmarshal([]byte(sigStr), &envCopy); err != nil {
+		t.Fatalf("unmarshal sig: %v", err)
+	}
+	envCopy.ReleaseVersion = "v0.9.9"
+	tamperedVersionJSON, err := json.Marshal(envCopy)
+	if err != nil {
+		t.Fatalf("marshal tampered release_version: %v", err)
+	}
+	if _, err := VerifyHybrid(pubStr, string(tamperedVersionJSON), payload); err == nil {
+		t.Fatal("expected tampered release_version to fail verification")
+	}
+
 	// Wrong public key must fail
 	_, otherPub, err := GenerateHybridKeyPair()
 	if err != nil {
@@ -145,7 +188,7 @@ func TestUpdaterCheckApplyAndRollback(t *testing.T) {
 	newBinary := []byte("ELF-FAKE-TYPEDOCK-NEW-BINARY-v0.5.0")
 	sum := sha256.Sum256(newBinary)
 	sumHex := hex.EncodeToString(sum[:])
-	sigStr, err := SignHybrid(priv, newBinary, "version:0.5.0")
+	sigStr, err := SignHybrid(priv, newBinary, "0.5.0", "version:0.5.0")
 	if err != nil {
 		t.Fatalf("SignHybrid: %v", err)
 	}
@@ -281,12 +324,17 @@ func TestUpdaterGitHubReleaseSignedChecksumsVerifiesBeforeDownload(t *testing.T)
 
 	archiveName := "typedock_0.5.0_linux_amd64.tar.gz"
 	checksumsBody := sumHex + "  " + archiveName + "\n"
-	checksumsSig, err := SignHybrid(priv, []byte(checksumsBody), "typedock v0.5.0")
+	checksumsSig, err := SignHybrid(priv, []byte(checksumsBody), "v0.5.0", "typedock v0.5.0")
 	if err != nil {
 		t.Fatalf("SignHybrid: %v", err)
 	}
+	replayedOldSig, err := SignHybrid(priv, []byte(checksumsBody), "v0.4.0", "typedock v0.4.0")
+	if err != nil {
+		t.Fatalf("SignHybrid replay: %v", err)
+	}
 
 	var serveBadSig atomic.Bool
+	var serveReplayedSig atomic.Bool
 	var omitSig atomic.Bool
 	var archiveDownloads atomic.Int32
 
@@ -315,6 +363,8 @@ func TestUpdaterGitHubReleaseSignedChecksumsVerifiesBeforeDownload(t *testing.T)
 			sigToServe := checksumsSig
 			if serveBadSig.Load() {
 				sigToServe = strings.Replace(sigToServe, "typedock-release-v1", "tampered-context", 1)
+			} else if serveReplayedSig.Load() {
+				sigToServe = replayedOldSig
 			}
 			if _, err := w.Write([]byte(sigToServe)); err != nil {
 				t.Errorf("write sig: %v", err)
@@ -375,8 +425,18 @@ func TestUpdaterGitHubReleaseSignedChecksumsVerifiesBeforeDownload(t *testing.T)
 		t.Fatalf("archive should NOT be downloaded when checksums.txt.sig is invalid (got %d downloads)", archiveDownloads.Load())
 	}
 
-	// 3. Valid checksums.txt.sig verifies both Ed25519+ML-DSA-65 and SHA-256 and applies update
+	// 3. Replaying a validly signed older release (v0.4.0) under a manifest claiming v0.5.0 must fail BEFORE download
 	serveBadSig.Store(false)
+	serveReplayedSig.Store(true)
+	if _, err := upd.Apply(context.Background(), check, "", binPath); err == nil || !strings.Contains(err.Error(), "does not match") {
+		t.Fatalf("expected version mismatch rejection on replayed signature, got: %v", err)
+	}
+	if archiveDownloads.Load() != 0 {
+		t.Fatalf("archive should NOT be downloaded when signed release_version mismatches manifest (got %d downloads)", archiveDownloads.Load())
+	}
+
+	// 4. Valid checksums.txt.sig verifies Ed25519+ML-DSA-65, version binding, and SHA-256 and applies update
+	serveReplayedSig.Store(false)
 	res, err := upd.Apply(context.Background(), check, "", binPath)
 	if err != nil {
 		t.Fatalf("Apply with signed checksums.txt failed: %v", err)
@@ -539,6 +599,7 @@ func TestUpdaterGitHubReleaseTarGzSHA256FallbackAndFullRollback(t *testing.T) {
 	upd := NewUpdater(cfg)
 	upd.HTTPClient = srv.Client()
 	upd.AllowInsecureHTTP = true
+	upd.DisableEmbeddedKeyring = true
 	upd.Platform = "linux/amd64"
 
 	check, err := upd.CheckLatest(context.Background(), "")
@@ -615,6 +676,12 @@ func TestUpdaterGitHubReleaseTarGzSHA256FallbackAndFullRollback(t *testing.T) {
 }
 
 func TestUpdaterAssetFailurePreservesBinaryAndPrev(t *testing.T) {
+	priv, pub, err := GenerateHybridKeyPair()
+	if err != nil {
+		t.Fatalf("GenerateHybridKeyPair: %v", err)
+	}
+	pubStr := pub.FormatPublicKey()
+
 	newBinary := []byte("ELF-FAKE-TYPEDOCK-v0.3.0")
 	archiveBytes := makeTestTarGz(t, map[string][]byte{
 		"typedock":                           newBinary,
@@ -623,6 +690,11 @@ func TestUpdaterAssetFailurePreservesBinaryAndPrev(t *testing.T) {
 	sum := sha256.Sum256(archiveBytes)
 	sumHex := hex.EncodeToString(sum[:])
 	archiveName := "typedock_0.3.0_linux_amd64.tar.gz"
+	checksumsBody := sumHex + "  " + archiveName + "\n"
+	checksumsSig, err := SignHybrid(priv, []byte(checksumsBody), "v0.3.0", "typedock v0.3.0")
+	if err != nil {
+		t.Fatalf("SignHybrid: %v", err)
+	}
 
 	var srv *httptest.Server
 	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -631,6 +703,8 @@ func TestUpdaterAssetFailurePreservesBinaryAndPrev(t *testing.T) {
 			if err := json.NewEncoder(w).Encode(githubRelease{
 				TagName: "v0.3.0",
 				Assets: []githubAsset{
+					{Name: "checksums.txt", BrowserDownloadURL: srv.URL + "/dl/checksums.txt"},
+					{Name: "checksums.txt.sig", BrowserDownloadURL: srv.URL + "/dl/checksums.txt.sig"},
 					{
 						Name:               archiveName,
 						BrowserDownloadURL: srv.URL + "/dl/" + archiveName,
@@ -639,6 +713,14 @@ func TestUpdaterAssetFailurePreservesBinaryAndPrev(t *testing.T) {
 				},
 			}); err != nil {
 				t.Errorf("encode release: %v", err)
+			}
+		case "/dl/checksums.txt":
+			if _, err := w.Write([]byte(checksumsBody)); err != nil {
+				t.Errorf("write checksums: %v", err)
+			}
+		case "/dl/checksums.txt.sig":
+			if _, err := w.Write([]byte(checksumsSig)); err != nil {
+				t.Errorf("write sig: %v", err)
 			}
 		case "/dl/" + archiveName:
 			if _, err := w.Write(archiveBytes); err != nil {
@@ -675,6 +757,7 @@ func TestUpdaterAssetFailurePreservesBinaryAndPrev(t *testing.T) {
 		DataDir:           filepath.Join(tmp, "storage"),
 		PublicDir:         publicDir,
 		UpdateManifestURL: srv.URL + "/releases/latest",
+		UpdatePublicKeys:  []string{pubStr},
 	}
 	upd := NewUpdater(cfg)
 	upd.HTTPClient = srv.Client()
@@ -699,6 +782,12 @@ func TestUpdaterAssetFailurePreservesBinaryAndPrev(t *testing.T) {
 }
 
 func TestUpdaterGitHubReleaseFCGIZipAndChecksumMismatch(t *testing.T) {
+	priv, pub, err := GenerateHybridKeyPair()
+	if err != nil {
+		t.Fatalf("GenerateHybridKeyPair: %v", err)
+	}
+	pubStr := pub.FormatPublicKey()
+
 	newBinary := []byte("ELF-FCGI-NEW-BINARY")
 	zipBytes := makeTestZip(t, map[string][]byte{
 		"app.fcgi":             newBinary,
@@ -709,6 +798,11 @@ func TestUpdaterGitHubReleaseFCGIZipAndChecksumMismatch(t *testing.T) {
 	sumHex := hex.EncodeToString(sum[:])
 
 	archiveName := "typedock-fcgi_0.3.0_linux_amd64.zip"
+	checksumsBody := sumHex + "  " + archiveName + "\n"
+	checksumsSig, err := SignHybrid(priv, []byte(checksumsBody), "v0.3.0", "typedock v0.3.0")
+	if err != nil {
+		t.Fatalf("SignHybrid: %v", err)
+	}
 	serveTampered := false
 
 	var srv *httptest.Server
@@ -718,6 +812,8 @@ func TestUpdaterGitHubReleaseFCGIZipAndChecksumMismatch(t *testing.T) {
 			if err := json.NewEncoder(w).Encode(githubRelease{
 				TagName: "v0.3.0",
 				Assets: []githubAsset{
+					{Name: "checksums.txt", BrowserDownloadURL: srv.URL + "/dl/checksums.txt"},
+					{Name: "checksums.txt.sig", BrowserDownloadURL: srv.URL + "/dl/checksums.txt.sig"},
 					{
 						Name:               archiveName,
 						BrowserDownloadURL: srv.URL + "/dl/" + archiveName,
@@ -726,6 +822,14 @@ func TestUpdaterGitHubReleaseFCGIZipAndChecksumMismatch(t *testing.T) {
 				},
 			}); err != nil {
 				t.Errorf("encode release: %v", err)
+			}
+		case "/dl/checksums.txt":
+			if _, err := w.Write([]byte(checksumsBody)); err != nil {
+				t.Errorf("write checksums: %v", err)
+			}
+		case "/dl/checksums.txt.sig":
+			if _, err := w.Write([]byte(checksumsSig)); err != nil {
+				t.Errorf("write sig: %v", err)
 			}
 		case "/dl/" + archiveName:
 			if serveTampered {
@@ -755,6 +859,7 @@ func TestUpdaterGitHubReleaseFCGIZipAndChecksumMismatch(t *testing.T) {
 		DataDir:           filepath.Join(tmp, "storage"),
 		PublicDir:         tmp, // flat shared-hosting layout: admin/ directly under webroot
 		UpdateManifestURL: srv.URL + "/releases/latest",
+		UpdatePublicKeys:  []string{pubStr},
 	}
 	upd := NewUpdater(cfg)
 	upd.HTTPClient = srv.Client()
@@ -840,11 +945,11 @@ func TestHybridKeyRotationAndUpdaterSecurityGuards(t *testing.T) {
 	pubBStr := pubB.FormatPublicKey()
 
 	payload := []byte("release-payload-v2")
-	sigA, err := SignHybrid(privA, payload, "v2.0.0")
+	sigA, err := SignHybrid(privA, payload, "v2.0.0", "v2.0.0")
 	if err != nil {
 		t.Fatalf("sign A: %v", err)
 	}
-	sigB, err := SignHybrid(privB, payload, "v2.0.0")
+	sigB, err := SignHybrid(privB, payload, "v2.0.0", "v2.0.0")
 	if err != nil {
 		t.Fatalf("sign B: %v", err)
 	}
@@ -860,6 +965,25 @@ func TestHybridKeyRotationAndUpdaterSecurityGuards(t *testing.T) {
 	// After retiring KeyA, only KeyB is accepted
 	if _, _, err := VerifyHybridAny([]string{pubBStr}, sigA, payload); err == nil {
 		t.Fatal("expected retired KeyA signature to be rejected")
+	}
+
+	// Corrupt embedded keyring JSON must fail closed (never downgrade to empty/SHA-256-only)
+	if _, err := resolveTrustedPublicKeys(&core.Config{}, []byte("{corrupt-json"), true); err == nil {
+		t.Fatal("expected corrupt embedded release keyring to fail closed")
+	}
+
+	// Malformed configured UPDATE_PUBLIC_KEYS must fail closed in both ResolveTrustedPublicKeys and Apply
+	badCfg := &core.Config{UpdatePublicKeys: []string{"not-a-valid-hybrid-key"}}
+	if _, err := ResolveTrustedPublicKeys(badCfg); err == nil {
+		t.Fatal("expected invalid configured UPDATE_PUBLIC_KEYS to fail closed")
+	}
+	updBadKey := NewUpdater(badCfg)
+	if _, err := updBadKey.Apply(context.Background(), &CheckResult{
+		CurrentVersion: "0.1.0",
+		LatestVersion:  "0.2.0",
+		Asset:          Asset{URL: "https://example.com/bin", SHA256: strings.Repeat("a", 64)},
+	}, "", filepath.Join(t.TempDir(), "bin")); err == nil || !strings.Contains(err.Error(), "keyring") {
+		t.Fatalf("expected Apply to fail closed on invalid UPDATE_PUBLIC_KEYS, got: %v", err)
 	}
 
 	// Plain HTTP URL must be rejected when AllowInsecureHTTP is false
@@ -887,6 +1011,7 @@ func TestHybridKeyRotationAndUpdaterSecurityGuards(t *testing.T) {
 	updUnv := NewUpdater(&core.Config{})
 	updUnv.HTTPClient = srv.Client()
 	updUnv.AllowInsecureHTTP = true
+	updUnv.DisableEmbeddedKeyring = true
 	if _, err := updUnv.Apply(context.Background(), &CheckResult{
 		CurrentVersion: "0.1.0",
 		LatestVersion:  "0.2.0",

@@ -3,6 +3,7 @@ package admin
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"os"
 	"runtime"
@@ -24,16 +25,19 @@ func (h *Handler) registerUpdateRoutes(
 	mux.Handle("POST /admin/settings/update/rollback", requirePerm("settings:manage", h.handleSettingsUpdateRollback))
 }
 
-// resolveUpdateSettings resolves the update manifest URL and trusted hybrid signing keyring
+// resolveUpdateSettings resolves the update manifest URL and trusted hybrid signinghybrid signing keyring
 // strictly from server-side configuration / environment variables / compiled-in keys.
 // Database (site_options) overrides are intentionally ignored so an admin UI or DB compromise
 // cannot redirect self-updates to an attacker-controlled server or replace the signing key.
-func (h *Handler) resolveUpdateSettings() (manifestURL string, trustedKeys []string) {
+func (h *Handler) resolveUpdateSettings() (manifestURL string, trustedKeys []string, keyringErr error) {
 	if h.Config != nil {
 		manifestURL = strings.TrimSpace(h.Config.UpdateManifestURL)
 	}
-	trustedKeys = update.ResolveTrustedPublicKeys(h.Config)
-	return manifestURL, trustedKeys
+	trustedKeys, keyringErr = update.ResolveTrustedPublicKeys(h.Config)
+	if keyringErr != nil {
+		slog.Error("failed to resolve trusted update keyring", "err", keyringErr)
+	}
+	return manifestURL, trustedKeys, keyringErr
 }
 
 func detectRuntimeMode() (mode string, isDocker bool) {
@@ -49,7 +53,7 @@ func detectRuntimeMode() (mode string, isDocker bool) {
 	return "Standalone HTTP", false
 }
 
-func (h *Handler) updateTemplateData(manifestURL string, trustedKeys []string, checkResult *update.CheckResult) map[string]any {
+func (h *Handler) updateTemplateData(manifestURL string, trustedKeys []string, keyringErr error, checkResult *update.CheckResult) map[string]any {
 	exe, _ := os.Executable()
 	hasPrev := false
 	if exe != "" {
@@ -63,6 +67,10 @@ func (h *Handler) updateTemplateData(manifestURL string, trustedKeys []string, c
 		effectiveSource = update.DefaultManifestURL
 	}
 	keyIDs := update.KeyringIDs(trustedKeys)
+	keyringErrMsg := ""
+	if keyringErr != nil {
+		keyringErrMsg = core.PublicError(h.Config, "invalid or corrupt release keyring (updates blocked)", keyringErr)
+	}
 	data := map[string]any{
 		"current_version":  core.Version,
 		"platform":         runtime.GOOS + "/" + runtime.GOARCH,
@@ -75,6 +83,7 @@ func (h *Handler) updateTemplateData(manifestURL string, trustedKeys []string, c
 		"has_public_keys":  len(trustedKeys) > 0,
 		"keyring_count":    len(trustedKeys),
 		"keyring_ids":      strings.Join(keyIDs, ", "),
+		"keyring_error":    keyringErrMsg,
 		"has_prev_binary":  hasPrev,
 	}
 	if checkResult != nil {
@@ -84,18 +93,18 @@ func (h *Handler) updateTemplateData(manifestURL string, trustedKeys []string, c
 }
 
 func (h *Handler) handleSettingsUpdateGet(w http.ResponseWriter, r *http.Request) {
-	manifestURL, trustedKeys := h.resolveUpdateSettings()
-	h.render(w, r, "settings_update.html", "update", h.updateTemplateData(manifestURL, trustedKeys, nil))
+	manifestURL, trustedKeys, keyringErr := h.resolveUpdateSettings()
+	h.render(w, r, "settings_update.html", "update", h.updateTemplateData(manifestURL, trustedKeys, keyringErr, nil))
 }
 
 func (h *Handler) handleSettingsUpdateConfig(w http.ResponseWriter, r *http.Request) {
-	// For security, update source URL and hybrid signing public keys cannot be modified via the web UI or database.
-	setFlash(w, r, "error", "For security, update source URL and release signing public keys must be configured via server environment variables (UPDATE_MANIFEST_URL, UPDATE_PUBLIC_KEYS) or config.json outside webroot.")
+	// For security, update source URL and hybrid signinghybrid signing public keys cannot be modified via the web UI or database.
+	setFlash(w, r, "error", "For security, update source URL and release signingrelease signing public keys must be configured via server environment variables (UPDATE_MANIFEST_URL, UPDATE_PUBLIC_KEYS) or config.json outside webroot.")
 	http.Redirect(w, r, core.URL(r.Context(), "/admin/settings/update"), http.StatusFound)
 }
 
 func (h *Handler) handleSettingsUpdateCheck(w http.ResponseWriter, r *http.Request) {
-	manifestURL, trustedKeys := h.resolveUpdateSettings()
+	manifestURL, trustedKeys, keyringErr := h.resolveUpdateSettings()
 	upd := update.NewUpdater(h.Config)
 	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
 	defer cancel()
@@ -105,11 +114,16 @@ func (h *Handler) handleSettingsUpdateCheck(w http.ResponseWriter, r *http.Reque
 		http.Redirect(w, r, core.URL(r.Context(), "/admin/settings/update"), http.StatusFound)
 		return
 	}
-	h.render(w, r, "settings_update.html", "update", h.updateTemplateData(manifestURL, trustedKeys, check))
+	h.render(w, r, "settings_update.html", "update", h.updateTemplateData(manifestURL, trustedKeys, keyringErr, check))
 }
 
 func (h *Handler) handleSettingsUpdateApply(w http.ResponseWriter, r *http.Request) {
-	manifestURL, _ := h.resolveUpdateSettings()
+	manifestURL, _, keyringErr := h.resolveUpdateSettings()
+	if keyringErr != nil {
+		setFlash(w, r, "error", "Self-update blocked: "+core.PublicError(h.Config, "invalid or corrupt release keyring", keyringErr))
+		http.Redirect(w, r, core.URL(r.Context(), "/admin/settings/update"), http.StatusFound)
+		return
+	}
 	upd := update.NewUpdater(h.Config)
 	ctx, cancel := context.WithTimeout(r.Context(), 120*time.Second)
 	defer cancel()

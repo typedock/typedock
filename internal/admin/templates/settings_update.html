@@ -19,11 +19,13 @@
         <div><strong>Database Driver:</strong> <code>{{ db_driver }}</code></div>
         <div><strong>Update Source:</strong> <code>{{ effective_source }}</code></div>
         <div>
-            <strong>Trusted Release Keyring (Ed25519 + ML-DSA-65):</strong>
-            {% if has_public_keys %}
+            <strong>Trusted ReleaseRelease Keyring (Ed25519 + ML-DSA-65):</strong>
+            {% if keyring_error %}
+            <span class="text-red-700 font-medium">{{ keyring_error }}</span>
+            {% elif has_public_keys %}
             <code>{{ keyring_count }} key(s) active</code>{% if keyring_ids %} <span class="text-xs text-slate-500">(Key IDs: <code>{{ keyring_ids }}</code>)</span>{% endif %}
             {% else %}
-            <span class="text-amber-700">No signing public key configured (SHA-256 verification required)</span>
+            <span class="text-amber-700">No signingsigning public key configured (SHA-256 verification required)</span>
             {% endif %}
         </div>
         {% if is_docker %}
@@ -54,7 +56,7 @@
         <p class="mt-1 text-xs text-slate-500">
             Artifact: <code>{{ check_result.Asset.Filename }}</code>
             &nbsp;|&nbsp; Verification:
-            {% if has_public_keys %}<code>Ed25519 + ML-DSA-65 (FIPS 204) + SHA-256</code>{% elif check_result.Asset.SHA256 or check_result.Asset.ChecksumURL %}<code>SHA-256 (checksums.txt)</code>{% else %}<code>Blocked (unverified)</code>{% endif %}
+            {% if keyring_error %}<code>Blocked (invalid keyring)</code>{% elif has_public_keys %}<code>Ed25519 + ML-DSA-65Ed25519 + ML-DSA-65 (FIPS 204FIPS 204) + SHA-256</code>{% elif check_result.Asset.SHA256 or check_result.Asset.ChecksumURL %}<code>SHA-256 (checksums.txt)</code>{% else %}<code>Blocked (unverified)</code>{% endif %}
         </p>
         {% endif %}
         {% if check_result.Notes %}
@@ -81,10 +83,10 @@
     </div>
     <div class="card-body text-xs text-slate-600" style="line-height:1.8">
         <p class="mb-2">
-            For security, the update source URL and trusted hybrid signing public keys (<code>Ed25519 + ML-DSA-65</code>) are <strong>read-only in the web UI</strong> and cannot be overridden via the database.
+            For security, the update source URL and trusted hybrid signinghybrid signing public keys (<code>Ed25519 + ML-DSA-65</code>) are <strong>read-only in the web UI</strong> and cannot be overridden via the database.
         </p>
         <p>
-            Official builds embed the TypeDock release keyring. To use a private release mirror or override trusted keys, configure <code>UPDATE_MANIFEST_URL</code> and <code>UPDATE_PUBLIC_KEYS</code> (comma-separated <code>tdpk1:...</code> keys) in your server environment or outside-webroot <code>config.json</code>.
+            OfficialOfficial builds embedbuilds embed the TypeDock release keyring. To use a private release mirrorkeyring. To use a private release mirror or overrideoverride trustedtrusted keys, configure <code>UPDATE_MANIFEST_URL</code> and <code>UPDATE_PUBLIC_KEYS</code> (comma-separated <code>tdpk1:...</code><code>tdpk1:...</code> keys) in your server environment or outside-webroot <code>config.json</code>.
         </p>
     </div>
 </div>

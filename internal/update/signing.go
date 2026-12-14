@@ -5,12 +5,15 @@ import (
 	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/sha512"
 	_ "embed"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -23,7 +26,7 @@ const (
 	HybridAlgorithm = "ed25519+mldsa65"
 
 	// ReleaseSignatureContext provides domain separation for release artifact signatures
-	// (passed natively as the FIPS 204 ML-DSA context and prefixed to the Ed25519 message).
+	// (passed natively as the FIPS 204 ML-DSA context and bound inside the canonical transcript).
 	ReleaseSignatureContext = "typedock-release-v1"
 
 	// PublicKeyPrefix identifies a compact TypeDock v1 hybrid public key string:
@@ -34,7 +37,8 @@ const (
 	//   tdsk1:<16-hex-key-id>:<base64(ed25519Seed(32B) || mldsa65Seed(32B))>
 	SecretKeyPrefix = "tdsk1"
 
-	hybridKeyIDDomain = "typedock-pk-v1\x00"
+	hybridKeyIDDomain   = "typedock-pk-v1\x00"
+	hybridSigTranscript = "typedock-hybrid-sig-v1"
 )
 
 //go:embed release_keyring.json
@@ -80,15 +84,27 @@ type HybridPrivateKey struct {
 }
 
 // HybridSignature is the detached JSON signature envelope written to checksums.txt.sig.
+// All metadata fields (Version, Algorithm, Context, KeyID, ReleaseVersion, SignedAt, Comment)
+// are cryptographically bound into both the Ed25519 and ML-DSA-65 signatures alongside the
+// SHA-512 digest and byte length of the signed payload.
 type HybridSignature struct {
-	Version   int    `json:"version"`
-	Algorithm string `json:"algorithm"`
-	Context   string `json:"context"`
-	KeyID     string `json:"key_id"`
-	SignedAt  string `json:"signed_at,omitempty"`
-	Comment   string `json:"comment,omitempty"`
-	Ed25519   string `json:"ed25519"`
-	MLDSA65   string `json:"mldsa65"`
+	Version        int    `json:"version"`
+	Algorithm      string `json:"algorithm"`
+	Context        string `json:"context"`
+	KeyID          string `json:"key_id"`
+	ReleaseVersion string `json:"release_version"`
+	SignedAt       string `json:"signed_at,omitempty"`
+	Comment        string `json:"comment,omitempty"`
+	Ed25519        string `json:"ed25519"`
+	MLDSA65        string `json:"mldsa65"`
+}
+
+// NormalizeReleaseVersion trims whitespace and a leading "v" prefix so "v0.5.0" and "0.5.0" compare identically.
+func NormalizeReleaseVersion(v string) string {
+	v = strings.TrimSpace(v)
+	v = strings.TrimPrefix(v, "v")
+	v = strings.TrimPrefix(v, "V")
+	return v
 }
 
 func computeHybridKeyID(edPub ed25519.PublicKey, mlPub *mldsa.PublicKey) string {
@@ -101,12 +117,37 @@ func computeHybridKeyID(edPub ed25519.PublicKey, mlPub *mldsa.PublicKey) string 
 	return hex.EncodeToString(sum[:8])
 }
 
-func ed25519DomainMessage(context string, data []byte) []byte {
-	msg := make([]byte, 0, len(context)+1+len(data))
-	msg = append(msg, context...)
-	msg = append(msg, 0)
-	msg = append(msg, data...)
-	return msg
+func appendLengthPrefixedBytes(dst, field []byte) []byte {
+	var lenBuf [4]byte
+	binary.BigEndian.PutUint32(lenBuf[:], uint32(len(field)))
+	dst = append(dst, lenBuf[:]...)
+	return append(dst, field...)
+}
+
+func appendLengthPrefixedString(dst []byte, s string) []byte {
+	return appendLengthPrefixedBytes(dst, []byte(s))
+}
+
+// hybridSigningPayload builds an unambiguous, length-prefixed canonical transcript binding
+// every envelope field (version, algorithm, context, key_id, release_version, signed_at, comment)
+// together with the SHA-512 digest and exact byte length of data.
+func hybridSigningPayload(env *HybridSignature, data []byte) []byte {
+	digest := sha512.Sum512(data)
+	var sizeBuf [8]byte
+	binary.BigEndian.PutUint64(sizeBuf[:], uint64(len(data)))
+
+	buf := make([]byte, 0, 256)
+	buf = appendLengthPrefixedString(buf, hybridSigTranscript)
+	buf = appendLengthPrefixedString(buf, strconv.Itoa(env.Version))
+	buf = appendLengthPrefixedString(buf, env.Algorithm)
+	buf = appendLengthPrefixedString(buf, env.Context)
+	buf = appendLengthPrefixedString(buf, env.KeyID)
+	buf = appendLengthPrefixedString(buf, env.ReleaseVersion)
+	buf = appendLengthPrefixedString(buf, env.SignedAt)
+	buf = appendLengthPrefixedString(buf, env.Comment)
+	buf = appendLengthPrefixedBytes(buf, digest[:])
+	buf = appendLengthPrefixedBytes(buf, sizeBuf[:])
+	return buf
 }
 
 // GenerateHybridKeyPair creates a fresh Ed25519 + ML-DSA-65 signing key pair.
@@ -265,29 +306,36 @@ func ParseHybridPublicKey(text string) (*HybridPublicKey, error) {
 	}, nil
 }
 
-// SignHybrid signs data with both Ed25519 and ML-DSA-65 (FIPS 204) under ReleaseSignatureContext
-// and returns a formatted JSON HybridSignature envelope.
-func SignHybrid(priv *HybridPrivateKey, data []byte, comment string) (string, error) {
+// SignHybrid signs data together with releaseVersion, timestamp, and comment using both
+// Ed25519 and ML-DSA-65 (FIPS 204) under ReleaseSignatureContext and returns a formatted
+// JSON HybridSignature envelope.
+func SignHybrid(priv *HybridPrivateKey, data []byte, releaseVersion, comment string) (string, error) {
 	if priv == nil || len(priv.Ed25519) != ed25519.PrivateKeySize || priv.MLDSA65 == nil {
 		return "", errors.New("invalid hybrid private key")
 	}
-	edSig := ed25519.Sign(priv.Ed25519, ed25519DomainMessage(ReleaseSignatureContext, data))
-	mlSig, err := priv.MLDSA65.Sign(rand.Reader, data, &mldsa.Options{
+	releaseVersion = strings.TrimSpace(releaseVersion)
+	if releaseVersion == "" {
+		return "", errors.New("release version is required for hybrid signature")
+	}
+	env := HybridSignature{
+		Version:        1,
+		Algorithm:      HybridAlgorithm,
+		Context:        ReleaseSignatureContext,
+		KeyID:          priv.KeyID,
+		ReleaseVersion: releaseVersion,
+		SignedAt:       time.Now().UTC().Format(time.RFC3339),
+		Comment:        strings.TrimSpace(comment),
+	}
+	transcript := hybridSigningPayload(&env, data)
+	edSig := ed25519.Sign(priv.Ed25519, transcript)
+	mlSig, err := priv.MLDSA65.Sign(rand.Reader, transcript, &mldsa.Options{
 		Context: ReleaseSignatureContext,
 	})
 	if err != nil {
 		return "", fmt.Errorf("sign with mldsa65: %w", err)
 	}
-	env := HybridSignature{
-		Version:   1,
-		Algorithm: HybridAlgorithm,
-		Context:   ReleaseSignatureContext,
-		KeyID:     priv.KeyID,
-		SignedAt:  time.Now().UTC().Format(time.RFC3339),
-		Comment:   strings.TrimSpace(comment),
-		Ed25519:   base64.StdEncoding.EncodeToString(edSig),
-		MLDSA65:   base64.StdEncoding.EncodeToString(mlSig),
-	}
+	env.Ed25519 = base64.StdEncoding.EncodeToString(edSig)
+	env.MLDSA65 = base64.StdEncoding.EncodeToString(mlSig)
 	b, err := json.MarshalIndent(env, "", "  ")
 	if err != nil {
 		return "", fmt.Errorf("marshal hybrid signature: %w", err)
@@ -317,6 +365,9 @@ func parseHybridSignatureEnvelope(sigText string) (*HybridSignature, []byte, []b
 	if env.KeyID == "" {
 		return nil, nil, nil, errors.New("hybrid signature missing key_id")
 	}
+	if strings.TrimSpace(env.ReleaseVersion) == "" {
+		return nil, nil, nil, errors.New("hybrid signature missing release_version")
+	}
 	edSig, err := base64.StdEncoding.DecodeString(strings.TrimSpace(env.Ed25519))
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("decode ed25519 signature: %w", err)
@@ -341,10 +392,11 @@ func verifyHybridParsed(pk *HybridPublicKey, env *HybridSignature, edSig, mlSig,
 	if pk.KeyID != env.KeyID {
 		return fmt.Errorf("hybrid signature key_id %q does not match public key %q", env.KeyID, pk.KeyID)
 	}
-	if !ed25519.Verify(pk.Ed25519, ed25519DomainMessage(ReleaseSignatureContext, data), edSig) {
+	transcript := hybridSigningPayload(env, data)
+	if !ed25519.Verify(pk.Ed25519, transcript, edSig) {
 		return errors.New("ed25519 signature verification failed")
 	}
-	if err := mldsa.Verify(pk.MLDSA65, data, mlSig, &mldsa.Options{
+	if err := mldsa.Verify(pk.MLDSA65, transcript, mlSig, &mldsa.Options{
 		Context: ReleaseSignatureContext,
 	}); err != nil {
 		return fmt.Errorf("mldsa65 signature verification failed: %w", err)
@@ -353,7 +405,7 @@ func verifyHybridParsed(pk *HybridPublicKey, env *HybridSignature, edSig, mlSig,
 }
 
 // VerifyHybrid verifies a detached HybridSignature envelope against a single `tdpk1:...` public key.
-// Both Ed25519 and ML-DSA-65 signatures MUST pass.
+// Both Ed25519 and ML-DSA-65 signatures MUST pass over the authenticated metadata + payload transcript.
 func VerifyHybrid(pubKeyText, sigText string, data []byte) (*HybridSignature, error) {
 	pk, err := ParseHybridPublicKey(pubKeyText)
 	if err != nil {
@@ -429,7 +481,11 @@ func ParseReleaseKeyring(raw []byte) (*ReleaseKeyring, error) {
 
 // EmbeddedPublicKeys returns the official public keys embedded in release_keyring.json.
 func EmbeddedPublicKeys() ([]string, error) {
-	kr, err := ParseReleaseKeyring(embeddedReleaseKeyringJSON)
+	return embeddedPublicKeysFromJSON(embeddedReleaseKeyringJSON)
+}
+
+func embeddedPublicKeysFromJSON(raw []byte) ([]string, error) {
+	kr, err := ParseReleaseKeyring(raw)
 	if err != nil {
 		return nil, err
 	}
@@ -463,11 +519,28 @@ func SplitPublicKeys(raw string) []string {
 	return keys
 }
 
-// ResolveTrustedPublicKeys builds the effective trusted public keyring with clear precedence:
+func validatePublicKeys(keys []string) error {
+	for i, k := range keys {
+		if _, err := ParseHybridPublicKey(k); err != nil {
+			return fmt.Errorf("invalid trusted public key[%d]: %w", i, err)
+		}
+	}
+	return nil
+}
+
+// ResolveTrustedPublicKeys builds and validates the effective trusted public keyring with
+// strict fail-closed semantics:
 //  1. Explicit call-site override keys (CLI/tests) — when provided, ONLY these are trusted.
 //  2. Server config / environment overrides (UPDATE_PUBLIC_KEYS / UPDATE_PUBLIC_KEY) — when set, ONLY these are trusted.
 //  3. Build-time DefaultPublicKeysCSV + embedded official release_keyring.json.
-func ResolveTrustedPublicKeys(cfg *core.Config, explicitKeys ...string) []string {
+//
+// Any malformed public key or corrupt embedded release_keyring.json returns an error rather
+// than silently downgrading to unsigned SHA-256 verification.
+func ResolveTrustedPublicKeys(cfg *core.Config, explicitKeys ...string) ([]string, error) {
+	return resolveTrustedPublicKeys(cfg, embeddedReleaseKeyringJSON, true, explicitKeys...)
+}
+
+func resolveTrustedPublicKeys(cfg *core.Config, embeddedJSON []byte, includeEmbedded bool, explicitKeys ...string) ([]string, error) {
 	seen := make(map[string]struct{})
 	var out []string
 	add := func(raw string) {
@@ -485,7 +558,10 @@ func ResolveTrustedPublicKeys(cfg *core.Config, explicitKeys ...string) []string
 		add(k)
 	}
 	if len(out) > 0 {
-		return out
+		if err := validatePublicKeys(out); err != nil {
+			return nil, err
+		}
+		return out, nil
 	}
 
 	// 2. Server config / env override
@@ -496,17 +572,27 @@ func ResolveTrustedPublicKeys(cfg *core.Config, explicitKeys ...string) []string
 		add(cfg.UpdatePublicKey)
 	}
 	if len(out) > 0 {
-		return out
+		if err := validatePublicKeys(out); err != nil {
+			return nil, err
+		}
+		return out, nil
 	}
 
 	// 3. Build-time ldflags + embedded official release keyring
 	add(DefaultPublicKeysCSV)
-	if embedded, err := EmbeddedPublicKeys(); err == nil {
+	if includeEmbedded {
+		embedded, err := embeddedPublicKeysFromJSON(embeddedJSON)
+		if err != nil {
+			return nil, fmt.Errorf("load embedded release keyring: %w", err)
+		}
 		for _, k := range embedded {
 			add(k)
 		}
 	}
-	return out
+	if err := validatePublicKeys(out); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 // KeyringIDs returns the parsed key IDs for display in Admin UI / CLI.

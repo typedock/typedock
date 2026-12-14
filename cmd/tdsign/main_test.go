@@ -44,10 +44,17 @@ func TestTDSignKeygenSignVerifyAndCheckKeyring(t *testing.T) {
 	}
 	sigPath := filepath.Join(tmp, "checksums.txt.sig")
 
-	// Sign
+	// Sign without -version must fail
 	out.Reset()
 	errBuf.Reset()
-	if err := run([]string{"sign", "-in", checksumsPath, "-out", sigPath, "-key-file", keyPath, "-comment", "v0.5.0"}, &out, &errBuf); err != nil {
+	if err := run([]string{"sign", "-in", checksumsPath, "-out", sigPath, "-key-file", keyPath}, &out, &errBuf); err == nil {
+		t.Fatal("expected sign without -version to fail")
+	}
+
+	// Sign with -version
+	out.Reset()
+	errBuf.Reset()
+	if err := run([]string{"sign", "-in", checksumsPath, "-out", sigPath, "-key-file", keyPath, "-version", "v0.5.0", "-comment", "typedock v0.5.0"}, &out, &errBuf); err != nil {
 		t.Fatalf("sign failed: %v", err)
 	}
 
@@ -68,13 +75,19 @@ func TestTDSignKeygenSignVerifyAndCheckKeyring(t *testing.T) {
 		t.Fatalf("write keyring: %v", err)
 	}
 
-	// Verify with keyring
+	// Verify with keyring and matching -version (both with and without leading "v")
 	out.Reset()
-	if err := run([]string{"verify", "-in", checksumsPath, "-sig", sigPath, "-keyring", krPath}, &out, &errBuf); err != nil {
+	if err := run([]string{"verify", "-in", checksumsPath, "-sig", sigPath, "-keyring", krPath, "-version", "v0.5.0"}, &out, &errBuf); err != nil {
 		t.Fatalf("verify failed: %v", err)
 	}
-	if !strings.Contains(out.String(), update.HybridAlgorithm) {
-		t.Fatalf("expected algorithm in verify output, got: %s", out.String())
+	if !strings.Contains(out.String(), update.HybridAlgorithm) || !strings.Contains(out.String(), "version=v0.5.0") {
+		t.Fatalf("expected algorithm and version in verify output, got: %s", out.String())
+	}
+
+	// Verify with mismatched -version must fail
+	out.Reset()
+	if err := run([]string{"verify", "-in", checksumsPath, "-sig", sigPath, "-keyring", krPath, "-version", "v0.6.0"}, &out, &errBuf); err == nil {
+		t.Fatal("expected verify with mismatched -version to fail")
 	}
 
 	// check-keyring succeeds when key matches
