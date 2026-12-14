@@ -80,7 +80,7 @@ func runKeygen(args []string, stdout io.Writer) error {
 	_, err = fmt.Fprintf(stdout,
 		"Generated TypeDock hybrid release keypair (%s)\n"+
 			"Key ID: %s\n\n"+
-			"1. Store this SECRET key in GitHub Actions Secret TYPEDOCK_SIGNING_KEY and your password manager:\n"+
+			"1. Store this SECRET key in GitHub Environment (release) secret TYPEDOCK_SIGNING_KEY and your password manager:\n"+
 			"TYPEDOCK_SIGNING_KEY=%s\n\n"+
 			"2. Add this PUBLIC key entry to internal/update/release_keyring.json (under \"keys\"):\n"+
 			"    %s\n",
