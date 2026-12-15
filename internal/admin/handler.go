@@ -1153,6 +1153,21 @@ func (h *Handler) handleMenuEdit(w http.ResponseWriter, r *http.Request) {
 
 	// Preserve any existing menu target outside the initial query limit (or trashed/deleted)
 	// so opening and saving the editor never drops or corrupts existing entity links.
+	appendMissingTarget := func(opts *[]map[string]any, seen map[string]bool, tID, fallback string, lookup func(string) (string, string, bool)) {
+		if seen[tID] {
+			return
+		}
+		seen[tID] = true
+		if title, label, ok := lookup(tID); ok {
+			*opts = append(*opts, map[string]any{"id": tID, "title": title, "label": label})
+			return
+		}
+		fb := strings.TrimSpace(fallback)
+		if fb == "" {
+			fb = tID
+		}
+		*opts = append(*opts, map[string]any{"id": tID, "title": fb, "label": fb + " (" + tID + ")"})
+	}
 	for _, it := range m.Items {
 		tID := strings.TrimSpace(it.TargetID)
 		if tID == "" {
@@ -1160,71 +1175,26 @@ func (h *Handler) handleMenuEdit(w http.ResponseWriter, r *http.Request) {
 		}
 		switch it.TargetType {
 		case "page":
-			if seenPages[tID] {
-				continue
-			}
-			seenPages[tID] = true
-			if p, perr := h.Posts.GetByID(tID); perr == nil && p != nil {
-				pageOpts = append(pageOpts, map[string]any{
-					"id":    p.ID,
-					"title": p.Title,
-					"label": p.Title + " (/" + p.Slug + ")",
-				})
-			} else {
-				fb := strings.TrimSpace(it.Label)
-				if fb == "" {
-					fb = tID
+			appendMissingTarget(&pageOpts, seenPages, tID, it.Label, func(id string) (string, string, bool) {
+				if p, perr := h.Posts.GetByID(id); perr == nil && p != nil {
+					return p.Title, p.Title + " (/" + p.Slug + ")", true
 				}
-				pageOpts = append(pageOpts, map[string]any{
-					"id":    tID,
-					"title": fb,
-					"label": fb + " (" + tID + ")",
-				})
-			}
+				return "", "", false
+			})
 		case "post":
-			if seenPosts[tID] {
-				continue
-			}
-			seenPosts[tID] = true
-			if p, perr := h.Posts.GetByID(tID); perr == nil && p != nil {
-				postOpts = append(postOpts, map[string]any{
-					"id":    p.ID,
-					"title": p.Title,
-					"label": p.Title,
-				})
-			} else {
-				fb := strings.TrimSpace(it.Label)
-				if fb == "" {
-					fb = tID
+			appendMissingTarget(&postOpts, seenPosts, tID, it.Label, func(id string) (string, string, bool) {
+				if p, perr := h.Posts.GetByID(id); perr == nil && p != nil {
+					return p.Title, p.Title, true
 				}
-				postOpts = append(postOpts, map[string]any{
-					"id":    tID,
-					"title": fb,
-					"label": fb + " (" + tID + ")",
-				})
-			}
+				return "", "", false
+			})
 		case "category":
-			if seenCats[tID] {
-				continue
-			}
-			seenCats[tID] = true
-			if c, cerr := h.Categories.GetByID(tID); cerr == nil && c != nil {
-				catOpts = append(catOpts, map[string]any{
-					"id":    c.ID,
-					"title": c.Name,
-					"label": c.Name + " (/" + c.Slug + ")",
-				})
-			} else {
-				fb := strings.TrimSpace(it.Label)
-				if fb == "" {
-					fb = tID
+			appendMissingTarget(&catOpts, seenCats, tID, it.Label, func(id string) (string, string, bool) {
+				if c, cerr := h.Categories.GetByID(id); cerr == nil && c != nil {
+					return c.Name, c.Name + " (/" + c.Slug + ")", true
 				}
-				catOpts = append(catOpts, map[string]any{
-					"id":    tID,
-					"title": fb,
-					"label": fb + " (" + tID + ")",
-				})
-			}
+				return "", "", false
+			})
 		}
 	}
 
