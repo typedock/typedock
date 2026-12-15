@@ -2,6 +2,7 @@ package component
 
 import (
 	"fmt"
+	"net/http"
 	"sort"
 	"strings"
 	"sync"
@@ -23,6 +24,8 @@ type RenderContext struct {
 	PostPermalinkMode string
 	CurrentPath       string
 	Query             string
+	Request           *http.Request
+	AllowGated        bool             // True when reader is authorized (or editor preview) to view content past reader_gate
 	JSONLD            []map[string]any // Per-request Schema.org JSON-LD nodes contributed by rendered components
 }
 

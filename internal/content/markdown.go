@@ -6,9 +6,15 @@ import (
 	"strings"
 )
 
-// RenderPostMarkdown generates a clean Markdown representation with YAML frontmatter
-// for TypeDock's /{postsSlug}/{slug}.md endpoint.
+// RenderPostMarkdown generates a clean public Markdown representation (stopping at reader_gate)
+// with YAML frontmatter for TypeDock's /{postsSlug}/{slug}.md endpoint.
 func RenderPostMarkdown(post *Post) string {
+	return RenderPostMarkdownWithOptions(post, false)
+}
+
+// RenderPostMarkdownWithOptions generates Markdown with YAML frontmatter; when allowGated is false,
+// content after reader_gate is omitted.
+func RenderPostMarkdownWithOptions(post *Post, allowGated bool) string {
 	var b strings.Builder
 	b.WriteString("---\n")
 	b.WriteString("title: " + yamlQuote(post.Title) + "\n")
@@ -41,8 +47,8 @@ func RenderPostMarkdown(post *Post) string {
 	b.WriteString("---\n\n")
 	b.WriteString("# " + post.Title + "\n\n")
 
-	bodyMD := TiptapToMarkdown(post.Body)
-	if bodyMD == "" && post.BodyMarkdown != "" {
+	bodyMD := TiptapToMarkdownWithOptions(post.Body, allowGated)
+	if bodyMD == "" && post.BodyMarkdown != "" && (allowGated || !HasReaderGate(post.Body)) {
 		bodyMD = post.BodyMarkdown
 	}
 	b.WriteString(strings.TrimSpace(bodyMD))
@@ -50,8 +56,14 @@ func RenderPostMarkdown(post *Post) string {
 	return b.String()
 }
 
-// TiptapToMarkdown converts a Tiptap JSON document into Markdown.
+// TiptapToMarkdown converts a Tiptap JSON document into public Markdown (stopping at reader_gate).
 func TiptapToMarkdown(raw string) string {
+	return TiptapToMarkdownWithOptions(raw, false)
+}
+
+// TiptapToMarkdownWithOptions converts a Tiptap JSON document into Markdown.
+// When allowGated is false, output stops at the first reader_gate block.
+func TiptapToMarkdownWithOptions(raw string, allowGated bool) string {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
 		return ""
@@ -63,24 +75,30 @@ func TiptapToMarkdown(raw string) string {
 	if strVal(doc["type"]) != "doc" {
 		return ""
 	}
-	return strings.TrimSpace(renderMDNodes(sliceVal(doc["content"]), ""))
+	return strings.TrimSpace(renderMDNodes(sliceVal(doc["content"]), "", allowGated))
 }
 
-func renderMDNodes(nodes []any, indent string) string {
+func renderMDNodes(nodes []any, indent string, allowGated bool) string {
 	var blocks []string
 	for _, n := range nodes {
 		m, ok := n.(map[string]any)
 		if !ok {
 			continue
 		}
-		if s := renderMDNode(m, indent); s != "" {
+		if isReaderGateNode(m) {
+			if !allowGated {
+				break
+			}
+			continue
+		}
+		if s := renderMDNode(m, indent, allowGated); s != "" {
 			blocks = append(blocks, s)
 		}
 	}
 	return strings.Join(blocks, "\n\n")
 }
 
-func renderMDNode(node map[string]any, indent string) string {
+func renderMDNode(node map[string]any, indent string, allowGated bool) string {
 	switch strVal(node["type"]) {
 	case "heading":
 		level := intVal(mapVal(node["attrs"])["level"], 2)
@@ -94,7 +112,7 @@ func renderMDNode(node map[string]any, indent string) string {
 		var lines []string
 		for _, item := range sliceVal(node["content"]) {
 			if im, ok := item.(map[string]any); ok {
-				lines = append(lines, indent+"- "+strings.TrimSpace(renderMDNodes(sliceVal(im["content"]), indent+"  ")))
+				lines = append(lines, indent+"- "+strings.TrimSpace(renderMDNodes(sliceVal(im["content"]), indent+"  ", allowGated)))
 			}
 		}
 		return strings.Join(lines, "\n")
@@ -102,12 +120,12 @@ func renderMDNode(node map[string]any, indent string) string {
 		var lines []string
 		for i, item := range sliceVal(node["content"]) {
 			if im, ok := item.(map[string]any); ok {
-				lines = append(lines, fmt.Sprintf("%s%d. %s", indent, i+1, strings.TrimSpace(renderMDNodes(sliceVal(im["content"]), indent+"   "))))
+				lines = append(lines, fmt.Sprintf("%s%d. %s", indent, i+1, strings.TrimSpace(renderMDNodes(sliceVal(im["content"]), indent+"   ", allowGated))))
 			}
 		}
 		return strings.Join(lines, "\n")
 	case "blockquote":
-		inner := renderMDNodes(sliceVal(node["content"]), "")
+		inner := renderMDNodes(sliceVal(node["content"]), "", allowGated)
 		var lines []string
 		for _, line := range strings.Split(inner, "\n") {
 			lines = append(lines, "> "+line)
@@ -141,13 +159,13 @@ func renderMDNode(node map[string]any, indent string) string {
 		}
 		return fmt.Sprintf("<%s>", u)
 	case "table":
-		return renderMDTable(node)
+		return renderMDTable(node, allowGated)
 	default:
-		return renderMDNodes(sliceVal(node["content"]), indent)
+		return renderMDNodes(sliceVal(node["content"]), indent, allowGated)
 	}
 }
 
-func renderMDTable(node map[string]any) string {
+func renderMDTable(node map[string]any, allowGated bool) string {
 	rows := sliceVal(node["content"])
 	if len(rows) == 0 {
 		return ""
@@ -162,7 +180,7 @@ func renderMDTable(node map[string]any) string {
 		var cells []string
 		for _, c := range sliceVal(rm["content"]) {
 			if cm, ok := c.(map[string]any); ok {
-				txt := strings.TrimSpace(renderMDNodes(sliceVal(cm["content"]), ""))
+				txt := strings.TrimSpace(renderMDNodes(sliceVal(cm["content"]), "", allowGated))
 				txt = strings.ReplaceAll(txt, "\n\n", "<br>")
 				txt = strings.ReplaceAll(txt, "  \n", "<br>")
 				txt = strings.ReplaceAll(txt, "\n", " ")

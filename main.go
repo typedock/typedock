@@ -34,6 +34,7 @@ import (
 	"github.com/typedock/typedock/internal/plugin"
 	"github.com/typedock/typedock/internal/plugin/native"
 	"github.com/typedock/typedock/internal/queue"
+	"github.com/typedock/typedock/internal/reader"
 	"github.com/typedock/typedock/internal/seo"
 	"github.com/typedock/typedock/internal/theme"
 	"github.com/typedock/typedock/internal/update"
@@ -301,6 +302,10 @@ func buildApp(
 	authSvc.SetEncryptionKey(cfg.AppKey)
 	mediaSvc := media.NewService(database, cfg.UploadsDir(), cfg.UploadMaxBytes)
 	slotSvc := component.NewSlotService(database)
+	readerScopeSvc := reader.NewScopeService(database)
+	readerPassMgr := reader.NewPassManager(cfg.SessionSecret)
+	readerSvc := reader.NewService(readerScopeSvc, readerPassMgr, postSvc, logger)
+	readerSvc.SiteLanguage = func() string { return siteSvc.Info().Language }
 
 	queueSvc := queue.New(database, logger)
 	queueSvc.RegisterDefaults(postSvc, authSvc)
@@ -311,12 +316,13 @@ func buildApp(
 
 	compRegistry := component.NewRegistry()
 	component.RegisterCoreComponents(compRegistry, component.ProviderDeps{
-		Posts:      postSvc,
-		Categories: catSvc,
-		Tags:       tagSvc,
-		Menus:      menuSvc,
-		Users:      authSvc,
-		Site:       siteSvc,
+		Posts:            postSvc,
+		Categories:       catSvc,
+		Tags:             tagSvc,
+		Menus:            menuSvc,
+		Users:            authSvc,
+		Site:             siteSvc,
+		RenderReaderGate: readerSvc.RenderGateHTML,
 	})
 	cacheStore := cache.NewStore(filepath.Join(cfg.DataDir, "cache"))
 	extClient := core.NewSafeHTTPClient(10 * time.Second)
@@ -344,12 +350,18 @@ func buildApp(
 	}
 	extSvc.RegisterComponent(compRegistry)
 	compRenderer := component.NewRenderer(compRegistry, slotSvc, themeEngine)
+	readerSvc.RenderFormBlock = func(formSlug string) (string, error) {
+		return compRenderer.Render("form", map[string]any{"name": formSlug, "slug": formSlug}, &component.RenderContext{
+			BasePath: cfg.AppBasePath,
+		})
+	}
 
 	mailSvc := mail.NewService(siteSvc, cfg.AppKey)
 	pluginMgr := plugin.NewManager(cfg, database, siteSvc, postSvc, catSvc, tagSvc, mediaSvc, compRegistry, logger)
 	pluginMgr.BindMailProvider(mailSvc)
 	pluginMgr.BindExternalService(extSvc)
 	pluginMgr.BindQueue(queueSvc)
+	pluginMgr.BindReaderService(readerSvc)
 	queueSvc.ExternalRefresh = extSvc.RefreshDueSources
 	pluginMgr.ListThemeSlots = func() []plugin.ThemeSlotOption {
 		m, err := themeLoader.Active()
@@ -385,6 +397,7 @@ func buildApp(
 		Components:     compRegistry,
 		Slots:          slotSvc,
 		Plugins:        pluginMgr,
+		Reader:         readerSvc,
 		External:       extSvc,
 		Embeds:         embedSvc,
 		EmbedLoader:    embedLoader,
@@ -412,6 +425,7 @@ func buildApp(
 		Components: compRenderer,
 		SEO:        seoSvc,
 		External:   extSvc,
+		Reader:     readerSvc,
 	}
 
 	mux := http.NewServeMux()
@@ -452,6 +466,7 @@ func buildApp(
 	adminHandler.Register(mux)
 	seoSvc.Register(mux)
 	embedHandler.Register(mux)
+	readerSvc.Register(mux)
 	frontendHandler.Register(mux)
 
 	var handler http.Handler = mux

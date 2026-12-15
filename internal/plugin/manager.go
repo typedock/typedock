@@ -25,6 +25,7 @@ import (
 	"github.com/typedock/typedock/internal/mail"
 	"github.com/typedock/typedock/internal/media"
 	"github.com/typedock/typedock/internal/queue"
+	"github.com/typedock/typedock/internal/reader"
 )
 
 const enabledPluginsOptionKey = "plugins.enabled"
@@ -117,6 +118,7 @@ type Manager struct {
 	Mail           *mail.Service
 	External       *external.Service
 	Queue          *queue.Queue
+	Reader         *reader.Service
 	ListThemeSlots func() []ThemeSlotOption
 	Cache          *Cache
 	Logger         *slog.Logger
@@ -131,6 +133,7 @@ type Manager struct {
 	redirects             []registeredRedirect
 	pluginCompKeys        map[string][]string
 	pluginSourceProviders map[string][]string
+	pluginReaderResolvers []string
 	capabilities          map[string]registeredCapability
 	eventListeners        map[string][]registeredEventListener
 
@@ -307,6 +310,7 @@ func (m *Manager) BootAll() {
 			claimedProvides[cap] = slug
 		}
 	}
+	m.registerCoreReaderListeners()
 }
 
 func (m *Manager) resetRuntimeState() {
@@ -331,7 +335,9 @@ func (m *Manager) resetRuntimeState() {
 	m.adminMenus = nil
 	m.redirects = nil
 	m.pluginCompKeys = make(map[string][]string)
+	readerResolvers := append([]string(nil), m.pluginReaderResolvers...)
 	m.pluginSourceProviders = make(map[string][]string)
+	m.pluginReaderResolvers = nil
 	m.capabilities = make(map[string]registeredCapability)
 	m.eventListeners = make(map[string][]registeredEventListener)
 	m.mu.Unlock()
@@ -346,6 +352,11 @@ func (m *Manager) resetRuntimeState() {
 			for _, k := range keys {
 				_ = m.External.UnregisterProvider(slug, k)
 			}
+		}
+	}
+	if m.Reader != nil {
+		for _, slug := range readerResolvers {
+			m.Reader.UnregisterResolversForPlugin(slug)
 		}
 	}
 }

@@ -1244,6 +1244,8 @@ func (rt *JSRuntime) buildContextObject() *goja.Object {
 		return map[string]any{"ok": true, "id": jobID}
 	})
 
+	rt.registerReaderAPIs(obj, slug)
+
 	return obj
 }
 
@@ -1375,8 +1377,12 @@ func (rt *JSRuntime) wrapHTTPCallable(fn goja.Callable, isAdmin bool) RouteHandl
 		if r.MultipartForm != nil {
 			defer func() { _ = r.MultipartForm.RemoveAll() }()
 		}
+		callCtx := r.Context()
+		if !isAdmin {
+			callCtx = withHTTPContext(callCtx, w, r)
+		}
 		var outVal goja.Value
-		err := rt.withBudgetsContext(r.Context(), rt.timeout, rt.maxWall, func() error {
+		err := rt.withBudgetsContext(callCtx, rt.timeout, rt.maxWall, func() error {
 			var callErr error
 			outVal, callErr = fn(goja.Undefined(), rt.vm.ToValue(reqMap))
 			return callErr

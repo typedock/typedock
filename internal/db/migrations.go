@@ -616,6 +616,29 @@ func allMigrations() []Migration {
 			Name:    "MigrateLegacyPluginTablesToKV",
 			Fn:      migrateLegacyPluginTablesToKV,
 		},
+		{
+			Version: "20240001000030",
+			Name:    "CreateReaderScopesAndPostGateMetadata",
+			SQL: []string{
+				`CREATE TABLE reader_scopes (
+					id VARCHAR(36) PRIMARY KEY,
+					name VARCHAR(255) NOT NULL,
+					scope VARCHAR(160) NOT NULL,
+					unlock_type VARCHAR(32) NOT NULL DEFAULT 'passcode',
+					passcode_hash VARCHAR(255) NOT NULL DEFAULT '',
+					passcode_ver VARCHAR(32) NOT NULL DEFAULT '',
+					form_slug VARCHAR(120) NOT NULL DEFAULT '',
+					cta_label VARCHAR(255) NOT NULL DEFAULT '',
+					cta_url VARCHAR(1024) NOT NULL DEFAULT '',
+					ttl_seconds INTEGER NOT NULL DEFAULT 2592000,
+					created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+					updated_at DATETIME NOT NULL
+				)`,
+				`CREATE UNIQUE INDEX ux_reader_scopes_scope ON reader_scopes (scope)`,
+				`ALTER TABLE posts ADD COLUMN has_reader_gate INTEGER NOT NULL DEFAULT 0`,
+				`ALTER TABLE posts ADD COLUMN public_text TEXT NULL`,
+			},
+		},
 	}
 }
 

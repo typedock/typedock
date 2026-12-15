@@ -37,9 +37,12 @@
                         {% endif %}
                     </td>
                     <td>
-                        {% if item.Manifest.Provides %}
+                        {% if item.Manifest.Provides or item.Manifest.ReaderScopes %}
                             {% for cap in item.Manifest.Provides %}
                                 <span class="badge">{{ cap }}</span>
+                            {% endfor %}
+                            {% for sc in item.Manifest.ReaderScopes %}
+                                <span class="badge badge-info" title="Allowed reader_scopes">scope: {{ sc }}</span>
                             {% endfor %}
                         {% else %}
                             <span class="text-xs text-slate-400">&mdash;</span>
@@ -112,9 +115,12 @@
                         {% endif %}
                     </td>
                     <td>
-                        {% if item.Manifest.Provides %}
+                        {% if item.Manifest.Provides or item.Manifest.ReaderScopes %}
                             {% for cap in item.Manifest.Provides %}
                                 <span class="badge">{{ cap }}</span>
+                            {% endfor %}
+                            {% for sc in item.Manifest.ReaderScopes %}
+                                <span class="badge badge-info" title="Allowed reader_scopes">scope: {{ sc }}</span>
                             {% endfor %}
                         {% else %}
                             <span class="text-xs text-slate-400">&mdash;</span>
