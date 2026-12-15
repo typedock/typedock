@@ -6,6 +6,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-15
+
+### Added
+- **Pure-Go Hybrid PQC Release Signing (`Ed25519 + ML-DSA-65`)** (#18, `internal/update/signing.go`, `cmd/tdsign/`, `.github/workflows/release.yml`): Replaced Minisign with standard-library hybrid Ed25519 + ML-DSA-65 (`crypto/ed25519` + `crypto/mldsa`) release signing, registered the official 2026 release public key, bound version and signature metadata into signed payloads, enforced fail-closed keyring loading, and isolated build, signing (`environment: release`), and publication into separate GitHub Actions jobs pinned to full commit SHAs.
+- **External Source Live Draft Testing & Mapping Diagnostics** (#27, `internal/external/test_draft.go`, `internal/external/providers.go`, `internal/admin/external_sources.go`): Added pre-save connection testing directly beside Save/Cancel on the External Source form (with in-memory-only credential isolation and `ClearCredentials` precedence matching `Service.Update`), clearer `items, data.items` placeholder and credential/field-mapping hints, and structured JSON path / response format diagnostics (`ErrResponseFormat`).
+- **Dynamic Slot Component Forms** (#27, `internal/admin/templates/slots_index.html`, `internal/admin/ui_helpers.go`, `internal/admin/handler.go`): Rendered schema-driven form controls (`text`, `number`, `boolean`, `select`, `textarea`, plus interactive link rows for `link_list`) on `/admin/slots` with live menu locations enriched for the `menu` component and a collapsible "Advanced: Edit JSON directly" panel synced bidirectionally.
+- **Structured Menu Editor & Editor `+` Block Inserter** (#27, `internal/admin/templates/menus_edit.html`, `admin/src/editor/ui/slash-menu.js`): Upgraded the Menu editor to support theme location selection (+ custom keys), entity targets (`page`, `post`, `category` by ID + `url`, preserving targets outside query limits), parent-with-children group reordering, and parent/child indentation; added a persistent `+` block inserter button on empty editor paragraphs and localized editor placeholders/labels.
+- **Media Library Search & Detail Modal** (#27, `internal/admin/templates/media_index.html`, `internal/admin/templates.go`): Added filename search (`?q=`), human-readable byte sizes, extension-preserving middle filename truncation, 1-click Copy URL, and a native `<dialog>` detail modal.
+
+### Changed
+- **Admin Lists, Dashboard Alert & Japanese Localization** (#27, `internal/admin/templates/`, `internal/admin/i18n.go`): Fixed `.alert` flex layout on the Dashboard security notice, updated Posts/Pages lists with localized statuses (`公開`), non-breaking date/time formatting, quiet slugs under titles, direct View/Preview actions, `⋯` Trash menu, and subtle hierarchical page indentation, and unified remaining hardcoded English admin UI labels under symmetrical `en`/`ja` translations.
+- **Documentation Refresh** (`docs/`, `README.md`): Updated plugin, AI, configuration, deployment, and security documentation for `v0.4.x`.
+
 ## [0.4.0] - 2026-12-12
 
 ### Added
