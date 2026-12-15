@@ -38,7 +38,16 @@ function parseInitialContent(raw) {
   return EMPTY_DOC
 }
 
-export function createEditor(element, { content, onUpdate } = {}) {
+export function createEditor(element, { content, onUpdate, placeholder, addBlockLabel } = {}) {
+  const effectivePlaceholder =
+    placeholder ||
+    element?.dataset?.placeholder ||
+    'Write something… (+ or / for blocks)'
+  const effectiveAddBlockLabel =
+    addBlockLabel ||
+    element?.dataset?.addBlockLabel ||
+    'Add block'
+
   const editor = new Editor({
     element,
     extensions: [
@@ -55,7 +64,7 @@ export function createEditor(element, { content, onUpdate } = {}) {
         protocols: ['http', 'https', 'mailto'],
       }),
       Placeholder.configure({
-        placeholder: 'Write something… (press / for blocks)',
+        placeholder: effectivePlaceholder,
       }),
       CharacterCount,
       Typography,
@@ -126,7 +135,7 @@ export function createEditor(element, { content, onUpdate } = {}) {
 
   FloatingToolbar.init(editor)
   TableToolbar.init(editor)
-  SlashMenu.init(editor)
+  SlashMenu.init(editor, { addBlockLabel: effectiveAddBlockLabel })
   return editor
 }
 

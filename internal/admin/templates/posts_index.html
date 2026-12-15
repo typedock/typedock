@@ -2,6 +2,38 @@
 {% block title %}{% if active_nav == 'pages' %}{{ t('nav.pages') }}{% else %}{{ t('nav.posts') }}{% endif %}{% endblock %}
 {% block page_title %}{% if active_nav == 'pages' %}{{ t('nav.pages') }}{% else %}{{ t('nav.posts') }}{% endif %}{% endblock %}
 {% block content %}
+<style>
+.row-more { display: inline-block; position: relative; }
+.row-more > summary { list-style: none; cursor: pointer; }
+.row-more > summary::-webkit-details-marker { display: none; }
+.row-more-menu {
+    position: absolute;
+    right: 0;
+    top: calc(100% + 4px);
+    min-width: 120px;
+    background: #fff;
+    border: 1px solid #e2e8f0;
+    border-radius: 6px;
+    box-shadow: 0 8px 20px rgba(15, 23, 42, 0.12);
+    padding: 4px;
+    z-index: 30;
+    text-align: left;
+}
+.row-more-menu button {
+    display: block;
+    width: 100%;
+    text-align: left;
+    background: transparent;
+    border: 0;
+    padding: 6px 10px;
+    border-radius: 4px;
+    font-size: .82rem;
+    color: #b91c1c;
+    cursor: pointer;
+}
+.row-more-menu button:hover { background: #fef2f2; }
+</style>
+
 <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:1rem;gap:1rem;flex-wrap:wrap">
     <div style="display:flex;gap:.5rem;align-items:center;flex-wrap:wrap">
         <a href="{{ base_list_url }}" class="btn btn-sm {% if status_filter == '' %}btn-primary{% else %}btn-secondary{% endif %}">{{ t('list.all') }}</a>
@@ -20,28 +52,42 @@
     </div>
 </div>
 
-<div class="card" style="padding:0;overflow:hidden">
+<div class="card" style="padding:0;overflow:visible">
     <table class="data-table" style="width:100%">
         <thead>
             <tr>
                 <th>{{ t('list.col.title') }}</th>
-                <th>{{ t('list.col.slug') }}</th>
-                <th>{{ t('list.col.status') }}</th>
-                <th>{{ t('list.col.author') }}</th>
-                <th>{{ t('list.col.updated') }}</th>
-                <th style="text-align:right">{{ t('list.col.actions') }}</th>
+                <th style="white-space:nowrap">{{ t('list.col.status') }}</th>
+                <th style="white-space:nowrap">{{ t('list.col.author') }}</th>
+                <th style="white-space:nowrap">{{ t('list.col.updated') }}</th>
+                <th style="text-align:right;white-space:nowrap">{{ t('list.col.actions') }}</th>
             </tr>
         </thead>
         <tbody>
         {% for p in posts %}
             <tr>
-                <td><a href="{{ url('/admin/posts/' + p.ID + '/edit') }}"><strong>{{ p.Title }}</strong></a></td>
-                <td><code>{{ p.Slug }}</code></td>
-                <td><span class="badge">{{ p.Status }}</span></td>
-                <td>{{ p.AuthorName }}</td>
-                <td>{{ format_time(p.UpdatedAt) }}</td>
+                <td>
+                    <div style="{% if p.IndentPx > 0 %}padding-left:{{ p.IndentPx }}px;{% endif %}">
+                        <div style="display:flex;align-items:baseline;gap:.35rem">
+                            {% if p.Depth > 0 %}<span aria-hidden="true" style="color:#94a3b8;font-size:.82rem;flex-shrink:0">└</span>{% endif %}
+                            <a href="{{ url('/admin/posts/' + p.ID + '/edit') }}"><strong>{{ p.Title }}</strong></a>
+                        </div>
+                        <div style="font-size:.76rem;color:#64748b;margin-top:2px;{% if p.Depth > 0 %}padding-left:1.1rem;{% endif %}">
+                            {% if p.ParentTitle %}<span style="color:#94a3b8">{{ p.ParentTitle }} / </span>{% endif %}<code style="font-size:.74rem;color:#64748b;background:transparent;padding:0">{{ p.PublicPath|default:p.Slug }}</code>
+                        </div>
+                    </div>
+                </td>
+                <td style="white-space:nowrap"><span class="badge">{{ status_label(p.Status) }}</span></td>
+                <td style="white-space:nowrap">{{ p.AuthorName }}</td>
+                <td>
+                    <span style="white-space:nowrap">{{ format_date(p.UpdatedAt) }}</span>
+                    <span style="white-space:nowrap;color:#64748b">{{ format_clock(p.UpdatedAt) }}</span>
+                </td>
                 <td style="text-align:right;white-space:nowrap">
                     <a href="{{ url('/admin/posts/' + p.ID + '/edit') }}" class="btn btn-secondary btn-sm">{{ t('list.edit') }}</a>
+                    {% if p.ViewURL %}
+                    <a href="{{ p.ViewURL }}" target="_blank" rel="noopener" class="btn btn-ghost btn-sm">{% if p.IsPreview %}{{ t('list.preview') }}{% else %}{{ t('list.view') }}{% endif %}</a>
+                    {% endif %}
                     {% if p.Status == "trash" %}
                         <form method="post" action="{{ url('/admin/posts/' + p.ID + '/restore') }}" style="display:inline">
                             <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
@@ -52,17 +98,29 @@
                             <button type="submit" class="btn btn-danger btn-sm">{{ t('list.delete') }}</button>
                         </form>
                     {% else %}
-                        <form method="post" action="{{ url('/admin/posts/' + p.ID + '/trash') }}" style="display:inline">
-                            <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
-                            <button type="submit" class="btn btn-ghost btn-sm">{{ t('list.trash_btn') }}</button>
-                        </form>
+                        <details class="row-more">
+                            <summary class="btn btn-ghost btn-sm" aria-label="{{ t('list.more_actions') }}" title="{{ t('list.more_actions') }}" style="padding-inline:8px">⋯</summary>
+                            <div class="row-more-menu">
+                                <form method="post" action="{{ url('/admin/posts/' + p.ID + '/trash') }}">
+                                    <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
+                                    <button type="submit">{{ t('list.trash_btn') }}</button>
+                                </form>
+                            </div>
+                        </details>
                     {% endif %}
                 </td>
             </tr>
         {% empty %}
-            <tr><td colspan="6" style="text-align:center;color:#64748b;padding:2rem">{{ t('list.empty') }}</td></tr>
+            <tr><td colspan="5" style="text-align:center;color:#64748b;padding:2rem">{{ t('list.empty') }}</td></tr>
         {% endfor %}
         </tbody>
     </table>
 </div>
+<script>
+document.addEventListener('click', function(e) {
+    document.querySelectorAll('details.row-more[open]').forEach(function(d) {
+        if (!d.contains(e.target)) d.removeAttribute('open');
+    });
+});
+</script>
 {% endblock %}

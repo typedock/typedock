@@ -9,17 +9,17 @@
             <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
             <div class="form-group"><label>{{ t('users.col.name') }}</label><input type="text" name="name" required></div>
             <div class="form-group"><label>{{ t('users.col.email') }}</label><input type="email" name="email" required></div>
-            <div class="form-group"><label>Password (min 8 chars)</label><input type="password" name="password" minlength="8" required></div>
+            <div class="form-group"><label>{{ t('users.password_min') }}</label><input type="password" name="password" minlength="8" required></div>
             <div class="form-group">
                 <label>{{ t('users.col.role') }}</label>
                 <select name="role">
-                    <option value="admin">Admin</option>
-                    <option value="editor">Editor</option>
-                    <option value="author" selected>Author</option>
-                    <option value="contributor">Contributor</option>
+                    <option value="admin">{{ t('users.role.admin') }}</option>
+                    <option value="editor">{{ t('users.role.editor') }}</option>
+                    <option value="author" selected>{{ t('users.role.author') }}</option>
+                    <option value="contributor">{{ t('users.role.contributor') }}</option>
                 </select>
             </div>
-            <button type="submit" class="btn btn-primary btn-sm">Create User</button>
+            <button type="submit" class="btn btn-primary btn-sm">{{ t('users.create') }}</button>
         </form>
     </div>
 
@@ -52,11 +52,11 @@
                         {% endif %}
                     </td>
                     <td style="text-align:right;white-space:nowrap">
-                        <a href="{{ url('/admin/users/' + u.ID + '/edit') }}" class="btn btn-secondary btn-sm">Edit</a>
+                        <a href="{{ url('/admin/users/' + u.ID + '/edit') }}" class="btn btn-secondary btn-sm">{{ t('users.edit') }}</a>
                         {% if u.ID != current_user.ID %}
-                        <form method="post" action="{{ url('/admin/users/' + u.ID + '/delete') }}" style="display:inline" onsubmit="return confirm('Delete user?')">
+                        <form method="post" action="{{ url('/admin/users/' + u.ID + '/delete') }}" style="display:inline" onsubmit="return confirm('{{ t('users.confirm_del') }}')">
                             <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
-                            <button type="submit" class="btn btn-danger btn-sm">Delete</button>
+                            <button type="submit" class="btn btn-danger btn-sm">{{ t('users.delete') }}</button>
                         </form>
                         {% endif %}
                     </td>
@@ -76,7 +76,7 @@
         {% if totp_enabled %}
         <span class="badge" style="background:#dcfce7;color:#166534">{{ t('users.2fa_enabled') }}</span>
         {% else %}
-        <span class="badge" style="background:#fef3c7;color:#92400e">{{ t('users.2fa_off') }}</span>
+        <span class="badge" style="background:#f1f5f9;color:#64748b">{{ t('users.2fa_off') }}</span>
         {% endif %}
     </div>
     <div class="card-body">

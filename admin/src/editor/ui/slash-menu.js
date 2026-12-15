@@ -31,42 +31,175 @@ const STATIC_ITEMS = [
 ]
 
 export const SlashMenu = {
-  init(editor) {
+  init(editor, { addBlockLabel = 'Add block' } = {}) {
     const menu = document.createElement('div')
     menu.className = 'slash-menu'
     menu.hidden = true
     document.body.appendChild(menu)
 
-    const state = { activeIndex: 0, items: [], slashFrom: null }
+    const host = editor.view.dom.parentElement
+    const plusBtn = document.createElement('button')
+    plusBtn.type = 'button'
+    plusBtn.className = 'editor-plus-btn'
+    plusBtn.setAttribute('aria-label', addBlockLabel)
+    plusBtn.setAttribute('aria-haspopup', 'menu')
+    plusBtn.setAttribute('aria-expanded', 'false')
+    plusBtn.title = addBlockLabel
+    plusBtn.textContent = '+'
+    plusBtn.hidden = true
+    if (host) {
+      host.appendChild(plusBtn)
+    }
+
+    const state = {
+      activeIndex: 0,
+      items: [],
+      slashFrom: null,
+      openedByPlus: false,
+      targetPos: null,
+    }
 
     const close = () => {
       menu.hidden = true
       state.items = []
       state.slashFrom = null
+      state.openedByPlus = false
+      plusBtn.setAttribute('aria-expanded', 'false')
+    }
+
+    const updatePlusButton = () => {
+      if (!host) return
+      const { doc, selection } = editor.state
+      const { $from, empty } = selection
+
+      let targetNodePos = null
+      let targetDom = null
+
+      // Show on an empty top-level paragraph when focused, OR on the first
+      // empty paragraph when the whole document is empty (even before focus).
+      if (empty && $from.depth === 1 && $from.parent.type.name === 'paragraph' && $from.parent.content.size === 0) {
+        if (editor.isFocused || doc.childCount === 1) {
+          targetNodePos = $from.before(1)
+        }
+      } else if (!editor.isFocused && doc.childCount === 1) {
+        const first = doc.firstChild
+        if (first && first.type.name === 'paragraph' && first.content.size === 0) {
+          targetNodePos = 0
+        }
+      }
+
+      if (targetNodePos === null) {
+        state.targetPos = null
+        plusBtn.hidden = true
+        return
+      }
+
+      state.targetPos = targetNodePos + 1
+      try {
+        targetDom = editor.view.nodeDOM(targetNodePos)
+      } catch (_) {
+        targetDom = null
+      }
+
+      let topPx = 12
+      if (targetDom && typeof targetDom.getBoundingClientRect === 'function') {
+        const hostRect = host.getBoundingClientRect()
+        const lineRect = targetDom.getBoundingClientRect()
+        if (lineRect.height > 0 || hostRect.height > 0) {
+          topPx = Math.max(0, lineRect.top - hostRect.top + (lineRect.height - 26) / 2)
+        }
+      }
+      plusBtn.style.top = `${Math.round(topPx)}px`
+      plusBtn.hidden = false
+    }
+
+    const openFromPlus = () => {
+      if (!menu.hidden && state.openedByPlus) {
+        close()
+        return
+      }
+      if (typeof state.targetPos === 'number') {
+        try {
+          editor.chain().focus().setTextSelection(state.targetPos).run()
+        } catch (_) {
+          editor.chain().focus().run()
+        }
+      } else {
+        editor.chain().focus().run()
+      }
+      state.items = filterItems('')
+      if (state.items.length === 0) return close()
+      state.activeIndex = 0
+      state.slashFrom = null
+      state.openedByPlus = true
+      renderMenu(menu, state.items, state.activeIndex)
+      positionMenuAtElement(plusBtn, menu)
+      menu.hidden = false
+      plusBtn.setAttribute('aria-expanded', 'true')
     }
 
     const detect = () => {
+      updatePlusButton()
       const { $from, empty } = editor.state.selection
-      if (!empty || !editor.isFocused) return close()
+      if (!empty || !editor.isFocused) {
+        if (!state.openedByPlus) close()
+        return
+      }
       const textBefore = $from.parent.textBetween(0, $from.parentOffset, undefined, '\ufffc')
       const m = /(?:^|\s)\/(\S*)$/.exec(textBefore)
-      if (!m) return close()
+      if (!m) {
+        if (!state.openedByPlus) close()
+        return
+      }
 
       const query = m[1] || ''
       state.items = filterItems(query)
       if (state.items.length === 0) return close()
 
       state.activeIndex = 0
+      state.openedByPlus = false
       // Position of the "/" itself = cursor pos - query length - 1.
       state.slashFrom = $from.pos - query.length - 1
 
       renderMenu(menu, state.items, state.activeIndex)
       positionMenu(editor, menu)
       menu.hidden = false
+      plusBtn.setAttribute('aria-expanded', 'false')
     }
 
-    editor.on('update', detect)
-    editor.on('selectionUpdate', detect)
+    editor.on('update', () => {
+      if (state.openedByPlus) close()
+      detect()
+    })
+    editor.on('selectionUpdate', () => {
+      if (state.openedByPlus) close()
+      detect()
+    })
+    editor.on('focus', updatePlusButton)
+    editor.on('blur', () => {
+      setTimeout(() => {
+        if (!state.openedByPlus) close()
+        updatePlusButton()
+      }, 120)
+    })
+
+    plusBtn.addEventListener('mousedown', (e) => {
+      e.preventDefault()
+    })
+    plusBtn.addEventListener('click', (e) => {
+      e.preventDefault()
+      e.stopPropagation()
+      openFromPlus()
+    })
+
+    const onDocMouseDown = (e) => {
+      if (menu.hidden) return
+      if (menu.contains(e.target) || plusBtn.contains(e.target)) return
+      close()
+    }
+    const onResize = () => updatePlusButton()
+    document.addEventListener('mousedown', onDocMouseDown)
+    window.addEventListener('resize', onResize)
 
     // Capture phase + stopImmediatePropagation so ProseMirror's keymap (which
     // would turn Enter into a hard break / split block) never sees these
@@ -109,7 +242,15 @@ export const SlashMenu = {
       close()
     })
 
-    editor.on('blur', () => setTimeout(close, 100))
+    editor.on('destroy', () => {
+      document.removeEventListener('mousedown', onDocMouseDown)
+      window.removeEventListener('resize', onResize)
+      menu.remove()
+      plusBtn.remove()
+    })
+
+    // Show immediately on initial empty editor mount.
+    updatePlusButton()
   },
 }
 
@@ -163,6 +304,12 @@ function positionMenu(editor, menu) {
   const coords = editor.view.coordsAtPos(from)
   menu.style.left = `${coords.left + window.scrollX}px`
   menu.style.top = `${coords.bottom + window.scrollY + 4}px`
+}
+
+function positionMenuAtElement(anchor, menu) {
+  const rect = anchor.getBoundingClientRect()
+  menu.style.left = `${rect.left + window.scrollX}px`
+  menu.style.top = `${rect.bottom + window.scrollY + 6}px`
 }
 
 function executeItem(editor, item, slashFrom) {
