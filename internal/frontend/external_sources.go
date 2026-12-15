@@ -509,16 +509,7 @@ func resolveGroupLabel(groupKey string, groupsView []map[string]any) string {
 			}
 		}
 	}
-	parts := strings.Split(strings.Trim(groupKey, "/"), "/")
-	last := parts[len(parts)-1]
-	last = strings.ReplaceAll(strings.ReplaceAll(last, "-", " "), "_", " ")
-	words := strings.Fields(last)
-	for i, w := range words {
-		if len(w) > 0 {
-			words[i] = strings.ToUpper(w[:1]) + w[1:]
-		}
-	}
-	return strings.Join(words, " ")
+	return core.HumanizeKey(groupKey)
 }
 
 func findCollectionItem(items []external.Item, targetPath string) *external.Item {

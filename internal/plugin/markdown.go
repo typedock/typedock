@@ -5,6 +5,8 @@ import (
 	"html"
 	"strings"
 
+	"github.com/typedock/typedock/internal/core"
+
 	"github.com/yuin/goldmark"
 	"github.com/yuin/goldmark/ast"
 	"github.com/yuin/goldmark/extension"
@@ -89,9 +91,7 @@ func RenderSafeMarkdown(input string) string {
 	if input == "" {
 		return ""
 	}
-	if len(input) > maxPluginMarkdownBytes {
-		input = input[:maxPluginMarkdownBytes]
-	}
+	input = core.TruncateUTF8Bytes(input, maxPluginMarkdownBytes)
 	var buf bytes.Buffer
 	if err := pluginSafeMarkdown.Convert([]byte(input), &buf); err != nil {
 		return "<p>" + html.EscapeString(input) + "</p>"

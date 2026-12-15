@@ -294,9 +294,7 @@ func (q *Queue) Fail(job *Job, jobErr error) error {
 	errMsg := ""
 	if jobErr != nil {
 		errMsg = jobErr.Error()
-		if len(errMsg) > 2000 {
-			errMsg = errMsg[:2000]
-		}
+		errMsg = core.TruncateUTF8Bytes(errMsg, 2000)
 	}
 
 	if job.Attempts < q.MaxAttempts {

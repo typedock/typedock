@@ -20,9 +20,9 @@ import (
 func init() {
 	// Register useful TypeDock filters globally in Pongo2.
 	_ = pongo2.RegisterFilter("short_date", func(in *pongo2.Value, param *pongo2.Value) (*pongo2.Value, *pongo2.Error) {
-		s := in.String()
-		if len(s) >= 10 {
-			return pongo2.AsValue(s[:10]), nil
+		runes := []rune(in.String())
+		if len(runes) >= 10 {
+			return pongo2.AsValue(string(runes[:10])), nil
 		}
 		return in, nil
 	})
