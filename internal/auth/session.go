@@ -199,10 +199,7 @@ func (s *Service) CreateSessionWith2FA(w http.ResponseWriter, r *http.Request, u
 	}
 	expiresAt := now.Add(lifetime)
 
-	ua := r.UserAgent()
-	if len(ua) > 500 {
-		ua = ua[:500]
-	}
+	ua := core.TruncateUTF8Bytes(r.UserAgent(), 500)
 
 	_, err = s.db.Exec(`
 		INSERT INTO sessions (id, user_id, token_hash, ip_address, user_agent, two_factor_verified, expires_at, created_at)

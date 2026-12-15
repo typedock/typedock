@@ -1,6 +1,10 @@
 package core
 
-import "strings"
+import (
+	"strings"
+	"unicode"
+	"unicode/utf8"
+)
 
 // FirstNonEmpty returns the first value that is not blank, or "".
 func FirstNonEmpty(vals ...string) string {
@@ -18,6 +22,46 @@ func NullIfBlank(s string) any {
 		return nil
 	}
 	return s
+}
+
+// CapitalizeFirst uppercases the first Unicode rune of s without splitting multi-byte UTF-8 sequences.
+func CapitalizeFirst(s string) string {
+	if s == "" {
+		return ""
+	}
+	r, size := utf8.DecodeRuneInString(s)
+	return string(unicode.ToUpper(r)) + s[size:]
+}
+
+// HumanizeKey turns a slash/hyphen/underscore-delimited key (such as an external source group key)
+// into a display label, capitalizing the first Unicode rune of each word safely for UTF-8 text.
+func HumanizeKey(key string) string {
+	parts := strings.Split(strings.Trim(key, "/"), "/")
+	last := parts[len(parts)-1]
+	last = strings.ReplaceAll(strings.ReplaceAll(last, "-", " "), "_", " ")
+	words := strings.Fields(last)
+	for i, w := range words {
+		words[i] = CapitalizeFirst(w)
+	}
+	return strings.Join(words, " ")
+}
+
+// TruncateUTF8Bytes truncates s to at most maxBytes bytes without splitting a multi-byte UTF-8 rune.
+func TruncateUTF8Bytes(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	lastValid := 0
+	for i := range s {
+		if i > maxBytes {
+			break
+		}
+		lastValid = i
+	}
+	return s[:lastValid]
 }
 
 // IsLocalPath reports whether p is a same-origin absolute path such as "/admin".

@@ -1185,16 +1185,7 @@ func BuildGroupSummaries(items []Item) []GroupSummary {
 }
 
 func humanizeGroupKey(g string) string {
-	parts := strings.Split(strings.Trim(g, "/"), "/")
-	last := parts[len(parts)-1]
-	last = strings.ReplaceAll(strings.ReplaceAll(last, "-", " "), "_", " ")
-	words := strings.Fields(last)
-	for i, w := range words {
-		if len(w) > 0 {
-			words[i] = strings.ToUpper(w[:1]) + w[1:]
-		}
-	}
-	return strings.Join(words, " ")
+	return core.HumanizeKey(g)
 }
 
 func canonicalQueryKey(slug string, q QueryParams) string {

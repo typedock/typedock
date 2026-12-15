@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+
+	"github.com/typedock/typedock/internal/core"
 )
 
 // CustomTemplateOption describes a selectable custom layout discovered in a theme's layouts/ directory.
@@ -81,7 +83,7 @@ func formatTemplateLabel(prefix, stem string) string {
 		if p == "" {
 			continue
 		}
-		parts[i] = strings.ToUpper(p[:1]) + p[1:]
+		parts[i] = core.CapitalizeFirst(p)
 	}
 	if len(parts) == 0 {
 		return stem
