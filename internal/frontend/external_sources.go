@@ -12,6 +12,14 @@ import (
 	"github.com/typedock/typedock/internal/external"
 )
 
+func (h *Handler) externalSourceErrorMessage(err error) string {
+	fallback := "External source temporarily unavailable"
+	if external.IsResponseFormatError(err) {
+		fallback = "External source item mapping error (check Items JSON Path or Field Mapping in Admin)"
+	}
+	return core.PublicError(h.Config, fallback, err)
+}
+
 // tryServeExternalSource attempts to dispatch reqPath (leading slash, e.g. "/docs/install")
 // to a mounted External Source v2. Returns true if the request was handled (including 404/502
 // under a matched mount_path), or false if no mounted source matches reqPath.
@@ -39,7 +47,7 @@ func (h *Handler) tryServeExternalSource(w http.ResponseWriter, r *http.Request,
 		if mode == external.ModeCollection && !hasFilters {
 			_, col, colErr := h.External.FetchCollectionContext(r.Context(), src.Slug)
 			if colErr != nil {
-				http.Error(w, core.PublicError(h.Config, "External source temporarily unavailable", colErr), http.StatusBadGateway)
+				http.Error(w, h.externalSourceErrorMessage(colErr), http.StatusBadGateway)
 				return true
 			}
 			if col != nil {
@@ -65,7 +73,7 @@ func (h *Handler) tryServeExternalSource(w http.ResponseWriter, r *http.Request,
 	if mode == external.ModeCollection {
 		_, col, colErr := h.External.FetchCollectionContext(r.Context(), src.Slug)
 		if colErr != nil {
-			http.Error(w, core.PublicError(h.Config, "External source temporarily unavailable", colErr), http.StatusBadGateway)
+			http.Error(w, h.externalSourceErrorMessage(colErr), http.StatusBadGateway)
 			return true
 		}
 		if col != nil {
@@ -84,7 +92,7 @@ func (h *Handler) tryServeExternalSource(w http.ResponseWriter, r *http.Request,
 		// 3c. Fallback to direct FetchDetail (e.g. provider serves unlisted paths)
 		_, detail, detErr := h.External.FetchDetailContext(r.Context(), src.Slug, cleanRem)
 		if detErr != nil {
-			http.Error(w, core.PublicError(h.Config, "External source temporarily unavailable", detErr), http.StatusBadGateway)
+			http.Error(w, h.externalSourceErrorMessage(detErr), http.StatusBadGateway)
 			return true
 		}
 		if detail == nil {
@@ -98,7 +106,7 @@ func (h *Handler) tryServeExternalSource(w http.ResponseWriter, r *http.Request,
 	// Query mode subpath -> on-demand FetchDetail
 	_, detail, detErr := h.External.FetchDetailContext(r.Context(), src.Slug, cleanRem)
 	if detErr != nil {
-		http.Error(w, core.PublicError(h.Config, "External source temporarily unavailable", detErr), http.StatusBadGateway)
+		http.Error(w, h.externalSourceErrorMessage(detErr), http.StatusBadGateway)
 		return true
 	}
 	if detail == nil {
@@ -116,7 +124,7 @@ func (h *Handler) serveExternalSourceMarkdown(w http.ResponseWriter, r *http.Req
 	}
 	_, item, err := h.External.FetchDetailContext(r.Context(), src.Slug, clean)
 	if err != nil {
-		http.Error(w, core.PublicError(h.Config, "External source temporarily unavailable", err), http.StatusBadGateway)
+		http.Error(w, h.externalSourceErrorMessage(err), http.StatusBadGateway)
 		return
 	}
 	if item == nil || strings.TrimSpace(item.Markdown) == "" {
@@ -132,7 +140,7 @@ func (h *Handler) serveExternalSourceMarkdown(w http.ResponseWriter, r *http.Req
 func (h *Handler) serveExternalSourceDetailFromCollection(w http.ResponseWriter, r *http.Request, src *external.Source, col *external.ListResult, colItem *external.Item) {
 	_, detail, err := h.External.FetchDetailContext(r.Context(), src.Slug, colItem.EffectivePath())
 	if err != nil {
-		http.Error(w, core.PublicError(h.Config, "External source temporarily unavailable", err), http.StatusBadGateway)
+		http.Error(w, h.externalSourceErrorMessage(err), http.StatusBadGateway)
 		return
 	}
 	if detail == nil {
@@ -174,7 +182,7 @@ func (h *Handler) renderExternalSourceList(w http.ResponseWriter, r *http.Reques
 
 	_, res, err := h.External.FetchQueryContext(r.Context(), src.Slug, q)
 	if err != nil {
-		http.Error(w, core.PublicError(h.Config, "External source temporarily unavailable", err), http.StatusBadGateway)
+		http.Error(w, h.externalSourceErrorMessage(err), http.StatusBadGateway)
 		return
 	}
 	if res == nil {

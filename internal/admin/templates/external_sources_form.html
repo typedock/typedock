@@ -12,8 +12,11 @@
         <h2 class="text-base font-semibold">{% if is_edit %}Source Configuration{% else %}New External Source{% endif %}</h2>
     </div>
     <div class="card-body">
-        <form method="post" action="{% if is_edit %}{{ url('/admin/external-sources/' + source.ID) }}{% else %}{{ url('/admin/external-sources') }}{% endif %}">
+        <form id="external-source-form" method="post" action="{% if is_edit %}{{ url('/admin/external-sources/' + source.ID) }}{% else %}{{ url('/admin/external-sources') }}{% endif %}">
             <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
+            {% if is_edit %}
+            <input type="hidden" name="source_id" value="{{ source.ID }}">
+            {% endif %}
 
             <div class="form-group mb-4">
                 <label class="form-label" for="name">Name</label>
@@ -86,14 +89,15 @@
             <div class="form-group mb-4">
                 <label style="display:flex;align-items:center;gap:8px;cursor:pointer">
                     <input name="clear_credentials" type="checkbox" value="1">
-                    <span class="text-xs text-slate-600">Clear currently stored encrypted credentials</span>
+                    <span class="text-xs text-slate-600">Clear saved authentication credentials</span>
                 </label>
             </div>
             {% endif %}
 
             <div id="field-mapping-wrapper" class="form-group mb-4" style="display:none">
-                <label class="form-label" for="mapping_json">Field Mapping JSON <span class="text-xs text-slate-500">(dot-path overrides)</span></label>
-                <textarea id="mapping_json" name="mapping_json" rows="3" class="form-input" placeholder='{"id":"id","slug":"slug","path":"path","title":"title","body":"content","group":"category","tags":"tags"}'>{% if source %}{{ source_mapping_json }}{% endif %}</textarea>
+                <label class="form-label" for="mapping_json">Field Mapping JSON <span class="text-xs text-slate-500">(optional — map TypeDock fields to your JSON keys)</span></label>
+                <textarea id="mapping_json" name="mapping_json" rows="3" class="form-input" placeholder='{"title":"name","excerpt":"summary","body":"description","group":"category","image_url":"image.url"}'>{% if source %}{{ source_mapping_json }}{% endif %}</textarea>
+                <p class="text-xs text-slate-500 mt-1">Format: <code>{"typedock_field": "json_key"}</code> (dot notation like <code>author.name</code> is supported). Only needed when your JSON uses different key names than TypeDock's defaults (<code>id</code>, <code>slug</code>, <code>title</code>, <code>excerpt</code>, <code>body</code>, <code>group</code>, <code>tags</code>, <code>published_at</code>, <code>image_url</code>, <code>url</code>).</p>
             </div>
 
             <details class="mb-4">
@@ -138,10 +142,12 @@
                 {% endif %}
             </div>
 
-            <div class="flex gap-2 mt-6">
+            <div class="flex gap-2 mt-6" style="align-items:center;flex-wrap:wrap">
                 <button type="submit" class="btn btn-primary">{% if is_edit %}Save Changes{% else %}Create External Source{% endif %}</button>
+                <button type="button" id="test-source-btn" class="btn btn-secondary">Test</button>
                 <a href="{{ url('/admin/external-sources') }}" class="btn btn-ghost">Cancel</a>
             </div>
+            <div id="test-source-result" class="text-sm mt-3" style="display:none;border-radius:6px;padding:10px 12px;border:1px solid transparent"></div>
         </form>
     </div>
 </div>
@@ -163,12 +169,15 @@
     byKey[providers[i].key] = providers[i];
   }
 
+  var formEl = document.getElementById('external-source-form');
   var provEl = document.getElementById('provider');
   var summaryEl = document.getElementById('provider-summary');
   var cfgContainer = document.getElementById('schema-config-fields');
   var credContainer = document.getElementById('schema-credential-fields');
   var mappingWrap = document.getElementById('field-mapping-wrapper');
   var sitemapEl = document.getElementById('include_in_sitemap');
+  var testBtn = document.getElementById('test-source-btn');
+  var testResultEl = document.getElementById('test-source-result');
   var userTouchedSitemap = isEdit;
   if (sitemapEl) {
     sitemapEl.addEventListener('change', function() { userTouchedSitemap = true; });
@@ -243,6 +252,10 @@
     var info = byKey[key];
     cfgContainer.innerHTML = '';
     credContainer.innerHTML = '';
+    if (testResultEl) {
+      testResultEl.style.display = 'none';
+      testResultEl.textContent = '';
+    }
 
     if (!info) {
       summaryEl.style.display = 'none';
@@ -266,7 +279,8 @@
       }
     }
     if (Array.isArray(info.credential_schema) && info.credential_schema.length > 0) {
-      credContainer.appendChild(el('div', { className: 'text-xs font-semibold text-slate-600 mb-2' }, 'Encrypted Credentials (AES-256-GCM)'));
+      credContainer.appendChild(el('div', { className: 'text-xs font-semibold text-slate-600 mb-1' }, 'Authentication (Optional)'));
+      credContainer.appendChild(el('p', { className: 'text-xs text-slate-500 mb-3' }, 'Leave blank for public APIs. Tokens and API keys entered here are stored encrypted in the database.'));
       for (var j = 0; j < info.credential_schema.length; j++) {
         credContainer.appendChild(renderSchemaField(info.credential_schema[j], 'cred', '', true));
       }
@@ -276,6 +290,78 @@
   if (provEl) {
     provEl.addEventListener('change', syncProvider);
     syncProvider();
+  }
+
+  function showTestResult(kind, text) {
+    if (!testResultEl) return;
+    testResultEl.style.display = 'block';
+    if (kind === 'success') {
+      testResultEl.style.background = '#ecfdf5';
+      testResultEl.style.borderColor = '#a7f3d0';
+      testResultEl.style.color = '#065f46';
+    } else if (kind === 'warning') {
+      testResultEl.style.background = '#fffbeb';
+      testResultEl.style.borderColor = '#fde68a';
+      testResultEl.style.color = '#92400e';
+    } else if (kind === 'info') {
+      testResultEl.style.background = '#f8fafc';
+      testResultEl.style.borderColor = '#e2e8f0';
+      testResultEl.style.color = '#475569';
+    } else {
+      testResultEl.style.background = '#fef2f2';
+      testResultEl.style.borderColor = '#fecaca';
+      testResultEl.style.color = '#991b1b';
+    }
+    testResultEl.textContent = text;
+  }
+
+  if (testBtn && formEl) {
+    testBtn.addEventListener('click', async function() {
+      testBtn.disabled = true;
+      var origLabel = testBtn.textContent;
+      testBtn.textContent = 'Testing...';
+      showTestResult('info', 'Testing connection and item mapping...');
+      try {
+        var fd = new URLSearchParams(new FormData(formEl));
+        var resp = await fetch('{{ url("/admin/external-sources/test-draft") }}', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+          body: fd.toString()
+        });
+        var raw = await resp.text();
+        var json = null;
+        try { json = JSON.parse(raw); } catch (e) {}
+        if (!json) {
+          showTestResult('error', '✕ Test request failed (HTTP ' + resp.status + ').');
+          return;
+        }
+        if (json.ok) {
+          if (json.warning) {
+            showTestResult('warning', '⚠ ' + json.warning);
+          } else {
+            var msg = '✓ Connection succeeded! Fetched ' + json.count + ' item(s).';
+            if (json.sample_title) {
+              msg += ' First item: "' + json.sample_title + '"';
+              if (json.sample_slug) msg += ' (slug: ' + json.sample_slug + ')';
+            }
+            showTestResult('success', msg);
+          }
+        } else {
+          var prefix = 'Connection error: ';
+          if (json.error_kind === 'mapping') {
+            prefix = 'Item mapping / format error: ';
+          } else if (json.error_kind === 'config') {
+            prefix = 'Configuration error: ';
+          }
+          showTestResult('error', '✕ ' + prefix + (json.error || 'Unknown error'));
+        }
+      } catch (e) {
+        showTestResult('error', '✕ Request failed: ' + (e && e.message ? e.message : String(e)));
+      } finally {
+        testBtn.disabled = false;
+        testBtn.textContent = origLabel;
+      }
+    });
   }
 
   var genBtn = document.getElementById('gen-secret-btn');
