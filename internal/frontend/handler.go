@@ -3,6 +3,7 @@ package frontend
 import (
 	"fmt"
 	"html"
+	"log/slog"
 	"math"
 	"net/http"
 	"net/url"
@@ -17,6 +18,7 @@ import (
 	"github.com/typedock/typedock/internal/core"
 	"github.com/typedock/typedock/internal/db"
 	"github.com/typedock/typedock/internal/external"
+	"github.com/typedock/typedock/internal/reader"
 	"github.com/typedock/typedock/internal/seo"
 	"github.com/typedock/typedock/internal/theme"
 )
@@ -34,6 +36,7 @@ type Handler struct {
 	Components *component.Renderer
 	SEO        *seo.Service
 	External   *external.Service
+	Reader     *reader.Service
 }
 
 // Register mounts static asset routes and public site routes on mux.
@@ -197,6 +200,9 @@ func (h *Handler) renderHome(w http.ResponseWriter, r *http.Request, pageNum int
 	if siteInfo.HomeMode == "page" && siteInfo.HomePageID != "" && pageNum == 1 {
 		if homePage, err := h.Posts.GetByID(siteInfo.HomePageID); err == nil && homePage != nil && homePage.Status == "published" {
 			rc.Post = homePage
+			if h.applyReaderGate(w, r, homePage, rc, false) {
+				return
+			}
 			layout := "page.html"
 			if strings.TrimSpace(homePage.Template) != "" {
 				if custom := h.Engine.ResolveLayout("page", homePage.Template); custom != "page.html" {
@@ -308,6 +314,9 @@ func (h *Handler) handleSinglePost(w http.ResponseWriter, r *http.Request, slug 
 	}
 
 	rc := h.newRenderContext(r, "post", post, nil)
+	if h.applyReaderGate(w, r, post, rc, isPreview) {
+		return
+	}
 	crumbs := []map[string]any{
 		{"label": "Home", "url": rc.URL("/")},
 	}
@@ -340,13 +349,36 @@ func (h *Handler) handlePostMarkdown(w http.ResponseWriter, r *http.Request, slu
 		http.NotFound(w, r)
 		return
 	}
+	allowGated := !post.HasReaderGate
+	if post.HasReaderGate {
+		w.Header().Set("Cache-Control", "private, no-store")
+		w.Header().Add("Vary", "Cookie")
+		if h.Reader != nil {
+			readerCtx, redirected := h.Reader.Resolve(w, r)
+			if redirected {
+				return
+			}
+			if gateParams, ok := content.ExtractReaderGateParams(post.Body); ok {
+				dec := h.Reader.EvaluateGate(post, gateParams, readerCtx)
+				allowGated = dec.Authorized
+				if dec.Authorized {
+					h.Reader.EmitViewed(r, post, readerCtx)
+				}
+			}
+		}
+	}
 	w.Header().Set("Content-Type", "text/markdown; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write([]byte(content.RenderPostMarkdown(post)))
+	if _, err := w.Write([]byte(content.RenderPostMarkdownWithOptions(post, allowGated))); err != nil {
+		slog.Debug("write post markdown failed", "err", err)
+	}
 }
 
 func (h *Handler) renderSinglePage(w http.ResponseWriter, r *http.Request, pagePost *content.Post, isPreview bool) {
 	rc := h.newRenderContext(r, "page", pagePost, nil)
+	if h.applyReaderGate(w, r, pagePost, rc, isPreview) {
+		return
+	}
 	ancestors := h.Posts.PageAncestors(pagePost)
 	crumbs := []map[string]any{
 		{"label": "Home", "url": rc.URL("/")},
@@ -466,11 +498,12 @@ func (h *Handler) handleSearch(w http.ResponseWriter, r *http.Request) {
 	var total int
 	if q != "" {
 		posts, total, _ = h.Posts.List(content.PostFilter{
-			PostType: filterPostType,
-			Status:   "published",
-			Query:    q,
-			Limit:    perPage,
-			Offset:   (pageNum - 1) * perPage,
+			PostType:     filterPostType,
+			Status:       "published",
+			Query:        q,
+			PublicSearch: true,
+			Limit:        perPage,
+			Offset:       (pageNum - 1) * perPage,
 		})
 	}
 	rc := h.newRenderContext(r, "search", nil, nil)
@@ -560,7 +593,39 @@ func (h *Handler) newRenderContext(r *http.Request, pageType string, post *conte
 		PostPermalinkMode: siteInfo.PostPermalinkMode,
 		CurrentPath:       r.URL.Path,
 		Query:             strings.TrimSpace(r.URL.Query().Get("q")),
+		Request:           r,
 	}
+}
+
+// applyReaderGate enforces reader_gate policies on a post or page, sets private cache headers,
+// emits reader.viewed when authorized, and returns true if a clean redirect response was written.
+func (h *Handler) applyReaderGate(w http.ResponseWriter, r *http.Request, post *content.Post, rc *component.RenderContext, isPreview bool) bool {
+	if post == nil || !post.HasReaderGate {
+		return false
+	}
+	w.Header().Set("Cache-Control", "private, no-store")
+	w.Header().Add("Vary", "Cookie")
+	if isPreview {
+		rc.AllowGated = true
+		return false
+	}
+	if h.Reader == nil {
+		return false
+	}
+	readerCtx, redirected := h.Reader.Resolve(w, r)
+	if redirected {
+		return true
+	}
+	gateParams, ok := content.ExtractReaderGateParams(post.Body)
+	if !ok {
+		return false
+	}
+	dec := h.Reader.EvaluateGate(post, gateParams, readerCtx)
+	rc.AllowGated = dec.Authorized
+	if dec.Authorized {
+		h.Reader.EmitViewed(r, post, readerCtx)
+	}
+	return false
 }
 
 func (h *Handler) buildPostView(p *content.Post, rc *component.RenderContext) map[string]any {
@@ -569,6 +634,9 @@ func (h *Handler) buildPostView(p *content.Post, rc *component.RenderContext) ma
 	})
 	if h.Site != nil {
 		tiptap.ExtraEmbedHosts = content.ParseEmbedAllowedHosts(h.Site.Info().EmbedAllowedHosts)
+	}
+	if rc != nil {
+		tiptap.AllowGated = rc.AllowGated
 	}
 	renderedBody := tiptap.Render(p.Body, p.BodyMarkdown)
 

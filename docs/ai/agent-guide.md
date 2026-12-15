@@ -26,7 +26,7 @@ Give this guide (along with `themes/kinari/theme.json` or `plugins/social/plugin
 ### Hard Rules (Contract)
 1. **Sandbox-compatible ES only**: Plugins execute in `goja` with strict timeouts. Do not rely on Node.js built-ins (`fs`, `process`, `require` of npm packages) or browser DOM globals.
 2. **Use `ctx.*` host APIs exclusively**: Use `ctx.getOption` / `ctx.setOption` for plugin settings, `ctx.kv` (`get`, `set`, `delete`, `list`) for persistent plugin data (raw SQL `ctx.db` is not available), `ctx.http` for external API calls, and `ctx.escapeHtml` when returning HTML fragments.
-3. **Declare capabilities explicitly**: If replacing a shared contract (such as `mail` or `captcha`), declare `"provides": ["..."]` in `plugin.json` — undeclared capability registrations are rejected.
+3. **Declare capabilities and reader scopes explicitly**: If replacing a shared contract (such as `mail` or `captcha`), declare `"provides": ["..."]` in `plugin.json`. If implementing external reader auth / paywall resolvers (`ctx.registerReaderResolver`, `ctx.reader.grant`), declare `"reader_scopes": ["namespace:*"]` in `plugin.json` (bare `"*"` and `"post:*"` are forbidden; undeclared scopes are dropped by Go core).
 4. **Isolate admin UI**: Register admin screens via `ctx.registerAdminRoute` + `ctx.registerAdminMenu`; set `admin_csp` in `plugin.json` if the iframe needs external script/frame origins.
 5. **Fail gracefully**: Always validate inputs and return structured error objects rather than throwing uncaught exceptions.
 
@@ -36,6 +36,7 @@ Give this guide (along with `themes/kinari/theme.json` or `plugins/social/plugin
 - URL redirect resolver & CSV import/export: `plugins/redirect/`
 - Capability provider (`provides: ["captcha"]`): `plugins/turnstile-captcha/`
 - Custom mail transport (`provides: ["mail"]`): see `docs/plugins/mail-provider.md`
+- External reader auth, JWT/JWKS paywalls & CAPI events: see `docs/plugins/reader-gate.md`
 
 ---
 

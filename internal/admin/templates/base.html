@@ -44,6 +44,11 @@
             <a href="{{ url('/admin/tags') }}" class="menu-item {% if active_nav == 'tags' %}is-active{% endif %}">
                 <span>{{ t('nav.tags') }}</span>
             </a>
+            {% if current_user.Role == "admin" or current_user.Role == "editor" %}
+            <a href="{{ url('/admin/reader-scopes') }}" class="menu-item {% if active_nav == 'reader-scopes' %}is-active{% endif %}">
+                <span>{{ t('nav.reader_scopes') }}</span>
+            </a>
+            {% endif %}
 
             <div class="admin-menu-section">{{ t('nav.section.appearance') }}</div>
             {% if current_user.Role == "admin" %}

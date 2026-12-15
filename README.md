@@ -20,6 +20,7 @@ TypeDock narrows the attack surface by design:
 ## Core Capabilities
 
 - **Content & Editorial**: Posts, hierarchical pages, hub pages, revisions, scheduling, categories, tags, menus, media library, and full-text search.
+- **Reader Gate & Paywalls (Zero User DB)**: Per-post passcodes, reusable scopes (`passcode` / `form` / `external`), `reader_gate` paywall blocks, leak-safe AST truncation, Google Paywall JSON-LD, and `goja` JWT/JWKS + CAPI hooks.
 - **Auth & Security**: Cookie sessions, RBAC (4 roles + granular permissions), API keys, TOTP 2FA with QR setup, brute-force lockout, CSRF protection, and strict CSP headers.
 - **Native Core Modules**: Built-in Go modules (toggleable from the admin panel) for Backups, WordPress WXR Import, Image Optimization, and S3/R2 Cloud Storage.
 - **Drop-in JS Plugins**: Bundled plugins for Forms, URL Redirects, Social Share/Follow, Cloudflare Turnstile, Advanced Blocks, and OpenAI-compatible AI Writing Assistant — plus `provides: ["mail"]` hooks for custom email APIs.
@@ -109,6 +110,7 @@ Documentation lives in [`docs/`](docs/) and is published at [typedock.com](https
 - [Security Architecture](docs/architecture/security.md)
 - [Theme Development Guide](docs/themes/guide.md)
 - [Plugin Development Guide](docs/plugins/guide.md)
+- [Reader Gate & Paywall Guide](docs/plugins/reader-gate.md)
 - [Mail Provider Plugin Specification](docs/plugins/mail-provider.md)
 - [AI Agent Authoring Guide](docs/ai/agent-guide.md)
 - [AI-Assisted WordPress Migration Guide](docs/ai/wordpress-migration.md)
@@ -120,4 +122,4 @@ Documentation lives in [`docs/`](docs/) and is published at [typedock.com](https
 
 ## License
 
-Licensed under the [Apache License, Version 2.0](LICENSE). See [NOTICE](NOTICE) for attribution details.
+TypeDock is released under the [MIT License](LICENSE).

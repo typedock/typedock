@@ -26,11 +26,13 @@ Valid slugs match `^[a-z0-9][a-z0-9_-]{0,63}$`. Symlinks escaping the plugin dir
   "author": "Your Studio",
   "entry": "plugin.js",
   "provides": [],
+  "reader_scopes": [],
   "admin_csp": ""
 }
 ```
 
 - **`provides`**: Optional list of exclusive capability contracts (e.g. `["captcha"]`, `["mail"]`). TypeDock prevents conflicting plugins from claiming the same capability simultaneously, and blocks plugins from registering a capability they did not declare in `provides`.
+- **`reader_scopes`**: Optional list of reader access scope patterns the plugin is allowed to grant or emit (e.g. `["lead:*"]`, `["plan:pro"]`). Deny-by-default when omitted; bare `"*"` and the core-reserved `"post:*"` prefix are rejected. See [Reader Gate & Paywall Guide](reader-gate.md).
 - **`admin_csp`**: Optional Content-Security-Policy string applied to the plugin's sandboxed admin iframe.
 
 ## Host API (`ctx`)
@@ -45,9 +47,10 @@ Your `plugin.js` runs with a global `ctx` object providing scoped host capabilit
 - **Components & Blocks**: `ctx.registerComponent(...)` / `ctx.registerBlock(...)` (cannot override built-in core component types)
 - **Slots**: `ctx.listThemeSlots()`, `ctx.listSlotPlacements(compType)`, `ctx.addToSlot(...)`, `ctx.removeFromSlot(id)`
 - **Redirects**: `ctx.addRedirectResolver(fn)`
+- **Reader Gate & Crypto**: `ctx.registerReaderResolver(fn)`, `ctx.reader.grant(scopes, ttlSeconds, meta)`, `ctx.crypto.verifyJWT(token, opts)` — bounded by manifest `reader_scopes` (see [Reader Gate & Paywall Guide](reader-gate.md))
 - **External Source Providers**: `ctx.registerSourceProvider(key, spec)`
 - **Capabilities & Mail (1-to-1 exclusive)**: `ctx.hasCapability(name)`, `ctx.registerCapability(name, fn)`, `ctx.callCapability(name, payload)`, `ctx.mailConfigured()`, `ctx.defaultNotifyEmail()`, `ctx.sendMail(opts)`
-- **Event Bus (1-to-N multi-subscriber)**: `ctx.on(event, fn)`, `ctx.emit(event, payload)`, `ctx.listListeners(event)`
+- **Event Bus (1-to-N multi-subscriber)**: `ctx.on(event, fn)`, `ctx.emit(event, payload)`, `ctx.listListeners(event)` (core & bundled events include `form.submitted`, `reader.unlocked`, and `reader.viewed`)
 - **Background Webhook Queue**: `ctx.queueAvailable()`, `ctx.enqueueWebhook({ url, headers, body })` (enqueues a persistent `webhook:dispatch` job with up to 3 retries)
 
 ### Persistent Storage (`ctx.kv`)
@@ -101,7 +104,10 @@ function boot(ctx) {
 
 For simple webhook endpoints (Google Apps Script, Slack, Zapier, n8n), you can also configure a **Webhook URL** directly inside **Admin → Form Block → Edit**, with a **Send Test Webhook** button and selectable **Sync** (default, works in CGI without cron) or **Queue** (background with retries) delivery.
 
-For an end-to-end capability example, see [Mail Provider Plugin Specification](mail-provider.md) and the bundled reference plugins under `plugins/` (such as `plugins/form/` and `plugins/redirect/`).
+For complete plugin contracts and recipes, see:
+- [Reader Gate & Paywall Guide](reader-gate.md) (passcodes, lead-magnet forms, external JWT/JWKS, and CAPI events)
+- [Mail Provider Plugin Specification](mail-provider.md)
+- Bundled reference plugins under `plugins/` (such as `plugins/form/` and `plugins/redirect/`)
 
 ## Installing a Plugin
 
