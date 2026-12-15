@@ -230,3 +230,12 @@ func enrichComponentParamsForSlots(c *component.Definition, menus []*content.Men
 	}
 	return out
 }
+
+// isUniqueConstraintError detects duplicate/unique key errors across SQLite, MySQL, and PostgreSQL.
+func isUniqueConstraintError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "unique") || strings.Contains(msg, "duplicate")
+}

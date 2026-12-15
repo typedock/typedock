@@ -311,7 +311,14 @@ func (h *Handler) handleExternalSourceTestDraft(w http.ResponseWriter, r *http.R
 		})
 		return
 	}
-	_ = r.ParseForm()
+	if err := r.ParseForm(); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{
+			"ok":         false,
+			"error_kind": "config",
+			"error":      "Invalid form data: " + err.Error(),
+		})
+		return
+	}
 	existingID := strings.TrimSpace(r.FormValue("source_id"))
 	in, err := h.parseExternalSourceForm(r, existingID != "")
 	if err != nil {

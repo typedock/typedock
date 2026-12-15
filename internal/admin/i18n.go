@@ -517,6 +517,7 @@ var adminTranslations = map[string]map[string]string{
 		"menus.outdent":                     "Move to top level",
 		"menus.remove":                      "Remove",
 		"menus.items_count":                 "Items",
+		"menus.location_in_use":             "That location is already used by another menu. Choose a different location or edit the existing menu.",
 
 		// Categories (C12)
 		"cat.title":                   "Categories",
@@ -1055,6 +1056,7 @@ var adminTranslations = map[string]map[string]string{
 		"menus.outdent":                     "親レベルに戻す",
 		"menus.remove":                      "削除",
 		"menus.items_count":                 "項目数",
+		"menus.location_in_use":             "指定した表示位置は別のメニューで既に使用されています。別の位置を選ぶか、既存のメニューを編集してください。",
 
 		// Categories (C12)
 		"cat.title":                   "カテゴリー",

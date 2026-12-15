@@ -229,3 +229,95 @@ func TestServiceTestDraftSuccessWarningAndStoredCredentials(t *testing.T) {
 		t.Fatalf("expected upstream status 401 when credentials are cleared, got %v", err)
 	}
 }
+
+type credMutatingMockProvider struct {
+	key         string
+	seenCreds   map[string]string
+	mutatePatch map[string]string
+}
+
+func (m *credMutatingMockProvider) Info() ProviderInfo {
+	return ProviderInfo{Key: m.key, Label: "Cred Mutating Mock"}
+}
+
+func (m *credMutatingMockProvider) FetchList(ctx *ProviderContext, _ QueryParams) (*ListResult, error) {
+	m.seenCreds = cloneStringMap(ctx.Credentials)
+	if len(m.mutatePatch) > 0 && ctx.UpdateCredentials != nil {
+		if err := ctx.UpdateCredentials(m.mutatePatch); err != nil {
+			return nil, err
+		}
+	}
+	return &ListResult{
+		Items: []Item{{ID: "1", Slug: "ok", Title: "OK"}},
+		Total: 1,
+	}, nil
+}
+
+func (m *credMutatingMockProvider) FetchDetail(_ *ProviderContext, _ string) (*Item, error) {
+	return nil, nil
+}
+
+func TestServiceTestDraftDoesNotPersistRefreshedCredentials(t *testing.T) {
+	svc := setupExternalTestService(t)
+	mock := &credMutatingMockProvider{
+		key:         "mock_refresh",
+		mutatePatch: map[string]string{"token": "refreshed-in-draft"},
+	}
+	svc.RegisterProvider(mock)
+
+	created, err := svc.Create(SourceInput{
+		Slug:        "refresh-src",
+		Name:        "Refresh Source",
+		Provider:    "mock_refresh",
+		Status:      "active",
+		Credentials: map[string]string{"token": "original-token"},
+	})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+
+	if _, err := svc.TestDraft(context.Background(), created.ID, SourceInput{
+		Provider:                "mock_refresh",
+		KeepExistingCredentials: true,
+	}); err != nil {
+		t.Fatalf("TestDraft: %v", err)
+	}
+
+	stored, err := svc.loadCredentials(created.ID)
+	if err != nil {
+		t.Fatalf("loadCredentials: %v", err)
+	}
+	if stored["token"] != "original-token" {
+		t.Fatalf("expected persisted credentials to remain %q after TestDraft, got %q", "original-token", stored["token"])
+	}
+}
+
+func TestServiceTestDraftClearCredentialsMatchesUpdatePrecedence(t *testing.T) {
+	svc := setupExternalTestService(t)
+	mock := &credMutatingMockProvider{key: "mock_clear"}
+	svc.RegisterProvider(mock)
+
+	created, err := svc.Create(SourceInput{
+		Slug:        "clear-src",
+		Name:        "Clear Source",
+		Provider:    "mock_clear",
+		Status:      "active",
+		Credentials: map[string]string{"token": "saved-token"},
+	})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+
+	// ClearCredentials must take precedence over newly supplied Credentials, matching Service.Update.
+	if _, err := svc.TestDraft(context.Background(), created.ID, SourceInput{
+		Provider:                "mock_clear",
+		KeepExistingCredentials: true,
+		ClearCredentials:        true,
+		Credentials:             map[string]string{"token": "newly-entered"},
+	}); err != nil {
+		t.Fatalf("TestDraft: %v", err)
+	}
+	if len(mock.seenCreds) != 0 {
+		t.Fatalf("expected TestDraft with ClearCredentials=true to send empty credentials, got %#v", mock.seenCreds)
+	}
+}

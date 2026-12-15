@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"fmt"
 	"image"
 	"image/color"
 	"image/png"
@@ -259,5 +260,78 @@ func TestAdminUIReviewImprovementsE2E(t *testing.T) {
 		if !strings.Contains(slotsHTML, want) {
 			t.Errorf("slots HTML missing %q", want)
 		}
+	}
+
+	// 7. Regression (P2): Updating menu to an occupied location fails BEFORE replacing items
+	footerMenu, err := menuSvc.Create("Footer Menu", "footer")
+	if err != nil {
+		t.Fatalf("Create footer menu: %v", err)
+	}
+	if err := menuSvc.ReplaceItems(footerMenu.ID, []*content.MenuItem{
+		{ID: "keep-item-1", Label: "Keep Me", URL: "/keep", TargetType: "url"},
+	}); err != nil {
+		t.Fatalf("ReplaceItems footer: %v", err)
+	}
+	footerEditHTML := getHTML("/admin/menus/" + footerMenu.ID + "/edit")
+	csrf = extractCSRF(t, footerEditHTML)
+	resp, err = client.PostForm(ts.URL+"/admin/menus/"+footerMenu.ID, url.Values{
+		"_csrf_token":        {csrf},
+		"name":               {"Conflicting Header"},
+		"location_select":    {"header"},
+		"item_target_type[]": {"url"},
+		"item_target_id[]":   {""},
+		"item_url[]":         {"/overwritten"},
+		"item_label[]":       {"Overwritten"},
+		"item_depth[]":       {"0"},
+	})
+	if err != nil || resp.StatusCode != 200 {
+		t.Fatalf("POST conflicting menu update: err=%v status=%d", err, resp.StatusCode)
+	}
+	conflictHTMLBytes, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	conflictHTML := string(conflictHTMLBytes)
+	if !strings.Contains(conflictHTML, "指定した表示位置は別のメニューで既に使用されています") {
+		t.Errorf("expected actionable duplicate location flash message on conflict")
+	}
+	footerAfter, err := menuSvc.GetByID(footerMenu.ID)
+	if err != nil || footerAfter == nil {
+		t.Fatalf("GetByID footerMenu after conflict: %v", err)
+	}
+	if footerAfter.Location != "footer" || len(footerAfter.Items) != 1 || footerAfter.Items[0].Label != "Keep Me" {
+		t.Fatalf("expected footer menu location & items to remain untouched on update failure, got loc=%q items=%+v", footerAfter.Location, footerAfter.Items)
+	}
+
+	// 8. Regression (P1): Existing menu target outside the 200-post query limit is preserved in targets JSON
+	oldPost, err := postSvc.Create(content.PostInput{
+		PostType: "post",
+		Title:    "Legacy Referenced Post",
+		Slug:     "legacy-referenced-post",
+		Status:   "published",
+		Body:     "Old post",
+		AuthorID: adminID,
+	})
+	if err != nil {
+		t.Fatalf("Create oldPost: %v", err)
+	}
+	// Push oldPost outside the 200-post window by setting an older timestamp and inserting 205 newer posts.
+	if _, err := database.Exec(`UPDATE posts SET created_at = '2020-01-01T00:00:00Z', updated_at = '2020-01-01T00:00:00Z' WHERE id = ?`, oldPost.ID); err != nil {
+		t.Fatalf("backdate oldPost: %v", err)
+	}
+	for i := 0; i < 205; i++ {
+		if _, err := database.Exec(`
+			INSERT INTO posts (id, post_type, title, slug, status, body, author_id, created_at, updated_at)
+			VALUES (?, 'post', ?, ?, 'published', '', ?, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')
+		`, fmt.Sprintf("bulk-post-%03d", i), fmt.Sprintf("Newer Post %03d", i), fmt.Sprintf("newer-post-%03d", i), adminID); err != nil {
+			t.Fatalf("insert bulk post %d: %v", i, err)
+		}
+	}
+	if err := menuSvc.ReplaceItems(footerMenu.ID, []*content.MenuItem{
+		{ID: "legacy-link-1", Label: "Legacy Link", TargetType: "post", TargetID: oldPost.ID},
+	}); err != nil {
+		t.Fatalf("ReplaceItems legacy link: %v", err)
+	}
+	legacyEditHTML := getHTML("/admin/menus/" + footerMenu.ID + "/edit")
+	if !strings.Contains(legacyEditHTML, `"id":"`+oldPost.ID+`"`) || !strings.Contains(legacyEditHTML, `Legacy Referenced Post`) {
+		t.Errorf("expected menu editor targets JSON to include referenced post outside 200-post limit")
 	}
 }
