@@ -6,6 +6,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-15
+
+### Added
+- **Reader Gate & Paywall System (Zero Reader Account DB)** (#29, `internal/reader/`, `internal/content/reader_gate.go`, `internal/db/migrations.go`, `internal/frontend/handler.go`, `internal/seo/seo.go`): Added a server-side `reader_gate` Tiptap component block with DB migration `20240001000030_AddReaderGate`, supporting per-post passcodes, reusable shared scopes, embedded Form Block lead magnets, and external membership paywalls without maintaining a reader account database in TypeDock core.
+  - **Fail-Safe Default Truncation**: Public HTML, Markdown (`/{postsSlug}/{slug}.md`), RSS `/feed`, Table of Contents headings, and public `/search` (`posts.public_text`) automatically stop at `reader_gate` unless authorized for the current request. Authorized gated sections are wrapped in `.typedock-paywall-content` with Google Paywall JSON-LD (`isAccessibleForFree: false`, `hasPart`) and `Cache-Control: private, no-store` / `Vary: Cookie`.
+  - **Signed Pass Cookies & Immediate Passcode Revocation**: HMAC-SHA256-signed `HttpOnly` `td_reader_pass` (plus non-`HttpOnly` `td_reader_hint=1` for edge/CDN bypass) with `POST /_reader/unlock`, `POST /_reader/logout`, `GET /api/reader/me`, multi-grant accumulation within a single HTTP response, bcrypt hashing with `passcode_ver` rotation on change (without rotating on repeated saves with an unchanged passcode), `APP_BASE_PATH`-aware `return_to` redirects, and localized reader-facing gate copy (`ja` / `en`).
+- **Reusable Reader Scopes Admin UI** (#29, `internal/admin/reader_scopes.go`, `internal/admin/templates/reader_scopes_index.html`, `admin/src/editor/extensions/component-block.js`): Added **Admin → Reader Scopes** (`/admin/reader-scopes`) for managing `passcode`, `form` (auto-granting scopes on `form.submitted` with automatic page reload on embedded form submission), and `external` (supporting `{return_to}` and `{{return_to}}` CTA placeholders) scopes, dynamically surfaced in the `reader_gate` editor modal (`multiselect` + `password` fields).
+- **External Auth Plugin Hooks, Manifest Scope Ceilings & Zero-Dependency JWT/JWKS** (#29, `internal/plugin/reader_bridge.go`, `internal/reader/jwt.go`): Added `ctx.registerReaderResolver(fn)`, `ctx.reader.grant(scopes, ttlSeconds, meta)`, `ctx.crypto.verifyJWT(token, opts)` (`HS256`, `EdDSA`, `ES256`, `RS256` via Go stdlib with SSRF-guarded cached JWKS fetching), manifest `"reader_scopes"` ceiling enforcement (rejecting bare `"*"` and core-reserved `"post:*"`), and PII-sanitized `reader.unlocked` / `reader.viewed` CAPI events with active plugin context propagation.
+- **Bundled `form` Plugin Upgrade (`2.0.1`)** (#29, `plugins/form/plugin.js`, `plugins/form/plugin.json`): Dispatches a bubbling `td:form:submitted` DOM event after successful inline AJAX submissions so embedded Reader Gate forms automatically reload and reveal unlocked content while preserving explicit `redirect_url` redirects.
+- **Documentation** (#29, `docs/plugins/reader-gate.md`, `docs/plugins/guide.md`, `docs/architecture/security.md`, `docs/ai/agent-guide.md`, `README.md`): Added the full Reader Gate & Paywall architecture and plugin development guide (including Tier 1–3 examples, CAPI event patterns, and Form Block data retention notes).
+
+### Security
+- **Bounded In-Memory IP Rate Limiter** (#29, `internal/core/ratelimit.go`, `internal/core/ratelimit_test.go`): Added a hard `maxKeys` cap (default `10,000`) with opportunistic expired-entry pruning and oldest-bucket eviction to prevent unbounded memory growth under distributed brute-force / DDoS floods, applied to `/_reader/unlock` alongside optional captcha verification.
+
+### Fixed
+- **UTF-8-Safe Capitalization & String Truncation** (#30, `internal/core/text.go`, `internal/core/text_test.go`, `internal/auth/session.go`, `internal/external/service.go`, `internal/frontend/external_sources.go`, `internal/plugin/markdown.go`, `internal/queue/queue.go`, `internal/theme/`): Added `core.CapitalizeFirst`, `core.HumanizeKey`, and `core.TruncateUTF8Bytes` and replaced raw byte slicing (`s[:1]`, `s[:N]`) across session metadata, external source labels, markdown headings, queue errors, and theme templates so multi-byte UTF-8 characters are never split mid-rune.
+
 ## [0.4.1] - 2026-12-15
 
 ### Added
