@@ -38,6 +38,8 @@ type Post struct {
 	MetaDescription string
 	CanonicalURL    string
 	Robots          string
+	HasReaderGate   bool
+	PublicText      string
 	Categories      []*Category
 	Tags            []*Tag
 }
@@ -60,16 +62,17 @@ type ArchiveMonth struct {
 }
 
 type PostFilter struct {
-	PostType   string
-	Status     string // "" means all non-trash; "all" means everything including trash
-	AuthorID   string
-	ParentID   string
-	CategoryID string
-	TagID      string
-	Query      string
-	YearMonth  string // YYYY-MM
-	Limit      int
-	Offset     int
+	PostType     string
+	Status       string // "" means all non-trash; "all" means everything including trash
+	AuthorID     string
+	ParentID     string
+	CategoryID   string
+	TagID        string
+	Query        string
+	PublicSearch bool   // When true, search gated posts only against public_text (never protected body)
+	YearMonth    string // YYYY-MM
+	Limit        int
+	Offset       int
 }
 
 type PostInput struct {
@@ -155,7 +158,9 @@ const postSelectSQL = `
 	       COALESCE(sm.seo_title, '') AS seo_title,
 	       COALESCE(sm.meta_description, '') AS meta_description,
 	       COALESCE(sm.canonical_url, '') AS canonical_url,
-	       COALESCE(sm.robots, '') AS robots
+	       COALESCE(sm.robots, '') AS robots,
+	       COALESCE(p.has_reader_gate, 0) AS has_reader_gate,
+	       COALESCE(p.public_text, '') AS public_text
 	FROM posts p
 	LEFT JOIN users u ON u.id = p.author_id
 	LEFT JOIN seo_meta sm ON sm.target_type = p.post_type AND sm.target_id = p.id
@@ -169,6 +174,8 @@ func scanPost(scanner interface{ Scan(dest ...any) error }) (*Post, error) {
 		publishedAt, scheduledAt                                     sql.NullString
 		ogImageID, ogImageURL, seoTitle, metaDesc, canonical, robots string
 		authorName, authorSlug                                       string
+		hasReaderGate                                                int
+		publicText                                                   string
 	)
 	err := scanner.Scan(
 		&p.ID, &p.Slug, &p.Title, &body, &bodyMD, &excerpt,
@@ -177,6 +184,7 @@ func scanPost(scanner interface{ Scan(dest ...any) error }) (*Post, error) {
 		&parentID, &p.SortOrder, &tpl, &layout, &p.Locale,
 		&publishedAt, &scheduledAt, &p.CreatedAt, &p.UpdatedAt,
 		&ogImageID, &ogImageURL, &seoTitle, &metaDesc, &canonical, &robots,
+		&hasReaderGate, &publicText,
 	)
 	if err != nil {
 		return nil, err
@@ -198,6 +206,8 @@ func scanPost(scanner interface{ Scan(dest ...any) error }) (*Post, error) {
 	p.MetaDescription = metaDesc
 	p.CanonicalURL = canonical
 	p.Robots = robots
+	p.HasReaderGate = hasReaderGate != 0
+	p.PublicText = publicText
 	return &p, nil
 }
 
@@ -380,8 +390,13 @@ func buildPostWhere(f PostFilter) (string, []any) {
 	}
 	if q := strings.TrimSpace(f.Query); q != "" {
 		like := "%" + q + "%"
-		conds = append(conds, `(p.title LIKE ? OR p.excerpt LIKE ? OR p.body LIKE ? OR p.slug LIKE ?)`)
-		args = append(args, like, like, like, like)
+		if f.PublicSearch {
+			conds = append(conds, `(p.title LIKE ? OR p.excerpt LIKE ? OR p.slug LIKE ? OR (COALESCE(p.has_reader_gate, 0) = 0 AND p.body LIKE ?) OR (COALESCE(p.has_reader_gate, 0) = 1 AND COALESCE(p.public_text, '') LIKE ?))`)
+			args = append(args, like, like, like, like, like)
+		} else {
+			conds = append(conds, `(p.title LIKE ? OR p.excerpt LIKE ? OR p.body LIKE ? OR p.slug LIKE ?)`)
+			args = append(args, like, like, like, like)
+		}
 	}
 
 	var b strings.Builder
@@ -445,18 +460,31 @@ func (s *PostService) Create(in PostInput) (*Post, error) {
 		extIDVal = extID
 	}
 
+	preparedBody, hasGate, err := PrepareBodyForSave(in.Body, "")
+	if err != nil {
+		return nil, fmt.Errorf("prepare post body: %w", err)
+	}
+	in.Body = preparedBody
+	hasGateInt := 0
+	if hasGate {
+		hasGateInt = 1
+	}
+	publicText := PlainTextFromPost(in.Body, in.BodyMarkdown)
+
 	id := core.NewID()
-	_, err := s.db.Exec(`
+	_, err = s.db.Exec(`
 		INSERT INTO posts (
 			id, slug, title, body, body_markdown, excerpt,
 			post_type, status, author_id, parent_id, sort_order, template, layout,
 			locale, published_at, scheduled_at, created_at, updated_at,
-			external_source, external_id, external_url
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			external_source, external_id, external_url,
+			has_reader_gate, public_text
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`, id, slug, strings.TrimSpace(in.Title), core.NullIfBlank(in.Body), core.NullIfBlank(in.BodyMarkdown), core.NullIfBlank(excerpt),
 		postType, status, core.NullIfBlank(in.AuthorID), core.NullIfBlank(parentID), in.SortOrder, core.NullIfBlank(in.Template), core.NullIfBlank(in.Layout),
 		locale, core.NullIfBlank(publishedAt), core.NullIfBlank(in.ScheduledAt), now, now,
-		extSrcVal, extIDVal, core.NullIfBlank(extURL))
+		extSrcVal, extIDVal, core.NullIfBlank(extURL),
+		hasGateInt, core.NullIfBlank(publicText))
 	if err != nil {
 		if extSrc != "" && extID != "" {
 			if existing, findErr := s.GetByExternalID(extSrc, extID); findErr == nil && existing != nil {
@@ -528,15 +556,28 @@ func (s *PostService) Update(id string, in PostInput) (*Post, error) {
 		publishedAt = now
 	}
 
+	preparedBody, hasGate, err := PrepareBodyForSave(in.Body, existing.Body)
+	if err != nil {
+		return nil, fmt.Errorf("prepare post body: %w", err)
+	}
+	in.Body = preparedBody
+	hasGateInt := 0
+	if hasGate {
+		hasGateInt = 1
+	}
+	publicText := PlainTextFromPost(in.Body, in.BodyMarkdown)
+
 	_, err = s.db.Exec(`
 		UPDATE posts SET
 			slug = ?, title = ?, body = ?, body_markdown = ?, excerpt = ?,
 			post_type = ?, status = ?, parent_id = ?, sort_order = ?, template = ?, layout = ?,
-			published_at = ?, scheduled_at = ?, updated_at = ?
+			published_at = ?, scheduled_at = ?, updated_at = ?,
+			has_reader_gate = ?, public_text = ?
 		WHERE id = ?
 	`, slug, title, core.NullIfBlank(in.Body), core.NullIfBlank(in.BodyMarkdown), core.NullIfBlank(strings.TrimSpace(in.Excerpt)),
 		postType, status, core.NullIfBlank(parentID), in.SortOrder, core.NullIfBlank(in.Template), core.NullIfBlank(in.Layout),
-		core.NullIfBlank(publishedAt), core.NullIfBlank(in.ScheduledAt), now, id)
+		core.NullIfBlank(publishedAt), core.NullIfBlank(in.ScheduledAt), now,
+		hasGateInt, core.NullIfBlank(publicText), id)
 	if err != nil {
 		return nil, err
 	}
@@ -586,13 +627,26 @@ func (s *PostService) finishPostSave(id, postType string, in PostInput) (*Post, 
 
 // Autosave updates title, body, and excerpt for the given post and records a revision.
 func (s *PostService) Autosave(id, title, body, excerpt, authorID string) error {
-	now := core.NowUTC()
-	_, err := s.db.Exec(`UPDATE posts SET title = ?, body = ?, excerpt = ?, updated_at = ? WHERE id = ?`,
-		strings.TrimSpace(title), core.NullIfBlank(body), core.NullIfBlank(strings.TrimSpace(excerpt)), now, id)
+	var existingBody string
+	if existing, err := s.GetByID(id); err == nil && existing != nil {
+		existingBody = existing.Body
+	}
+	preparedBody, hasGate, err := PrepareBodyForSave(body, existingBody)
 	if err != nil {
 		return err
 	}
-	return s.createRevision(id, title, body, "", authorID)
+	hasGateInt := 0
+	if hasGate {
+		hasGateInt = 1
+	}
+	publicText := PlainTextFromPost(preparedBody, "")
+	now := core.NowUTC()
+	_, err = s.db.Exec(`UPDATE posts SET title = ?, body = ?, excerpt = ?, updated_at = ?, has_reader_gate = ?, public_text = ? WHERE id = ?`,
+		strings.TrimSpace(title), core.NullIfBlank(preparedBody), core.NullIfBlank(strings.TrimSpace(excerpt)), now, hasGateInt, core.NullIfBlank(publicText), id)
+	if err != nil {
+		return err
+	}
+	return s.createRevision(id, title, preparedBody, "", authorID)
 }
 
 func (s *PostService) Trash(id string) error {
@@ -696,10 +750,19 @@ func (s *PostService) RestoreRevisionFiltered(postID, revID, authorID string, fi
 		restoredBody = filterBody(restoredBody)
 	}
 
+	preparedBody, hasGate, err := PrepareBodyForSave(restoredBody, existing.Body)
+	if err != nil {
+		return nil, err
+	}
+	hasGateInt := 0
+	if hasGate {
+		hasGateInt = 1
+	}
+	publicText := PlainTextFromPost(preparedBody, rev.BodyMarkdown)
 	now := core.NowUTC()
 	_, err = s.db.Exec(`
-		UPDATE posts SET title = ?, body = ?, body_markdown = ?, updated_at = ? WHERE id = ?
-	`, rev.Title, core.NullIfBlank(restoredBody), core.NullIfBlank(rev.BodyMarkdown), now, postID)
+		UPDATE posts SET title = ?, body = ?, body_markdown = ?, updated_at = ?, has_reader_gate = ?, public_text = ? WHERE id = ?
+	`, rev.Title, core.NullIfBlank(preparedBody), core.NullIfBlank(rev.BodyMarkdown), now, hasGateInt, core.NullIfBlank(publicText), postID)
 	if err != nil {
 		return nil, err
 	}

@@ -1,0 +1,175 @@
+{% extends "base.html" %}
+{% block title %}{{ t('rscope.title') }}{% endblock %}
+{% block page_title %}{{ t('rscope.title') }}{% endblock %}
+{% block content %}
+<p class="text-sm text-slate-500 mb-4">{{ t('rscope.intro') }}</p>
+
+<div style="display:grid;grid-template-columns:1fr 2fr;gap:1.5rem;align-items:start">
+    <div class="card" style="padding:1.25rem">
+        {% if edit_scope %}
+        <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:1rem">
+            <h2 style="font-size:1rem;font-weight:600;margin:0">{{ t('rscope.edit') }}</h2>
+            <a href="{{ url('/admin/reader-scopes') }}" class="btn btn-ghost btn-sm">{{ t('rscope.cancel') }}</a>
+        </div>
+        <form method="post" action="{{ url('/admin/reader-scopes/' + edit_scope.ID) }}" id="reader-scope-form">
+            <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
+            <div class="form-group">
+                <label>{{ t('rscope.name') }}</label>
+                <input type="text" name="name" value="{{ edit_scope.Name }}" required>
+            </div>
+            <div class="form-group">
+                <label>{{ t('rscope.scope') }}</label>
+                <input type="text" name="scope" value="{{ edit_scope.Scope }}" required placeholder="lead:whitepapers">
+                <small class="text-xs text-slate-500">{{ t('rscope.scope_hint') }}</small>
+            </div>
+            <div class="form-group">
+                <label>{{ t('rscope.unlock_type') }}</label>
+                <select name="unlock_type" id="unlock-type-select">
+                    <option value="passcode"{% if edit_scope.UnlockType == "passcode" %} selected{% endif %}>{{ t('rscope.type.passcode') }}</option>
+                    <option value="form"{% if edit_scope.UnlockType == "form" %} selected{% endif %}>{{ t('rscope.type.form') }}</option>
+                    <option value="external"{% if edit_scope.UnlockType == "external" %} selected{% endif %}>{{ t('rscope.type.external') }}</option>
+                </select>
+            </div>
+            <div class="form-group" data-unlock-field="passcode">
+                <label>{{ t('rscope.passcode') }}</label>
+                <input type="password" name="passcode" autocomplete="new-password" placeholder="{% if edit_scope.PasscodeHash %}{{ t('rscope.passcode_keep') }}{% endif %}">
+                <small class="text-xs text-slate-500">{{ t('rscope.passcode_rotate_hint') }}</small>
+            </div>
+            <div class="form-group" data-unlock-field="form">
+                <label>{{ t('rscope.form_slug') }}</label>
+                <input type="text" name="form_slug" value="{{ edit_scope.FormSlug }}" placeholder="whitepaper-dl">
+                <small class="text-xs text-slate-500">{{ t('rscope.form_slug_hint') }}</small>
+            </div>
+            <div class="form-group" data-unlock-field="cta">
+                <label>{{ t('rscope.cta_label') }}</label>
+                <input type="text" name="cta_label" value="{{ edit_scope.CTALabel }}" placeholder="{{ t('rscope.cta_label_placeholder') }}">
+            </div>
+            <div class="form-group" data-unlock-field="cta">
+                <label>{{ t('rscope.cta_url') }}</label>
+                <input type="text" name="cta_url" value="{{ edit_scope.CTAURL }}" placeholder="/login or https://...">
+            </div>
+            <div class="form-group">
+                <label>{{ t('rscope.ttl_days') }}</label>
+                <input type="number" name="ttl_days" min="1" max="365" value="{{ edit_ttl_days }}">
+            </div>
+            <button type="submit" class="btn btn-primary btn-sm">{{ t('rscope.save') }}</button>
+        </form>
+        {% else %}
+        <h2 style="font-size:1rem;font-weight:600;margin-bottom:1rem">{{ t('rscope.add') }}</h2>
+        <form method="post" action="{{ url('/admin/reader-scopes') }}" id="reader-scope-form">
+            <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
+            <div class="form-group">
+                <label>{{ t('rscope.name') }}</label>
+                <input type="text" name="name" required placeholder="{{ t('rscope.name_placeholder') }}">
+            </div>
+            <div class="form-group">
+                <label>{{ t('rscope.scope') }}</label>
+                <input type="text" name="scope" required placeholder="lead:whitepapers">
+                <small class="text-xs text-slate-500">{{ t('rscope.scope_hint') }}</small>
+            </div>
+            <div class="form-group">
+                <label>{{ t('rscope.unlock_type') }}</label>
+                <select name="unlock_type" id="unlock-type-select">
+                    <option value="passcode">{{ t('rscope.type.passcode') }}</option>
+                    <option value="form">{{ t('rscope.type.form') }}</option>
+                    <option value="external">{{ t('rscope.type.external') }}</option>
+                </select>
+            </div>
+            <div class="form-group" data-unlock-field="passcode">
+                <label>{{ t('rscope.passcode') }}</label>
+                <input type="password" name="passcode" autocomplete="new-password">
+                <small class="text-xs text-slate-500">{{ t('rscope.passcode_hint') }}</small>
+            </div>
+            <div class="form-group" data-unlock-field="form">
+                <label>{{ t('rscope.form_slug') }}</label>
+                <input type="text" name="form_slug" placeholder="whitepaper-dl">
+                <small class="text-xs text-slate-500">{{ t('rscope.form_slug_hint') }}</small>
+            </div>
+            <div class="form-group" data-unlock-field="cta">
+                <label>{{ t('rscope.cta_label') }}</label>
+                <input type="text" name="cta_label" placeholder="{{ t('rscope.cta_label_placeholder') }}">
+            </div>
+            <div class="form-group" data-unlock-field="cta">
+                <label>{{ t('rscope.cta_url') }}</label>
+                <input type="text" name="cta_url" placeholder="/login or https://...">
+            </div>
+            <div class="form-group">
+                <label>{{ t('rscope.ttl_days') }}</label>
+                <input type="number" name="ttl_days" min="1" max="365" value="30">
+            </div>
+            <button type="submit" class="btn btn-primary btn-sm">{{ t('rscope.create') }}</button>
+        </form>
+        {% endif %}
+    </div>
+
+    <div class="card" style="padding:0;overflow:hidden">
+        <table class="data-table" style="width:100%">
+            <thead>
+                <tr>
+                    <th>{{ t('rscope.col.name_scope') }}</th>
+                    <th>{{ t('rscope.col.unlock') }}</th>
+                    <th>{{ t('rscope.col.details') }}</th>
+                    <th></th>
+                </tr>
+            </thead>
+            <tbody>
+            {% for sc in scopes %}
+                <tr{% if edit_scope and edit_scope.ID == sc.ID %} style="background:#f0f9ff"{% endif %}>
+                    <td>
+                        <strong>{{ sc.Name }}</strong>
+                        <div style="margin-top:2px"><code>{{ sc.Scope }}</code></div>
+                    </td>
+                    <td>
+                        {% if sc.UnlockType == "passcode" %}
+                        <span class="badge">{{ t('rscope.type.passcode') }}</span>
+                        {% elif sc.UnlockType == "form" %}
+                        <span class="badge badge-info">{{ t('rscope.type.form') }}</span>
+                        {% else %}
+                        <span class="badge badge-secondary">{{ t('rscope.type.external') }}</span>
+                        {% endif %}
+                    </td>
+                    <td style="font-size:.82rem;color:#475569">
+                        {% if sc.UnlockType == "passcode" %}
+                            {% if sc.PasscodeHash %}<span>{{ t('rscope.passcode_set') }}</span>{% else %}<span class="text-slate-400">—</span>{% endif %}
+                        {% elif sc.UnlockType == "form" %}
+                            {% if sc.FormSlug %}<code>{{ sc.FormSlug }}</code>{% endif %}
+                        {% endif %}
+                        {% if sc.CTAURL %}
+                            <div>{{ sc.CTALabel|default:"CTA" }}: <code>{{ sc.CTAURL }}</code></div>
+                        {% endif %}
+                    </td>
+                    <td style="text-align:right;white-space:nowrap">
+                        <a href="{{ url('/admin/reader-scopes') }}?edit={{ sc.ID }}" class="btn btn-secondary btn-sm">{{ t('list.edit') }}</a>
+                        <form method="post" action="{{ url('/admin/reader-scopes/' + sc.ID + '/delete') }}" style="display:inline" onsubmit="return confirm('{{ t('rscope.confirm_del') }}')">
+                            <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
+                            <button type="submit" class="btn btn-danger btn-sm">{{ t('rscope.delete') }}</button>
+                        </form>
+                    </td>
+                </tr>
+            {% empty %}
+                <tr><td colspan="4" style="text-align:center;color:#64748b;padding:1.5rem">{{ t('rscope.empty') }}</td></tr>
+            {% endfor %}
+            </tbody>
+        </table>
+    </div>
+</div>
+{% endblock %}
+{% block scripts %}
+<script>
+(function() {
+    var sel = document.getElementById('unlock-type-select');
+    if (!sel) return;
+    function sync() {
+        var t = sel.value;
+        document.querySelectorAll('[data-unlock-field]').forEach(function(el) {
+            var k = el.getAttribute('data-unlock-field');
+            if (k === 'passcode') el.style.display = (t === 'passcode') ? '' : 'none';
+            else if (k === 'form') el.style.display = (t === 'form') ? '' : 'none';
+            else if (k === 'cta') el.style.display = (t === 'external' || t === 'form') ? '' : 'none';
+        });
+    }
+    sel.addEventListener('change', sync);
+    sync();
+})();
+</script>
+{% endblock %}

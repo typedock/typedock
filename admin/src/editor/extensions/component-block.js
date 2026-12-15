@@ -9,18 +9,31 @@ function escapeHtml(str) {
     .replace(/'/g, '&#39;')
 }
 
+const HIDDEN_SUMMARY_KEYS = new Set(['passcode', 'passcode_hash', 'passcode_ver', 'clear_passcode'])
+
 function summarizeParams(params) {
-  const entries = Object.entries(params || {})
-  if (entries.length === 0) return ''
-  return entries
-    .slice(0, 4)
-    .map(([k, v]) => {
-      const raw = typeof v === 'object' ? JSON.stringify(v) : String(v ?? '')
-      const flat = raw.replace(/\s+/g, ' ').trim()
+  const obj = params || {}
+  const parts = []
+  for (const [k, v] of Object.entries(obj)) {
+    if (HIDDEN_SUMMARY_KEYS.has(k)) continue
+    if (v === '' || v === null || v === undefined || v === false) continue
+    if (Array.isArray(v)) {
+      if (v.length === 0) continue
+      const flat = v.map((item) => String(item ?? '')).join(', ')
       const short = flat.length > 60 ? flat.slice(0, 57) + '…' : flat
-      return `${k}: ${short}`
-    })
-    .join(', ')
+      parts.push(`${k}: ${short}`)
+      continue
+    }
+    const raw = typeof v === 'object' ? JSON.stringify(v) : String(v)
+    const flat = raw.replace(/\s+/g, ' ').trim()
+    if (!flat) continue
+    const short = flat.length > 60 ? flat.slice(0, 57) + '…' : flat
+    parts.push(`${k}: ${short}`)
+  }
+  if ((obj.passcode || obj.passcode_hash) && !obj.clear_passcode) {
+    parts.push('passcode: ••••')
+  }
+  return parts.slice(0, 4).join(', ')
 }
 
 function normalizeOptions(options) {
@@ -29,6 +42,21 @@ function normalizeOptions(options) {
     return Object.entries(options).map(([value, label]) => ({ value, label }))
   }
   return []
+}
+
+function normalizeMultiValue(val) {
+  if (Array.isArray(val)) {
+    return new Set(val.map((v) => String(v ?? '').trim()).filter(Boolean))
+  }
+  if (typeof val === 'string' && val.trim() !== '') {
+    return new Set(
+      val
+        .split(',')
+        .map((v) => v.trim())
+        .filter(Boolean)
+    )
+  }
+  return new Set()
 }
 
 export const ComponentBlock = Node.create({
@@ -148,6 +176,32 @@ export function openComponentParamsModal(componentType, currentParams, onSave) {
       const checked = val === true || val === 'true' ? 'checked' : ''
       fields += `<label class="form-group"><span>${label}</span>
         <input type="checkbox" name="${escapeHtml(p.name)}" ${checked}>${hint}</label>`
+    } else if (p.type === 'multiselect') {
+      const selected = normalizeMultiValue(val)
+      const opts = normalizeOptions(p.options)
+      if (opts.length === 0) {
+        fields += `<div class="form-group" data-multiselect="${escapeHtml(p.name)}"><span>${label}</span>
+          <p class="meta-hint">No options configured yet.</p>${hint}</div>`
+      } else {
+        const checkboxes = opts
+          .map((o) => {
+            const v = typeof o === 'object' ? o.value : o
+            const lbl = typeof o === 'object' ? o.label : o
+            const checked = selected.has(String(v)) ? 'checked' : ''
+            return `<label style="display:flex;align-items:center;gap:6px;font-weight:400;margin:4px 0">
+              <input type="checkbox" data-multiselect-item="${escapeHtml(p.name)}" value="${escapeHtml(v)}" ${checked}>
+              <span>${escapeHtml(lbl)}</span>
+            </label>`
+          })
+          .join('')
+        fields += `<div class="form-group" data-multiselect="${escapeHtml(p.name)}"><span>${label}</span>
+          <div style="border:1px solid #cbd5e1;border-radius:6px;padding:6px 10px;max-height:160px;overflow-y:auto">${checkboxes}</div>${hint}</div>`
+      }
+    } else if (p.type === 'password') {
+      const hasExistingHash = p.name === 'passcode' && Boolean(currentParams?.passcode_hash)
+      const ph = hasExistingHash ? 'Leave blank to keep existing passcode' : ''
+      fields += `<label class="form-group"><span>${label}</span>
+        <input type="password" name="${escapeHtml(p.name)}" value="" autocomplete="new-password" placeholder="${escapeHtml(ph)}">${hint}</label>`
     } else if (p.type === 'select') {
       const opts = normalizeOptions(p.options)
         .map((o) => {
@@ -190,6 +244,11 @@ export function openComponentParamsModal(componentType, currentParams, onSave) {
     const form = modal.querySelector('form')
     const out = {}
     for (const p of params) {
+      if (p.type === 'multiselect') {
+        const items = form.querySelectorAll(`input[data-multiselect-item="${CSS.escape(p.name)}"]:checked`)
+        out[p.name] = Array.from(items).map((el) => el.value)
+        continue
+      }
       const el = form.elements.namedItem(p.name)
       if (!el) continue
       if (p.type === 'boolean') out[p.name] = el.checked
@@ -197,6 +256,10 @@ export function openComponentParamsModal(componentType, currentParams, onSave) {
         const n = el.value === '' ? null : Number(el.value)
         out[p.name] = Number.isFinite(n) ? n : null
       } else out[p.name] = el.value
+    }
+    if (!out.clear_passcode) {
+      if (currentParams?.passcode_hash) out.passcode_hash = currentParams.passcode_hash
+      if (currentParams?.passcode_ver) out.passcode_ver = currentParams.passcode_ver
     }
     onSave(out)
     close()

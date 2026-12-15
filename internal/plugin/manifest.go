@@ -8,23 +8,26 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+
+	"github.com/typedock/typedock/internal/reader"
 )
 
 var validSlugRe = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,63}$`)
 
 // Manifest represents plugins/<slug>/plugin.json (or a native Go plugin descriptor).
 type Manifest struct {
-	Slug        string   `json:"slug"`
-	Name        string   `json:"name"`
-	Version     string   `json:"version"`
-	Description string   `json:"description"`
-	Author      string   `json:"author,omitempty"`
-	Entry       string   `json:"entry,omitempty"` // JS entrypoint, defaults to "plugin.js"
-	Provides    []string `json:"provides,omitempty"`
-	AdminCSP    string   `json:"admin_csp,omitempty"`
-	Migrations  []string `json:"migrations,omitempty"`
-	Native      bool     `json:"-"`
-	Dir         string   `json:"-"`
+	Slug         string   `json:"slug"`
+	Name         string   `json:"name"`
+	Version      string   `json:"version"`
+	Description  string   `json:"description"`
+	Author       string   `json:"author,omitempty"`
+	Entry        string   `json:"entry,omitempty"` // JS entrypoint, defaults to "plugin.js"
+	Provides     []string `json:"provides,omitempty"`
+	ReaderScopes []string `json:"reader_scopes,omitempty"`
+	AdminCSP     string   `json:"admin_csp,omitempty"`
+	Migrations   []string `json:"migrations,omitempty"`
+	Native       bool     `json:"-"`
+	Dir          string   `json:"-"`
 }
 
 // AdminMenuItem describes an entry displayed under "Plugins" in the admin sidebar.
@@ -139,6 +142,11 @@ func LoadManifest(pluginDir string) (*Manifest, error) {
 	for _, mig := range m.Migrations {
 		if err := validatePluginRelativePath(mig); err != nil {
 			return nil, fmt.Errorf("invalid plugin migration path: %w", err)
+		}
+	}
+	if len(m.ReaderScopes) > 0 {
+		if err := reader.ValidateManifestReaderScopes(m.ReaderScopes); err != nil {
+			return nil, fmt.Errorf("invalid plugin reader_scopes: %w", err)
 		}
 	}
 	m.Dir = pluginDir

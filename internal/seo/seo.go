@@ -39,6 +39,7 @@ type Meta struct {
 	FeedURL       string
 	Breadcrumbs   []Breadcrumb
 	ExtraGraph    []map[string]any
+	Paywall       bool
 }
 
 // Service generates SEO tags, XML sitemaps, RSS 2.0 feeds, and robots.txt.
@@ -155,6 +156,9 @@ func (s *Service) BuildMeta(r *http.Request, pageType string, post *content.Post
 		if post.OGImageURL != "" {
 			m.OGImage = s.AbsoluteURL(r, post.OGImageURL)
 		}
+		if post.HasReaderGate {
+			m.Paywall = true
+		}
 	}
 
 	if m.OGImage != "" && strings.HasPrefix(m.OGImage, "/") {
@@ -237,6 +241,16 @@ func (s *Service) RenderHeadHTML(m *Meta) string {
 		}
 		if m.AuthorName != "" {
 			posting["author"] = map[string]any{"@type": "Person", "name": m.AuthorName}
+		}
+		if m.Paywall {
+			posting["isAccessibleForFree"] = false
+			posting["hasPart"] = []map[string]any{
+				{
+					"@type":               "WebPageElement",
+					"isAccessibleForFree": false,
+					"cssSelector":         ".typedock-paywall-content",
+				},
+			}
 		}
 		graph = append(graph, posting)
 	} else {

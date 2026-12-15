@@ -30,6 +30,7 @@ type Heading struct {
 type TiptapRenderer struct {
 	RenderComponent ComponentRenderFunc
 	ExtraEmbedHosts []string
+	AllowGated      bool
 }
 
 var (
@@ -61,7 +62,7 @@ func (r *TiptapRenderer) Render(raw string, fallbackMarkdown ...string) string {
 	if strVal(doc["type"]) != "doc" {
 		return ""
 	}
-	return r.renderNodes(sliceVal(doc["content"]))
+	return r.renderTopLevelNodes(sliceVal(doc["content"]))
 }
 
 // ToPlainText extracts plain text from a Tiptap JSON document (or strips HTML from legacy non-JSON bodies).
@@ -159,8 +160,13 @@ func TruncatePlainText(s string, maxRunes int) string {
 	return strings.TrimSpace(string(runes[:maxRunes])) + "..."
 }
 
-// ExtractHeadings returns all h2-h4 headings with matching anchor IDs for TOC rendering.
+// ExtractHeadings returns all public h2-h4 headings (stopping at reader_gate) for TOC rendering.
 func ExtractHeadings(raw string) []Heading {
+	return ExtractHeadingsWithOptions(raw, false)
+}
+
+// ExtractHeadingsWithOptions returns h2-h4 headings; when allowGated is false, extraction stops at reader_gate.
+func ExtractHeadingsWithOptions(raw string, allowGated bool) []Heading {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
 		return nil
@@ -170,15 +176,18 @@ func ExtractHeadings(raw string) []Heading {
 		return nil
 	}
 	var headings []Heading
-	extractHeadingsWalk(sliceVal(doc["content"]), &headings)
+	extractHeadingsWalk(sliceVal(doc["content"]), &headings, allowGated)
 	return headings
 }
 
-func extractHeadingsWalk(nodes []any, out *[]Heading) {
+func extractHeadingsWalk(nodes []any, out *[]Heading, allowGated bool) {
 	for _, n := range nodes {
 		m, ok := n.(map[string]any)
 		if !ok {
 			continue
+		}
+		if !allowGated && isReaderGateNode(m) {
+			return
 		}
 		if strVal(m["type"]) == "heading" {
 			attrs := mapVal(m["attrs"])
@@ -196,7 +205,7 @@ func extractHeadingsWalk(nodes []any, out *[]Heading) {
 			}
 		}
 		if children := sliceVal(m["content"]); len(children) > 0 {
-			extractHeadingsWalk(children, out)
+			extractHeadingsWalk(children, out, allowGated)
 		}
 	}
 }
@@ -206,6 +215,9 @@ func collectPlainText(nodes []any, out *[]string) {
 		m, ok := n.(map[string]any)
 		if !ok {
 			continue
+		}
+		if isReaderGateNode(m) {
+			return
 		}
 		switch strVal(m["type"]) {
 		case "text":
@@ -222,11 +234,43 @@ func collectPlainText(nodes []any, out *[]string) {
 	}
 }
 
+func (r *TiptapRenderer) renderTopLevelNodes(nodes []any) string {
+	var b strings.Builder
+	for i, n := range nodes {
+		m, ok := n.(map[string]any)
+		if !ok {
+			continue
+		}
+		if isReaderGateNode(m) {
+			if !r.AllowGated {
+				b.WriteString(r.renderComponentBlock(m))
+				break
+			}
+			protectedHTML := r.renderNodes(nodes[i+1:])
+			if protectedHTML != "" {
+				b.WriteString(`<div class="typedock-paywall-content">`)
+				b.WriteString(protectedHTML)
+				b.WriteString(`</div>`)
+			}
+			break
+		}
+		b.WriteString(r.renderNode(m))
+	}
+	return b.String()
+}
+
 func (r *TiptapRenderer) renderNodes(nodes []any) string {
 	var b strings.Builder
 	for _, n := range nodes {
 		m, ok := n.(map[string]any)
 		if !ok {
+			continue
+		}
+		if isReaderGateNode(m) {
+			if !r.AllowGated {
+				b.WriteString(r.renderComponentBlock(m))
+				break
+			}
 			continue
 		}
 		b.WriteString(r.renderNode(m))

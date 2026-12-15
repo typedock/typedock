@@ -2,6 +2,7 @@ package component
 
 import (
 	"fmt"
+	"net/http"
 	"strings"
 
 	"github.com/typedock/typedock/internal/auth"
@@ -11,12 +12,13 @@ import (
 
 // ProviderDeps bundles services required by the core TypeDock component providers.
 type ProviderDeps struct {
-	Posts      *content.PostService
-	Categories *content.CategoryService
-	Tags       *content.TagService
-	Menus      *content.MenuService
-	Users      *auth.Service
-	Site       *content.SiteService
+	Posts            *content.PostService
+	Categories       *content.CategoryService
+	Tags             *content.TagService
+	Menus            *content.MenuService
+	Users            *auth.Service
+	Site             *content.SiteService
+	RenderReaderGate func(r *http.Request, post *content.Post, params map[string]any) string
 }
 
 // RegisterCoreComponents registers all core TypeDock providers plus custom_html, link_list, child_pages, and page_tree.
@@ -317,7 +319,7 @@ func RegisterCoreComponents(reg *Registry, deps ProviderDeps) {
 		Provider: func(ctx *RenderContext, params map[string]any) (map[string]any, error) {
 			var headings []map[string]any
 			if ctx.Post != nil {
-				for _, h := range content.ExtractHeadings(ctx.Post.Body) {
+				for _, h := range content.ExtractHeadingsWithOptions(ctx.Post.Body, ctx.AllowGated) {
 					headings = append(headings, map[string]any{
 						"level": h.Level,
 						"id":    h.ID,
@@ -407,6 +409,38 @@ func RegisterCoreComponents(reg *Registry, deps ProviderDeps) {
 
 	// 12 & 13. child_pages & page_tree (Knowledge Base / documentation components)
 	registerPageComponents(reg, deps)
+
+	// 14. reader_gate: paywall / passcode / member access boundary
+	reg.Register(&Definition{
+		Type:        content.ReaderGateComponentType,
+		Label:       "Reader Gate",
+		Icon:        "🔒",
+		Description: "Restrict content after this block by passcode, form signup, or external scope. Place at line 1 to lock the entire post.",
+		Placeable:   []string{"block"},
+		Params: []ParamSpec{
+			{Name: "scopes", Label: "Allowed Scopes", Type: "multiselect", Default: []string{}, Hint: "Select one or more Reader Scopes (OR condition). Manage scopes under Reader Scopes."},
+			{Name: "scope_patterns", Label: "Additional Scope Patterns (optional)", Type: "text", Default: "", Hint: "Comma-separated scope IDs or wildcards (e.g. plan:*, lead:whitepapers)."},
+			{Name: "passcode", Label: "Per-Post Passcode (optional)", Type: "password", Default: "", Hint: "Set a passcode for this post only (hashed on save). Leave blank to keep existing passcode."},
+			{Name: "clear_passcode", Label: "Remove Existing Per-Post Passcode", Type: "boolean", Default: false},
+			{Name: "heading", Label: "Custom Gate Heading (optional)", Type: "text", Default: "", Hint: "Auto-generated from selected conditions when left blank."},
+			{Name: "description", Label: "Custom Gate Description (optional)", Type: "textarea", Default: ""},
+		},
+		RenderDirect: func(ctx *RenderContext, params map[string]any) (string, error) {
+			if ctx != nil && ctx.AllowGated {
+				return "", nil
+			}
+			if deps.RenderReaderGate != nil {
+				var req *http.Request
+				var post *content.Post
+				if ctx != nil {
+					req = ctx.Request
+					post = ctx.Post
+				}
+				return deps.RenderReaderGate(req, post, params), nil
+			}
+			return `<section class="td-reader-gate"><p>This content is restricted.</p></section>`, nil
+		},
+	})
 }
 
 func wrapPostSummaries(posts []*content.Post, ctx *RenderContext) []map[string]any {

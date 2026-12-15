@@ -25,6 +25,7 @@ import (
 	"github.com/typedock/typedock/internal/media"
 	"github.com/typedock/typedock/internal/plugin"
 	"github.com/typedock/typedock/internal/queue"
+	"github.com/typedock/typedock/internal/reader"
 	"github.com/typedock/typedock/internal/theme"
 )
 
@@ -44,6 +45,7 @@ type Handler struct {
 	Components     *component.Registry
 	Slots          *component.SlotService
 	Plugins        *plugin.Manager
+	Reader         *reader.Service
 	External       *external.Service
 	Embeds         *embed.Service
 	EmbedLoader    *embed.Loader
@@ -61,7 +63,7 @@ func (h *Handler) allowAuthRate(r *http.Request, bucket string) bool {
 	authLimiterInitMu.Lock()
 	limiter := h.authLimiter
 	if limiter == nil {
-		limiter = core.NewRateLimiter(20, time.Minute)
+		limiter = core.NewStrictRateLimiter(20, time.Minute, 10000)
 		h.authLimiter = limiter
 	}
 	authLimiterInitMu.Unlock()
@@ -97,7 +99,7 @@ func NewHandler(h Handler) (*Handler, error) {
 		return nil, err
 	}
 	h.tpl = tpl
-	h.authLimiter = core.NewRateLimiter(20, time.Minute)
+	h.authLimiter = core.NewStrictRateLimiter(20, time.Minute, 10000)
 	return &h, nil
 }
 
@@ -199,6 +201,7 @@ func (h *Handler) Register(mux *http.ServeMux) {
 
 	// Plugins
 	h.registerPluginRoutes(mux, requirePerm)
+	h.registerReaderScopeRoutes(mux, requirePerm)
 
 	// 2FA Security, API Keys & SEO
 	h.registerSecurityAndAPIRoutes(mux, wrap, authed, requirePerm)
@@ -497,12 +500,36 @@ func (h *Handler) renderPostEditor(w http.ResponseWriter, r *http.Request, p *co
 	}
 
 	u := auth.CurrentUser(r.Context())
+	var scopeOpts []component.ParamOption
+	if h.Reader != nil && h.Reader.Scopes != nil {
+		if scList, err := h.Reader.Scopes.List(); err == nil {
+			for _, sc := range scList {
+				scopeOpts = append(scopeOpts, component.ParamOption{
+					Value: sc.Scope,
+					Label: fmt.Sprintf("%s (%s)", sc.Name, sc.Scope),
+				})
+			}
+		}
+	}
 	compCatalog := make(map[string]map[string]any)
 	for _, d := range h.Components.List() {
 		if d.RequiresCapability != "" && !auth.Can(u, d.RequiresCapability) {
 			continue
 		}
-		compCatalog[d.Type] = d.EditorSchema()
+		schema := d.EditorSchema()
+		if d.Type == content.ReaderGateComponentType && len(scopeOpts) > 0 {
+			if origParams, ok := schema["params"].([]component.ParamSpec); ok {
+				cloned := make([]component.ParamSpec, len(origParams))
+				copy(cloned, origParams)
+				for i := range cloned {
+					if cloned[i].Name == "scopes" {
+						cloned[i].Options = scopeOpts
+					}
+				}
+				schema["params"] = cloned
+			}
+		}
+		compCatalog[d.Type] = schema
 	}
 	compJSONSafe := safeScriptJSON(compCatalog)
 
