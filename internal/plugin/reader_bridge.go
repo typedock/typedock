@@ -46,8 +46,8 @@ func (m *Manager) BindReaderService(rs *reader.Service) {
 		return
 	}
 	m.Reader = rs
-	rs.EmitEvent = func(event string, payload map[string]any) {
-		m.EmitEvent(event, payload)
+	rs.EmitEvent = func(ctx context.Context, event string, payload map[string]any) {
+		m.emitEventContext(ctx, "", event, payload)
 	}
 	rs.VerifyCaptcha = func(r *http.Request) (bool, error) {
 		if !m.HasCapability("captcha") {
@@ -118,7 +118,7 @@ func (m *Manager) registerCoreReaderListeners() {
 		}
 		subMap, _ := payload["submission"].(map[string]any)
 		subID, _ := subMap["id"].(string)
-		granted := m.Reader.HandleFormSubmitted(w, r, formSlug, subID)
+		granted := m.Reader.HandleFormSubmittedContext(ctx, w, r, formSlug, subID)
 		return map[string]any{"granted": granted}, nil
 	})
 }
@@ -233,9 +233,18 @@ func (rt *JSRuntime) registerReaderAPIs(obj *goja.Object, slug string) {
 				}
 			}
 
-			granted, dropped := rt.manager.Reader.GrantForPlugin(
-				w, r, slug, rt.manifest.ReaderScopes, scopes, ttlSec, meta,
-			)
+			var granted, dropped []string
+			rt.pauseTimerDuring(func() {
+				ioCtx, cancel, _, ok := rt.ioContext(0)
+				if !ok {
+					return
+				}
+				defer cancel()
+				grantCtx := withActivePlugin(ioCtx, slug)
+				granted, dropped = rt.manager.Reader.GrantForPluginContext(
+					grantCtx, w, r, slug, rt.manifest.ReaderScopes, scopes, ttlSec, meta,
+				)
+			})
 			return rt.vm.ToValue(map[string]any{
 				"ok":      len(granted) > 0,
 				"granted": granted,

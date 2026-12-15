@@ -1,6 +1,6 @@
 # TypeDock — Reader Gate & Paywall Guide
 
-TypeDock's **Reader Gate** provides password-protected posts, lead-magnet whitepapers, and external membership paywalls **without adding a reader/user database or storing reader PII in TypeDock**.
+TypeDock's **Reader Gate** provides password-protected posts, lead-magnet whitepapers, and external membership paywalls **without adding a reader/user account database** to TypeDock core.
 
 Instead of managing reader accounts, TypeDock evaluates **scopes** (entitlement tokens such as `post:<id>`, `lead:whitepapers`, or `plan:pro`) inside the server-side content renderer.
 
@@ -46,8 +46,9 @@ Navigate to **Admin → Reader Scopes** (`/admin/reader-scopes`, available to `a
 - **Scope Identifier** (e.g. `lead:whitepapers`, `plan:pro`): Lowercase `a-z`, `0-9`, `:`, `.`, `_`, `-`. The `post:` prefix is reserved for core per-post passcodes.
 - **Unlock Method**:
   - `passcode`: Shared passcode hashed with `bcrypt`. Changing the passcode rotates its version (`passcode_ver`) and **immediately invalidates** existing pass cookies for that scope.
-  - `form`: Links a form slug from the bundled **Form Block** plugin (`plugins/form`). When `cta_url` is blank, TypeDock embeds the form directly inside the gate card. Submitting the form triggers the `form.submitted` event, and TypeDock core automatically sets the signed pass cookie (`td_reader_pass`) unlocking all posts gated by that scope.
-  - `external`: Renders a CTA button (`cta_label` + `cta_url`) pointing to an external login/checkout flow. You may use `{return_to}` in `cta_url` (e.g. `https://members.example.com/login?next={return_to}`), which TypeDock URL-encodes automatically.
+  - `form`: Links a form slug from the bundled **Form Block** plugin (`plugins/form`). When `cta_url` is blank, TypeDock embeds the form directly inside the gate card and automatically reloads the page once the AJAX submission succeeds (unless the form configures an explicit `redirect_url`). Submitting the form triggers the `form.submitted` event, and TypeDock core automatically sets the signed pass cookie (`td_reader_pass`) unlocking all posts gated by that scope.
+    > **Data retention note**: While the Reader Gate core itself stores no reader accounts or PII (only scope rules, bcrypt hashes, and signed scope cookies), the bundled **Form Block** plugin persists submitted form fields (such as name and email) along with the submitter's IP address in `plugin_kv` for its submissions inbox. Review and purge submissions according to your site's privacy policy, or use an external form URL (`cta_url`) / external auth plugin if you do not want form PII persisted in TypeDock.
+  - `external`: Renders a CTA button (`cta_label` + `cta_url`) pointing to an external login/checkout flow. You may use `{return_to}` (or `{{return_to}}`) in `cta_url` (e.g. `https://members.example.com/login?next={return_to}`), which TypeDock URL-encodes automatically.
 - **Pass Cookie Lifetime (days)**: TTL for the signed `td_reader_pass` cookie (default: 30 days).
 
 ---

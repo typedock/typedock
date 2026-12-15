@@ -112,11 +112,42 @@ func TestPrepareBodyForSaveHashesAndPreservesPasscode(t *testing.T) {
 		t.Fatalf("expected existing passcode hash/ver to be preserved: %+v", params2)
 	}
 
+	// Repeated autosave with the SAME plaintext passcode must NOT rotate hash or version
+	autosaveRaw := `{"type":"doc","content":[
+		{"type":"componentBlock","attrs":{"component":"reader_gate","params":{"passcode":"sakura2026","heading":"Autosaved"}}}
+	]}`
+	autosaved, _, err := PrepareBodyForSave(autosaveRaw, resaved)
+	if err != nil {
+		t.Fatalf("autosave PrepareBodyForSave: %v", err)
+	}
+	paramsAuto, _ := ExtractReaderGateParams(autosaved)
+	if paramsAuto["passcode_hash"] != hash || paramsAuto["passcode_ver"] != ver {
+		t.Fatalf("expected same plaintext passcode not to rotate hash/ver: got %+v want hash=%q ver=%q", paramsAuto, hash, ver)
+	}
+
+	// Changing to a DIFFERENT plaintext passcode rotates both hash and version
+	rotatedRaw := `{"type":"doc","content":[
+		{"type":"componentBlock","attrs":{"component":"reader_gate","params":{"passcode":"summer2026"}}}
+	]}`
+	rotated, _, err := PrepareBodyForSave(rotatedRaw, autosaved)
+	if err != nil {
+		t.Fatalf("rotate PrepareBodyForSave: %v", err)
+	}
+	paramsRot, _ := ExtractReaderGateParams(rotated)
+	newHash, _ := paramsRot["passcode_hash"].(string)
+	newVer, _ := paramsRot["passcode_ver"].(string)
+	if newHash == hash || newVer == "" || newVer == ver {
+		t.Fatalf("expected different passcode to rotate hash/ver: old=(%q,%q) new=(%q,%q)", hash, ver, newHash, newVer)
+	}
+	if err := bcrypt.CompareHashAndPassword([]byte(newHash), []byte("summer2026")); err != nil {
+		t.Fatalf("rotated bcrypt compare failed: %v", err)
+	}
+
 	// Clearing passcode removes hash & version
 	clearRaw := `{"type":"doc","content":[
 		{"type":"componentBlock","attrs":{"component":"reader_gate","params":{"clear_passcode":true}}}
 	]}`
-	cleared, _, err := PrepareBodyForSave(clearRaw, resaved)
+	cleared, _, err := PrepareBodyForSave(clearRaw, rotated)
 	if err != nil {
 		t.Fatalf("clear PrepareBodyForSave: %v", err)
 	}

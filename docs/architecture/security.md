@@ -35,7 +35,7 @@ TypeDock is built for a world where automated scanners and AI agents continuousl
 
 ## 6. Reader Gate & Zero-PII Access Control
 
-- **No Reader User DB**: Password-protected posts, lead-magnet scopes, and external membership paywalls work purely via stateless scopes and signed `HttpOnly` pass cookies (`td_reader_pass`) without storing reader accounts or PII in TypeDock.
+- **No Reader User DB**: Password-protected posts, lead-magnet scopes, and external membership paywalls work via stateless scopes and signed `HttpOnly` pass cookies (`td_reader_pass`) without a reader account database in TypeDock core (note: when using `form`-linked scopes with the bundled `plugins/form` plugin, submitted form fields and submitter IPs are stored in `plugin_kv` by the form inbox).
 - **Fail-Safe Default AST Truncation**: All public output paths (HTML, `/{postsSlug}/{slug}.md`, RSS `/feed`, Table of Contents, and public `/search` via `posts.public_text`) stop at the `reader_gate` block unless explicitly authorized for the current request.
 - **Manifest Scope Ceilings**: Drop-in JS plugins can only emit or grant scopes declared in `plugin.json` (`"reader_scopes"`). Bare `"*"` and the core-reserved `"post:*"` prefix are forbidden at load time and enforced again at runtime by Go core.
 - **Zero-Dependency JWT/JWKS Verification**: `ctx.crypto.verifyJWT` runs in Go stdlib (`HS256`, `EdDSA`, `ES256`, `RS256`) with SSRF-guarded cached JWKS fetching, rejecting `alg: none` and asymmetric/HMAC key confusion attacks.

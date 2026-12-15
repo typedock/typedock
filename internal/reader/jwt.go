@@ -465,15 +465,18 @@ func parseJWKPublicKey(jk jwkKey) (crypto.PublicKey, error) {
 		}
 		xb, err1 := base64.RawURLEncoding.DecodeString(jk.X)
 		yb, err2 := base64.RawURLEncoding.DecodeString(jk.Y)
-		if err1 != nil || err2 != nil || len(xb) == 0 || len(yb) == 0 {
+		if err1 != nil || err2 != nil || len(xb) == 0 || len(yb) == 0 || len(xb) > 32 || len(yb) > 32 {
 			return nil, errors.New("invalid EC JWK")
 		}
-		x := new(big.Int).SetBytes(xb)
-		y := new(big.Int).SetBytes(yb)
-		if !elliptic.P256().IsOnCurve(x, y) {
+		uncompressed := make([]byte, 65)
+		uncompressed[0] = 0x04
+		copy(uncompressed[1+(32-len(xb)):33], xb)
+		copy(uncompressed[33+(32-len(yb)):65], yb)
+		pub, err := ecdsa.ParseUncompressedPublicKey(elliptic.P256(), uncompressed)
+		if err != nil {
 			return nil, errors.New("EC JWK point not on P-256 curve")
 		}
-		return &ecdsa.PublicKey{Curve: elliptic.P256(), X: x, Y: y}, nil
+		return pub, nil
 	case "RSA":
 		nb, err1 := base64.RawURLEncoding.DecodeString(jk.N)
 		eb, err2 := base64.RawURLEncoding.DecodeString(jk.E)

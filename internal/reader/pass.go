@@ -159,6 +159,63 @@ func (pm *PassManager) ReadFromRequest(r *http.Request) (PassPayload, bool) {
 	return pm.Decode(c.Value, time.Now())
 }
 
+// ReadLatest reads the most recent td_reader_pass written earlier in the same HTTP response
+// (so multiple grants in one request accumulate cleanly), falling back to the incoming request cookie.
+func (pm *PassManager) ReadLatest(w http.ResponseWriter, r *http.Request) (PassPayload, bool) {
+	if pm == nil {
+		return PassPayload{}, false
+	}
+	if w != nil {
+		cookies := w.Header().Values("Set-Cookie")
+		prefix := PassCookieName + "="
+		for i := len(cookies) - 1; i >= 0; i-- {
+			raw := strings.TrimSpace(cookies[i])
+			if !strings.HasPrefix(raw, prefix) {
+				continue
+			}
+			val := raw[len(prefix):]
+			if semi := strings.IndexByte(val, ';'); semi >= 0 {
+				val = val[:semi]
+			}
+			val = strings.TrimSpace(val)
+			if val == "" {
+				return PassPayload{}, false
+			}
+			return pm.Decode(val, time.Now())
+		}
+	}
+	return pm.ReadFromRequest(r)
+}
+
+func stripResponseCookies(w http.ResponseWriter, names ...string) {
+	if w == nil || len(names) == 0 {
+		return
+	}
+	existing := w.Header()["Set-Cookie"]
+	if len(existing) == 0 {
+		return
+	}
+	kept := existing[:0]
+	for _, raw := range existing {
+		trimmed := strings.TrimSpace(raw)
+		drop := false
+		for _, name := range names {
+			if strings.HasPrefix(trimmed, name+"=") {
+				drop = true
+				break
+			}
+		}
+		if !drop {
+			kept = append(kept, raw)
+		}
+	}
+	if len(kept) == 0 {
+		w.Header().Del("Set-Cookie")
+	} else {
+		w.Header()["Set-Cookie"] = kept
+	}
+}
+
 // WritePassCookies writes both the HttpOnly td_reader_pass and the non-HttpOnly td_reader_hint=1 cookie.
 func (pm *PassManager) WritePassCookies(w http.ResponseWriter, r *http.Request, payload PassPayload) {
 	if pm == nil || w == nil {
@@ -190,6 +247,7 @@ func (pm *PassManager) WritePassCookies(w http.ResponseWriter, r *http.Request, 
 	}
 	secure := r != nil && core.IsHTTPS(r)
 
+	stripResponseCookies(w, PassCookieName, HintCookieName)
 	http.SetCookie(w, &http.Cookie{
 		Name:     PassCookieName,
 		Value:    val,
@@ -222,6 +280,7 @@ func (pm *PassManager) ClearPassCookies(w http.ResponseWriter, r *http.Request) 
 		}
 	}
 	secure := r != nil && core.IsHTTPS(r)
+	stripResponseCookies(w, PassCookieName, HintCookieName)
 	for _, name := range []string{PassCookieName, HintCookieName} {
 		http.SetCookie(w, &http.Cookie{
 			Name:     name,

@@ -305,6 +305,7 @@ func buildApp(
 	readerScopeSvc := reader.NewScopeService(database)
 	readerPassMgr := reader.NewPassManager(cfg.SessionSecret)
 	readerSvc := reader.NewService(readerScopeSvc, readerPassMgr, postSvc, logger)
+	readerSvc.SiteLanguage = func() string { return siteSvc.Info().Language }
 
 	queueSvc := queue.New(database, logger)
 	queueSvc.RegisterDefaults(postSvc, authSvc)

@@ -89,10 +89,11 @@ type Service struct {
 	Logger           *slog.Logger
 
 	// Optional hooks wired by main.go / plugin.Manager
-	EmitEvent         func(event string, payload map[string]any)
+	EmitEvent         func(ctx context.Context, event string, payload map[string]any)
 	VerifyCaptcha     func(r *http.Request) (bool, error)
 	RenderCaptchaHTML func() string
 	RenderFormBlock   func(formSlug string) (string, error)
+	SiteLanguage      func() string
 
 	mu        sync.RWMutex
 	resolvers []registeredResolver
@@ -167,7 +168,7 @@ func (s *Service) Resolve(w http.ResponseWriter, r *http.Request) (*Context, boo
 	now := time.Now()
 	var currentPass PassPayload
 	if s.Passes != nil {
-		if p, ok := s.Passes.ReadFromRequest(r); ok {
+		if p, ok := s.Passes.ReadLatest(w, r); ok {
 			currentPass = p
 			rc.passGrants = append(rc.passGrants, p.Grants...)
 			if p.MemberID != "" {
@@ -279,6 +280,9 @@ func (s *Service) Resolve(w http.ResponseWriter, r *http.Request) (*Context, boo
 
 			if res.RedirectURL != "" && pendingRedirect == "" {
 				if safe := sanitizeLocalRedirect(res.RedirectURL); safe != "" {
+					if bp := core.BasePath(r.Context()); bp != "" && safe != bp && !strings.HasPrefix(safe, bp+"/") {
+						safe = core.URL(r.Context(), safe)
+					}
 					pendingRedirect = safe
 				}
 			}
@@ -299,8 +303,22 @@ func (s *Service) Resolve(w http.ResponseWriter, r *http.Request) (*Context, boo
 }
 
 // GrantForPlugin is the Go core gatekeeper for plugin ctx.reader.grant(...).
-// It enforces manifest allowedScopes, persists merged grants to td_reader_pass, and emits reader.unlocked.
 func (s *Service) GrantForPlugin(
+	w http.ResponseWriter,
+	r *http.Request,
+	pluginSlug string,
+	allowedPatterns []string,
+	candidateScopes []string,
+	ttlSeconds int,
+	meta GrantMeta,
+) ([]string, []string) {
+	return s.GrantForPluginContext(requestOrBgContext(r), w, r, pluginSlug, allowedPatterns, candidateScopes, ttlSeconds, meta)
+}
+
+// GrantForPluginContext enforces manifest allowedScopes, accumulates merged grants into td_reader_pass,
+// and emits reader.unlocked while preserving the active plugin execution context.
+func (s *Service) GrantForPluginContext(
+	ctx context.Context,
 	w http.ResponseWriter,
 	r *http.Request,
 	pluginSlug string,
@@ -321,10 +339,7 @@ func (s *Service) GrantForPlugin(
 	}
 	now := time.Now()
 	exp := now.Add(time.Duration(ttlSeconds) * time.Second).Unix()
-	var current PassPayload
-	if r != nil {
-		current, _ = s.Passes.ReadFromRequest(r)
-	}
+	current, _ := s.Passes.ReadLatest(w, r)
 	incoming := make([]PassGrant, 0, len(allowed))
 	for _, sc := range allowed {
 		incoming = append(incoming, PassGrant{Scope: sc, Exp: exp})
@@ -357,12 +372,17 @@ func (s *Service) GrantForPlugin(
 	if method == "" {
 		method = "plugin:" + pluginSlug
 	}
-	s.EmitUnlocked(r, meta.PostID, method, rc, allowed)
+	s.EmitUnlockedContext(ctx, r, meta.PostID, method, rc, allowed)
 	return allowed, dropped
 }
 
 // HandleFormSubmitted grants any reader_scopes linked to formSlug via unlock_type="form".
 func (s *Service) HandleFormSubmitted(w http.ResponseWriter, r *http.Request, formSlug, submissionID string) []string {
+	return s.HandleFormSubmittedContext(requestOrBgContext(r), w, r, formSlug, submissionID)
+}
+
+// HandleFormSubmittedContext grants form-linked reader_scopes while preserving the caller execution context.
+func (s *Service) HandleFormSubmittedContext(ctx context.Context, w http.ResponseWriter, r *http.Request, formSlug, submissionID string) []string {
 	if s == nil || s.Scopes == nil || s.Passes == nil || w == nil {
 		return nil
 	}
@@ -371,10 +391,7 @@ func (s *Service) HandleFormSubmitted(w http.ResponseWriter, r *http.Request, fo
 		return nil
 	}
 	now := time.Now()
-	var current PassPayload
-	if r != nil {
-		current, _ = s.Passes.ReadFromRequest(r)
-	}
+	current, _ := s.Passes.ReadLatest(w, r)
 	incoming := make([]PassGrant, 0, len(linked))
 	granted := make([]string, 0, len(linked))
 	for _, sc := range linked {
@@ -400,7 +417,7 @@ func (s *Service) HandleFormSubmitted(w http.ResponseWriter, r *http.Request, fo
 		Scopes:        granted,
 		Attributes:    map[string]any{"form_slug": formSlug},
 	}
-	s.EmitUnlocked(r, "", "form:"+formSlug, rc, granted)
+	s.EmitUnlockedContext(ctx, r, "", "form:"+formSlug, rc, granted)
 	return granted
 }
 
@@ -454,7 +471,63 @@ func (s *Service) EvaluateGate(post *content.Post, gateParams map[string]any, rc
 
 // RenderGateHTML builds the locked-state gate card HTML by composing selected scope actions
 // and automatic default copy (overridable via gateParams["heading"] / gateParams["description"]).
+type gateCopy struct {
+	passcodeCondition   string
+	joinOr              string
+	defaultHeading      string
+	headingFmt          string
+	errInvalid          string
+	errRateLimited      string
+	errCaptcha          string
+	passcodePlaceholder string
+	passcodeAriaLabel   string
+	submitLabel         string
+	formCTAFmt          string
+	externalCTAFmt      string
+}
+
+func gateCopyForLanguage(lang string) gateCopy {
+	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(lang)), "ja") {
+		return gateCopy{
+			passcodeCondition:   "パスワードを知っている方",
+			joinOr:              "、または",
+			defaultHeading:      "この記事の続きは限定公開です",
+			headingFmt:          "この記事の続きは、%s限定です",
+			errInvalid:          "合言葉が一致しませんでした。もう一度お試しください。",
+			errRateLimited:      "試行回数が多すぎます。しばらく時間をおいてから再度お試しください。",
+			errCaptcha:          "認証チェックに失敗しました。もう一度お試しください。",
+			passcodePlaceholder: "パスワード / 合言葉を入力",
+			passcodeAriaLabel:   "パスワード / 合言葉",
+			submitLabel:         "続きを読む",
+			formCTAFmt:          "%sとして登録して読む",
+			externalCTAFmt:      "%sでログイン",
+		}
+	}
+	return gateCopy{
+		passcodeCondition:   "readers with the passcode",
+		joinOr:              " or ",
+		defaultHeading:      "This content is restricted",
+		headingFmt:          "Continue reading — available to %s",
+		errInvalid:          "Invalid passcode. Please try again.",
+		errRateLimited:      "Too many attempts. Please wait a moment and try again.",
+		errCaptcha:          "Verification failed. Please try again.",
+		passcodePlaceholder: "Enter passcode",
+		passcodeAriaLabel:   "Passcode",
+		submitLabel:         "Unlock & Continue",
+		formCTAFmt:          "Sign up as %s to read",
+		externalCTAFmt:      "Sign in with %s",
+	}
+}
+
 func (s *Service) RenderGateHTML(r *http.Request, post *content.Post, gateParams map[string]any) string {
+	lang := "en"
+	if s != nil && s.SiteLanguage != nil {
+		if l := strings.TrimSpace(s.SiteLanguage()); l != "" {
+			lang = l
+		}
+	}
+	copySet := gateCopyForLanguage(lang)
+
 	reqPatterns := ExtractRequiredPatterns(gateParams)
 	hasPostPasscode := strings.TrimSpace(paramStr(gateParams, "passcode_hash")) != ""
 
@@ -463,7 +536,7 @@ func (s *Service) RenderGateHTML(r *http.Request, post *content.Post, gateParams
 	var conditionLabels []string
 	needsPasscodeForm := hasPostPasscode
 	if hasPostPasscode {
-		conditionLabels = append(conditionLabels, "パスワードを知っている方")
+		conditionLabels = append(conditionLabels, copySet.passcodeCondition)
 	}
 
 	seenScope := map[string]bool{}
@@ -504,9 +577,9 @@ func (s *Service) RenderGateHTML(r *http.Request, post *content.Post, gateParams
 	heading := strings.TrimSpace(paramStr(gateParams, "heading"))
 	if heading == "" {
 		if len(conditionLabels) == 0 {
-			heading = "この記事の続きは限定公開です"
+			heading = copySet.defaultHeading
 		} else {
-			heading = "この記事の続きは、" + strings.Join(conditionLabels, "、または") + "限定です"
+			heading = fmt.Sprintf(copySet.headingFmt, strings.Join(conditionLabels, copySet.joinOr))
 		}
 	}
 	description := strings.TrimSpace(paramStr(gateParams, "description"))
@@ -517,7 +590,7 @@ func (s *Service) RenderGateHTML(r *http.Request, post *content.Post, gateParams
 		cleanQ := r.URL.Query()
 		gateErr = strings.TrimSpace(cleanQ.Get("gate_error"))
 		cleanQ.Del("gate_error")
-		returnTo = r.URL.Path
+		returnTo = core.URL(r.Context(), r.URL.Path)
 		if enc := cleanQ.Encode(); enc != "" {
 			returnTo += "?" + enc
 		}
@@ -544,11 +617,11 @@ func (s *Service) RenderGateHTML(r *http.Request, post *content.Post, gateParams
 	}
 
 	if gateErr != "" {
-		errMsg := "合言葉が一致しませんでした。もう一度お試しください。"
+		errMsg := copySet.errInvalid
 		if gateErr == "rate_limited" {
-			errMsg = "試行回数が多すぎます。しばらく時間をおいてから再度お試しください。"
+			errMsg = copySet.errRateLimited
 		} else if gateErr == "captcha" {
-			errMsg = "認証チェックに失敗しました。もう一度お試しください。"
+			errMsg = copySet.errCaptcha
 		}
 		b.WriteString(`<p class="td-reader-gate-error" role="alert" style="margin:0 0 1rem;padding:0.65rem 0.9rem;border-radius:8px;background:#fef2f2;color:#b91c1c;font-size:0.9rem">`)
 		b.WriteString(html.EscapeString(errMsg))
@@ -559,8 +632,8 @@ func (s *Service) RenderGateHTML(r *http.Request, post *content.Post, gateParams
 		b.WriteString(`<form method="post" action="` + html.EscapeString(unlockAction) + `" class="td-reader-gate-form" style="display:flex;flex-wrap:wrap;gap:0.5rem;align-items:center;margin:0 0 1rem">`)
 		b.WriteString(`<input type="hidden" name="post_id" value="` + html.EscapeString(postID) + `">`)
 		b.WriteString(`<input type="hidden" name="return_to" value="` + html.EscapeString(returnTo) + `">`)
-		b.WriteString(`<input type="password" name="passcode" required autocomplete="off" placeholder="パスワード / 合言葉を入力" aria-label="パスワード / 合言葉" style="flex:1;min-width:200px;padding:0.6rem 0.85rem;border:1px solid #cbd5e1;border-radius:8px;background:#fff;font-size:0.95rem">`)
-		b.WriteString(`<button type="submit" style="padding:0.6rem 1.2rem;border:none;border-radius:8px;background:#0f172a;color:#fff;font-weight:600;cursor:pointer">続きを読む</button>`)
+		b.WriteString(`<input type="password" name="passcode" required autocomplete="off" placeholder="` + html.EscapeString(copySet.passcodePlaceholder) + `" aria-label="` + html.EscapeString(copySet.passcodeAriaLabel) + `" style="flex:1;min-width:200px;padding:0.6rem 0.85rem;border:1px solid #cbd5e1;border-radius:8px;background:#fff;font-size:0.95rem">`)
+		b.WriteString(`<button type="submit" style="padding:0.6rem 1.2rem;border:none;border-radius:8px;background:#0f172a;color:#fff;font-weight:600;cursor:pointer">` + html.EscapeString(copySet.submitLabel) + `</button>`)
 		if s.RenderCaptchaHTML != nil {
 			if capHTML := strings.TrimSpace(s.RenderCaptchaHTML()); capHTML != "" {
 				b.WriteString(`<div style="flex-basis:100%;margin-top:0.4rem">` + capHTML + `</div>`)
@@ -583,7 +656,7 @@ func (s *Service) RenderGateHTML(r *http.Request, post *content.Post, gateParams
 				href := expandReturnTo(sc.CTAURL, absReturnTo)
 				label := sc.CTALabel
 				if label == "" {
-					label = sc.Name + "として登録して読む"
+					label = fmt.Sprintf(copySet.formCTAFmt, sc.Name)
 				}
 				buttons = append(buttons, renderCTALink(href, label))
 			} else if sc.FormSlug != "" && s.RenderFormBlock != nil {
@@ -596,7 +669,7 @@ func (s *Service) RenderGateHTML(r *http.Request, post *content.Post, gateParams
 				href := expandReturnTo(sc.CTAURL, absReturnTo)
 				label := sc.CTALabel
 				if label == "" {
-					label = sc.Name + "でログイン"
+					label = fmt.Sprintf(copySet.externalCTAFmt, sc.Name)
 				}
 				buttons = append(buttons, renderCTALink(href, label))
 			}
@@ -614,6 +687,9 @@ func (s *Service) RenderGateHTML(r *http.Request, post *content.Post, gateParams
 		b.WriteString(`<div class="td-reader-gate-embedded-form" style="margin-top:1rem">`)
 		b.WriteString(fh)
 		b.WriteString(`</div>`)
+	}
+	if len(embeddedForms) > 0 {
+		b.WriteString(`<script>(function(){if(window.__tdReaderGateReloadBound)return;window.__tdReaderGateReloadBound=true;document.addEventListener("td:form:submitted",function(e){if(!e||!e.target||!e.target.closest)return;if(e.target.closest(".td-reader-gate-embedded-form")){if(e.detail&&e.detail.redirect_url)return;window.location.reload();}});})();</script>`)
 	}
 
 	b.WriteString(`</section>`)
@@ -728,7 +804,7 @@ func (s *Service) handleUnlock(w http.ResponseWriter, r *http.Request) {
 
 	var current PassPayload
 	if s.Passes != nil {
-		current, _ = s.Passes.ReadFromRequest(r)
+		current, _ = s.Passes.ReadLatest(w, r)
 		current.Grants = MergeGrants(current.Grants, []PassGrant{*matchedGrant}, now)
 		s.Passes.WritePassCookies(w, r, current)
 	}
@@ -757,13 +833,28 @@ func (s *Service) handleLogout(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, returnTo, http.StatusSeeOther)
 }
 
+func requestOrBgContext(r *http.Request) context.Context {
+	if r != nil && r.Context() != nil {
+		return r.Context()
+	}
+	return context.Background()
+}
+
 // EmitUnlocked publishes the "reader.unlocked" cross-plugin event (for CAPI / server-side analytics).
 func (s *Service) EmitUnlocked(r *http.Request, postID, method string, rc *Context, grantedScopes []string) {
+	s.EmitUnlockedContext(requestOrBgContext(r), r, postID, method, rc, grantedScopes)
+}
+
+// EmitUnlockedContext publishes "reader.unlocked" while preserving the active execution context.
+func (s *Service) EmitUnlockedContext(ctx context.Context, r *http.Request, postID, method string, rc *Context, grantedScopes []string) {
 	if s == nil || s.EmitEvent == nil {
 		return
 	}
+	if ctx == nil {
+		ctx = requestOrBgContext(r)
+	}
 	payload := buildReaderEventPayload(r, postID, method, rc, grantedScopes)
-	s.EmitEvent("reader.unlocked", payload)
+	s.EmitEvent(ctx, "reader.unlocked", payload)
 }
 
 // EmitViewed publishes the "reader.viewed" cross-plugin event when an authorized reader views a gated post.
@@ -778,7 +869,7 @@ func (s *Service) EmitViewed(r *http.Request, post *content.Post, rc *Context) {
 	payload := buildReaderEventPayload(r, post.ID, "view", rc, scopes)
 	payload["post_slug"] = post.Slug
 	payload["post_title"] = post.Title
-	s.EmitEvent("reader.viewed", payload)
+	s.EmitEvent(requestOrBgContext(r), "reader.viewed", payload)
 }
 
 func buildReaderEventPayload(r *http.Request, postID, method string, rc *Context, scopes []string) map[string]any {
@@ -925,7 +1016,9 @@ func appendQueryParam(rawURL, key, val string) string {
 }
 
 func expandReturnTo(tpl, absReturnTo string) string {
-	replaced := strings.ReplaceAll(tpl, "{{return_to}}", url.QueryEscape(absReturnTo))
+	enc := url.QueryEscape(absReturnTo)
+	replaced := strings.ReplaceAll(tpl, "{{return_to}}", enc)
+	replaced = strings.ReplaceAll(replaced, "{return_to}", enc)
 	return core.SanitizeSafeURL(replaced, false)
 }
 

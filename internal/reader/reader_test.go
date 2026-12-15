@@ -206,6 +206,21 @@ func TestVerifyJWTAlgorithmsAndSecurity(t *testing.T) {
 			t.Fatalf("expected JWKS cached across 2 verifications, got %d fetches", fetchCount.Load())
 		}
 	})
+
+	t.Run("EC JWK rejects off-curve point", func(t *testing.T) {
+		badX := make([]byte, 32)
+		badY := make([]byte, 32)
+		badX[31] = 1
+		badY[31] = 2
+		_, err := parseJWKPublicKey(jwkKey{
+			Kty: "EC", Crv: "P-256",
+			X: base64.RawURLEncoding.EncodeToString(badX),
+			Y: base64.RawURLEncoding.EncodeToString(badY),
+		})
+		if err == nil {
+			t.Fatal("expected off-curve EC JWK to be rejected")
+		}
+	})
 }
 
 func TestManifestScopeValidationAndFiltering(t *testing.T) {
@@ -261,7 +276,7 @@ func TestReaderServiceUnlockPasscodeVersionFormAndEvents(t *testing.T) {
 	svc := NewService(scopes, passes, posts, nil)
 
 	var events []map[string]any
-	svc.EmitEvent = func(event string, payload map[string]any) {
+	svc.EmitEvent = func(ctx context.Context, event string, payload map[string]any) {
 		payload["_event"] = event
 		events = append(events, payload)
 	}
@@ -359,6 +374,21 @@ func TestReaderServiceUnlockPasscodeVersionFormAndEvents(t *testing.T) {
 		t.Fatal("expected gate authorized with newsletter passcode cookie")
 	}
 
+	// 3b. Updating scope with the SAME plaintext passcode preserves PasscodeHash and PasscodeVer
+	unchangedScope, err := scopes.Update(newsletterScope.ID, ScopeInput{
+		Name:       newsletterScope.Name,
+		Scope:      newsletterScope.Scope,
+		UnlockType: UnlockTypePasscode,
+		Passcode:   "alpha123",
+	})
+	if err != nil {
+		t.Fatalf("update scope with unchanged passcode: %v", err)
+	}
+	if unchangedScope.PasscodeHash != newsletterScope.PasscodeHash || unchangedScope.PasscodeVer != newsletterScope.PasscodeVer {
+		t.Fatalf("expected unchanged passcode to preserve hash/ver: before=(%s,%s) after=(%s,%s)",
+			newsletterScope.PasscodeHash, newsletterScope.PasscodeVer, unchangedScope.PasscodeHash, unchangedScope.PasscodeVer)
+	}
+
 	// 4. Rotate newsletter passcode -> old cookie must immediately stop authorizing
 	if _, err := scopes.Update(newsletterScope.ID, ScopeInput{
 		Name:       newsletterScope.Name,
@@ -392,5 +422,135 @@ func TestReaderServiceUnlockPasscodeVersionFormAndEvents(t *testing.T) {
 	resolvedForm, _ := svc.Resolve(nil, checkReq)
 	if !svc.EvaluateGate(p, gateParams, resolvedForm).Authorized {
 		t.Fatal("expected gate authorized after form submission")
+	}
+}
+
+func TestRenderGateHTMLBasePathPlaceholderAndLocalization(t *testing.T) {
+	cfg := core.DefaultConfig(t.TempDir())
+	cfg.DBSQLitePath = ":memory:"
+	database, err := db.Open(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	if _, err := database.Migrate(); err != nil {
+		t.Fatal(err)
+	}
+
+	posts := content.NewPostService(database)
+	scopes := NewScopeService(database)
+	passes := NewPassManager("test-session-secret")
+	svc := NewService(scopes, passes, posts, nil)
+
+	if _, err := scopes.Create(ScopeInput{
+		Name:       "Pro Members",
+		Scope:      "plan:pro",
+		UnlockType: UnlockTypeExternal,
+		CTAURL:     "https://members.example.com/login?next={return_to}",
+		CTALabel:   "Sign in (single braces)",
+	}); err != nil {
+		t.Fatalf("create plan:pro: %v", err)
+	}
+	if _, err := scopes.Create(ScopeInput{
+		Name:       "VIP Members",
+		Scope:      "plan:vip",
+		UnlockType: UnlockTypeExternal,
+		CTAURL:     "https://vip.example.com/auth?return={{return_to}}",
+		CTALabel:   "Sign in (double braces)",
+	}); err != nil {
+		t.Fatalf("create plan:vip: %v", err)
+	}
+
+	p := &content.Post{ID: "post_123"}
+	gateParams := map[string]any{
+		"scopes":        []any{"plan:pro", "plan:vip"},
+		"passcode_hash": "$2a$10$dummyhashvalue",
+	}
+
+	// Simulate BasePathMiddleware stripping /blog from r.URL.Path while storing /blog in context.
+	req := httptest.NewRequest(http.MethodGet, "http://example.com/posts/entry?lang=en&gate_error=invalid", nil)
+	req = req.WithContext(core.WithBasePath(req.Context(), "/blog"))
+
+	// Default (English) localization
+	htmlEN := svc.RenderGateHTML(req, p, gateParams)
+	if !strings.Contains(htmlEN, `action="/blog/_reader/unlock"`) {
+		t.Fatalf("expected prefixed unlock action, got: %s", htmlEN)
+	}
+	if !strings.Contains(htmlEN, `name="return_to" value="/blog/posts/entry?lang=en"`) {
+		t.Fatalf("expected base-path-preserved return_to with query params and no gate_error, got: %s", htmlEN)
+	}
+	expectedEncoded := url.QueryEscape("http://example.com/blog/posts/entry?lang=en")
+	if !strings.Contains(htmlEN, "https://members.example.com/login?next="+expectedEncoded) {
+		t.Fatalf("expected {return_to} expanded with base path, got: %s", htmlEN)
+	}
+	if !strings.Contains(htmlEN, "https://vip.example.com/auth?return="+expectedEncoded) {
+		t.Fatalf("expected {{return_to}} expanded with base path, got: %s", htmlEN)
+	}
+	if !strings.Contains(htmlEN, "Unlock &amp; Continue") || !strings.Contains(htmlEN, "Invalid passcode. Please try again.") {
+		t.Fatalf("expected English gate copy by default, got: %s", htmlEN)
+	}
+
+	// Japanese localization when site language is "ja"
+	svc.SiteLanguage = func() string { return "ja" }
+	htmlJA := svc.RenderGateHTML(req, p, gateParams)
+	if !strings.Contains(htmlJA, "続きを読む") || !strings.Contains(htmlJA, "合言葉が一致しませんでした") {
+		t.Fatalf("expected Japanese gate copy when site language is ja, got: %s", htmlJA)
+	}
+}
+
+func TestGrantForPluginAccumulatesMultipleGrantsInSameRequest(t *testing.T) {
+	passes := NewPassManager("test-session-secret")
+	svc := NewService(nil, passes, nil, nil)
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/plugins/member-auth/grant-multi", nil)
+
+	allowed1, dropped1 := svc.GrantForPlugin(rec, req, "member-auth", []string{"plan:*"}, []string{"plan:pro"}, 3600, GrantMeta{
+		MemberID:   "mem_42",
+		Nickname:   "Alice",
+		Attributes: map[string]any{"tier": "pro"},
+	})
+	if len(allowed1) != 1 || allowed1[0] != "plan:pro" || len(dropped1) != 0 {
+		t.Fatalf("unexpected first grant result: allowed=%v dropped=%v", allowed1, dropped1)
+	}
+
+	allowed2, dropped2 := svc.GrantForPlugin(rec, req, "member-auth", []string{"plan:*"}, []string{"plan:plus"}, 3600, GrantMeta{
+		Attributes: map[string]any{"addon": "plus"},
+	})
+	if len(allowed2) != 1 || allowed2[0] != "plan:plus" || len(dropped2) != 0 {
+		t.Fatalf("unexpected second grant result: allowed=%v dropped=%v", allowed2, dropped2)
+	}
+
+	var passCookies, hintCookies []*http.Cookie
+	for _, c := range rec.Result().Cookies() {
+		switch c.Name {
+		case PassCookieName:
+			passCookies = append(passCookies, c)
+		case HintCookieName:
+			hintCookies = append(hintCookies, c)
+		}
+	}
+	if len(passCookies) != 1 || len(hintCookies) != 1 {
+		t.Fatalf("expected single deduplicated pass & hint Set-Cookie headers, got pass=%d hint=%d", len(passCookies), len(hintCookies))
+	}
+
+	verifyReq := httptest.NewRequest(http.MethodGet, "/api/reader/me", nil)
+	verifyReq.AddCookie(passCookies[0])
+	payload, ok := passes.ReadFromRequest(verifyReq)
+	if !ok {
+		t.Fatal("failed to decode merged pass cookie")
+	}
+	gotScopes := map[string]bool{}
+	for _, g := range payload.Grants {
+		gotScopes[g.Scope] = true
+	}
+	if !gotScopes["plan:pro"] || !gotScopes["plan:plus"] {
+		t.Fatalf("expected both plan:pro and plan:plus in merged pass cookie, got %+v", payload.Grants)
+	}
+	if payload.MemberID != "mem_42" || payload.Nickname != "Alice" {
+		t.Fatalf("expected member metadata preserved across second grant, got id=%q nick=%q", payload.MemberID, payload.Nickname)
+	}
+	if payload.Attributes["tier"] != "pro" || payload.Attributes["addon"] != "plus" {
+		t.Fatalf("expected attributes merged across grants, got %+v", payload.Attributes)
 	}
 }

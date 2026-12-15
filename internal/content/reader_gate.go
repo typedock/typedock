@@ -111,12 +111,20 @@ func PrepareBodyForSave(rawBody, existingBody string) (string, bool, error) {
 		}
 
 		if plain != "" {
-			hashBytes, err := bcrypt.GenerateFromPassword([]byte(plain), bcrypt.DefaultCost)
-			if err != nil {
-				return "", true, err
+			if existingHash != "" && bcrypt.CompareHashAndPassword([]byte(existingHash), []byte(plain)) == nil {
+				params["passcode_hash"] = existingHash
+				if existingVer == "" {
+					existingVer = randomShortHex(6)
+				}
+				params["passcode_ver"] = existingVer
+			} else {
+				hashBytes, err := bcrypt.GenerateFromPassword([]byte(plain), bcrypt.DefaultCost)
+				if err != nil {
+					return "", true, err
+				}
+				params["passcode_hash"] = string(hashBytes)
+				params["passcode_ver"] = randomShortHex(6)
 			}
-			params["passcode_hash"] = string(hashBytes)
-			params["passcode_ver"] = randomShortHex(6)
 			delete(params, "passcode")
 			delete(params, "clear_passcode")
 			modified = true

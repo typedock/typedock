@@ -417,12 +417,18 @@ func (s *ScopeService) Update(id string, in ScopeInput) (*Scope, error) {
 	}
 	if unlockType == UnlockTypePasscode {
 		if plain := strings.TrimSpace(in.Passcode); plain != "" {
-			b, err := bcrypt.GenerateFromPassword([]byte(plain), bcrypt.DefaultCost)
-			if err != nil {
-				return nil, err
+			if hashStr != "" && bcrypt.CompareHashAndPassword([]byte(hashStr), []byte(plain)) == nil {
+				if verStr == "" {
+					verStr = randomVerHex()
+				}
+			} else {
+				b, err := bcrypt.GenerateFromPassword([]byte(plain), bcrypt.DefaultCost)
+				if err != nil {
+					return nil, err
+				}
+				hashStr = string(b)
+				verStr = randomVerHex()
 			}
-			hashStr = string(b)
-			verStr = randomVerHex()
 		} else if hashStr == "" {
 			return nil, errors.New("passcode is required for passcode unlock type")
 		}
@@ -467,8 +473,9 @@ func sanitizeScopeCTAURL(raw string) string {
 	if raw == "" {
 		return ""
 	}
-	// Allow {{return_to}} placeholder while preventing javascript:/data: schemes.
+	// Allow {return_to} and {{return_to}} placeholders while preventing javascript:/data: schemes.
 	check := strings.ReplaceAll(raw, "{{return_to}}", "https://example.invalid")
+	check = strings.ReplaceAll(check, "{return_to}", "https://example.invalid")
 	if core.SanitizeSafeURL(check, false) == "" {
 		return ""
 	}
