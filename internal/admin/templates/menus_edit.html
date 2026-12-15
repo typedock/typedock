@@ -1,49 +1,358 @@
 {% extends "base.html" %}
-{% block title %}Edit Menu{% endblock %}
-{% block page_title %}Edit Menu: {{ menu.Name }}{% endblock %}
+{% block title %}{{ t('menus.edit_menu') }}{% endblock %}
+{% block page_title %}{{ t('menus.edit_menu') }}: {{ menu.Name }}{% endblock %}
 {% block content %}
 {% include "_appearance_tabs.html" %}
+<style>
+.menu-row {
+    display: grid;
+    grid-template-columns: 120px 1.35fr 1fr auto;
+    gap: .5rem;
+    align-items: center;
+    padding: .5rem .65rem;
+    background: #fff;
+    border: 1px solid #e2e8f0;
+    border-radius: 6px;
+}
+.menu-row.is-child {
+    margin-left: 28px;
+    background: #f8fafc;
+    border-left: 3px solid #94a3b8;
+}
+.menu-row-controls {
+    display: flex;
+    gap: 2px;
+    align-items: center;
+    white-space: nowrap;
+}
+.menu-row-controls button {
+    padding: 3px 6px;
+    font-size: .78rem;
+    line-height: 1.2;
+}
+@media (max-width: 780px) {
+    .menu-row { grid-template-columns: 1fr; }
+}
+</style>
+
 <div class="mb-4">
-    <a href="{{ url('/admin/menus') }}" class="btn btn-ghost btn-sm">← {{ t('nav.menus') }}</a>
+    <a href="{{ url('/admin/menus') }}" class="btn btn-ghost btn-sm">&larr; {{ t('nav.menus') }}</a>
 </div>
-<div class="card" style="padding:1.25rem;max-width:760px">
+<div class="card" style="padding:1.25rem;max-width:920px">
     <form method="post" action="{{ url('/admin/menus/' + menu.ID) }}">
         <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
         <div style="display:grid;grid-template-columns:1fr 1fr;gap:1rem">
             <div class="form-group">
-                <label>Menu Name</label>
+                <label>{{ t('menus.name') }}</label>
                 <input type="text" name="name" value="{{ menu.Name }}" required>
             </div>
             <div class="form-group">
-                <label>Location</label>
+                <label>{{ t('menus.location') }}</label>
+                {% if theme_menu_locations %}
+                <select name="location_select" id="edit-menu-loc-select" required>
+                    {% for loc in theme_menu_locations %}
+                    <option value="{{ loc.Key }}" {% if menu.Location == loc.Key %}selected{% endif %}>{{ loc.Label }} ({{ loc.Key }})</option>
+                    {% endfor %}
+                    <option value="__custom__" {% if not location_in_theme %}selected{% endif %}>{{ t('menus.location_custom') }}</option>
+                </select>
+                <input type="text" name="location_custom" id="edit-menu-loc-custom" value="{% if not location_in_theme %}{{ menu.Location }}{% endif %}" placeholder="{{ t('menus.location_custom_placeholder') }}" style="margin-top:.5rem;{% if location_in_theme %}display:none{% endif %}">
+                {% else %}
                 <input type="text" name="location" value="{{ menu.Location }}" required>
+                {% endif %}
             </div>
         </div>
 
-        <h3 style="font-size:.95rem;font-weight:600;margin:1rem 0 .5rem">Menu Items</h3>
-        <div id="menu-items-list" style="display:flex;flex-direction:column;gap:.5rem;margin-bottom:1rem">
-            {% for it in menu.Items %}
-            <div class="menu-item-row" style="display:grid;grid-template-columns:1fr 1.5fr auto;gap:.5rem;align-items:center">
-                <input type="text" name="item_label[]" value="{{ it.Label }}" placeholder="Label" required>
-                <input type="text" name="item_url[]" value="{{ it.URL }}" placeholder="/about or https://...">
-                <button type="button" class="btn btn-ghost btn-sm" onclick="this.parentElement.remove()">Remove</button>
-            </div>
-            {% endfor %}
+        <h3 style="font-size:.95rem;font-weight:600;margin:1rem 0 .5rem">{{ t('menus.items_title') }}</h3>
+        <div style="display:grid;grid-template-columns:120px 1.35fr 1fr 150px;gap:.5rem;padding:0 .65rem .35rem;font-size:.75rem;color:#64748b;font-weight:600">
+            <span>{{ t('menus.col.type') }}</span>
+            <span>{{ t('menus.col.target') }}</span>
+            <span>{{ t('menus.col.label') }}</span>
+            <span></span>
         </div>
+        <div id="menu-items-list" style="display:flex;flex-direction:column;gap:.5rem;margin-bottom:1rem"></div>
 
         <div style="display:flex;gap:.5rem;justify-content:space-between">
-            <button type="button" class="btn btn-secondary btn-sm" onclick="addMenuRow()">+ Add Item</button>
-            <button type="submit" class="btn btn-primary btn-sm">Save Menu</button>
+            <button type="button" id="add-menu-item-btn" class="btn btn-secondary btn-sm">{{ t('menus.add_item') }}</button>
+            <button type="submit" class="btn btn-primary btn-sm">{{ t('menus.save') }}</button>
         </div>
     </form>
 </div>
+
+<script id="td-menu-items-data" type="application/json">{{ menu_items_json|safe }}</script>
+<script id="td-menu-targets-data" type="application/json">{{ menu_targets_json|safe }}</script>
 <script>
-function addMenuRow() {
-  const row = document.createElement('div');
-  row.className = 'menu-item-row';
-  row.style = 'display:grid;grid-template-columns:1fr 1.5fr auto;gap:.5rem;align-items:center';
-  row.innerHTML = '<input type="text" name="item_label[]" placeholder="Label" required><input type="text" name="item_url[]" placeholder="/path"><button type="button" class="btn btn-ghost btn-sm" onclick="this.parentElement.remove()">Remove</button>';
-  document.getElementById('menu-items-list').appendChild(row);
-}
+(function() {
+  var locSel = document.getElementById('edit-menu-loc-select');
+  var locCustom = document.getElementById('edit-menu-loc-custom');
+  if (locSel && locCustom) {
+    function syncLoc() {
+      var isCustom = locSel.value === '__custom__';
+      locCustom.style.display = isCustom ? 'block' : 'none';
+      locCustom.required = isCustom;
+    }
+    locSel.addEventListener('change', syncLoc);
+    syncLoc();
+  }
+
+  var i18n = {
+    typePage: "{{ t('menus.type.page') }}",
+    typePost: "{{ t('menus.type.post') }}",
+    typeCat: "{{ t('menus.type.category') }}",
+    typeURL: "{{ t('menus.type.url') }}",
+    selectTarget: "{{ t('menus.select_target') }}",
+    urlPlaceholder: "{{ t('menus.url_placeholder') }}",
+    labelPlaceholder: "{{ t('menus.label_placeholder') }}",
+    moveUp: "{{ t('menus.move_up') }}",
+    moveDown: "{{ t('menus.move_down') }}",
+    indent: "{{ t('menus.indent') }}",
+    outdent: "{{ t('menus.outdent') }}",
+    remove: "{{ t('menus.remove') }}"
+  };
+
+  var initialItems = [];
+  var targets = { page: [], post: [], category: [] };
+  try { initialItems = JSON.parse(document.getElementById('td-menu-items-data').textContent || '[]') || []; } catch (e) {}
+  try { targets = JSON.parse(document.getElementById('td-menu-targets-data').textContent || '{}') || targets; } catch (e) {}
+
+  var listEl = document.getElementById('menu-items-list');
+
+  function makeOption(val, text, selected) {
+    var o = document.createElement('option');
+    o.value = val;
+    o.textContent = text;
+    if (selected) o.selected = true;
+    return o;
+  }
+
+  function isChildRow(row) {
+    if (!row) return false;
+    var d = row.querySelector('input[name="item_depth[]"]');
+    return !!(d && d.value === '1');
+  }
+
+  function getRowGroup(row) {
+    var group = [row];
+    if (isChildRow(row)) return group;
+    var next = row.nextElementSibling;
+    while (next && isChildRow(next)) {
+      group.push(next);
+      next = next.nextElementSibling;
+    }
+    return group;
+  }
+
+  function findPrevRoot(row) {
+    var prev = row.previousElementSibling;
+    while (prev && isChildRow(prev)) {
+      prev = prev.previousElementSibling;
+    }
+    return prev;
+  }
+
+  function moveRowUp(row) {
+    if (isChildRow(row)) {
+      var prev = row.previousElementSibling;
+      if (prev && isChildRow(prev)) {
+        listEl.insertBefore(row, prev);
+      }
+      return;
+    }
+    var prevRoot = findPrevRoot(row);
+    if (!prevRoot) return;
+    var group = getRowGroup(row);
+    for (var i = 0; i < group.length; i++) {
+      listEl.insertBefore(group[i], prevRoot);
+    }
+  }
+
+  function moveRowDown(row) {
+    if (isChildRow(row)) {
+      var next = row.nextElementSibling;
+      if (next && isChildRow(next)) {
+        listEl.insertBefore(next, row);
+      }
+      return;
+    }
+    var group = getRowGroup(row);
+    var nextRoot = group[group.length - 1].nextElementSibling;
+    if (!nextRoot) return;
+    var nextGroup = getRowGroup(nextRoot);
+    var anchor = nextGroup[nextGroup.length - 1].nextElementSibling;
+    for (var i = 0; i < group.length; i++) {
+      listEl.insertBefore(group[i], anchor);
+    }
+  }
+
+  function updateDepthConstraints() {
+    var rows = listEl.querySelectorAll('.menu-row');
+    rows.forEach(function(row, idx) {
+      var depthInput = row.querySelector('input[name="item_depth[]"]');
+      if (idx === 0 && depthInput.value === '1') {
+        depthInput.value = '0';
+      }
+      row.classList.toggle('is-child', depthInput.value === '1');
+    });
+    rows.forEach(function(row, idx) {
+      var isChild = isChildRow(row);
+      var indentBtn = row.querySelector('.js-indent');
+      var outdentBtn = row.querySelector('.js-outdent');
+      var upBtn = row.querySelector('.js-up');
+      var downBtn = row.querySelector('.js-down');
+      if (indentBtn) indentBtn.disabled = (idx === 0 || isChild);
+      if (outdentBtn) outdentBtn.disabled = !isChild;
+      if (isChild) {
+        if (upBtn) upBtn.disabled = !(row.previousElementSibling && isChildRow(row.previousElementSibling));
+        if (downBtn) downBtn.disabled = !(row.nextElementSibling && isChildRow(row.nextElementSibling));
+      } else {
+        var group = getRowGroup(row);
+        if (upBtn) upBtn.disabled = !findPrevRoot(row);
+        if (downBtn) downBtn.disabled = !group[group.length - 1].nextElementSibling;
+      }
+    });
+  }
+
+  function buildRow(item) {
+    var row = document.createElement('div');
+    row.className = 'menu-row';
+
+    var depthInput = document.createElement('input');
+    depthInput.type = 'hidden';
+    depthInput.name = 'item_depth[]';
+    depthInput.value = item.Depth ? '1' : '0';
+    row.appendChild(depthInput);
+
+    // 1. Target Type select
+    var typeSel = document.createElement('select');
+    typeSel.name = 'item_target_type[]';
+    var curType = item.TargetType || 'url';
+    typeSel.appendChild(makeOption('page', i18n.typePage, curType === 'page'));
+    typeSel.appendChild(makeOption('post', i18n.typePost, curType === 'post'));
+    typeSel.appendChild(makeOption('category', i18n.typeCat, curType === 'category'));
+    typeSel.appendChild(makeOption('url', i18n.typeURL, curType === 'url'));
+    row.appendChild(typeSel);
+
+    // 2. Target cell (contains both target_id select and url input so form arrays stay aligned!)
+    var targetCell = document.createElement('div');
+    var targetSel = document.createElement('select');
+    targetSel.name = 'item_target_id[]';
+    targetSel.style.width = '100%';
+
+    var urlInput = document.createElement('input');
+    urlInput.type = 'text';
+    urlInput.name = 'item_url[]';
+    urlInput.value = item.URL || '';
+    urlInput.placeholder = i18n.urlPlaceholder;
+    urlInput.style.width = '100%';
+
+    targetCell.appendChild(targetSel);
+    targetCell.appendChild(urlInput);
+    row.appendChild(targetCell);
+
+    // 3. Label input
+    var labelInput = document.createElement('input');
+    labelInput.type = 'text';
+    labelInput.name = 'item_label[]';
+    labelInput.value = item.Label || '';
+    labelInput.placeholder = i18n.labelPlaceholder;
+    labelInput.required = true;
+    row.appendChild(labelInput);
+
+    // 4. Controls
+    var ctrl = document.createElement('div');
+    ctrl.className = 'menu-row-controls';
+
+    function ctrlBtn(cls, txt, title, onClick) {
+      var b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'btn btn-ghost btn-sm ' + cls;
+      b.textContent = txt;
+      b.title = title;
+      b.setAttribute('aria-label', title);
+      b.addEventListener('click', onClick);
+      return b;
+    }
+
+    ctrl.appendChild(ctrlBtn('js-up', '↑', i18n.moveUp, function() {
+      moveRowUp(row);
+      updateDepthConstraints();
+    }));
+    ctrl.appendChild(ctrlBtn('js-down', '↓', i18n.moveDown, function() {
+      moveRowDown(row);
+      updateDepthConstraints();
+    }));
+    ctrl.appendChild(ctrlBtn('js-outdent', '←', i18n.outdent, function() {
+      depthInput.value = '0';
+      updateDepthConstraints();
+    }));
+    ctrl.appendChild(ctrlBtn('js-indent', '→', i18n.indent, function() {
+      depthInput.value = '1';
+      updateDepthConstraints();
+    }));
+    ctrl.appendChild(ctrlBtn('js-remove', '×', i18n.remove, function() {
+      row.remove();
+      updateDepthConstraints();
+    }));
+    row.appendChild(ctrl);
+
+    function syncTargetUI(selectedID) {
+      var t = typeSel.value;
+      if (t === 'url') {
+        targetSel.style.display = 'none';
+        targetSel.innerHTML = '';
+        targetSel.appendChild(makeOption('', '', true));
+        urlInput.style.display = 'block';
+      } else {
+        urlInput.style.display = 'none';
+        targetSel.style.display = 'block';
+        targetSel.innerHTML = '';
+        targetSel.appendChild(makeOption('', i18n.selectTarget, !selectedID));
+        var opts = targets[t] || [];
+        var matched = false;
+        for (var i = 0; i < opts.length; i++) {
+          var isSel = opts[i].id === selectedID;
+          if (isSel) matched = true;
+          var o = makeOption(opts[i].id, opts[i].label, isSel);
+          o.setAttribute('data-title', opts[i].title || '');
+          targetSel.appendChild(o);
+        }
+        // Preserve any existing target ID missing from the initial options so saving never converts it to "#".
+        if (selectedID && !matched) {
+          var fallbackLabel = (labelInput.value.trim() ? (labelInput.value.trim() + ' (' + selectedID + ')') : selectedID);
+          var fo = makeOption(selectedID, fallbackLabel, true);
+          fo.setAttribute('data-title', labelInput.value.trim());
+          targetSel.appendChild(fo);
+        }
+      }
+    }
+
+    typeSel.addEventListener('change', function() {
+      syncTargetUI('');
+    });
+    targetSel.addEventListener('change', function() {
+      var opt = targetSel.options[targetSel.selectedIndex];
+      var tTitle = opt ? (opt.getAttribute('data-title') || '') : '';
+      if (tTitle && !labelInput.value.trim()) {
+        labelInput.value = tTitle;
+      }
+    });
+
+    syncTargetUI(item.TargetID || '');
+    return row;
+  }
+
+  for (var i = 0; i < initialItems.length; i++) {
+    listEl.appendChild(buildRow(initialItems[i]));
+  }
+  updateDepthConstraints();
+
+  var addBtn = document.getElementById('add-menu-item-btn');
+  if (addBtn) {
+    addBtn.addEventListener('click', function() {
+      var defaultType = (targets.page && targets.page.length > 0) ? 'page' : 'url';
+      listEl.appendChild(buildRow({ TargetType: defaultType, TargetID: '', URL: '', Label: '', Depth: 0 }));
+      updateDepthConstraints();
+    });
+  }
+})();
 </script>
 {% endblock %}

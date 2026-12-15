@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io/fs"
 	"net/http"
+	"path/filepath"
 	"strings"
 	"sync"
 
@@ -50,6 +51,59 @@ func (te *templateEngine) get(name string) (*pongo2.Template, error) {
 	te.cache[name] = tpl
 	te.mu.Unlock()
 	return tpl, nil
+}
+
+func splitFormattedTime(formatted string) (string, string) {
+	parts := strings.SplitN(strings.TrimSpace(formatted), " ", 2)
+	if len(parts) == 2 {
+		return parts[0], parts[1]
+	}
+	return formatted, ""
+}
+
+func formatBytesHuman(n int64) string {
+	switch {
+	case n < 1024:
+		return fmt.Sprintf("%d B", n)
+	case n < 1024*1024:
+		kb := (n + 512) / 1024
+		return fmt.Sprintf("%d KB", kb)
+	case n < 1024*1024*1024:
+		return fmt.Sprintf("%.1f MB", float64(n)/(1024*1024))
+	default:
+		return fmt.Sprintf("%.1f GB", float64(n)/(1024*1024*1024))
+	}
+}
+
+func truncateFilenameMiddle(name string, maxRunes int) string {
+	if maxRunes <= 6 {
+		return name
+	}
+	runes := []rune(name)
+	if len(runes) <= maxRunes {
+		return name
+	}
+	ext := filepath.Ext(name)
+	extRunes := []rune(ext)
+	if len(extRunes) > 0 && len(extRunes) < maxRunes-4 {
+		baseRunes := runes[:len(runes)-len(extRunes)]
+		avail := maxRunes - len(extRunes) - 1 // 1 for ellipsis
+		head := (avail * 2) / 3
+		if head < 2 {
+			head = 2
+		}
+		tail := avail - head
+		if tail < 1 {
+			tail = 1
+			head = avail - tail
+		}
+		if head+tail < len(baseRunes) {
+			return string(baseRunes[:head]) + "…" + string(baseRunes[len(baseRunes)-tail:]) + ext
+		}
+	}
+	head := (maxRunes - 1) / 2
+	tail := maxRunes - 1 - head
+	return string(runes[:head]) + "…" + string(runes[len(runes)-tail:])
 }
 
 func (h *Handler) render(w http.ResponseWriter, r *http.Request, tplName, activeNav string, data map[string]any) {
@@ -124,8 +178,36 @@ func (h *Handler) render(w http.ResponseWriter, r *http.Request, tplName, active
 		"t": func(key string) string {
 			return translateAdmin(adminLocale, key)
 		},
+		"status_label": func(status string) string {
+			switch status {
+			case "published":
+				return translateAdmin(adminLocale, "list.published")
+			case "draft":
+				return translateAdmin(adminLocale, "list.draft")
+			case "scheduled":
+				return translateAdmin(adminLocale, "list.scheduled")
+			case "trash":
+				return translateAdmin(adminLocale, "list.trash")
+			default:
+				return status
+			}
+		},
 		"format_time": func(utcStr string) string {
 			return core.FormatInZone(utcStr, siteInfo.Timezone)
+		},
+		"format_date": func(utcStr string) string {
+			d, _ := splitFormattedTime(core.FormatInZone(utcStr, siteInfo.Timezone))
+			return d
+		},
+		"format_clock": func(utcStr string) string {
+			_, c := splitFormattedTime(core.FormatInZone(utcStr, siteInfo.Timezone))
+			return c
+		},
+		"format_bytes": func(n int64) string {
+			return formatBytesHuman(n)
+		},
+		"truncate_filename": func(name string) string {
+			return truncateFilenameMiddle(name, 26)
 		},
 	}
 	for k, v := range data {

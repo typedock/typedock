@@ -20,7 +20,7 @@
                     <th>Provider</th>
                     <th>Mount Path / Component Slug</th>
                     <th>Cache &amp; Refresh</th>
-                    <th>Credentials</th>
+                    <th>Authentication</th>
                     <th>Actions</th>
                 </tr>
             </thead>
@@ -75,13 +75,9 @@
                         <div class="text-xs text-slate-500">Last: {{ src.LastRefreshedAt }}</div>
                         {% endif %}
                     </td>
-                    <td>{% if src.HasCredentials %}Encrypted (AES-GCM){% else %}<span class="text-slate-500">None</span>{% endif %}</td>
+                    <td>{% if src.HasCredentials %}Configured (encrypted){% else %}<span class="text-slate-500">None</span>{% endif %}</td>
                     <td class="flex gap-2" style="flex-wrap:wrap">
                         <a href="{{ url('/admin/external-sources/' + src.ID + '/edit') }}" class="btn btn-sm btn-secondary">Edit</a>
-                        <form method="post" action="{{ url('/admin/external-sources/' + src.ID + '/test') }}">
-                            <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
-                            <button type="submit" class="btn btn-sm btn-ghost">Test</button>
-                        </form>
                         <form method="post" action="{{ url('/admin/external-sources/' + src.ID + '/warm') }}">
                             <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
                             <button type="submit" class="btn btn-sm btn-ghost">Refresh</button>

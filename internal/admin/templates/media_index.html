@@ -1,37 +1,215 @@
 {% extends "base.html" %}
-{% block title %}Media{% endblock %}
-{% block page_title %}Media Library{% endblock %}
+{% block title %}{{ t('nav.media') }}{% endblock %}
+{% block page_title %}{{ t('media.title') }}{% endblock %}
 {% block content %}
-<div class="card" style="padding:1.25rem;margin-bottom:1.5rem">
-    <form method="post" action="{{ url('/admin/media/upload') }}" enctype="multipart/form-data" style="display:flex;gap:1rem;align-items:center;flex-wrap:wrap">
+<style>
+.media-thumb-btn {
+    width: 100%;
+    height: 140px;
+    background: #f8fafc;
+    border: 0;
+    border-radius: 6px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    overflow: hidden;
+    padding: 0;
+    cursor: pointer;
+}
+.media-thumb-btn:hover { outline: 2px solid #11c7a5; outline-offset: -2px; }
+dialog.media-dialog {
+    border: 1px solid #e2e8f0;
+    border-radius: 10px;
+    padding: 0;
+    max-width: min(680px, 92vw);
+    width: 100%;
+    box-shadow: 0 20px 50px rgba(15, 23, 42, 0.25);
+    margin: auto;
+}
+dialog.media-dialog::backdrop { background: rgba(15, 23, 42, 0.55); }
+</style>
+
+<div class="card" style="padding:1rem 1.25rem;margin-bottom:1.5rem;display:flex;justify-content:space-between;align-items:center;gap:1rem;flex-wrap:wrap">
+    <form method="post" action="{{ url('/admin/media/upload') }}" enctype="multipart/form-data" style="display:flex;gap:.75rem;align-items:center;flex-wrap:wrap">
         <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
         <input type="file" name="file" required accept="image/*,.ico,.pdf,.mp4,.mp3,.txt">
-        <button type="submit" class="btn btn-primary btn-sm">Upload File</button>
+        <button type="submit" class="btn btn-primary btn-sm">{{ t('media.upload_btn') }}</button>
+    </form>
+    <form method="get" action="{{ url('/admin/media') }}" style="display:flex;gap:.5rem;align-items:center">
+        <input type="search" name="q" value="{{ query }}" placeholder="{{ t('media.search_placeholder') }}">
+        <button type="submit" class="btn btn-secondary btn-sm">{{ t('list.filter') }}</button>
     </form>
 </div>
 
-<div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(190px,1fr));gap:1rem">
+<div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(195px,1fr));gap:1rem">
     {% for item in items %}
     <div class="card" style="padding:.75rem;display:flex;flex-direction:column;gap:.5rem">
-        <div style="height:130px;background:#f8fafc;border-radius:6px;display:flex;align-items:center;justify-content:center;overflow:hidden">
+        <button type="button"
+                class="media-thumb-btn js-media-open"
+                data-id="{{ item.ID }}"
+                data-name="{{ item.OriginalFilename }}"
+                data-url="{{ item.URL }}"
+                data-mime="{{ item.MimeType }}"
+                data-size="{{ format_bytes(item.FileSize) }}"
+                data-dims="{% if item.Width %}{{ item.Width }}×{{ item.Height }}{% endif %}"
+                data-delete-url="{{ url('/admin/media/' + item.ID + '/delete') }}"
+                title="{{ item.OriginalFilename }}">
             {% if item.MimeType|slice:":6" == "image/" %}
                 <img src="{{ item.URL }}" alt="{{ item.OriginalFilename }}" style="max-width:100%;max-height:100%;object-fit:cover">
             {% else %}
                 <span style="font-size:.75rem;color:#64748b">{{ item.MimeType }}</span>
             {% endif %}
-        </div>
-        <div style="font-size:.825rem;font-weight:600;word-break:break-all">{{ item.OriginalFilename }}</div>
-        <div style="font-size:.75rem;color:#64748b">{{ item.FileSize }} B{% if item.Width %} &middot; {{ item.Width }}x{{ item.Height }}{% endif %}</div>
-        <div style="display:flex;justify-content:space-between;align-items:center;margin-top:auto">
-            <a href="{{ item.URL }}" target="_blank" class="btn btn-ghost btn-sm">Open</a>
-            <form method="post" action="{{ url('/admin/media/' + item.ID + '/delete') }}" onsubmit="return confirm('Delete file?')">
-                <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
-                <button type="submit" class="btn btn-danger btn-sm">Delete</button>
-            </form>
+        </button>
+        <div style="font-size:.825rem;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis" title="{{ item.OriginalFilename }}">{{ truncate_filename(item.OriginalFilename) }}</div>
+        <div style="font-size:.75rem;color:#64748b">{{ format_bytes(item.FileSize) }}{% if item.Width %} &middot; {{ item.Width }}&times;{{ item.Height }}{% endif %}</div>
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:.35rem;margin-top:auto">
+            <button type="button" class="btn btn-secondary btn-sm js-copy-url" data-url="{{ item.URL }}" style="flex:1">{{ t('media.copy_url') }}</button>
+            <button type="button"
+                    class="btn btn-ghost btn-sm js-media-open"
+                    data-id="{{ item.ID }}"
+                    data-name="{{ item.OriginalFilename }}"
+                    data-url="{{ item.URL }}"
+                    data-mime="{{ item.MimeType }}"
+                    data-size="{{ format_bytes(item.FileSize) }}"
+                    data-dims="{% if item.Width %}{{ item.Width }}×{{ item.Height }}{% endif %}"
+                    data-delete-url="{{ url('/admin/media/' + item.ID + '/delete') }}"
+                    aria-label="{{ t('media.details') }}"
+                    title="{{ t('media.details') }}"
+                    style="padding-inline:8px">⋯</button>
         </div>
     </div>
     {% empty %}
-        <p style="color:#64748b">No media files uploaded yet.</p>
+        <p style="color:#64748b">{{ t('media.empty') }}</p>
     {% endfor %}
 </div>
+
+<dialog id="media-detail-dialog" class="media-dialog">
+    <div style="display:flex;justify-content:space-between;align-items:center;padding:12px 16px;border-bottom:1px solid #e2e8f0">
+        <strong id="md-name" style="font-size:.95rem;overflow-wrap:anywhere"></strong>
+        <button type="button" id="md-close" class="btn btn-ghost btn-sm">{{ t('media.close') }}</button>
+    </div>
+    <div style="padding:16px">
+        <div id="md-preview" style="background:#f8fafc;border-radius:8px;min-height:180px;max-height:52vh;display:flex;align-items:center;justify-content:center;overflow:hidden;margin-bottom:14px"></div>
+        <div style="display:flex;gap:14px;flex-wrap:wrap;font-size:.82rem;color:#475569;margin-bottom:12px">
+            <span>{{ t('media.size') }}: <strong id="md-size"></strong></span>
+            <span id="md-dims-wrap">{{ t('media.dimensions') }}: <strong id="md-dims"></strong></span>
+            <span>{{ t('media.type') }}: <code id="md-mime"></code></span>
+        </div>
+        <div style="display:flex;gap:8px;align-items:center;margin-bottom:16px">
+            <input type="text" id="md-url" readonly style="flex:1;font-family:monospace;font-size:.82rem">
+            <button type="button" id="md-copy" class="btn btn-primary btn-sm" style="white-space:nowrap">{{ t('media.copy_url') }}</button>
+            <a id="md-open" href="#" target="_blank" rel="noopener" class="btn btn-secondary btn-sm" style="white-space:nowrap">{{ t('media.open') }}</a>
+        </div>
+        <div style="display:flex;justify-content:flex-end;border-top:1px solid #f1f5f9;padding-top:12px">
+            <form id="md-delete-form" method="post" action="" onsubmit="return confirm('{{ t('media.confirm_del') }}')">
+                <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
+                <button type="submit" class="btn btn-danger btn-sm">{{ t('media.delete') }}</button>
+            </form>
+        </div>
+    </div>
+</dialog>
+
+<script>
+(function() {
+  var copyLabel = "{{ t('media.copy_url') }}";
+  var copiedLabel = "{{ t('media.copied') }}";
+  var dlg = document.getElementById('media-detail-dialog');
+  var mdName = document.getElementById('md-name');
+  var mdPreview = document.getElementById('md-preview');
+  var mdSize = document.getElementById('md-size');
+  var mdDims = document.getElementById('md-dims');
+  var mdDimsWrap = document.getElementById('md-dims-wrap');
+  var mdMime = document.getElementById('md-mime');
+  var mdUrl = document.getElementById('md-url');
+  var mdCopy = document.getElementById('md-copy');
+  var mdOpen = document.getElementById('md-open');
+  var mdDelForm = document.getElementById('md-delete-form');
+  var mdClose = document.getElementById('md-close');
+
+  function copyText(url, btn) {
+    var full = url;
+    if (full && full.indexOf('http') !== 0 && window.location && window.location.origin) {
+      full = window.location.origin + full;
+    }
+    var done = function() {
+      var orig = btn.textContent;
+      btn.textContent = copiedLabel;
+      setTimeout(function() { btn.textContent = copyLabel || orig; }, 1400);
+    };
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(full).then(done).catch(function() {
+        window.prompt('URL', full);
+      });
+    } else {
+      window.prompt('URL', full);
+    }
+  }
+
+  document.querySelectorAll('.js-copy-url').forEach(function(btn) {
+    btn.addEventListener('click', function() {
+      copyText(btn.getAttribute('data-url') || '', btn);
+    });
+  });
+
+  if (mdCopy) {
+    mdCopy.addEventListener('click', function() {
+      copyText(mdUrl.value || '', mdCopy);
+    });
+  }
+
+  document.querySelectorAll('.js-media-open').forEach(function(btn) {
+    btn.addEventListener('click', function() {
+      if (!dlg) return;
+      var name = btn.getAttribute('data-name') || '';
+      var url = btn.getAttribute('data-url') || '';
+      var mime = btn.getAttribute('data-mime') || '';
+      var size = btn.getAttribute('data-size') || '';
+      var dims = btn.getAttribute('data-dims') || '';
+      var delUrl = btn.getAttribute('data-delete-url') || '';
+
+      mdName.textContent = name;
+      mdSize.textContent = size;
+      mdMime.textContent = mime;
+      mdDims.textContent = dims;
+      mdDimsWrap.style.display = dims ? 'inline' : 'none';
+      mdUrl.value = url;
+      mdOpen.href = url;
+      mdDelForm.action = delUrl;
+      mdPreview.innerHTML = '';
+      if (mime.indexOf('image/') === 0) {
+        var img = document.createElement('img');
+        img.src = url;
+        img.alt = name;
+        img.style.maxWidth = '100%';
+        img.style.maxHeight = '52vh';
+        img.style.objectFit = 'contain';
+        mdPreview.appendChild(img);
+      } else {
+        var span = document.createElement('span');
+        span.textContent = mime || name;
+        span.style.color = '#64748b';
+        mdPreview.appendChild(span);
+      }
+      if (typeof dlg.showModal === 'function') {
+        dlg.showModal();
+      } else {
+        dlg.setAttribute('open', 'open');
+      }
+    });
+  });
+
+  if (mdClose && dlg) {
+    mdClose.addEventListener('click', function() {
+      if (typeof dlg.close === 'function') dlg.close();
+      else dlg.removeAttribute('open');
+    });
+    dlg.addEventListener('click', function(e) {
+      if (e.target === dlg) {
+        if (typeof dlg.close === 'function') dlg.close();
+        else dlg.removeAttribute('open');
+      }
+    });
+  }
+})();
+</script>
 {% endblock %}

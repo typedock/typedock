@@ -4,6 +4,54 @@
 {% block content %}
 {% include "_appearance_tabs.html" %}
 
+<style>
+.slot-params-box {
+    border: 1px solid #e2e8f0;
+    border-radius: 8px;
+    background: #f8fafc;
+    padding: .85rem .95rem;
+    margin-bottom: 1rem;
+}
+.slot-params-box .form-group:last-child { margin-bottom: 0; }
+.slot-param-check {
+    display: flex;
+    align-items: center;
+    gap: .5rem;
+    cursor: pointer;
+    font-weight: 500;
+    margin: 0;
+}
+.slot-param-check input[type="checkbox"] {
+    width: auto;
+    margin: 0;
+}
+.slot-link-row {
+    display: grid;
+    grid-template-columns: 1fr 1.2fr auto;
+    gap: .4rem;
+    align-items: center;
+    margin-bottom: .4rem;
+}
+.slot-json-details {
+    margin-bottom: 1rem;
+    border: 1px solid #e2e8f0;
+    border-radius: 6px;
+    padding: .5rem .75rem;
+    background: #fff;
+}
+.slot-json-details > summary {
+    cursor: pointer;
+    font-size: .8rem;
+    color: #64748b;
+    font-weight: 500;
+    user-select: none;
+}
+.slot-json-details[open] > summary {
+    margin-bottom: .6rem;
+    color: #334155;
+}
+</style>
+
 <div class="card mb-6" style="padding:1rem 1.25rem;background:#f8fafc;border-color:#e2e8f0">
     <p style="margin:0;font-size:.875rem;color:#475569;line-height:1.6">{{ t('slots.intro') }}</p>
 </div>
@@ -15,10 +63,10 @@
             <h2 style="font-size:1rem;font-weight:600;margin:0">{{ t('slots.edit_title') }}</h2>
             <a href="{{ url('/admin/slots') }}" class="btn btn-ghost btn-sm">{{ t('slots.btn.cancel') }}</a>
         </div>
-        <form method="post" action="{{ url('/admin/slots/' + edit_placement.ID) }}" id="slot-placement-form">
+        <form method="post" action="{{ url('/admin/slots/' + edit_placement.ID) }}" id="slot-placement-form" data-is-edit="1" data-initial-type="{{ edit_placement.ComponentType }}">
         {% else %}
         <h2 style="font-size:1rem;font-weight:600;margin-bottom:1rem">{{ t('slots.add_title') }}</h2>
-        <form method="post" action="{{ url('/admin/slots') }}" id="slot-placement-form">
+        <form method="post" action="{{ url('/admin/slots') }}" id="slot-placement-form" data-is-edit="0" data-initial-type="">
         {% endif %}
             <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
             <div class="form-group">
@@ -38,14 +86,34 @@
                 </select>
                 <div id="slot-component-desc" style="font-size:.75rem;color:#64748b;margin-top:.35rem"></div>
             </div>
-            <div class="form-group">
-                <div style="display:flex;align-items:center;justify-content:space-between;gap:.5rem;margin-bottom:.25rem">
-                    <label style="margin:0">{{ t('slots.field.params') }}</label>
-                    <button type="button" id="slot-fill-defaults" class="btn btn-ghost btn-sm" style="font-size:.72rem;padding:2px 6px">{{ t('slots.fill_defaults') }}</button>
+
+            <div class="slot-params-box" id="slot-params-box">
+                <div style="display:flex;align-items:center;justify-content:space-between;gap:.5rem;margin-bottom:.6rem">
+                    <span style="font-size:.82rem;font-weight:600;color:#334155">{{ t('slots.settings') }}</span>
+                    <button type="button" id="slot-reset-defaults" class="btn btn-ghost btn-sm" style="font-size:.72rem;padding:2px 6px">{{ t('slots.reset_defaults') }}</button>
                 </div>
-                <textarea name="params" id="slot-params-input" rows="4" style="font-family:monospace">{% if edit_placement %}{{ edit_placement.ParamsJSON }}{% else %}{}{% endif %}</textarea>
-                <div id="slot-params-hint" style="font-size:.75rem;color:#64748b;margin-top:.3rem"></div>
+                <div id="slot-params-fields"
+                     data-no-params="{{ t('slots.no_params') }}"
+                     data-invalid-json="{{ t('slots.invalid_json') }}"
+                     data-link-add="{{ t('slots.link_add') }}"
+                     data-link-label="{{ t('slots.link_label') }}"
+                     data-link-url="{{ t('slots.link_url') }}"
+                     data-link-remove="{{ t('slots.link_remove') }}"></div>
             </div>
+
+            <details class="slot-json-details" id="slot-json-details">
+                <summary>{{ t('slots.advanced_json') }}</summary>
+                <div class="form-group" style="margin-bottom:0">
+                    <div style="display:flex;align-items:center;justify-content:space-between;gap:.5rem;margin-bottom:.25rem">
+                        <label style="margin:0;font-size:.78rem">{{ t('slots.field.params') }}</label>
+                        <button type="button" id="slot-fill-defaults" class="btn btn-ghost btn-sm" style="font-size:.72rem;padding:2px 6px">{{ t('slots.fill_defaults') }}</button>
+                    </div>
+                    <textarea name="params" id="slot-params-input" rows="4" style="font-family:monospace;font-size:.8rem">{% if edit_placement %}{{ edit_placement.ParamsJSON }}{% else %}{}{% endif %}</textarea>
+                    <div id="slot-params-error" style="display:none;font-size:.75rem;color:#b91c1c;margin-top:.3rem"></div>
+                    <div id="slot-params-hint" style="font-size:.75rem;color:#64748b;margin-top:.3rem"></div>
+                </div>
+            </details>
+
             <div class="form-group">
                 <label>{{ t('slots.field.order') }}</label>
                 <input type="number" name="sort_order" value="{% if edit_placement %}{{ edit_placement.SortOrder }}{% else %}0{% endif %}">
@@ -139,28 +207,344 @@
 <script type="application/json" id="slot-components-meta">{{ components_meta_json|safe }}</script>
 <script>
 (function(){
+  var form = document.getElementById('slot-placement-form');
   var metaEl = document.getElementById('slot-components-meta');
   var sel = document.getElementById('slot-component-select');
   var descEl = document.getElementById('slot-component-desc');
   var hintEl = document.getElementById('slot-params-hint');
+  var fieldsEl = document.getElementById('slot-params-fields');
   var paramsEl = document.getElementById('slot-params-input');
+  var errorEl = document.getElementById('slot-params-error');
   var fillBtn = document.getElementById('slot-fill-defaults');
-  if (!metaEl || !sel) return;
+  var resetBtn = document.getElementById('slot-reset-defaults');
+  if (!metaEl || !sel || !fieldsEl || !paramsEl) return;
+
   var meta = {};
   try { meta = JSON.parse(metaEl.textContent || '{}'); } catch (e) {}
-  function sync() {
+
+  var isEdit = form && form.dataset.isEdit === '1';
+  var initialType = form ? (form.dataset.initialType || '') : '';
+  var initialRawJSON = paramsEl.value || '{}';
+
+  var labels = {
+    noParams: fieldsEl.dataset.noParams || 'No configurable settings.',
+    invalidJSON: fieldsEl.dataset.invalidJson || 'Invalid JSON.',
+    linkAdd: fieldsEl.dataset.linkAdd || '+ Add link',
+    linkLabel: fieldsEl.dataset.linkLabel || 'Label',
+    linkURL: fieldsEl.dataset.linkUrl || 'URL',
+    linkRemove: fieldsEl.dataset.linkRemove || 'Remove'
+  };
+
+  var currentState = {};
+  var jsonHasError = false;
+
+  function cloneObj(o) {
+    try { return JSON.parse(JSON.stringify(o || {})); } catch (e) { return {}; }
+  }
+
+  function parseJSONObject(raw) {
+    var trimmed = (raw || '').trim();
+    if (!trimmed) return { ok: true, value: {} };
+    try {
+      var parsed = JSON.parse(trimmed);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return { ok: true, value: parsed };
+      }
+      return { ok: false, value: {} };
+    } catch (e) {
+      return { ok: false, value: {} };
+    }
+  }
+
+  function setError(msg) {
+    jsonHasError = !!msg;
+    if (!errorEl) return;
+    errorEl.textContent = msg || '';
+    errorEl.style.display = msg ? 'block' : 'none';
+  }
+
+  function writeStateToTextarea() {
+    paramsEl.value = JSON.stringify(currentState, null, 2);
+    setError('');
+  }
+
+  function normalizeOptions(options) {
+    if (Array.isArray(options)) return options;
+    if (options && typeof options === 'object') {
+      return Object.keys(options).map(function(k) { return { value: k, label: options[k] }; });
+    }
+    return [];
+  }
+
+  function renderLinksEditor(param, val) {
+    var wrap = document.createElement('div');
+    var list = document.createElement('div');
+    var items = Array.isArray(val) ? cloneObj(val) : [];
+
+    function syncLinks() {
+      var rows = list.querySelectorAll('.slot-link-row');
+      var out = [];
+      rows.forEach(function(row) {
+        var l = row.querySelector('[data-link-field="label"]').value.trim();
+        var u = row.querySelector('[data-link-field="url"]').value.trim();
+        if (l || u) out.push({ label: l, url: u });
+      });
+      currentState[param.name] = out;
+      writeStateToTextarea();
+    }
+
+    function addRow(item) {
+      var row = document.createElement('div');
+      row.className = 'slot-link-row';
+
+      var inpLabel = document.createElement('input');
+      inpLabel.type = 'text';
+      inpLabel.dataset.linkField = 'label';
+      inpLabel.placeholder = labels.linkLabel;
+      inpLabel.value = (item && item.label) ? String(item.label) : '';
+      inpLabel.addEventListener('input', syncLinks);
+
+      var inpURL = document.createElement('input');
+      inpURL.type = 'text';
+      inpURL.dataset.linkField = 'url';
+      inpURL.placeholder = labels.linkURL;
+      inpURL.value = (item && item.url) ? String(item.url) : '';
+      inpURL.addEventListener('input', syncLinks);
+
+      var delBtn = document.createElement('button');
+      delBtn.type = 'button';
+      delBtn.className = 'btn btn-ghost btn-sm';
+      delBtn.style.color = '#b91c1c';
+      delBtn.title = labels.linkRemove;
+      delBtn.setAttribute('aria-label', labels.linkRemove);
+      delBtn.textContent = '×';
+      delBtn.addEventListener('click', function() {
+        row.remove();
+        syncLinks();
+      });
+
+      row.appendChild(inpLabel);
+      row.appendChild(inpURL);
+      row.appendChild(delBtn);
+      list.appendChild(row);
+    }
+
+    items.forEach(addRow);
+    if (items.length === 0) addRow({ label: '', url: '' });
+
+    var addBtn = document.createElement('button');
+    addBtn.type = 'button';
+    addBtn.className = 'btn btn-secondary btn-sm';
+    addBtn.style.marginTop = '.25rem';
+    addBtn.textContent = labels.linkAdd;
+    addBtn.addEventListener('click', function() {
+      addRow({ label: '', url: '' });
+    });
+
+    wrap.appendChild(list);
+    wrap.appendChild(addBtn);
+    return wrap;
+  }
+
+  function renderFields() {
     var info = meta[sel.value] || {};
     if (descEl) descEl.textContent = info.description || '';
-    if (hintEl) hintEl.textContent = info.paramsHint ? ('Params: ' + info.paramsHint) : '';
-  }
-  sel.addEventListener('change', sync);
-  if (fillBtn && paramsEl) {
-    fillBtn.addEventListener('click', function() {
-      var info = meta[sel.value] || {};
-      paramsEl.value = info.defaultJSON || '{}';
+    if (hintEl) hintEl.textContent = info.paramsHint ? info.paramsHint : '';
+
+    var params = Array.isArray(info.params) ? info.params : [];
+    var defaults = info.defaults || {};
+    fieldsEl.innerHTML = '';
+
+    if (resetBtn) {
+      resetBtn.style.display = params.length > 0 ? '' : 'none';
+    }
+
+    if (params.length === 0) {
+      var empty = document.createElement('p');
+      empty.style.margin = '0';
+      empty.style.fontSize = '.8rem';
+      empty.style.color = '#64748b';
+      empty.textContent = labels.noParams;
+      fieldsEl.appendChild(empty);
+      return;
+    }
+
+    params.forEach(function(p) {
+      var group = document.createElement('div');
+      group.className = 'form-group';
+      var val = Object.prototype.hasOwnProperty.call(currentState, p.name)
+        ? currentState[p.name]
+        : (p.default !== undefined ? p.default : defaults[p.name]);
+
+      if (p.type === 'boolean') {
+        var chkWrap = document.createElement('label');
+        chkWrap.className = 'slot-param-check';
+        var cb = document.createElement('input');
+        cb.type = 'checkbox';
+        cb.checked = val === true || val === 'true';
+        cb.dataset.slotParam = p.name;
+        cb.addEventListener('change', function() {
+          currentState[p.name] = cb.checked;
+          writeStateToTextarea();
+        });
+        var span = document.createElement('span');
+        span.textContent = p.label || p.name;
+        chkWrap.appendChild(cb);
+        chkWrap.appendChild(span);
+        group.appendChild(chkWrap);
+      } else {
+        var lbl = document.createElement('label');
+        lbl.textContent = p.label || p.name;
+        group.appendChild(lbl);
+
+        if (p.type === 'number' || p.type === 'integer') {
+          var num = document.createElement('input');
+          num.type = 'number';
+          num.dataset.slotParam = p.name;
+          num.value = (val === undefined || val === null) ? '' : String(val);
+          num.addEventListener('input', function() {
+            if (num.value === '') {
+              delete currentState[p.name];
+            } else {
+              var n = Number(num.value);
+              if (Number.isFinite(n)) currentState[p.name] = n;
+            }
+            writeStateToTextarea();
+          });
+          group.appendChild(num);
+        } else if (p.type === 'select') {
+          var selectEl = document.createElement('select');
+          selectEl.dataset.slotParam = p.name;
+          var opts = normalizeOptions(p.options);
+          var valStr = (val === undefined || val === null) ? '' : String(val);
+          var hasVal = false;
+          opts.forEach(function(o) {
+            var opt = document.createElement('option');
+            var ov = typeof o === 'object' ? String(o.value) : String(o);
+            var ol = typeof o === 'object' ? String(o.label) : String(o);
+            opt.value = ov;
+            opt.textContent = ol;
+            if (ov === valStr) {
+              opt.selected = true;
+              hasVal = true;
+            }
+            selectEl.appendChild(opt);
+          });
+          if (valStr !== '' && !hasVal) {
+            var customOpt = document.createElement('option');
+            customOpt.value = valStr;
+            customOpt.textContent = valStr;
+            customOpt.selected = true;
+            selectEl.appendChild(customOpt);
+          }
+          selectEl.addEventListener('change', function() {
+            currentState[p.name] = selectEl.value;
+            writeStateToTextarea();
+          });
+          group.appendChild(selectEl);
+        } else if (p.type === 'textarea') {
+          var ta = document.createElement('textarea');
+          ta.rows = 4;
+          ta.dataset.slotParam = p.name;
+          ta.value = (val === undefined || val === null) ? '' : String(val);
+          ta.addEventListener('input', function() {
+            currentState[p.name] = ta.value;
+            writeStateToTextarea();
+          });
+          group.appendChild(ta);
+        } else if (p.type === 'json' && p.name === 'links') {
+          group.appendChild(renderLinksEditor(p, val));
+        } else if (p.type === 'json') {
+          var jta = document.createElement('textarea');
+          jta.rows = 4;
+          jta.style.fontFamily = 'monospace';
+          jta.style.fontSize = '.8rem';
+          jta.dataset.slotParam = p.name;
+          jta.value = val === undefined ? '[]' : (typeof val === 'string' ? val : JSON.stringify(val, null, 2));
+          jta.addEventListener('input', function() {
+            try {
+              currentState[p.name] = JSON.parse(jta.value);
+              writeStateToTextarea();
+            } catch (e) {
+              setError(labels.invalidJSON);
+            }
+          });
+          group.appendChild(jta);
+        } else {
+          var txt = document.createElement('input');
+          txt.type = 'text';
+          txt.dataset.slotParam = p.name;
+          txt.value = (val === undefined || val === null) ? '' : String(val);
+          txt.addEventListener('input', function() {
+            currentState[p.name] = txt.value;
+            writeStateToTextarea();
+          });
+          group.appendChild(txt);
+        }
+      }
+
+      if (p.hint) {
+        var hint = document.createElement('div');
+        hint.style.fontSize = '.74rem';
+        hint.style.color = '#64748b';
+        hint.style.marginTop = '.25rem';
+        hint.textContent = p.hint;
+        group.appendChild(hint);
+      }
+      fieldsEl.appendChild(group);
     });
   }
-  sync();
+
+  function loadDefaultsForSelected() {
+    var info = meta[sel.value] || {};
+    currentState = cloneObj(info.defaults || {});
+    writeStateToTextarea();
+    renderFields();
+  }
+
+  sel.addEventListener('change', function() {
+    if (isEdit && sel.value === initialType) {
+      var parsed = parseJSONObject(initialRawJSON);
+      currentState = parsed.ok ? parsed.value : {};
+      paramsEl.value = initialRawJSON;
+      setError(parsed.ok ? '' : labels.invalidJSON);
+      renderFields();
+      return;
+    }
+    loadDefaultsForSelected();
+  });
+
+  if (fillBtn) fillBtn.addEventListener('click', loadDefaultsForSelected);
+  if (resetBtn) resetBtn.addEventListener('click', loadDefaultsForSelected);
+
+  paramsEl.addEventListener('input', function() {
+    var parsed = parseJSONObject(paramsEl.value);
+    if (!parsed.ok) {
+      setError(labels.invalidJSON);
+      return;
+    }
+    setError('');
+    currentState = parsed.value;
+    renderFields();
+  });
+
+  if (form) {
+    form.addEventListener('submit', function() {
+      if (!jsonHasError) {
+        writeStateToTextarea();
+      }
+    });
+  }
+
+  // Initial load: in edit mode preserve stored params; in add mode populate selected component's defaults.
+  if (isEdit) {
+    var parsedInit = parseJSONObject(initialRawJSON);
+    currentState = parsedInit.ok ? parsedInit.value : {};
+    setError(parsedInit.ok ? '' : labels.invalidJSON);
+    renderFields();
+  } else {
+    loadDefaultsForSelected();
+  }
 })();
 </script>
 {% endblock %}

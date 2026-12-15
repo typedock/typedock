@@ -3,9 +3,11 @@ package external
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"html"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -14,6 +16,17 @@ import (
 	"github.com/typedock/typedock/internal/content"
 	"github.com/typedock/typedock/internal/core"
 )
+
+// ErrResponseFormat marks errors caused by unexpected upstream response formats,
+// mismatched items_path settings, or unmappable item payloads (as opposed to
+// network/HTTP transport failures).
+var ErrResponseFormat = errors.New("external source response format error")
+
+// IsResponseFormatError reports whether err represents a response parsing,
+// items_path extraction, or item-mapping error rather than a transport outage.
+func IsResponseFormatError(err error) bool {
+	return errors.Is(err, ErrResponseFormat)
+}
 
 const (
 	// ModeCollection fetches a bounded collection (typically <= 500 items),
@@ -316,6 +329,94 @@ func tagsFromMap(m map[string]any, key, fallbackKey string) []string {
 	return nil
 }
 
+func jsonValueTypeName(v any) string {
+	switch v.(type) {
+	case nil:
+		return "null"
+	case map[string]any:
+		return "object"
+	case []any:
+		return "array"
+	case string:
+		return "string"
+	case float64:
+		return "number"
+	case bool:
+		return "boolean"
+	default:
+		return fmt.Sprintf("%T", v)
+	}
+}
+
+func sortedMapKeys(m map[string]any, limit int) []string {
+	if len(m) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	if limit > 0 && len(keys) > limit {
+		keys = keys[:limit]
+	}
+	return keys
+}
+
+func detectJSONArrayPaths(v any, prefix string, depth int) []string {
+	m, ok := v.(map[string]any)
+	if !ok {
+		return nil
+	}
+	keys := sortedMapKeys(m, 0)
+	var out []string
+	for _, k := range keys {
+		p := k
+		if prefix != "" {
+			p = prefix + "." + k
+		}
+		if _, isArr := m[k].([]any); isArr {
+			out = append(out, p)
+			continue
+		}
+		if depth < 1 {
+			out = append(out, detectJSONArrayPaths(m[k], p, depth+1)...)
+		}
+	}
+	return out
+}
+
+func describeItemsPathError(parsed any, itemsPath string, resolved any) error {
+	arrayPaths := detectJSONArrayPaths(parsed, "", 0)
+	var topKeys []string
+	if rootMap, ok := parsed.(map[string]any); ok {
+		topKeys = sortedMapKeys(rootMap, 10)
+	}
+
+	var hints []string
+	if len(arrayPaths) > 0 {
+		if len(arrayPaths) > 5 {
+			arrayPaths = arrayPaths[:5]
+		}
+		hints = append(hints, "detected array path: "+strings.Join(arrayPaths, ", "))
+	}
+	if len(topKeys) > 0 {
+		hints = append(hints, "top-level keys: "+strings.Join(topKeys, ", "))
+	}
+	hintSuffix := ""
+	if len(hints) > 0 {
+		hintSuffix = " (" + strings.Join(hints, "; ") + ")"
+	}
+
+	if itemsPath == "" {
+		return fmt.Errorf("%w: JSON root is %s, not an array — set Items JSON Path%s", ErrResponseFormat, jsonValueTypeName(parsed), hintSuffix)
+	}
+	if resolved == nil {
+		return fmt.Errorf("%w: Items JSON Path %q not found in JSON response%s", ErrResponseFormat, itemsPath, hintSuffix)
+	}
+	return fmt.Errorf("%w: Items JSON Path %q resolved to %s, expected an array%s", ErrResponseFormat, itemsPath, jsonValueTypeName(resolved), hintSuffix)
+}
+
 // --- Core Provider: Generic JSON ---
 
 type genericJSONProvider struct{}
@@ -340,8 +441,8 @@ func (p genericJSONProvider) Info() ProviderInfo {
 				Key:         "items_path",
 				Label:       "Items JSON Path",
 				Type:        "text",
-				Placeholder: "data.items",
-				Help:        "Optional dot-separated path to the items array (leave blank if root is an array).",
+				Placeholder: "items, data.items",
+				Help:        "Optional dot-separated path to the items array (e.g. items or data.items). Leave blank if root is an array.",
 			},
 			{
 				Key:         "detail_endpoint",
@@ -468,12 +569,17 @@ func (p genericJSONProvider) FetchList(ctx *ProviderContext, q QueryParams) (*Li
 	}
 	var parsed any
 	if err := json.Unmarshal(resp.Body, &parsed); err != nil {
-		return nil, fmt.Errorf("parse json: %w", err)
+		trimmed := bytes.TrimSpace(resp.Body)
+		if len(trimmed) > 0 && trimmed[0] == '<' {
+			return nil, fmt.Errorf("%w: response is HTML, not JSON (check endpoint URL or public access permissions)", ErrResponseFormat)
+		}
+		return nil, fmt.Errorf("%w: parse json: %v", ErrResponseFormat, err)
 	}
-	listAny := lookupDotPath(parsed, ctx.Config["items_path"])
+	itemsPath := strings.TrimSpace(ctx.Config["items_path"])
+	listAny := lookupDotPath(parsed, itemsPath)
 	arr, ok := listAny.([]any)
 	if !ok {
-		return nil, fmt.Errorf("json response at path %q is not an array", ctx.Config["items_path"])
+		return nil, describeItemsPathError(parsed, itemsPath, listAny)
 	}
 	items := make([]Item, 0, len(arr))
 	for i, el := range arr {
@@ -482,6 +588,9 @@ func (p genericJSONProvider) FetchList(ctx *ProviderContext, q QueryParams) (*Li
 			continue
 		}
 		items = append(items, p.mapObject(m, ctx.FieldMapping, i))
+	}
+	if len(arr) > 0 && len(items) == 0 {
+		return nil, fmt.Errorf("%w: array at path %q has %d element(s), but none are JSON objects", ErrResponseFormat, itemsPath, len(arr))
 	}
 	return &ListResult{
 		Items:   items,
@@ -510,7 +619,7 @@ func (p genericJSONProvider) FetchDetail(ctx *ProviderContext, itemPath string) 
 		}
 		var parsed any
 		if err := json.Unmarshal(resp.Body, &parsed); err != nil {
-			return nil, fmt.Errorf("parse detail json: %w", err)
+			return nil, fmt.Errorf("%w: parse detail json: %v", ErrResponseFormat, err)
 		}
 		if m, ok := parsed.(map[string]any); ok {
 			it := p.mapObject(m, ctx.FieldMapping, 0)

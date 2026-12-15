@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"sort"
@@ -299,12 +300,79 @@ func (h *Handler) renderPostList(w http.ResponseWriter, r *http.Request, postTyp
 	statusFilter := strings.TrimSpace(r.URL.Query().Get("status"))
 	q := strings.TrimSpace(r.URL.Query().Get("q"))
 
+	isFiltered := statusFilter != "" || q != ""
+	limit := 50
+	if postType == "page" && !isFiltered {
+		limit = 500
+	}
+
 	posts, _, _ := h.Posts.List(content.PostFilter{
 		PostType: postType,
 		Status:   statusFilter,
 		Query:    q,
-		Limit:    50,
+		Limit:    limit,
 	})
+
+	siteInfo := h.Site.Info()
+	parentTitleByID := map[string]string{}
+	entries := make([]pageTreeEntry, 0, len(posts))
+	if postType == "page" {
+		if !isFiltered {
+			entries = sortPagesInTreeOrder(posts)
+		} else {
+			if allPages, _, err := h.Posts.List(content.PostFilter{PostType: "page", Limit: 500}); err == nil {
+				for _, pg := range allPages {
+					parentTitleByID[pg.ID] = pg.Title
+				}
+			}
+			for _, p := range posts {
+				entries = append(entries, pageTreeEntry{Post: p, Depth: 0})
+			}
+		}
+	} else {
+		for _, p := range posts {
+			entries = append(entries, pageTreeEntry{Post: p, Depth: 0})
+		}
+	}
+
+	rows := make([]map[string]any, 0, len(entries))
+	for _, entry := range entries {
+		p := entry.Post
+		publicPath := ""
+		viewURL := ""
+		isPreview := false
+		if p.Slug != "" {
+			publicPath = content.PostPublicPath(p, siteInfo)
+			if p.Status == "published" {
+				viewURL = core.URL(r.Context(), publicPath)
+			} else if p.Status != "trash" {
+				viewURL = core.URL(r.Context(), publicPath) + "?preview=1"
+				isPreview = true
+			}
+		}
+		indentPx := entry.Depth * 22
+		if indentPx > 88 {
+			indentPx = 88
+		}
+		parentTitle := ""
+		if postType == "page" && isFiltered && p.ParentID != "" {
+			parentTitle = parentTitleByID[p.ParentID]
+		}
+		rows = append(rows, map[string]any{
+			"ID":          p.ID,
+			"Title":       p.Title,
+			"Slug":        p.Slug,
+			"Status":      p.Status,
+			"AuthorName":  p.AuthorName,
+			"UpdatedAt":   p.UpdatedAt,
+			"PublicPath":  publicPath,
+			"ViewURL":     viewURL,
+			"IsPreview":   isPreview,
+			"Depth":       entry.Depth,
+			"IndentPx":    indentPx,
+			"ParentTitle": parentTitle,
+		})
+	}
 
 	nav, heading, singular, listPath, newPath := "posts", "Posts", "Post", "/admin/posts", "/admin/posts/new"
 	if postType == "page" {
@@ -318,7 +386,7 @@ func (h *Handler) renderPostList(w http.ResponseWriter, r *http.Request, postTyp
 		"query":         q,
 		"base_list_url": core.URL(r.Context(), listPath),
 		"new_url":       core.URL(r.Context(), newPath),
-		"posts":         posts,
+		"posts":         rows,
 	})
 }
 
@@ -729,8 +797,16 @@ func listPathForType(postType string) string {
 // --- Media ---
 
 func (h *Handler) handleMediaIndex(w http.ResponseWriter, r *http.Request) {
-	items, _, _ := h.Media.List("", "", 60, 0, core.BasePath(r.Context()))
-	h.render(w, r, "media_index.html", "media", map[string]any{"items": items})
+	q := strings.TrimSpace(r.URL.Query().Get("q"))
+	items, total, err := h.Media.List(q, "", 60, 0, core.BasePath(r.Context()))
+	if err != nil {
+		slog.Warn("admin: failed to list media", "err", err)
+	}
+	h.render(w, r, "media_index.html", "media", map[string]any{
+		"items": items,
+		"query": q,
+		"total": total,
+	})
 }
 
 func (h *Handler) handleMediaUploadForm(w http.ResponseWriter, r *http.Request) {
@@ -959,33 +1035,40 @@ func (h *Handler) handleTagDelete(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) handleMenusIndex(w http.ResponseWriter, r *http.Request) {
 	menus, _ := h.Menus.List()
 	m, _ := h.ThemeLoader.Active()
-	var themeLocations []map[string]any
-	if m != nil {
-		keys := make([]string, 0, len(m.Menus))
-		for k := range m.Menus {
-			keys = append(keys, k)
+	themeLocations := buildThemeMenuLocations(m)
+	menuRows := make([]map[string]any, 0, len(menus))
+	for _, mn := range menus {
+		flat, err := h.Menus.ListFlatItems(mn.ID)
+		if err != nil {
+			slog.Warn("admin: failed to list menu items", "menu_id", mn.ID, "err", err)
 		}
-		sort.Strings(keys)
-		for _, k := range keys {
-			md := m.Menus[k]
-			themeLocations = append(themeLocations, map[string]any{
-				"Key":         k,
-				"Label":       md.Label,
-				"Description": md.Description,
-			})
-		}
+		menuRows = append(menuRows, map[string]any{
+			"ID":        mn.ID,
+			"Name":      mn.Name,
+			"Location":  mn.Location,
+			"ItemCount": len(flat),
+		})
 	}
 	h.render(w, r, "menus_index.html", "menus", map[string]any{
-		"menus":                menus,
+		"menus":                menuRows,
 		"theme_manifest":       m,
 		"theme_menu_locations": themeLocations,
 	})
 }
 
 func (h *Handler) handleMenuCreate(w http.ResponseWriter, r *http.Request) {
-	m, err := h.Menus.Create(r.FormValue("name"), r.FormValue("location"))
+	loc := resolveSubmittedMenuLocation(
+		r.FormValue("location"),
+		r.FormValue("location_select"),
+		r.FormValue("location_custom"),
+	)
+	m, err := h.Menus.Create(r.FormValue("name"), loc)
 	if err != nil {
-		setFlash(w, r, "error", err.Error())
+		msg := err.Error()
+		if isUniqueConstraintError(err) {
+			msg = translateAdmin(resolveAdminLocale(r, h.Site.Info()), "menus.location_in_use")
+		}
+		setFlash(w, r, "error", msg)
 		http.Redirect(w, r, core.URL(r.Context(), "/admin/menus"), http.StatusFound)
 		return
 	}
@@ -999,28 +1082,216 @@ func (h *Handler) handleMenuEdit(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	h.render(w, r, "menus_edit.html", "menus", map[string]any{"menu": m})
+	activeTheme, err := h.ThemeLoader.Active()
+	if err != nil {
+		slog.Warn("admin: failed to load active theme for menu editor", "err", err)
+	}
+	themeLocations := buildThemeMenuLocations(activeTheme)
+	locationInTheme := false
+	for _, tl := range themeLocations {
+		if tl["Key"] == m.Location {
+			locationInTheme = true
+			break
+		}
+	}
+
+	rawPages, _, err := h.Posts.List(content.PostFilter{PostType: "page", Limit: 500})
+	if err != nil {
+		slog.Warn("admin: failed to list pages for menu editor", "err", err)
+	}
+	treePages := sortPagesInTreeOrder(rawPages)
+	pageOpts := make([]map[string]any, 0, len(treePages))
+	seenPages := make(map[string]bool, len(treePages))
+	for _, entry := range treePages {
+		if entry.Post.Status == "trash" {
+			continue
+		}
+		prefix := ""
+		if entry.Depth > 0 {
+			prefix = strings.Repeat("— ", entry.Depth)
+		}
+		seenPages[entry.Post.ID] = true
+		pageOpts = append(pageOpts, map[string]any{
+			"id":    entry.Post.ID,
+			"title": entry.Post.Title,
+			"label": prefix + entry.Post.Title + " (/" + entry.Post.Slug + ")",
+		})
+	}
+
+	rawPosts, _, err := h.Posts.List(content.PostFilter{PostType: "post", Limit: 200})
+	if err != nil {
+		slog.Warn("admin: failed to list posts for menu editor", "err", err)
+	}
+	postOpts := make([]map[string]any, 0, len(rawPosts))
+	seenPosts := make(map[string]bool, len(rawPosts))
+	for _, p := range rawPosts {
+		if p.Status == "trash" {
+			continue
+		}
+		seenPosts[p.ID] = true
+		postOpts = append(postOpts, map[string]any{
+			"id":    p.ID,
+			"title": p.Title,
+			"label": p.Title,
+		})
+	}
+
+	rawCats, err := h.Categories.List()
+	if err != nil {
+		slog.Warn("admin: failed to list categories for menu editor", "err", err)
+	}
+	catOpts := make([]map[string]any, 0, len(rawCats))
+	seenCats := make(map[string]bool, len(rawCats))
+	for _, c := range rawCats {
+		seenCats[c.ID] = true
+		catOpts = append(catOpts, map[string]any{
+			"id":    c.ID,
+			"title": c.Name,
+			"label": c.Name + " (/" + c.Slug + ")",
+		})
+	}
+
+	// Preserve any existing menu target outside the initial query limit (or trashed/deleted)
+	// so opening and saving the editor never drops or corrupts existing entity links.
+	appendMissingTarget := func(opts *[]map[string]any, seen map[string]bool, tID, fallback string, lookup func(string) (string, string, bool)) {
+		if seen[tID] {
+			return
+		}
+		seen[tID] = true
+		if title, label, ok := lookup(tID); ok {
+			*opts = append(*opts, map[string]any{"id": tID, "title": title, "label": label})
+			return
+		}
+		fb := strings.TrimSpace(fallback)
+		if fb == "" {
+			fb = tID
+		}
+		*opts = append(*opts, map[string]any{"id": tID, "title": fb, "label": fb + " (" + tID + ")"})
+	}
+	for _, it := range m.Items {
+		tID := strings.TrimSpace(it.TargetID)
+		if tID == "" {
+			continue
+		}
+		switch it.TargetType {
+		case "page":
+			appendMissingTarget(&pageOpts, seenPages, tID, it.Label, func(id string) (string, string, bool) {
+				if p, perr := h.Posts.GetByID(id); perr == nil && p != nil {
+					return p.Title, p.Title + " (/" + p.Slug + ")", true
+				}
+				return "", "", false
+			})
+		case "post":
+			appendMissingTarget(&postOpts, seenPosts, tID, it.Label, func(id string) (string, string, bool) {
+				if p, perr := h.Posts.GetByID(id); perr == nil && p != nil {
+					return p.Title, p.Title, true
+				}
+				return "", "", false
+			})
+		case "category":
+			appendMissingTarget(&catOpts, seenCats, tID, it.Label, func(id string) (string, string, bool) {
+				if c, cerr := h.Categories.GetByID(id); cerr == nil && c != nil {
+					return c.Name, c.Name + " (/" + c.Slug + ")", true
+				}
+				return "", "", false
+			})
+		}
+	}
+
+	targetsJSON := safeScriptJSON(map[string]any{
+		"page":     pageOpts,
+		"post":     postOpts,
+		"category": catOpts,
+	})
+	editorItems := orderMenuItemsForEditor(m.Items)
+	itemsJSON := safeScriptJSON(editorItems)
+
+	h.render(w, r, "menus_edit.html", "menus", map[string]any{
+		"menu":                 m,
+		"theme_menu_locations": themeLocations,
+		"location_in_theme":    locationInTheme,
+		"menu_items_json":      itemsJSON,
+		"menu_targets_json":    targetsJSON,
+	})
 }
 
 func (h *Handler) handleMenuUpdate(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	_ = r.ParseForm()
-	_ = h.Menus.Update(id, r.FormValue("name"), r.FormValue("location"))
+	if err := r.ParseForm(); err != nil {
+		setFlash(w, r, "error", "Failed to parse form: "+err.Error())
+		http.Redirect(w, r, core.URL(r.Context(), "/admin/menus/"+id+"/edit"), http.StatusFound)
+		return
+	}
+	loc := resolveSubmittedMenuLocation(
+		r.FormValue("location"),
+		r.FormValue("location_select"),
+		r.FormValue("location_custom"),
+	)
+	if err := h.Menus.Update(id, r.FormValue("name"), loc); err != nil {
+		msg := err.Error()
+		if isUniqueConstraintError(err) {
+			msg = translateAdmin(resolveAdminLocale(r, h.Site.Info()), "menus.location_in_use")
+		}
+		setFlash(w, r, "error", msg)
+		http.Redirect(w, r, core.URL(r.Context(), "/admin/menus/"+id+"/edit"), http.StatusFound)
+		return
+	}
 	labels := r.Form["item_label[]"]
 	urls := r.Form["item_url[]"]
+	targetTypes := r.Form["item_target_type[]"]
+	targetIDs := r.Form["item_target_id[]"]
+	depths := r.Form["item_depth[]"]
+
 	var items []*content.MenuItem
+	lastRootID := ""
 	for i, lbl := range labels {
 		lbl = strings.TrimSpace(lbl)
 		if lbl == "" {
 			continue
 		}
-		u := "#"
-		if i < len(urls) && strings.TrimSpace(urls[i]) != "" {
-			if safe := core.SanitizeSafeURL(urls[i], true); safe != "" {
-				u = safe
+		tType := "url"
+		if i < len(targetTypes) {
+			switch strings.TrimSpace(targetTypes[i]) {
+			case "page", "post", "category", "url":
+				tType = strings.TrimSpace(targetTypes[i])
 			}
 		}
-		items = append(items, &content.MenuItem{Label: lbl, URL: u, TargetType: "url"})
+		tID := ""
+		if i < len(targetIDs) {
+			tID = strings.TrimSpace(targetIDs[i])
+		}
+		u := ""
+		if tType == "url" {
+			u = "#"
+			if i < len(urls) && strings.TrimSpace(urls[i]) != "" {
+				if safe := core.SanitizeSafeURL(urls[i], true); safe != "" {
+					u = safe
+				}
+			}
+		} else if tID == "" {
+			// Fallback to URL if target_id was left unselected
+			tType = "url"
+			u = "#"
+		}
+		depth := 0
+		if i < len(depths) && strings.TrimSpace(depths[i]) == "1" {
+			depth = 1
+		}
+		itemID := core.NewID()
+		parentID := ""
+		if depth > 0 && lastRootID != "" {
+			parentID = lastRootID
+		} else {
+			lastRootID = itemID
+		}
+		items = append(items, &content.MenuItem{
+			ID:         itemID,
+			ParentID:   parentID,
+			Label:      lbl,
+			URL:        u,
+			TargetType: tType,
+			TargetID:   tID,
+		})
 	}
 	if err := h.Menus.ReplaceItems(id, items); err != nil {
 		setFlash(w, r, "error", err.Error())
@@ -1237,6 +1508,10 @@ func (h *Handler) handleSlotsIndex(w http.ResponseWriter, r *http.Request) {
 		editPlacement, _ = h.Slots.GetByID(editID)
 	}
 
+	menus, err := h.Menus.List()
+	if err != nil {
+		slog.Warn("admin: failed to list menus for slots page", "err", err)
+	}
 	compLabelByType := map[string]string{}
 	compMeta := map[string]map[string]any{}
 	for _, c := range allComps {
@@ -1245,9 +1520,10 @@ func (h *Handler) handleSlotsIndex(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		comps = append(comps, c)
+		enrichedParams := enrichComponentParamsForSlots(c, menus)
 		defaults := map[string]any{}
 		var paramHints []string
-		for _, ps := range c.Params {
+		for _, ps := range enrichedParams {
 			if ps.Default != nil {
 				defaults[ps.Name] = ps.Default
 			}
@@ -1269,6 +1545,8 @@ func (h *Handler) handleSlotsIndex(w http.ResponseWriter, r *http.Request) {
 		compMeta[c.Type] = map[string]any{
 			"description": c.Description,
 			"defaultJSON": defJSON,
+			"defaults":    defaults,
+			"params":      enrichedParams,
 			"paramsHint":  strings.Join(paramHints, " / "),
 		}
 	}

@@ -231,7 +231,7 @@ func TestSEOExternalSourcesAndQueueE2E(t *testing.T) {
 	}
 	extListHTML, _ := io.ReadAll(resp.Body)
 	resp.Body.Close()
-	if !strings.Contains(string(extListHTML), "Partner Feed") || !strings.Contains(string(extListHTML), "Encrypted (AES-GCM)") {
+	if !strings.Contains(string(extListHTML), "Partner Feed") || !strings.Contains(string(extListHTML), "Configured (encrypted)") {
 		t.Fatalf("expected created external source with encrypted credentials in admin UI")
 	}
 

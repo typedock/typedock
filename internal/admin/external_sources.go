@@ -18,6 +18,7 @@ func (h *Handler) registerExternalSourceRoutes(
 	mux.Handle("GET /admin/external-sources", requirePerm("external_sources:manage", h.handleExternalSourcesIndex))
 	mux.Handle("GET /admin/external-sources/new", requirePerm("external_sources:manage", h.handleExternalSourceNew))
 	mux.Handle("POST /admin/external-sources", requirePerm("external_sources:manage", h.handleExternalSourceCreate))
+	mux.Handle("POST /admin/external-sources/test-draft", requirePerm("external_sources:manage", h.handleExternalSourceTestDraft))
 	mux.Handle("GET /admin/external-sources/{id}/edit", requirePerm("external_sources:manage", h.handleExternalSourceEdit))
 	mux.Handle("POST /admin/external-sources/{id}", requirePerm("external_sources:manage", h.handleExternalSourceUpdate))
 	mux.Handle("POST /admin/external-sources/{id}/test", requirePerm("external_sources:manage", h.handleExternalSourceTest))
@@ -301,11 +302,65 @@ func (h *Handler) handleExternalSourceUpdate(w http.ResponseWriter, r *http.Requ
 	http.Redirect(w, r, core.URL(r.Context(), "/admin/external-sources"), http.StatusFound)
 }
 
+func (h *Handler) handleExternalSourceTestDraft(w http.ResponseWriter, r *http.Request) {
+	if h.External == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{
+			"ok":         false,
+			"error_kind": "config",
+			"error":      "External source service is not enabled.",
+		})
+		return
+	}
+	if err := r.ParseForm(); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{
+			"ok":         false,
+			"error_kind": "config",
+			"error":      "Invalid form data: " + err.Error(),
+		})
+		return
+	}
+	existingID := strings.TrimSpace(r.FormValue("source_id"))
+	in, err := h.parseExternalSourceForm(r, existingID != "")
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{
+			"ok":         false,
+			"error_kind": "config",
+			"error":      err.Error(),
+		})
+		return
+	}
+	res, err := h.External.TestDraft(r.Context(), existingID, in)
+	if err != nil {
+		kind := "connection"
+		if external.IsResponseFormatError(err) {
+			kind = "mapping"
+		}
+		writeJSON(w, http.StatusBadRequest, map[string]any{
+			"ok":         false,
+			"error_kind": kind,
+			"error":      err.Error(),
+		})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":           true,
+		"count":        res.Count,
+		"sample_title": res.SampleTitle,
+		"sample_slug":  res.SampleSlug,
+		"sample_keys":  res.SampleKeys,
+		"warning":      res.Warning,
+	})
+}
+
 func (h *Handler) handleExternalSourceTest(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	count, err := h.External.TestSource(id)
 	if err != nil {
-		setFlash(w, r, "error", fmt.Sprintf("Connection test failed: %v", err))
+		prefix := "Connection test failed"
+		if external.IsResponseFormatError(err) {
+			prefix = "Item mapping / format test failed"
+		}
+		setFlash(w, r, "error", fmt.Sprintf("%s: %v", prefix, err))
 	} else {
 		setFlash(w, r, "success", fmt.Sprintf("Connection succeeded! Fetched %d item(s).", count))
 	}

@@ -981,3 +981,45 @@
   color: #065f46;
   font-weight: 600;
 }
+
+/* Empty-paragraph + block inserter */
+.editor-surface {
+  position: relative;
+}
+.editor-plus-btn {
+  position: absolute;
+  left: -38px;
+  top: 12px;
+  width: 26px;
+  height: 26px;
+  border-radius: 999px;
+  border: 1px solid #cbd5e1;
+  background: #ffffff;
+  color: #475569;
+  font-size: 18px;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  padding: 0;
+  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+  z-index: 20;
+}
+.editor-plus-btn[hidden] {
+  display: none;
+}
+.editor-plus-btn:hover,
+.editor-plus-btn[aria-expanded="true"] {
+  background: #ecfdf5;
+  border-color: #11c7a5;
+  color: #065f46;
+}
+@media (max-width: 900px) {
+  .editor-surface {
+    padding-left: 34px;
+  }
+  .editor-plus-btn {
+    left: 0;
+  }
+}
