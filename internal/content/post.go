@@ -321,9 +321,9 @@ func (s *PostService) List(f PostFilter) ([]*Post, int, error) {
 		return nil, 0, err
 	}
 
-	orderBy := ` ORDER BY COALESCE(p.published_at, p.created_at) DESC, p.created_at DESC`
+	orderBy := ` ORDER BY COALESCE(p.published_at, p.created_at) DESC, p.created_at DESC, p.id ASC`
 	if f.PostType == "page" {
-		orderBy = ` ORDER BY p.sort_order ASC, p.title ASC, p.created_at DESC`
+		orderBy = ` ORDER BY p.sort_order ASC, p.title ASC, p.created_at DESC, p.id ASC`
 	}
 	limit := f.Limit
 	if limit <= 0 {
@@ -354,6 +354,29 @@ func (s *PostService) List(f PostFilter) ([]*Post, int, error) {
 	}
 	_ = s.hydrateTaxonomies(posts)
 	return posts, total, nil
+}
+
+// ListAll paginates deterministically through all posts matching f without a fixed row cap.
+func (s *PostService) ListAll(f PostFilter) ([]*Post, error) {
+	pageSize := f.Limit
+	if pageSize <= 0 {
+		pageSize = 500
+	}
+	f.Limit = pageSize
+	f.Offset = 0
+	var all []*Post
+	for {
+		batch, total, err := s.List(f)
+		if err != nil {
+			return nil, err
+		}
+		all = append(all, batch...)
+		if len(batch) == 0 || len(all) >= total {
+			break
+		}
+		f.Offset += len(batch)
+	}
+	return all, nil
 }
 
 func buildPostWhere(f PostFilter) (string, []any) {

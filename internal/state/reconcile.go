@@ -75,10 +75,11 @@ func (e *Engine) Apply(doc *Document, baseDir string, dryRun bool) (*Result, err
 	}
 
 	// Track planned slug -> ID maps so dry-run validates cross-resource references
-	// (e.g., pages -> home_page_slug, pages -> menus, taxonomies -> posts) even on an empty DB.
+	// (e.g., pages -> home_page_slug, pages/posts/categories -> menus, taxonomies -> posts) even on an empty DB.
 	plannedCats := map[string]string{}
 	plannedTags := map[string]string{}
 	plannedPages := map[string]string{}
+	plannedPosts := map[string]string{}
 
 	if doc.Site != nil {
 		e.reconcileSite(doc.Site, dryRun, res)
@@ -93,16 +94,16 @@ func (e *Engine) Apply(doc *Document, baseDir string, dryRun bool) (*Result, err
 		e.reconcileTaxonomies(doc.Taxonomies, dryRun, plannedCats, plannedTags, res)
 	}
 	if doc.Pages != nil {
-		e.reconcileContent("page", doc.Pages, baseDir, dryRun, plannedCats, plannedTags, plannedPages, res)
+		e.reconcileContent("page", doc.Pages, baseDir, dryRun, plannedCats, plannedTags, plannedPages, plannedPosts, res)
 	}
 	if doc.Site != nil && doc.Site.HomePageSlug != nil {
 		e.reconcileSiteHomePage(*doc.Site.HomePageSlug, dryRun, plannedPages, res)
 	}
 	if doc.Posts != nil {
-		e.reconcileContent("post", doc.Posts, baseDir, dryRun, plannedCats, plannedTags, plannedPages, res)
+		e.reconcileContent("post", doc.Posts, baseDir, dryRun, plannedCats, plannedTags, plannedPages, plannedPosts, res)
 	}
 	if len(doc.Menus) > 0 {
-		e.reconcileMenus(doc.Menus, dryRun, plannedPages, res)
+		e.reconcileMenus(doc.Menus, dryRun, plannedCats, plannedPages, plannedPosts, res)
 	}
 	if len(doc.Slots) > 0 {
 		e.reconcileSlots(doc.Slots, dryRun, res)
@@ -420,6 +421,9 @@ func (e *Engine) reconcilePlugins(specs map[string]PluginSpec, dryRun bool, res 
 	sort.Strings(slugs)
 
 	lookup := e.lookupEnv()
+	redactedKeys := e.loadRedactedKeys()
+	redactedDirty := false
+
 	for _, slug := range slugs {
 		spec := specs[slug]
 		if _, ok := discovered[slug]; !ok {
@@ -435,8 +439,9 @@ func (e *Engine) reconcilePlugins(specs map[string]PluginSpec, dryRun bool, res 
 		}
 
 		type pendingOpt struct {
-			optKey string
-			val    any
+			optKey   string
+			val      any
+			markMask bool
 		}
 		var pendingOpts []pendingOpt
 		optErr := false
@@ -453,7 +458,7 @@ func (e *Engine) reconcilePlugins(specs map[string]PluginSpec, dryRun bool, res 
 				if IsSecretKey(k) {
 					strVal, ok := rawVal.(string)
 					if !ok {
-						res.add(ChangeRecord{Action: ActionError, Resource: "plugin", Key: slug, Error: fmt.Sprintf("plugin %q secret setting %q must be a ${env:VAR_NAME} string", slug, k)})
+						res.add(ChangeRecord{Action: ActionError, Resource: "plugin", Key: slug, Error: fmt.Sprintf("plugin %q secret setting %q must be a ${env:%s*} string", slug, k, EnvSecretPrefix)})
 						optErr = true
 						break
 					}
@@ -474,14 +479,31 @@ func (e *Engine) reconcilePlugins(specs map[string]PluginSpec, dryRun bool, res 
 					continue
 				}
 				val := rawVal
+				usedEnv := false
 				if s, ok := rawVal.(string); ok {
-					resolved, _, err := ResolveEnvString(fmt.Sprintf("plugins.%s.settings.%s", slug, k), s, lookup)
+					if strings.TrimSpace(s) == RedactedPlaceholder && redactedKeys[optKey] {
+						continue
+					}
+					resolved, used, err := ResolveEnvString(fmt.Sprintf("plugins.%s.settings.%s", slug, k), s, lookup)
 					if err != nil {
 						res.add(ChangeRecord{Action: ActionError, Resource: "plugin", Key: slug, Error: err.Error()})
 						optErr = true
 						break
 					}
 					val = resolved
+					usedEnv = used
+				}
+				if usedEnv || redactedKeys[optKey] {
+					curStr, _ := curVal.(string)
+					newStr, _ := val.(string)
+					if subtle.ConstantTimeCompare([]byte(curStr), []byte(newStr)) != 1 {
+						diff["settings."+k] = map[string]any{"from": RedactedPlaceholder, "to": RedactedPlaceholder}
+						pendingOpts = append(pendingOpts, pendingOpt{optKey: optKey, val: val, markMask: usedEnv})
+					} else if usedEnv && !redactedKeys[optKey] {
+						redactedKeys[optKey] = true
+						redactedDirty = true
+					}
+					continue
 				}
 				if !canonicalEqual(curVal, val) {
 					diff["settings."+k] = map[string]any{"from": curVal, "to": val}
@@ -502,6 +524,10 @@ func (e *Engine) reconcilePlugins(specs map[string]PluginSpec, dryRun bool, res 
 					res.add(ChangeRecord{Action: ActionError, Resource: "plugin", Key: slug, Error: err.Error()})
 					optErr = true
 					break
+				}
+				if po.markMask && !redactedKeys[po.optKey] {
+					redactedKeys[po.optKey] = true
+					redactedDirty = true
 				}
 			}
 			if optErr {
@@ -524,6 +550,12 @@ func (e *Engine) reconcilePlugins(specs map[string]PluginSpec, dryRun bool, res 
 		res.add(rec)
 		e.recordAudit(dryRun, rec)
 	}
+
+	if !dryRun && redactedDirty {
+		if err := e.saveRedactedKeys(redactedKeys); err != nil {
+			res.add(ChangeRecord{Action: ActionError, Resource: "plugin", Key: redactedKeysOption, Error: err.Error()})
+		}
+	}
 }
 
 func (e *Engine) reconcileTaxonomies(spec *TaxonomiesSpec, dryRun bool, plannedCats, plannedTags map[string]string, res *Result) {
@@ -532,7 +564,7 @@ func (e *Engine) reconcileTaxonomies(spec *TaxonomiesSpec, dryRun bool, plannedC
 		return
 	}
 
-	// Pre-populate existing categories & tags into planned maps for downstream post references.
+	// Pre-populate existing categories & tags into planned maps for downstream post/menu references.
 	existingCats, err := e.Categories.List()
 	if err != nil {
 		res.add(ChangeRecord{Action: ActionError, Resource: "category", Key: "*", Error: err.Error()})
@@ -549,6 +581,7 @@ func (e *Engine) reconcileTaxonomies(spec *TaxonomiesSpec, dryRun bool, plannedC
 	if spec.Categories != nil {
 		ordered := sortCategoriesParentFirst(spec.Categories)
 		desiredSlugs := map[string]bool{}
+		catErrors := false
 		for _, item := range ordered {
 			slug := content.Slugify(item.Slug, content.Slugify(item.Name, "category"))
 			desiredSlugs[slug] = true
@@ -560,6 +593,7 @@ func (e *Engine) reconcileTaxonomies(spec *TaxonomiesSpec, dryRun bool, plannedC
 				pid, ok := plannedCats[parentSlug]
 				if !ok {
 					res.add(ChangeRecord{Action: ActionError, Resource: "category", Key: slug, Error: fmt.Sprintf("parent category slug %q not found", parentSlug)})
+					catErrors = true
 					continue
 				}
 				parentID = pid
@@ -571,6 +605,7 @@ func (e *Engine) reconcileTaxonomies(spec *TaxonomiesSpec, dryRun bool, plannedC
 					created, err := e.Categories.Create(item.Name, slug, item.Description, parentID, item.SortOrder)
 					if err != nil {
 						res.add(ChangeRecord{Action: ActionError, Resource: "category", Key: slug, Error: err.Error()})
+						catErrors = true
 						continue
 					}
 					plannedCats[slug] = created.ID
@@ -615,6 +650,7 @@ func (e *Engine) reconcileTaxonomies(spec *TaxonomiesSpec, dryRun bool, plannedC
 			if !dryRun {
 				if err := e.Categories.Update(existing.ID, item.Name, slug, item.Description, parentID, item.SortOrder); err != nil {
 					res.add(ChangeRecord{Action: ActionError, Resource: "category", Key: slug, Error: err.Error()})
+					catErrors = true
 					continue
 				}
 			}
@@ -623,8 +659,8 @@ func (e *Engine) reconcileTaxonomies(spec *TaxonomiesSpec, dryRun bool, plannedC
 			e.recordAudit(dryRun, rec)
 		}
 
-		if spec.Prune {
-			// Delete children before parents
+		if spec.Prune && !catErrors {
+			// Delete children before parents.
 			var toDelete []*content.Category
 			for _, c := range existingCats {
 				if !desiredSlugs[c.Slug] {
@@ -665,6 +701,7 @@ func (e *Engine) reconcileTaxonomies(spec *TaxonomiesSpec, dryRun bool, plannedC
 
 	if spec.Tags != nil {
 		desiredSlugs := map[string]bool{}
+		tagErrors := false
 		for _, item := range spec.Tags {
 			slug := content.Slugify(item.Slug, content.Slugify(item.Name, "tag"))
 			desiredSlugs[slug] = true
@@ -674,6 +711,7 @@ func (e *Engine) reconcileTaxonomies(spec *TaxonomiesSpec, dryRun bool, plannedC
 					created, err := e.Tags.Create(item.Name, slug)
 					if err != nil {
 						res.add(ChangeRecord{Action: ActionError, Resource: "tag", Key: slug, Error: err.Error()})
+						tagErrors = true
 						continue
 					}
 					plannedTags[slug] = created.ID
@@ -699,6 +737,7 @@ func (e *Engine) reconcileTaxonomies(spec *TaxonomiesSpec, dryRun bool, plannedC
 			if !dryRun {
 				if err := e.Tags.Update(existing.ID, item.Name, slug); err != nil {
 					res.add(ChangeRecord{Action: ActionError, Resource: "tag", Key: slug, Error: err.Error()})
+					tagErrors = true
 					continue
 				}
 			}
@@ -707,7 +746,7 @@ func (e *Engine) reconcileTaxonomies(spec *TaxonomiesSpec, dryRun bool, plannedC
 			e.recordAudit(dryRun, rec)
 		}
 
-		if spec.Prune {
+		if spec.Prune && !tagErrors {
 			for _, t := range existingTags {
 				if !desiredSlugs[t.Slug] {
 					if !dryRun {
@@ -734,6 +773,7 @@ func (e *Engine) reconcileContent(
 	plannedCats map[string]string,
 	plannedTags map[string]string,
 	plannedPages map[string]string,
+	plannedPosts map[string]string,
 	res *Result,
 ) {
 	if e.Posts == nil {
@@ -757,7 +797,7 @@ func (e *Engine) reconcileContent(
 		}
 	}
 
-	existingList, _, err := e.Posts.List(content.PostFilter{PostType: postType, Limit: 10000})
+	existingList, err := e.Posts.ListAll(content.PostFilter{PostType: postType})
 	if err != nil {
 		res.add(ChangeRecord{Action: ActionError, Resource: postType, Key: "*", Error: err.Error()})
 		return
@@ -769,6 +809,8 @@ func (e *Engine) reconcileContent(
 		bySlug[p.Slug] = p
 		if postType == "page" {
 			plannedPages[p.Slug] = p.ID
+		} else {
+			plannedPosts[p.Slug] = p.ID
 		}
 	}
 
@@ -778,19 +820,43 @@ func (e *Engine) reconcileContent(
 	}
 
 	keptIDs := map[string]bool{}
+	collectionErrors := false
 	for _, item := range items {
 		extID := strings.TrimSpace(item.ExternalID)
 		if extID == "" {
 			res.add(ChangeRecord{Action: ActionError, Resource: postType, Key: item.Slug, Error: "external_id is required"})
+			collectionErrors = true
 			continue
+		}
+		extSource := strings.TrimSpace(item.ExternalSource)
+		if extSource == "" {
+			extSource = ExternalSourceName
 		}
 		if strings.TrimSpace(item.Title) == "" {
 			res.add(ChangeRecord{Action: ActionError, Resource: postType, Key: extID, Error: "title is required"})
+			collectionErrors = true
 			continue
 		}
 		if item.BodyMarkdown != nil && strings.TrimSpace(item.BodyMarkdownFile) != "" {
 			res.add(ChangeRecord{Action: ActionError, Resource: postType, Key: extID, Error: "specify either body_markdown or body_markdown_file, not both"})
+			collectionErrors = true
 			continue
+		}
+
+		// Validate optional timestamps upfront.
+		if item.PublishedAt != nil && strings.TrimSpace(*item.PublishedAt) != "" {
+			if _, err := core.ParseTime(*item.PublishedAt); err != nil {
+				res.add(ChangeRecord{Action: ActionError, Resource: postType, Key: extID, Error: fmt.Sprintf("invalid published_at %q", *item.PublishedAt)})
+				collectionErrors = true
+				continue
+			}
+		}
+		if item.ScheduledAt != nil && strings.TrimSpace(*item.ScheduledAt) != "" {
+			if _, err := core.ParseTime(*item.ScheduledAt); err != nil {
+				res.add(ChangeRecord{Action: ActionError, Resource: postType, Key: extID, Error: fmt.Sprintf("invalid scheduled_at %q", *item.ScheduledAt)})
+				collectionErrors = true
+				continue
+			}
 		}
 
 		var bodyMD *string
@@ -798,6 +864,7 @@ func (e *Engine) reconcileContent(
 			loaded, err := LoadRelativeMarkdown(baseDir, item.BodyMarkdownFile)
 			if err != nil {
 				res.add(ChangeRecord{Action: ActionError, Resource: postType, Key: extID, Error: err.Error()})
+				collectionErrors = true
 				continue
 			}
 			bodyMD = &loaded
@@ -816,6 +883,7 @@ func (e *Engine) reconcileContent(
 				pid, ok := plannedPages[parentSlug]
 				if !ok {
 					res.add(ChangeRecord{Action: ActionError, Resource: postType, Key: extID, Error: fmt.Sprintf("parent_slug %q not found", parentSlug)})
+					collectionErrors = true
 					continue
 				}
 				parentID = pid
@@ -852,6 +920,7 @@ func (e *Engine) reconcileContent(
 			}
 			if missingCat != "" {
 				res.add(ChangeRecord{Action: ActionError, Resource: postType, Key: extID, Error: fmt.Sprintf("category slug %q not found", missingCat)})
+				collectionErrors = true
 				continue
 			}
 		}
@@ -870,19 +939,22 @@ func (e *Engine) reconcileContent(
 			}
 			if missingTag != "" {
 				res.add(ChangeRecord{Action: ActionError, Resource: postType, Key: extID, Error: fmt.Sprintf("tag slug %q not found", missingTag)})
+				collectionErrors = true
 				continue
 			}
 		}
 
-		// Lookup existing by (external_source="state", external_id), falling back to untagged same-slug adoption.
-		existing, err := e.Posts.GetByExternalID(ExternalSourceName, extID)
+		// Lookup existing by (extSource, extID), falling back to untagged same-slug adoption.
+		existing, err := e.Posts.GetByExternalID(extSource, extID)
 		if err != nil {
 			res.add(ChangeRecord{Action: ActionError, Resource: postType, Key: extID, Error: err.Error()})
+			collectionErrors = true
 			continue
 		}
 		adoptedBySlug := false
 		if existing != nil && existing.PostType != postType {
 			res.add(ChangeRecord{Action: ActionError, Resource: postType, Key: extID, Error: fmt.Sprintf("external_id %q already belongs to a %s", extID, existing.PostType)})
+			collectionErrors = true
 			continue
 		}
 		if existing == nil {
@@ -890,6 +962,7 @@ func (e *Engine) reconcileContent(
 				curExtSrc, curExtID, err := e.getPostExternalRef(candidate.ID)
 				if err != nil {
 					res.add(ChangeRecord{Action: ActionError, Resource: postType, Key: extID, Error: err.Error()})
+					collectionErrors = true
 					continue
 				}
 				if curExtSrc == "" && curExtID == "" {
@@ -917,7 +990,7 @@ func (e *Engine) reconcileContent(
 				ParentID:       parentID,
 				CategoryIDs:    catIDs,
 				TagIDs:         tagIDs,
-				ExternalSource: ExternalSourceName,
+				ExternalSource: extSource,
 				ExternalID:     extID,
 				SaveRevision:   true,
 			}
@@ -939,6 +1012,12 @@ func (e *Engine) reconcileContent(
 			if item.Layout != nil {
 				in.Layout = strings.TrimSpace(*item.Layout)
 			}
+			if item.PublishedAt != nil {
+				in.PublishedAt = strings.TrimSpace(*item.PublishedAt)
+			}
+			if item.ScheduledAt != nil {
+				in.ScheduledAt = strings.TrimSpace(*item.ScheduledAt)
+			}
 			if item.SEOTitle != nil {
 				in.SEOTitle = strings.TrimSpace(*item.SEOTitle)
 			}
@@ -956,6 +1035,7 @@ func (e *Engine) reconcileContent(
 				created, err := e.Posts.Create(in)
 				if err != nil {
 					res.add(ChangeRecord{Action: ActionError, Resource: postType, Key: extID, Error: err.Error()})
+					collectionErrors = true
 					continue
 				}
 				keptIDs[created.ID] = true
@@ -963,9 +1043,13 @@ func (e *Engine) reconcileContent(
 				bySlug[created.Slug] = created
 				if postType == "page" {
 					plannedPages[created.Slug] = created.ID
+				} else {
+					plannedPosts[created.Slug] = created.ID
 				}
 			} else if postType == "page" {
 				plannedPages[wantSlug] = "planned:page:" + wantSlug
+			} else {
+				plannedPosts[wantSlug] = "planned:post:" + wantSlug
 			}
 			rec := ChangeRecord{
 				Action:   ActionCreate,
@@ -981,9 +1065,11 @@ func (e *Engine) reconcileContent(
 		keptIDs[existing.ID] = true
 		if postType == "page" {
 			plannedPages[wantSlug] = existing.ID
+		} else {
+			plannedPosts[wantSlug] = existing.ID
 		}
 
-		// Preserve unspecified fields on update.
+		// Preserve unspecified fields (including PublishedAt and ScheduledAt) on update.
 		in := content.PostInput{
 			PostType:        postType,
 			Title:           strings.TrimSpace(item.Title),
@@ -996,6 +1082,8 @@ func (e *Engine) reconcileContent(
 			SortOrder:       existing.SortOrder,
 			Template:        existing.Template,
 			Layout:          existing.Layout,
+			PublishedAt:     existing.PublishedAt,
+			ScheduledAt:     existing.ScheduledAt,
 			OGImageID:       existing.OGImageID,
 			SEOTitle:        existing.SEOTitle,
 			MetaDescription: existing.MetaDescription,
@@ -1034,7 +1122,6 @@ func (e *Engine) reconcileContent(
 				curParentSlug = p.Slug
 			}
 			diff["parent_slug"] = map[string]any{"from": curParentSlug, "to": parentSlug}
-			// Parent change also updates path slug when slug is explicitly set or derived.
 			if item.Slug != "" {
 				in.Slug = wantSlug
 			}
@@ -1050,6 +1137,14 @@ func (e *Engine) reconcileContent(
 		if item.Layout != nil && strings.TrimSpace(*item.Layout) != existing.Layout {
 			in.Layout = strings.TrimSpace(*item.Layout)
 			diff["layout"] = map[string]any{"from": existing.Layout, "to": in.Layout}
+		}
+		if item.PublishedAt != nil && strings.TrimSpace(*item.PublishedAt) != existing.PublishedAt {
+			in.PublishedAt = strings.TrimSpace(*item.PublishedAt)
+			diff["published_at"] = map[string]any{"from": existing.PublishedAt, "to": in.PublishedAt}
+		}
+		if item.ScheduledAt != nil && strings.TrimSpace(*item.ScheduledAt) != existing.ScheduledAt {
+			in.ScheduledAt = strings.TrimSpace(*item.ScheduledAt)
+			diff["scheduled_at"] = map[string]any{"from": existing.ScheduledAt, "to": in.ScheduledAt}
 		}
 		if item.SEOTitle != nil && strings.TrimSpace(*item.SEOTitle) != existing.SEOTitle {
 			in.SEOTitle = strings.TrimSpace(*item.SEOTitle)
@@ -1091,33 +1186,39 @@ func (e *Engine) reconcileContent(
 			}
 		}
 
+		// Explicitly report slug adoption in both dry-run and apply diffs + audit log.
+		contentFieldsChanged := len(diff) > 0
+		if adoptedBySlug {
+			diff["external_ref"] = map[string]any{"from": "", "to": extSource + ":" + extID}
+		}
+
 		if len(diff) == 0 {
-			if adoptedBySlug && !dryRun {
-				if err := e.Posts.SetExternalRef(existing.ID, ExternalSourceName, extID, ""); err != nil {
-					res.add(ChangeRecord{Action: ActionError, Resource: postType, Key: extID, Error: err.Error()})
-					continue
-				}
-			}
 			res.add(ChangeRecord{Action: ActionNoop, Resource: postType, Key: extID})
 			continue
 		}
 
 		if !dryRun {
-			updated, err := e.Posts.Update(existing.ID, in)
-			if err != nil {
-				res.add(ChangeRecord{Action: ActionError, Resource: postType, Key: extID, Error: err.Error()})
-				continue
-			}
-			if adoptedBySlug {
-				if err := e.Posts.SetExternalRef(existing.ID, ExternalSourceName, extID, ""); err != nil {
+			if contentFieldsChanged {
+				updated, err := e.Posts.Update(existing.ID, in)
+				if err != nil {
 					res.add(ChangeRecord{Action: ActionError, Resource: postType, Key: extID, Error: err.Error()})
+					collectionErrors = true
 					continue
 				}
+				byID[updated.ID] = updated
+				bySlug[updated.Slug] = updated
+				if postType == "page" {
+					plannedPages[updated.Slug] = updated.ID
+				} else {
+					plannedPosts[updated.Slug] = updated.ID
+				}
 			}
-			byID[updated.ID] = updated
-			bySlug[updated.Slug] = updated
-			if postType == "page" {
-				plannedPages[updated.Slug] = updated.ID
+			if adoptedBySlug {
+				if err := e.Posts.SetExternalRef(existing.ID, extSource, extID, ""); err != nil {
+					res.add(ChangeRecord{Action: ActionError, Resource: postType, Key: extID, Error: err.Error()})
+					collectionErrors = true
+					continue
+				}
 			}
 		}
 		rec := ChangeRecord{Action: ActionUpdate, Resource: postType, Key: extID, Diff: diff}
@@ -1125,7 +1226,8 @@ func (e *Engine) reconcileContent(
 		e.recordAudit(dryRun, rec)
 	}
 
-	if spec.Prune {
+	// Never prune a collection if any item in that collection failed validation or reconciliation.
+	if spec.Prune && !collectionErrors {
 		var toDelete []*content.Post
 		for _, p := range existingList {
 			if !keptIDs[p.ID] {
@@ -1150,283 +1252,13 @@ func (e *Engine) reconcileContent(
 			}
 			if postType == "page" {
 				delete(plannedPages, p.Slug)
+			} else {
+				delete(plannedPosts, p.Slug)
 			}
 			rec := ChangeRecord{Action: ActionDelete, Resource: postType, Key: p.Slug}
 			res.add(rec)
 			e.recordAudit(dryRun, rec)
 		}
-	}
-}
-
-func (e *Engine) reconcileMenus(specs map[string]MenuSpec, dryRun bool, plannedPages map[string]string, res *Result) {
-	if e.Menus == nil {
-		res.add(ChangeRecord{Action: ActionError, Resource: "menu", Key: "*", Error: "menu service unavailable"})
-		return
-	}
-	existingMenus, err := e.Menus.List()
-	if err != nil {
-		res.add(ChangeRecord{Action: ActionError, Resource: "menu", Key: "*", Error: err.Error()})
-		return
-	}
-	byLocation := map[string]*content.Menu{}
-	for _, m := range existingMenus {
-		byLocation[m.Location] = m
-	}
-
-	// Build page ID -> slug lookup for comparing existing page menu items cleanly.
-	pageSlugByID := map[string]string{}
-	if e.Posts != nil {
-		if pages, _, err := e.Posts.List(content.PostFilter{PostType: "page", Limit: 10000}); err == nil {
-			for _, p := range pages {
-				pageSlugByID[p.ID] = p.Slug
-				if _, ok := plannedPages[p.Slug]; !ok {
-					plannedPages[p.Slug] = p.ID
-				}
-			}
-		}
-	}
-
-	locations := make([]string, 0, len(specs))
-	for loc := range specs {
-		locations = append(locations, loc)
-	}
-	sort.Strings(locations)
-
-	type normMenuItem struct {
-		Label    string `json:"label"`
-		Page     string `json:"page,omitempty"`
-		URL      string `json:"url,omitempty"`
-		CSSClass string `json:"css_class,omitempty"`
-		Icon     string `json:"icon,omitempty"`
-	}
-
-	for _, loc := range locations {
-		spec := specs[loc]
-		wantName := strings.TrimSpace(spec.Name)
-		if wantName == "" {
-			wantName = strings.ToUpper(loc[:1]) + loc[1:]
-		}
-
-		// Resolve desired items.
-		var resolvedItems []*content.MenuItem
-		var wantNorm []normMenuItem
-		itemErr := false
-		for _, it := range spec.Items {
-			label := strings.TrimSpace(it.Label)
-			if label == "" {
-				res.add(ChangeRecord{Action: ActionError, Resource: "menu", Key: loc, Error: "menu item label is required"})
-				itemErr = true
-				break
-			}
-			mi := &content.MenuItem{
-				Label:    label,
-				CSSClass: strings.TrimSpace(it.CSSClass),
-				Icon:     strings.TrimSpace(it.Icon),
-			}
-			nm := normMenuItem{
-				Label:    label,
-				CSSClass: mi.CSSClass,
-				Icon:     mi.Icon,
-			}
-			if pageSlug := strings.Trim(strings.TrimSpace(it.Page), "/"); pageSlug != "" {
-				pid, ok := plannedPages[pageSlug]
-				if !ok {
-					res.add(ChangeRecord{Action: ActionError, Resource: "menu", Key: loc, Error: fmt.Sprintf("menu item %q references unknown page slug %q", label, pageSlug)})
-					itemErr = true
-					break
-				}
-				mi.TargetType = "page"
-				mi.TargetID = pid
-				nm.Page = pageSlug
-			} else {
-				mi.TargetType = "custom"
-				mi.URL = strings.TrimSpace(it.URL)
-				nm.URL = mi.URL
-			}
-			resolvedItems = append(resolvedItems, mi)
-			wantNorm = append(wantNorm, nm)
-		}
-		if itemErr {
-			continue
-		}
-
-		existing := byLocation[loc]
-		if existing == nil {
-			if !dryRun {
-				created, err := e.Menus.Create(wantName, loc)
-				if err != nil {
-					res.add(ChangeRecord{Action: ActionError, Resource: "menu", Key: loc, Error: err.Error()})
-					continue
-				}
-				if len(resolvedItems) > 0 {
-					if err := e.Menus.ReplaceItems(created.ID, resolvedItems); err != nil {
-						res.add(ChangeRecord{Action: ActionError, Resource: "menu", Key: loc, Error: err.Error()})
-						continue
-					}
-				}
-			}
-			rec := ChangeRecord{
-				Action:   ActionCreate,
-				Resource: "menu",
-				Key:      loc,
-				Diff:     map[string]any{"name": wantName, "items": len(resolvedItems)},
-			}
-			res.add(rec)
-			e.recordAudit(dryRun, rec)
-			continue
-		}
-
-		curFlat, err := e.Menus.ListFlatItems(existing.ID)
-		if err != nil {
-			res.add(ChangeRecord{Action: ActionError, Resource: "menu", Key: loc, Error: err.Error()})
-			continue
-		}
-		curNorm := make([]normMenuItem, 0, len(curFlat))
-		for _, it := range curFlat {
-			nm := normMenuItem{
-				Label:    it.Label,
-				CSSClass: it.CSSClass,
-				Icon:     it.Icon,
-			}
-			if it.TargetType == "page" && it.TargetID != "" {
-				nm.Page = pageSlugByID[it.TargetID]
-			} else {
-				nm.URL = it.URL
-			}
-			curNorm = append(curNorm, nm)
-		}
-
-		diff := map[string]any{}
-		nameChanged := spec.Name != "" && existing.Name != wantName
-		if nameChanged {
-			diff["name"] = map[string]any{"from": existing.Name, "to": wantName}
-		}
-
-		shouldSyncItems := len(spec.Items) > 0 || spec.Prune
-		itemsChanged := shouldSyncItems && !canonicalEqual(curNorm, wantNorm)
-		if itemsChanged {
-			diff["items"] = map[string]any{"from_count": len(curNorm), "to_count": len(wantNorm)}
-		}
-
-		if len(diff) == 0 {
-			res.add(ChangeRecord{Action: ActionNoop, Resource: "menu", Key: loc})
-			continue
-		}
-		if !dryRun {
-			if nameChanged {
-				if err := e.Menus.Update(existing.ID, wantName, loc); err != nil {
-					res.add(ChangeRecord{Action: ActionError, Resource: "menu", Key: loc, Error: err.Error()})
-					continue
-				}
-			}
-			if itemsChanged {
-				if err := e.Menus.ReplaceItems(existing.ID, resolvedItems); err != nil {
-					res.add(ChangeRecord{Action: ActionError, Resource: "menu", Key: loc, Error: err.Error()})
-					continue
-				}
-			}
-		}
-		rec := ChangeRecord{Action: ActionUpdate, Resource: "menu", Key: loc, Diff: diff}
-		res.add(rec)
-		e.recordAudit(dryRun, rec)
-	}
-}
-
-func (e *Engine) reconcileSlots(specs map[string]SlotSpec, dryRun bool, res *Result) {
-	if e.Slots == nil {
-		res.add(ChangeRecord{Action: ActionError, Resource: "slot", Key: "*", Error: "slot service unavailable"})
-		return
-	}
-	slotNames := make([]string, 0, len(specs))
-	for k := range specs {
-		slotNames = append(slotNames, k)
-	}
-	sort.Strings(slotNames)
-
-	type normPlacement struct {
-		Component  string                   `json:"component"`
-		Params     map[string]any           `json:"params"`
-		Conditions component.SlotConditions `json:"conditions"`
-	}
-
-	for _, slotName := range slotNames {
-		spec := specs[slotName]
-		if len(spec.Items) == 0 && !spec.Prune {
-			res.add(ChangeRecord{Action: ActionNoop, Resource: "slot", Key: slotName})
-			continue
-		}
-		existing, err := e.Slots.ListBySlot(slotName)
-		if err != nil {
-			res.add(ChangeRecord{Action: ActionError, Resource: "slot", Key: slotName, Error: err.Error()})
-			continue
-		}
-		curNorm := make([]normPlacement, 0, len(existing))
-		for _, p := range existing {
-			params := p.Params
-			if params == nil {
-				params = map[string]any{}
-			}
-			curNorm = append(curNorm, normPlacement{
-				Component:  p.ComponentType,
-				Params:     params,
-				Conditions: p.Conditions,
-			})
-		}
-
-		wantNorm := make([]normPlacement, 0, len(spec.Items))
-		for _, it := range spec.Items {
-			params := it.Params
-			if params == nil {
-				params = map[string]any{}
-			}
-			var cond component.SlotConditions
-			if it.Conditions != nil {
-				cond = *it.Conditions
-			}
-			wantNorm = append(wantNorm, normPlacement{
-				Component:  strings.TrimSpace(it.Component),
-				Params:     params,
-				Conditions: cond,
-			})
-		}
-
-		if canonicalEqual(curNorm, wantNorm) {
-			res.add(ChangeRecord{Action: ActionNoop, Resource: "slot", Key: slotName})
-			continue
-		}
-
-		if !dryRun {
-			if err := e.Slots.ClearSlot(slotName); err != nil {
-				res.add(ChangeRecord{Action: ActionError, Resource: "slot", Key: slotName, Error: err.Error()})
-				continue
-			}
-			addFailed := false
-			for i, item := range wantNorm {
-				if _, err := e.Slots.Add(slotName, item.Component, item.Params, i, item.Conditions); err != nil {
-					res.add(ChangeRecord{Action: ActionError, Resource: "slot", Key: slotName, Error: err.Error()})
-					addFailed = true
-					break
-				}
-			}
-			if addFailed {
-				continue
-			}
-		}
-
-		action := ActionUpdate
-		if len(curNorm) == 0 && len(wantNorm) > 0 {
-			action = ActionCreate
-		} else if len(curNorm) > 0 && len(wantNorm) == 0 {
-			action = ActionDelete
-		}
-		rec := ChangeRecord{
-			Action:   action,
-			Resource: "slot",
-			Key:      slotName,
-			Diff:     map[string]any{"from_count": len(curNorm), "to_count": len(wantNorm)},
-		}
-		res.add(rec)
-		e.recordAudit(dryRun, rec)
 	}
 }
 
@@ -1450,7 +1282,10 @@ func (e *Engine) reconcileExternalSources(spec *ExternalSourcesSpec, dryRun bool
 		postsArchiveSlug = e.Site.Info().PostsArchiveSlug
 	}
 	lookup := e.lookupEnv()
+	redactedKeys := e.loadRedactedKeys()
+	redactedDirty := false
 	desiredSlugs := map[string]bool{}
+	sourceErrors := false
 
 	for _, item := range spec.Items {
 		slug := content.Slugify(item.Slug, content.Slugify(item.Name, "source"))
@@ -1459,19 +1294,22 @@ func (e *Engine) reconcileExternalSources(spec *ExternalSourcesSpec, dryRun bool
 		// Validate provider and mount path upfront (even in dry-run).
 		if _, ok := e.External.GetProvider(strings.TrimSpace(item.Provider)); !ok {
 			res.add(ChangeRecord{Action: ActionError, Resource: "external_source", Key: slug, Error: fmt.Sprintf("unsupported provider %q", item.Provider)})
+			sourceErrors = true
 			continue
 		}
 		normMount, err := external.NormalizeMountPath(item.MountPath)
 		if err != nil {
 			res.add(ChangeRecord{Action: ActionError, Resource: "external_source", Key: slug, Error: err.Error()})
+			sourceErrors = true
 			continue
 		}
 		if err := external.ValidateMountPath(normMount, postsArchiveSlug); err != nil {
 			res.add(ChangeRecord{Action: ActionError, Resource: "external_source", Key: slug, Error: err.Error()})
+			sourceErrors = true
 			continue
 		}
 
-		// Resolve credentials (must use ${env:VAR_NAME}).
+		// Resolve credentials (must use ${env:TYPEDOCK_SECRET_*}).
 		resolvedCreds := map[string]string{}
 		credErr := false
 		for ck, cv := range item.Credentials {
@@ -1486,6 +1324,7 @@ func (e *Engine) reconcileExternalSources(spec *ExternalSourcesSpec, dryRun bool
 			}
 		}
 		if credErr {
+			sourceErrors = true
 			continue
 		}
 
@@ -1495,24 +1334,65 @@ func (e *Engine) reconcileExternalSources(spec *ExternalSourcesSpec, dryRun bool
 			val, err := RequireEnvRef(fmt.Sprintf("external_sources.%s.revalidate_secret", slug), *item.RevalidateSecret, lookup)
 			if err != nil {
 				res.add(ChangeRecord{Action: ActionError, Resource: "external_source", Key: slug, Error: err.Error()})
+				sourceErrors = true
 				continue
 			}
 			resolvedReval = val
 		}
 
-		// Interpolate non-secret config values if they reference env vars.
+		existing := bySlug[slug]
+
+		// Resolve config values, enforcing ${env:TYPEDOCK_SECRET_*} for secret-named keys and tracking env-sourced keys for redaction.
 		resolvedCfg := map[string]string{}
+		sensitiveCfgKeys := map[string]bool{}
+		var newlyRedacted []string
 		cfgErr := false
 		for k, v := range item.Config {
-			out, _, err := ResolveEnvString(fmt.Sprintf("external_sources.%s.config.%s", slug, k), v, lookup)
+			redactKey := externalConfigRedactKey(slug, k)
+			if IsSecretKey(k) {
+				sensitiveCfgKeys[k] = true
+				if strings.TrimSpace(v) == RedactedPlaceholder {
+					if existing != nil {
+						if prev, ok := existing.Config[k]; ok {
+							resolvedCfg[k] = prev
+						}
+					}
+					continue
+				}
+				val, err := RequireEnvRef(fmt.Sprintf("external_sources.%s.config.%s", slug, k), v, lookup)
+				if err != nil {
+					res.add(ChangeRecord{Action: ActionError, Resource: "external_source", Key: slug, Error: err.Error()})
+					cfgErr = true
+					break
+				}
+				resolvedCfg[k] = val
+				continue
+			}
+			if strings.TrimSpace(v) == RedactedPlaceholder && redactedKeys[redactKey] {
+				sensitiveCfgKeys[k] = true
+				if existing != nil {
+					if prev, ok := existing.Config[k]; ok {
+						resolvedCfg[k] = prev
+					}
+				}
+				continue
+			}
+			out, used, err := ResolveEnvString(fmt.Sprintf("external_sources.%s.config.%s", slug, k), v, lookup)
 			if err != nil {
 				res.add(ChangeRecord{Action: ActionError, Resource: "external_source", Key: slug, Error: err.Error()})
 				cfgErr = true
 				break
 			}
 			resolvedCfg[k] = out
+			if used || redactedKeys[redactKey] {
+				sensitiveCfgKeys[k] = true
+				if used && !redactedKeys[redactKey] {
+					newlyRedacted = append(newlyRedacted, redactKey)
+				}
+			}
 		}
 		if cfgErr {
+			sourceErrors = true
 			continue
 		}
 
@@ -1529,7 +1409,6 @@ func (e *Engine) reconcileExternalSources(spec *ExternalSourcesSpec, dryRun bool
 			refreshMins = *item.RefreshIntervalMinutes
 		}
 
-		existing := bySlug[slug]
 		if existing == nil {
 			in := external.SourceInput{
 				Slug:                   slug,
@@ -1552,9 +1431,14 @@ func (e *Engine) reconcileExternalSources(spec *ExternalSourcesSpec, dryRun bool
 				created, err := e.External.Create(in)
 				if err != nil {
 					res.add(ChangeRecord{Action: ActionError, Resource: "external_source", Key: slug, Error: err.Error()})
+					sourceErrors = true
 					continue
 				}
 				bySlug[slug] = created
+				for _, rk := range newlyRedacted {
+					redactedKeys[rk] = true
+					redactedDirty = true
+				}
 			}
 			rec := ChangeRecord{
 				Action:   ActionCreate,
@@ -1596,7 +1480,10 @@ func (e *Engine) reconcileExternalSources(spec *ExternalSourcesSpec, dryRun bool
 			diff["detail_template"] = map[string]any{"from": existing.DetailTemplate, "to": strings.TrimSpace(item.DetailTemplate)}
 		}
 		if !stringMapEqual(existing.Config, resolvedCfg) {
-			diff["config"] = map[string]any{"from": existing.Config, "to": resolvedCfg}
+			diff["config"] = map[string]any{
+				"from": redactStringMap(existing.Config, sensitiveCfgKeys),
+				"to":   redactStringMap(resolvedCfg, sensitiveCfgKeys),
+			}
 		}
 		if !stringMapEqual(existing.FieldMapping, item.FieldMapping) {
 			diff["field_mapping"] = map[string]any{"from": existing.FieldMapping, "to": item.FieldMapping}
@@ -1605,6 +1492,7 @@ func (e *Engine) reconcileExternalSources(spec *ExternalSourcesSpec, dryRun bool
 			same, err := e.External.CredentialsEqual(existing.ID, resolvedCreds)
 			if err != nil {
 				res.add(ChangeRecord{Action: ActionError, Resource: "external_source", Key: slug, Error: err.Error()})
+				sourceErrors = true
 				continue
 			}
 			if !same {
@@ -1618,6 +1506,12 @@ func (e *Engine) reconcileExternalSources(spec *ExternalSourcesSpec, dryRun bool
 		}
 
 		if len(diff) == 0 {
+			if !dryRun && len(newlyRedacted) > 0 {
+				for _, rk := range newlyRedacted {
+					redactedKeys[rk] = true
+					redactedDirty = true
+				}
+			}
 			res.add(ChangeRecord{Action: ActionNoop, Resource: "external_source", Key: slug})
 			continue
 		}
@@ -1659,7 +1553,12 @@ func (e *Engine) reconcileExternalSources(spec *ExternalSourcesSpec, dryRun bool
 		if !dryRun {
 			if _, err := e.External.Update(existing.ID, in); err != nil {
 				res.add(ChangeRecord{Action: ActionError, Resource: "external_source", Key: slug, Error: err.Error()})
+				sourceErrors = true
 				continue
+			}
+			for _, rk := range newlyRedacted {
+				redactedKeys[rk] = true
+				redactedDirty = true
 			}
 		}
 		rec := ChangeRecord{Action: ActionUpdate, Resource: "external_source", Key: slug, Diff: diff}
@@ -1667,7 +1566,13 @@ func (e *Engine) reconcileExternalSources(spec *ExternalSourcesSpec, dryRun bool
 		e.recordAudit(dryRun, rec)
 	}
 
-	if spec.Prune {
+	if !dryRun && redactedDirty {
+		if err := e.saveRedactedKeys(redactedKeys); err != nil {
+			res.add(ChangeRecord{Action: ActionError, Resource: "external_source", Key: redactedKeysOption, Error: err.Error()})
+		}
+	}
+
+	if spec.Prune && !sourceErrors {
 		for _, s := range existingList {
 			if !desiredSlugs[s.Slug] {
 				if !dryRun {
@@ -1682,6 +1587,21 @@ func (e *Engine) reconcileExternalSources(spec *ExternalSourcesSpec, dryRun bool
 			}
 		}
 	}
+}
+
+func redactStringMap(in map[string]string, sensitive map[string]bool) map[string]string {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(in))
+	for k, v := range in {
+		if sensitive[k] || IsSecretKey(k) {
+			out[k] = RedactedPlaceholder
+		} else {
+			out[k] = v
+		}
+	}
+	return out
 }
 
 func (e *Engine) getPostExternalRef(postID string) (string, string, error) {

@@ -101,8 +101,9 @@ type ContentCollectionSpec struct {
 	Items []ContentItemSpec `json:"items,omitempty"`
 }
 
-// ContentItemSpec declares a single post or page reconciled by external_id.
+// ContentItemSpec declares a single post or page reconciled by (external_source, external_id).
 type ContentItemSpec struct {
+	ExternalSource   string   `json:"external_source,omitempty"`
 	ExternalID       string   `json:"external_id"`
 	Slug             string   `json:"slug,omitempty"`
 	Title            string   `json:"title"`
@@ -115,6 +116,8 @@ type ContentItemSpec struct {
 	SortOrder        *int     `json:"sort_order,omitempty"`
 	Template         *string  `json:"template,omitempty"`
 	Layout           *string  `json:"layout,omitempty"`
+	PublishedAt      *string  `json:"published_at,omitempty"`
+	ScheduledAt      *string  `json:"scheduled_at,omitempty"`
 	Categories       []string `json:"categories,omitempty"`
 	Tags             []string `json:"tags,omitempty"`
 	SEOTitle         *string  `json:"seo_title,omitempty"`
@@ -130,13 +133,16 @@ type MenuSpec struct {
 	Items []MenuItemSpec `json:"items,omitempty"`
 }
 
-// MenuItemSpec declares a single ordered menu entry.
+// MenuItemSpec declares a single ordered menu entry (supporting nested children and dynamic targets).
 type MenuItemSpec struct {
-	Label    string `json:"label"`
-	Page     string `json:"page,omitempty"`
-	URL      string `json:"url,omitempty"`
-	CSSClass string `json:"css_class,omitempty"`
-	Icon     string `json:"icon,omitempty"`
+	Label    string         `json:"label"`
+	Page     string         `json:"page,omitempty"`
+	Post     string         `json:"post,omitempty"`
+	Category string         `json:"category,omitempty"`
+	URL      string         `json:"url,omitempty"`
+	CSSClass string         `json:"css_class,omitempty"`
+	Icon     string         `json:"icon,omitempty"`
+	Children []MenuItemSpec `json:"children,omitempty"`
 }
 
 // SlotSpec declares ordered component placements for a theme slot.

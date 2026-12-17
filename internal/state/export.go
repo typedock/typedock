@@ -8,9 +8,56 @@ import (
 	"github.com/typedock/typedock/internal/content"
 )
 
+const redactedKeysOption = "state.redacted_keys"
+
+type externalRef struct {
+	Source string
+	ID     string
+}
+
 func strPtr(s string) *string { return &s }
 func intPtr(i int) *int       { return &i }
 func boolPtr(b bool) *bool    { return &b }
+
+func (e *Engine) loadRedactedKeys() map[string]bool {
+	out := map[string]bool{}
+	if e == nil || e.Site == nil {
+		return out
+	}
+	raw, ok := e.Site.Get(redactedKeysOption)
+	if !ok || raw == nil {
+		return out
+	}
+	switch v := raw.(type) {
+	case []any:
+		for _, item := range v {
+			if s, ok := item.(string); ok && strings.TrimSpace(s) != "" {
+				out[s] = true
+			}
+		}
+	case []string:
+		for _, s := range v {
+			if strings.TrimSpace(s) != "" {
+				out[s] = true
+			}
+		}
+	}
+	return out
+}
+
+func (e *Engine) saveRedactedKeys(keys map[string]bool) error {
+	if e == nil || e.Site == nil {
+		return nil
+	}
+	sorted := make([]string, 0, len(keys))
+	for k := range keys {
+		if strings.TrimSpace(k) != "" {
+			sorted = append(sorted, k)
+		}
+	}
+	sort.Strings(sorted)
+	return e.Site.Set(redactedKeysOption, sorted, "internal")
+}
 
 // Export serializes the current TypeDock database state into a round-trippable `typedock/v1` Document.
 // Secrets and credentials are omitted or masked so exported files can be safely version-controlled.
@@ -18,6 +65,7 @@ func (e *Engine) Export() (*Document, error) {
 	doc := &Document{
 		APIVersion: APIVersion,
 	}
+	redactedKeys := e.loadRedactedKeys()
 
 	// 1. Site & SEO
 	if e.Site != nil {
@@ -90,7 +138,7 @@ func (e *Engine) Export() (*Document, error) {
 			for k, v := range allOpts {
 				if strings.HasPrefix(k, prefix) {
 					shortKey := strings.TrimPrefix(k, prefix)
-					if IsSecretKey(shortKey) {
+					if IsSecretKey(shortKey) || redactedKeys[k] {
 						settings[shortKey] = RedactedPlaceholder
 					} else {
 						settings[shortKey] = v
@@ -108,12 +156,12 @@ func (e *Engine) Export() (*Document, error) {
 	}
 
 	// 4. Taxonomies
+	catSlugByID := map[string]string{}
 	if e.Categories != nil && e.Tags != nil {
 		cats, err := e.Categories.List()
 		if err != nil {
 			return nil, err
 		}
-		catSlugByID := map[string]string{}
 		for _, c := range cats {
 			catSlugByID[c.ID] = c.Slug
 		}
@@ -150,13 +198,14 @@ func (e *Engine) Export() (*Document, error) {
 
 	// 5. Pages & Posts
 	pageSlugByID := map[string]string{}
+	postSlugByID := map[string]string{}
 	if e.Posts != nil {
 		extRefs, err := e.loadAllExternalRefs()
 		if err != nil {
 			return nil, err
 		}
 
-		pages, _, err := e.Posts.List(content.PostFilter{PostType: "page", Limit: 10000})
+		pages, err := e.Posts.ListAll(content.PostFilter{PostType: "page"})
 		if err != nil {
 			return nil, err
 		}
@@ -172,9 +221,12 @@ func (e *Engine) Export() (*Document, error) {
 			doc.Pages = &ContentCollectionSpec{Items: items}
 		}
 
-		posts, _, err := e.Posts.List(content.PostFilter{PostType: "post", Limit: 10000})
+		posts, err := e.Posts.ListAll(content.PostFilter{PostType: "post"})
 		if err != nil {
 			return nil, err
+		}
+		for _, p := range posts {
+			postSlugByID[p.ID] = p.Slug
 		}
 		if len(posts) > 0 {
 			items := make([]ContentItemSpec, 0, len(posts))
@@ -185,7 +237,7 @@ func (e *Engine) Export() (*Document, error) {
 		}
 	}
 
-	// 6. Menus
+	// 6. Menus (preserving nested hierarchy and dynamic target types)
 	if e.Menus != nil {
 		menus, err := e.Menus.List()
 		if err != nil {
@@ -198,20 +250,7 @@ func (e *Engine) Export() (*Document, error) {
 				if err != nil {
 					return nil, err
 				}
-				items := make([]MenuItemSpec, 0, len(flat))
-				for _, it := range flat {
-					mi := MenuItemSpec{
-						Label:    it.Label,
-						CSSClass: it.CSSClass,
-						Icon:     it.Icon,
-					}
-					if it.TargetType == "page" && it.TargetID != "" {
-						mi.Page = pageSlugByID[it.TargetID]
-					} else {
-						mi.URL = it.URL
-					}
-					items = append(items, mi)
-				}
+				items := exportMenuTree(flat, pageSlugByID, postSlugByID, catSlugByID)
 				menuMap[m.Location] = MenuSpec{
 					Name:  m.Name,
 					Items: items,
@@ -248,7 +287,7 @@ func (e *Engine) Export() (*Document, error) {
 		}
 	}
 
-	// 8. External Sources (credentials and revalidate_secret intentionally omitted)
+	// 8. External Sources (credentials and revalidate_secret intentionally omitted; sensitive config masked)
 	if e.External != nil {
 		sources, err := e.External.List()
 		if err != nil {
@@ -271,7 +310,16 @@ func (e *Engine) Export() (*Document, error) {
 					DetailTemplate:         s.DetailTemplate,
 				}
 				if len(s.Config) > 0 {
-					spec.Config = s.Config
+					cfgCopy := make(map[string]string, len(s.Config))
+					for ck, cv := range s.Config {
+						redactKey := externalConfigRedactKey(s.Slug, ck)
+						if IsSecretKey(ck) || redactedKeys[redactKey] {
+							cfgCopy[ck] = RedactedPlaceholder
+						} else {
+							cfgCopy[ck] = cv
+						}
+					}
+					spec.Config = cfgCopy
 				}
 				if len(s.FieldMapping) > 0 {
 					spec.FieldMapping = s.FieldMapping
@@ -285,12 +333,16 @@ func (e *Engine) Export() (*Document, error) {
 	return doc, nil
 }
 
-func (e *Engine) loadAllExternalRefs() (out map[string]string, err error) {
-	out = map[string]string{}
+func externalConfigRedactKey(slug, key string) string {
+	return "external_source." + slug + ".config." + key
+}
+
+func (e *Engine) loadAllExternalRefs() (out map[string]externalRef, err error) {
+	out = map[string]externalRef{}
 	if e.DB == nil {
 		return out, nil
 	}
-	rows, err := e.DB.Query(`SELECT id, external_id FROM posts WHERE external_id IS NOT NULL AND external_id != ''`)
+	rows, err := e.DB.Query(`SELECT id, external_source, external_id FROM posts WHERE external_id IS NOT NULL AND external_id != ''`)
 	if err != nil {
 		return nil, err
 	}
@@ -301,18 +353,46 @@ func (e *Engine) loadAllExternalRefs() (out map[string]string, err error) {
 	}()
 	for rows.Next() {
 		var id string
-		var extID sql.NullString
-		if err = rows.Scan(&id, &extID); err != nil {
+		var extSrc, extID sql.NullString
+		if err = rows.Scan(&id, &extSrc, &extID); err != nil {
 			return nil, err
 		}
 		if extID.Valid && strings.TrimSpace(extID.String) != "" {
-			out[id] = strings.TrimSpace(extID.String)
+			out[id] = externalRef{
+				Source: strings.TrimSpace(extSrc.String),
+				ID:     strings.TrimSpace(extID.String),
+			}
 		}
 	}
 	return out, rows.Err()
 }
 
-func exportContentItem(p *content.Post, extID string, pageSlugByID map[string]string) ContentItemSpec {
+func exportMenuTree(flat []*content.MenuItem, pageSlugByID, postSlugByID, catSlugByID map[string]string) []MenuItemSpec {
+	return normMenuItemsToSpec(buildNormMenuTree(flat, pageSlugByID, postSlugByID, catSlugByID))
+}
+
+func normMenuItemsToSpec(items []normMenuItem) []MenuItemSpec {
+	if len(items) == 0 {
+		return nil
+	}
+	out := make([]MenuItemSpec, 0, len(items))
+	for _, it := range items {
+		out = append(out, MenuItemSpec{
+			Label:    it.Label,
+			Page:     it.Page,
+			Post:     it.Post,
+			Category: it.Category,
+			URL:      it.URL,
+			CSSClass: it.CSSClass,
+			Icon:     it.Icon,
+			Children: normMenuItemsToSpec(it.Children),
+		})
+	}
+	return out
+}
+
+func exportContentItem(p *content.Post, ref externalRef, pageSlugByID map[string]string) ContentItemSpec {
+	extID := ref.ID
 	if extID == "" {
 		extID = p.Slug
 	}
@@ -321,6 +401,9 @@ func exportContentItem(p *content.Post, extID string, pageSlugByID map[string]st
 		Slug:       p.Slug,
 		Title:      p.Title,
 		Status:     p.Status,
+	}
+	if ref.Source != "" && ref.Source != ExternalSourceName {
+		item.ExternalSource = ref.Source
 	}
 	if p.Body != "" {
 		item.Body = strPtr(p.Body)
@@ -344,6 +427,12 @@ func exportContentItem(p *content.Post, extID string, pageSlugByID map[string]st
 	}
 	if p.Layout != "" {
 		item.Layout = strPtr(p.Layout)
+	}
+	if p.PublishedAt != "" {
+		item.PublishedAt = strPtr(p.PublishedAt)
+	}
+	if p.ScheduledAt != "" {
+		item.ScheduledAt = strPtr(p.ScheduledAt)
 	}
 	if len(p.Categories) > 0 {
 		cats := make([]string, 0, len(p.Categories))

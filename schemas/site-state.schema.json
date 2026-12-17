@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://typedock.com/schemas/site-state.schema.json",
   "title": "TypeDock Declarative Site State (typedock/v1)",
-  "description": "JSON document consumed by `typedock -cli apply -file <path>` and produced by `typedock -cli export-state`. Omitted top-level sections are left untouched; deletions only occur in sections where `prune: true` is explicitly set. Secret values must use `${env:VAR_NAME}` references (resolved CLI-side only and masked on export).",
+  "description": "JSON document consumed by `typedock -cli apply -file <path>` and produced by `typedock -cli export-state`. Omitted top-level sections are left untouched; deletions only occur in sections where `prune: true` is explicitly set. Secret values must use `${env:TYPEDOCK_SECRET_*}` references (resolved CLI-side only and masked on export).",
   "type": "object",
   "required": ["apiVersion"],
   "properties": {
@@ -66,7 +66,7 @@
           "enabled": { "type": "boolean" },
           "settings": {
             "type": "object",
-            "description": "Optional plugin option values stored under `plugin.<slug>.<key>` (use `${env:VAR}` for secrets)."
+            "description": "Optional plugin option values stored under `plugin.<slug>.<key>` (use `${env:TYPEDOCK_SECRET_*}` for secrets)."
           }
         },
         "additionalProperties": false
@@ -138,18 +138,7 @@
           "prune": { "type": "boolean", "default": false },
           "items": {
             "type": "array",
-            "items": {
-              "type": "object",
-              "required": ["label"],
-              "properties": {
-                "label": { "type": "string", "minLength": 1 },
-                "page": { "type": "string", "description": "Target page slug (resolved to page ID)." },
-                "url": { "type": "string", "description": "Explicit URL when not referencing a page." },
-                "css_class": { "type": "string" },
-                "icon": { "type": "string" }
-              },
-              "additionalProperties": false
-            }
+            "items": { "$ref": "#/$defs/MenuItem" }
           }
         },
         "additionalProperties": false
@@ -217,12 +206,12 @@
               "detail_template": { "type": "string" },
               "credentials": {
                 "type": "object",
-                "description": "Secret credentials using `${env:VAR_NAME}` references only.",
+                "description": "Secret credentials using `${env:TYPEDOCK_SECRET_*}` references only.",
                 "additionalProperties": { "type": "string" }
               },
               "revalidate_secret": {
                 "type": "string",
-                "description": "Webhook revalidate secret using `${env:VAR_NAME}` reference only."
+                "description": "Webhook revalidate secret using `${env:TYPEDOCK_SECRET_*}` reference only."
               }
             },
             "additionalProperties": false
@@ -237,6 +226,7 @@
       "type": "object",
       "required": ["external_id", "title"],
       "properties": {
+        "external_source": { "type": "string", "description": "Optional external source namespace (defaults to 'state'). Preserved for imported content." },
         "external_id": { "type": "string", "minLength": 1 },
         "slug": { "type": "string" },
         "title": { "type": "string", "minLength": 1 },
@@ -249,12 +239,32 @@
         "sort_order": { "type": "integer" },
         "template": { "type": "string" },
         "layout": { "type": "string" },
+        "published_at": { "type": "string", "description": "RFC3339 or YYYY-MM-DD HH:MM:SS publish timestamp." },
+        "scheduled_at": { "type": "string", "description": "RFC3339 or YYYY-MM-DD HH:MM:SS scheduled publish timestamp." },
         "categories": { "type": "array", "items": { "type": "string" }, "description": "Category slugs." },
         "tags": { "type": "array", "items": { "type": "string" }, "description": "Tag slugs." },
         "seo_title": { "type": "string" },
         "meta_description": { "type": "string" },
         "canonical_url": { "type": "string" },
         "robots": { "type": "string" }
+      },
+      "additionalProperties": false
+    },
+    "MenuItem": {
+      "type": "object",
+      "required": ["label"],
+      "properties": {
+        "label": { "type": "string", "minLength": 1 },
+        "page": { "type": "string", "description": "Target page slug (resolved to page ID)." },
+        "post": { "type": "string", "description": "Target post slug (resolved to post ID)." },
+        "category": { "type": "string", "description": "Target category slug (resolved to category ID)." },
+        "url": { "type": "string", "description": "Explicit URL when not referencing a page, post, or category." },
+        "css_class": { "type": "string" },
+        "icon": { "type": "string" },
+        "children": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/MenuItem" }
+        }
       },
       "additionalProperties": false
     }

@@ -123,9 +123,9 @@ func newTestEngine(t *testing.T, env map[string]string) (*state.Engine, string) 
 
 func TestApplyIdempotentDryRunPruneAndExportRoundTrip(t *testing.T) {
 	env := map[string]string{
-		"EXT_API_TOKEN": "super-secret-token-value",
-		"WEBHOOK_SEC":   "whsec-1234567890",
-		"PLUGIN_SECRET": "plugin-secret-value",
+		"TYPEDOCK_SECRET_EXT_API_TOKEN": "super-secret-token-value",
+		"TYPEDOCK_SECRET_WEBHOOK_SEC":   "whsec-1234567890",
+		"TYPEDOCK_SECRET_PLUGIN_SECRET": "plugin-secret-value",
 	}
 	eng, workDir := newTestEngine(t, env)
 
@@ -166,7 +166,7 @@ func TestApplyIdempotentDryRunPruneAndExportRoundTrip(t *testing.T) {
       "enabled": true,
       "settings": {
         "retention_days": 14,
-        "webhook_secret": "${env:PLUGIN_SECRET}"
+        "webhook_secret": "${env:TYPEDOCK_SECRET_PLUGIN_SECRET}"
       }
     }
   },
@@ -227,8 +227,8 @@ func TestApplyIdempotentDryRunPruneAndExportRoundTrip(t *testing.T) {
         "mount_path": "/catalog",
         "cache_ttl_seconds": 300,
         "config": { "url": "https://api.example.com/items" },
-        "credentials": { "api_token": "${env:EXT_API_TOKEN}" },
-        "revalidate_secret": "${env:WEBHOOK_SEC}"
+        "credentials": { "api_token": "${env:TYPEDOCK_SECRET_EXT_API_TOKEN}" },
+        "revalidate_secret": "${env:TYPEDOCK_SECRET_WEBHOOK_SEC}"
       }
     ]
   }

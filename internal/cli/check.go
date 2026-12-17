@@ -69,12 +69,12 @@ func RunCheck(args []string, cfg *core.Config, database *db.DB, stdout, stderr i
 	}
 
 	// 3. Gather all published content and known internal routes for link/SEO/alt checks
-	posts, _, err := postSvc.List(content.PostFilter{PostType: "post", Status: "published", Limit: 10000})
+	posts, err := postSvc.ListAll(content.PostFilter{PostType: "post", Status: "published"})
 	if err != nil {
 		rep.add(CheckItem{ID: "content.posts", Status: StatusError, Message: fmt.Sprintf("Failed to load posts: %v", err)})
 		return rep.emitAndExit(stdout, *jsonOut)
 	}
-	pages, _, err := postSvc.List(content.PostFilter{PostType: "page", Status: "published", Limit: 10000})
+	pages, err := postSvc.ListAll(content.PostFilter{PostType: "page", Status: "published"})
 	if err != nil {
 		rep.add(CheckItem{ID: "content.pages", Status: StatusError, Message: fmt.Sprintf("Failed to load pages: %v", err)})
 		return rep.emitAndExit(stdout, *jsonOut)
