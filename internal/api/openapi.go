@@ -493,9 +493,9 @@ func BuildOpenAPISpec(basePath string) map[string]any {
 					"type":     "object",
 					"required": []string{"error", "code", "retryable"},
 					"properties": map[string]any{
-						"error":     map[string]any{"type": "string"},
-						"code":      map[string]any{"type": "string"},
-						"field":     map[string]any{"type": "string"},
+						"error":          map[string]any{"type": "string"},
+						"code":           map[string]any{"type": "string"},
+						"field":          map[string]any{"type": "string"},
 						"hint":           map[string]any{"type": "string"},
 						"required_scope": map[string]any{"type": "string"},
 						"retryable":      map[string]any{"type": "boolean"},
