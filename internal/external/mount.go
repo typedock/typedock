@@ -31,6 +31,7 @@ var reservedFirstSegments = map[string]bool{
 	"sitemap-taxonomies.xml": true,
 	"sitemap-sources.xml":    true,
 	"robots.txt":             true,
+	"llms.txt":               true,
 	"healthz":                true,
 	"favicon.ico":            true,
 	"favicon.svg":            true,
@@ -72,7 +73,7 @@ func NormalizeMountPath(raw string) (string, error) {
 				return "", errors.New("mount path must not contain whitespace or control characters")
 			}
 		}
-		if strings.ContainsAny(seg, `<>"{}|^%`) {
+		if strings.ContainsAny(seg, `<>"`+"{}|^%") {
 			return "", fmt.Errorf("mount path segment %q contains invalid characters", seg)
 		}
 		clean = append(clean, seg)

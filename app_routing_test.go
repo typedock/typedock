@@ -316,3 +316,264 @@ func TestCategoryPermalinkModeHubPagesAndPageHierarchyE2E(t *testing.T) {
 		t.Fatalf("expected URL collision warning on page colliding with /guide/install-go")
 	}
 }
+
+func readAndCloseBody(t *testing.T, resp *http.Response) string {
+	t.Helper()
+	b, err := io.ReadAll(resp.Body)
+	closeErr := resp.Body.Close()
+	if err != nil {
+		t.Fatalf("read response body: %v", err)
+	}
+	if closeErr != nil {
+		t.Fatalf("close response body: %v", closeErr)
+	}
+	return string(b)
+}
+
+func TestStaticHomePageRedirectAndSitemapE2E(t *testing.T) {
+	wd, err := filepath.Abs(".")
+	if err != nil {
+		t.Fatalf("filepath.Abs: %v", err)
+	}
+	tmp := t.TempDir()
+	cfg := core.DefaultConfig(wd)
+	cfg.DataDir = tmp
+	cfg.DBSQLitePath = filepath.Join(tmp, "cms.db")
+	cfg.AppBasePath = "/sub"
+	if err := cfg.EnsureDirs(); err != nil {
+		t.Fatalf("EnsureDirs: %v", err)
+	}
+	database, err := db.Open(cfg)
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := database.Close(); err != nil {
+			t.Errorf("database.Close: %v", err)
+		}
+	})
+	if _, err := database.Migrate(); err != nil {
+		t.Fatalf("Migrate: %v", err)
+	}
+	if _, err := database.SeedInitial(db.SeedOptions{
+		AdminEmail:    "admin@example.com",
+		AdminPassword: "supersecret123",
+		AdminName:     "Admin",
+		SiteName:      "Static Home Site",
+		WithDemo:      false,
+	}); err != nil {
+		t.Fatalf("SeedInitial: %v", err)
+	}
+	if err := database.UpsertSiteOption("theme.active", "kinari", "theme"); err != nil {
+		t.Fatalf("UpsertSiteOption theme.active: %v", err)
+	}
+
+	handler, err := buildAppHandler(cfg, database, nil)
+	if err != nil {
+		t.Fatalf("buildAppHandler: %v", err)
+	}
+	srv := httptest.NewServer(handler)
+	defer srv.Close()
+
+	jar, err := cookiejar.New(nil)
+	if err != nil {
+		t.Fatalf("cookiejar.New: %v", err)
+	}
+	adminClient := &http.Client{Jar: jar}
+	adminNoRedirect := &http.Client{
+		Jar: jar,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	anonNoRedirect := &http.Client{
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	base := srv.URL + "/sub"
+
+	// Login as admin
+	resp, err := adminClient.Get(base + "/admin/login")
+	if err != nil {
+		t.Fatalf("GET login: %v", err)
+	}
+	csrf := extractCSRF(t, readAndCloseBody(t, resp))
+
+	resp, err = adminClient.PostForm(base+"/admin/login", url.Values{
+		"_csrf_token": {csrf},
+		"email":       {"admin@example.com"},
+		"password":    {"supersecret123"},
+	})
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("login failed: err=%v status=%d", err, resp.StatusCode)
+	}
+	csrf = extractCSRF(t, readAndCloseBody(t, resp))
+
+	// Create published "home" static page
+	resp, err = adminClient.PostForm(base+"/admin/posts", url.Values{
+		"_csrf_token": {csrf},
+		"post_type":   {"page"},
+		"title":       {"Welcome Home"},
+		"slug":        {"home"},
+		"status":      {"published"},
+		"body":        {`{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"Static Home Content Body"}]}]}`},
+	})
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("create home page: err=%v status=%d", err, resp.StatusCode)
+	}
+	readAndCloseBody(t, resp)
+
+	var homeID string
+	if err := database.QueryRow(`SELECT id FROM posts WHERE post_type = 'page' AND slug = 'home'`).Scan(&homeID); err != nil {
+		t.Fatalf("lookup home page id: %v", err)
+	}
+
+	// Create published child page under "home" -> /sub/home/details
+	resp, err = adminClient.PostForm(base+"/admin/posts", url.Values{
+		"_csrf_token": {csrf},
+		"post_type":   {"page"},
+		"parent_id":   {homeID},
+		"title":       {"Home Details"},
+		"slug":        {"details"},
+		"status":      {"published"},
+		"body":        {`{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"Child Page Under Home"}]}]}`},
+	})
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("create child page: err=%v status=%d", err, resp.StatusCode)
+	}
+	readAndCloseBody(t, resp)
+
+	// Configure General Settings to use the "home" page as the static homepage
+	resp, err = adminClient.PostForm(base+"/admin/settings/general", url.Values{
+		"_csrf_token":         {csrf},
+		"site_name":           {"Static Home Site"},
+		"site_description":    {"Desc"},
+		"site_language":       {"ja"},
+		"admin_locale":        {"en"},
+		"site_timezone":       {"Asia/Tokyo"},
+		"home_mode":           {"page"},
+		"home_page_id":        {homeID},
+		"posts_archive_slug":  {"posts"},
+		"posts_archive_label": {"Posts"},
+		"post_permalink_mode": {"archive"},
+		"posts_per_page":      {"10"},
+	})
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("save general settings: err=%v status=%d", err, resp.StatusCode)
+	}
+	readAndCloseBody(t, resp)
+
+	// 1. Anonymous GET /sub/home -> 301 redirect to /sub/
+	resp, err = anonNoRedirect.Get(base + "/home")
+	if err != nil {
+		t.Fatalf("GET /sub/home: %v", err)
+	}
+	readAndCloseBody(t, resp)
+	if resp.StatusCode != http.StatusMovedPermanently || resp.Header.Get("Location") != "/sub/" {
+		t.Fatalf("anonymous GET /sub/home: got status %d location %q, want 301 -> /sub/", resp.StatusCode, resp.Header.Get("Location"))
+	}
+
+	// 2. Anonymous GET /sub/home?preview=1 -> still 301 redirect to /sub/
+	resp, err = anonNoRedirect.Get(base + "/home?preview=1")
+	if err != nil {
+		t.Fatalf("GET /sub/home?preview=1 (anon): %v", err)
+	}
+	readAndCloseBody(t, resp)
+	if resp.StatusCode != http.StatusMovedPermanently || resp.Header.Get("Location") != "/sub/" {
+		t.Fatalf("anonymous GET /sub/home?preview=1: got status %d location %q, want 301 -> /sub/", resp.StatusCode, resp.Header.Get("Location"))
+	}
+
+	// 3. Public GET /sub/ -> 200 with home.html layout (hero--home + body_class "home page")
+	resp, err = anonNoRedirect.Get(base + "/")
+	if err != nil {
+		t.Fatalf("GET /sub/: %v", err)
+	}
+	homeHTML := readAndCloseBody(t, resp)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /sub/ status = %d, want 200", resp.StatusCode)
+	}
+	if !strings.Contains(homeHTML, "Static Home Content Body") || !strings.Contains(homeHTML, "hero--home") || !strings.Contains(homeHTML, `class="home page `) {
+		t.Fatalf("expected kinari home.html layout on /sub/, got:\n%s", homeHTML)
+	}
+
+	// 4. Logged-in admin GET /sub/home?preview=1 -> 200 with home.html + preview banner (no redirect)
+	resp, err = adminNoRedirect.Get(base + "/home?preview=1")
+	if err != nil {
+		t.Fatalf("GET /sub/home?preview=1 (admin): %v", err)
+	}
+	previewHTML := readAndCloseBody(t, resp)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("admin GET /sub/home?preview=1 status = %d, want 200", resp.StatusCode)
+	}
+	if !strings.Contains(previewHTML, "td-preview-banner") || !strings.Contains(previewHTML, "hero--home") || !strings.Contains(previewHTML, "Static Home Content Body") {
+		t.Fatalf("expected home.html preview on /sub/home?preview=1, got:\n%s", previewHTML)
+	}
+
+	// 5. Child page /sub/home/details remains accessible with 200 and does not duplicate Home breadcrumb
+	resp, err = anonNoRedirect.Get(base + "/home/details")
+	if err != nil {
+		t.Fatalf("GET /sub/home/details: %v", err)
+	}
+	childHTML := readAndCloseBody(t, resp)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /sub/home/details status = %d, want 200", resp.StatusCode)
+	}
+	if !strings.Contains(childHTML, "Child Page Under Home") {
+		t.Fatalf("expected child page body on /sub/home/details")
+	}
+	if strings.Contains(childHTML, `/sub/home"`) {
+		t.Fatalf("expected child page breadcrumbs not to link to /sub/home, got:\n%s", childHTML)
+	}
+
+	// 6. sitemap-pages.xml contains /sub/ and /sub/home/details, but omits /sub/home
+	resp, err = anonNoRedirect.Get(base + "/sitemap-pages.xml")
+	if err != nil {
+		t.Fatalf("GET /sub/sitemap-pages.xml: %v", err)
+	}
+	sitemapXML := readAndCloseBody(t, resp)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /sub/sitemap-pages.xml status = %d, want 200", resp.StatusCode)
+	}
+	if !strings.Contains(sitemapXML, "/sub/</loc>") {
+		t.Fatalf("expected /sub/ in sitemap-pages.xml, got:\n%s", sitemapXML)
+	}
+	if !strings.Contains(sitemapXML, "/sub/home/details</loc>") {
+		t.Fatalf("expected /sub/home/details in sitemap-pages.xml, got:\n%s", sitemapXML)
+	}
+	if strings.Contains(sitemapXML, "/sub/home</loc>") {
+		t.Fatalf("expected /sub/home to be excluded from sitemap-pages.xml, got:\n%s", sitemapXML)
+	}
+
+	// 7. llms.txt points the home page to /sub/ rather than /sub/home
+	resp, err = anonNoRedirect.Get(base + "/llms.txt")
+	if err != nil {
+		t.Fatalf("GET /sub/llms.txt: %v", err)
+	}
+	llmsTxt := readAndCloseBody(t, resp)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /sub/llms.txt status = %d, want 200", resp.StatusCode)
+	}
+	if !strings.Contains(llmsTxt, "/sub/)") {
+		t.Fatalf("expected /sub/ link in llms.txt, got:\n%s", llmsTxt)
+	}
+	if strings.Contains(llmsTxt, "/sub/home)") {
+		t.Fatalf("expected /sub/home not to appear in llms.txt, got:\n%s", llmsTxt)
+	}
+
+	// 8. Admin edit screen for the static home page links "View Live" to /sub/
+	resp, err = adminClient.Get(base + "/admin/posts/" + homeID + "/edit")
+	if err != nil {
+		t.Fatalf("GET admin edit home page: %v", err)
+	}
+	editHTML := readAndCloseBody(t, resp)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET admin edit home page status = %d, want 200", resp.StatusCode)
+	}
+	if !strings.Contains(editHTML, `href="/sub/"`) {
+		t.Fatalf("expected admin edit page live link to point to /sub/")
+	}
+	if strings.Contains(editHTML, `href="/sub/home"`) {
+		t.Fatalf("expected admin edit page live link not to point to /sub/home")
+	}
+}

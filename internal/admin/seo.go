@@ -23,21 +23,31 @@ func (h *Handler) handleSettingsSEOGet(w http.ResponseWriter, r *http.Request) {
 		"seo_twitter_handle": h.Site.GetString("seo.twitter_handle", ""),
 		"seo_disallow_all":   h.Site.GetString("seo.robots_disallow_all", "0") == "1",
 		"seo_robots_txt":     h.Site.GetString("seo.robots_txt", ""),
+		"seo_llms_txt":       h.Site.GetString("seo.llms_txt", ""),
 	})
 }
 
 func (h *Handler) handleSettingsSEOPost(w http.ResponseWriter, r *http.Request) {
+	if err := r.ParseForm(); err != nil {
+		setFlash(w, r, "error", "Failed to parse SEO settings: "+err.Error())
+		http.Redirect(w, r, core.URL(r.Context(), "/admin/settings/seo"), http.StatusFound)
+		return
+	}
 	disallow := "0"
 	if r.FormValue("robots_disallow_all") == "1" {
 		disallow = "1"
 	}
-	err := h.Site.SetMany("seo", []content.Option{
+	opts := []content.Option{
 		{Key: "seo.default_robots", Value: strings.TrimSpace(r.FormValue("default_robots"))},
 		{Key: "seo.default_og_image", Value: strings.TrimSpace(r.FormValue("default_og_image"))},
 		{Key: "seo.twitter_handle", Value: strings.TrimSpace(r.FormValue("twitter_handle"))},
 		{Key: "seo.robots_disallow_all", Value: disallow},
 		{Key: "seo.robots_txt", Value: strings.TrimSpace(r.FormValue("robots_txt"))},
-	})
+	}
+	if r.Form.Has("llms_txt") {
+		opts = append(opts, content.Option{Key: "seo.llms_txt", Value: strings.TrimSpace(r.FormValue("llms_txt"))})
+	}
+	err := h.Site.SetMany("seo", opts)
 	if err != nil {
 		setFlash(w, r, "error", "Failed to save SEO settings: "+err.Error())
 	} else {

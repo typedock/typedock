@@ -493,31 +493,50 @@ func (s *Service) RenderPostsSitemap(r *http.Request) ([]byte, error) {
 }
 
 func (s *Service) RenderPagesSitemap(r *http.Request) ([]byte, error) {
+	var info content.SiteInfo
+	if s.Site != nil {
+		info = s.Site.Info()
+	}
 	pages, _, err := s.Posts.List(content.PostFilter{PostType: "page", Status: "published", Limit: 1000})
 	if err != nil {
 		return nil, err
 	}
-	set := xmlURLSet{
-		Xmlns: sitemapNS,
-		URLs: []xmlURLEntry{
-			{
-				Loc:        s.AbsoluteURL(r, "/"),
-				LastMod:    time.Now().UTC().Format(time.RFC3339),
-				ChangeFreq: "daily",
-				Priority:   "1.0",
-			},
-		},
-	}
+	homeLastMod := time.Now().UTC().Format(time.RFC3339)
+	homeNoindex := false
+	pageEntries := make([]xmlURLEntry, 0, len(pages))
 	for _, p := range pages {
-		if strings.Contains(strings.ToLower(p.Robots), "noindex") {
+		isNoindex := strings.Contains(strings.ToLower(p.Robots), "noindex")
+		if info.HomeMode == "page" && info.HomePageID != "" && p.ID == info.HomePageID {
+			if isNoindex {
+				homeNoindex = true
+			} else if lm := toISO8601(p.UpdatedAt, p.PublishedAt); lm != "" {
+				homeLastMod = lm
+			}
 			continue
 		}
-		set.URLs = append(set.URLs, xmlURLEntry{
+		if isNoindex {
+			continue
+		}
+		pageEntries = append(pageEntries, xmlURLEntry{
 			Loc:        s.AbsoluteURL(r, "/"+content.EncodeSlugPath(p.Slug)),
 			LastMod:    toISO8601(p.UpdatedAt, p.PublishedAt),
 			ChangeFreq: "monthly",
 			Priority:   "0.7",
 		})
+	}
+	urls := make([]xmlURLEntry, 0, len(pageEntries)+1)
+	if !homeNoindex {
+		urls = append(urls, xmlURLEntry{
+			Loc:        s.AbsoluteURL(r, "/"),
+			LastMod:    homeLastMod,
+			ChangeFreq: "daily",
+			Priority:   "1.0",
+		})
+	}
+	urls = append(urls, pageEntries...)
+	set := xmlURLSet{
+		Xmlns: sitemapNS,
+		URLs:  urls,
 	}
 	return marshalXML(set)
 }
