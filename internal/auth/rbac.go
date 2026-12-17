@@ -20,11 +20,12 @@ func IsValidRole(role string) bool {
 }
 
 var permissions = map[string][]string{
-	// Site settings
+	// Site settings & audit
 	"settings:manage": {"admin"},
 	"modules:manage":  {"admin"},
 	"users:manage":    {"admin"},
 	"themes:manage":   {"admin"},
+	"audit:read":      {"admin"},
 
 	// Posts
 	"posts:read":       {"admin", "editor", "author", "contributor"},
@@ -82,6 +83,26 @@ func ValidScopes() []string {
 		out = append(out, perm)
 	}
 	sort.Strings(out)
+	return out
+}
+
+// EffectiveScopes returns the sorted list of scopes effectively available to (u, k).
+// When k is non-nil, scopes are intersected with the API key's allowed scopes.
+func EffectiveScopes(u *User, k *APIKey) []string {
+	if u == nil {
+		return []string{}
+	}
+	all := ValidScopes()
+	out := make([]string, 0, len(all))
+	for _, sc := range all {
+		if !Can(u, sc) {
+			continue
+		}
+		if k != nil && !k.Allows(sc) {
+			continue
+		}
+		out = append(out, sc)
+	}
 	return out
 }
 

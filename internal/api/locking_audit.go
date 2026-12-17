@@ -18,29 +18,31 @@ func formatPostETag(version int) string {
 	return fmt.Sprintf(`"v%d"`, version)
 }
 
-func matchesIfMatch(header string, version int) bool {
+// expectedVersionFromIfMatch validates If-Match against currentVersion and returns the
+// expected version to enforce atomically in SQL (0 means no version lock, e.g. empty or "*").
+func expectedVersionFromIfMatch(header string, currentVersion int) (int, bool) {
 	header = strings.TrimSpace(header)
 	if header == "" {
-		return true
+		return 0, true
 	}
-	if version <= 0 {
-		version = 1
+	if currentVersion <= 0 {
+		currentVersion = 1
 	}
-	wantQuoted := formatPostETag(version)
-	wantPlain := fmt.Sprintf("v%d", version)
-	wantNum := strconv.Itoa(version)
+	wantQuoted := formatPostETag(currentVersion)
+	wantPlain := fmt.Sprintf("v%d", currentVersion)
+	wantNum := strconv.Itoa(currentVersion)
 	for _, part := range strings.Split(header, ",") {
 		tok := strings.TrimSpace(part)
 		if tok == "*" {
-			return true
+			return 0, true
 		}
 		tok = strings.TrimPrefix(tok, "W/")
 		tok = strings.TrimPrefix(tok, "w/")
 		if tok == wantQuoted || strings.Trim(tok, `"`) == wantPlain || strings.Trim(tok, `"`) == wantNum {
-			return true
+			return currentVersion, true
 		}
 	}
-	return false
+	return 0, false
 }
 
 func isValidateOnly(r *http.Request) bool {
@@ -80,12 +82,13 @@ func (h *Handler) recordAudit(u *auth.User, k *auth.APIKey, targetType, targetID
 	actorName := ""
 	if u != nil {
 		actorID = u.ID
-		actorName = u.DisplayName
+		actorName = strings.TrimSpace(u.DisplayName)
 		if actorName == "" {
-			actorName = u.Name
+			actorName = strings.TrimSpace(u.Name)
 		}
+		// Never fall back to u.Email so audit logs do not expose user email addresses to API key holders.
 		if actorName == "" {
-			actorName = u.Email
+			actorName = u.ID
 		}
 	}
 	if k != nil {
@@ -102,7 +105,7 @@ func (h *Handler) recordAudit(u *auth.User, k *auth.APIKey, targetType, targetID
 }
 
 func (h *Handler) registerAuditRoutes(mux *http.ServeMux) {
-	mux.HandleFunc("GET /api/v1/audit", h.withAPIKey("settings:manage", h.handleAuditList))
+	mux.HandleFunc("GET /api/v1/audit", h.withAPIKey("audit:read", h.handleAuditList))
 }
 
 func parseAuditPagination(r *http.Request) (page, perPage int) {

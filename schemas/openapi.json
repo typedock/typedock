@@ -15,6 +15,9 @@
           "hint": {
             "type": "string"
           },
+          "required_scope": {
+            "type": "string"
+          },
           "retryable": {
             "type": "boolean"
           }
@@ -298,7 +301,7 @@
           }
         ],
         "summary": "List recorded audit log entries from change_log",
-        "x-scope": "settings:manage"
+        "x-scope": "audit:read"
       }
     },
     "/api/v1/categories": {
@@ -2733,6 +2736,7 @@
     }
   ],
   "x-scopes": [
+    "audit:read",
     "categories:manage",
     "content:unfiltered_html",
     "embeds:manage",

@@ -8,11 +8,21 @@ import (
 // APIError is TypeDock's structured machine-readable error envelope.
 // The top-level "error" string is preserved for backward compatibility.
 type APIError struct {
-	Error     string `json:"error"`
-	Code      string `json:"code"`
-	Field     string `json:"field,omitempty"`
-	Hint      string `json:"hint,omitempty"`
-	Retryable bool   `json:"retryable"`
+	Error         string `json:"error"`
+	Code          string `json:"code"`
+	Field         string `json:"field,omitempty"`
+	Hint          string `json:"hint,omitempty"`
+	RequiredScope string `json:"required_scope,omitempty"`
+	Retryable     bool   `json:"retryable"`
+}
+
+func writeForbiddenScope(w http.ResponseWriter, msg, requiredScope string) {
+	ae := classifyAPIError(http.StatusForbidden, msg)
+	ae.RequiredScope = requiredScope
+	if requiredScope != "" {
+		ae.Hint = "Use an API key granted scope " + requiredScope + "."
+	}
+	writeJSON(w, http.StatusForbidden, ae)
 }
 
 func classifyAPIError(status int, msg string) APIError {
@@ -29,13 +39,33 @@ func classifyAPIError(status int, msg string) APIError {
 		ae.Field = "parent_slug"
 		ae.Hint = "Create the parent page first, or omit parent_slug."
 	case strings.HasPrefix(lower, "parent_id not found"):
-		ae.Code = "category.parent_not_found"
+		ae.Code = "resource.parent_not_found"
 		ae.Field = "parent_id"
-		ae.Hint = "Create the parent category first, or omit parent_id."
+		ae.Hint = "Create the parent resource first, or omit parent_id."
 	case strings.Contains(lower, "cannot be its own parent"):
-		ae.Code = "category.invalid_parent"
+		ae.Code = "resource.invalid_parent"
 		ae.Field = "parent_id"
-		ae.Hint = "Choose a different parent category or pass an empty string to detach."
+		ae.Hint = "Choose a different parent or pass an empty string to detach."
+	case strings.HasPrefix(lower, "category_id not found"):
+		ae.Code = "taxonomy.category_not_found"
+		ae.Field = "category_ids"
+		ae.Hint = "Create the category first or pass valid category IDs."
+	case strings.HasPrefix(lower, "tag_id not found"):
+		ae.Code = "taxonomy.tag_not_found"
+		ae.Field = "tag_ids"
+		ae.Hint = "Create the tag first or pass valid tag IDs."
+	case strings.HasPrefix(lower, "invalid published_at"):
+		ae.Code = "validation.invalid_timestamp"
+		ae.Field = "published_at"
+		ae.Hint = "Use RFC3339 (e.g. 2026-01-15T09:00:00Z) or YYYY-MM-DD HH:MM:SS."
+	case strings.HasPrefix(lower, "invalid scheduled_at"):
+		ae.Code = "validation.invalid_timestamp"
+		ae.Field = "scheduled_at"
+		ae.Hint = "Use RFC3339 (e.g. 2026-01-15T09:00:00Z) or YYYY-MM-DD HH:MM:SS."
+	case strings.HasPrefix(lower, "invalid status"):
+		ae.Code = "validation.invalid_status"
+		ae.Field = "status"
+		ae.Hint = "Use one of: draft, published, scheduled, trash."
 	case strings.HasPrefix(lower, "title is required"):
 		ae.Code = "validation.required"
 		ae.Field = "title"

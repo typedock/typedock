@@ -26,14 +26,14 @@ type tagPatchPayload struct {
 
 func (h *Handler) registerRevisionAndTermPatchRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/v1/posts/{id}/revisions", h.withAPIKey("posts:read", func(w http.ResponseWriter, r *http.Request, u *auth.User, k *auth.APIKey) {
-		h.handleContentRevisionsList(w, r, u, "post")
+		h.handleContentRevisionsList(w, r, u, k, "post")
 	}))
 	mux.HandleFunc("POST /api/v1/posts/{id}/revisions/{rev}/restore", h.withAPIKey("", func(w http.ResponseWriter, r *http.Request, u *auth.User, k *auth.APIKey) {
 		h.handleContentRevisionRestore(w, r, u, k, "post")
 	}))
 
 	mux.HandleFunc("GET /api/v1/pages/{id}/revisions", h.withAPIKey("pages:read", func(w http.ResponseWriter, r *http.Request, u *auth.User, k *auth.APIKey) {
-		h.handleContentRevisionsList(w, r, u, "page")
+		h.handleContentRevisionsList(w, r, u, k, "page")
 	}))
 	mux.HandleFunc("POST /api/v1/pages/{id}/revisions/{rev}/restore", h.withAPIKey("", func(w http.ResponseWriter, r *http.Request, u *auth.User, k *auth.APIKey) {
 		h.handleContentRevisionRestore(w, r, u, k, "page")
@@ -166,14 +166,16 @@ func (h *Handler) handleTagPatch(w http.ResponseWriter, r *http.Request, u *auth
 	writeJSON(w, http.StatusOK, map[string]any{"data": updated})
 }
 
-func (h *Handler) handleContentRevisionsList(w http.ResponseWriter, r *http.Request, u *auth.User, postType string) {
+func (h *Handler) handleContentRevisionsList(w http.ResponseWriter, r *http.Request, u *auth.User, k *auth.APIKey, postType string) {
 	id := r.PathValue("id")
 	existing, err := h.Posts.GetByID(id)
 	if err != nil {
 		h.writeInternalError(w, http.StatusInternalServerError, "failed to load "+postType, err)
 		return
 	}
-	if existing == nil || existing.PostType != postType {
+	// Apply the same visibility rule as content GET (published non-gated, own author, or edit_any)
+	// and return 404 (not 403) when not visible to avoid ID enumeration.
+	if existing == nil || existing.PostType != postType || !canReadPost(u, k, postType, existing) {
 		writeJSONError(w, http.StatusNotFound, postType+" not found")
 		return
 	}
@@ -192,10 +194,17 @@ func (h *Handler) handleContentRevisionsList(w http.ResponseWriter, r *http.Requ
 		h.writeInternalError(w, http.StatusInternalServerError, "failed to list revisions", err)
 		return
 	}
-	if revs == nil {
-		revs = []*content.PostRevision{}
+	// Defense-in-depth: never leak historical revisions containing a reader_gate block
+	// to callers who lack edit authority over the content.
+	canInspectGated := (existing.AuthorID != "" && u != nil && existing.AuthorID == u.ID) || canEditWithKey(u, k, postType, existing.AuthorID)
+	filtered := make([]*content.PostRevision, 0, len(revs))
+	for _, rev := range revs {
+		if !canInspectGated && content.HasReaderGate(rev.Body) {
+			continue
+		}
+		filtered = append(filtered, rev)
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"data": revs})
+	writeJSON(w, http.StatusOK, map[string]any{"data": filtered})
 }
 
 func (h *Handler) handleContentRevisionRestore(w http.ResponseWriter, r *http.Request, u *auth.User, k *auth.APIKey, postType string) {
@@ -210,16 +219,12 @@ func (h *Handler) handleContentRevisionRestore(w http.ResponseWriter, r *http.Re
 		writeJSONError(w, http.StatusNotFound, postType+" not found")
 		return
 	}
-	if !auth.CanEditContent(u, postType, existing.AuthorID) {
-		writeJSONError(w, http.StatusForbidden, "cannot edit this "+postType)
-		return
-	}
-	editPerm := postType + "s:edit_any"
-	if existing.AuthorID == u.ID {
-		editPerm = postType + "s:edit_own"
-	}
-	if !k.Allows(editPerm) && !k.Allows(postType+"s:edit_any") {
-		writeJSONError(w, http.StatusForbidden, "api key lacks edit permission")
+	if !canEditWithKey(u, k, postType, existing.AuthorID) {
+		reqScope := postType + "s:edit_any"
+		if existing.AuthorID != "" && existing.AuthorID == u.ID {
+			reqScope = postType + "s:edit_own"
+		}
+		writeForbiddenScope(w, "cannot edit this "+postType, reqScope)
 		return
 	}
 

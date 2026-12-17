@@ -434,7 +434,7 @@ func BuildOpenAPISpec(basePath string) map[string]any {
 				"operationId": "list_audit_log",
 				"summary":     "List recorded audit log entries from change_log",
 				"security":    bearerSec,
-				"x-scope":     "settings:manage",
+				"x-scope":     "audit:read",
 				"parameters": []map[string]any{
 					{"name": "target_type", "in": "query", "schema": map[string]any{"type": "string"}},
 					{"name": "target_id", "in": "query", "schema": map[string]any{"type": "string"}},
@@ -496,8 +496,9 @@ func BuildOpenAPISpec(basePath string) map[string]any {
 						"error":     map[string]any{"type": "string"},
 						"code":      map[string]any{"type": "string"},
 						"field":     map[string]any{"type": "string"},
-						"hint":      map[string]any{"type": "string"},
-						"retryable": map[string]any{"type": "boolean"},
+						"hint":           map[string]any{"type": "string"},
+						"required_scope": map[string]any{"type": "string"},
+						"retryable":      map[string]any{"type": "boolean"},
 					},
 				},
 				"ContentPayload": map[string]any{

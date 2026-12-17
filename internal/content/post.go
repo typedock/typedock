@@ -103,7 +103,13 @@ type PostInput struct {
 	ExternalID      string
 	ExternalURL     string
 	SaveRevision    bool
+	// ExpectedVersion enforces atomic optimistic locking in Update when > 0.
+	// If the persisted version differs, Update returns ErrVersionConflict without modifying follow-up tables.
+	ExpectedVersion int
 }
+
+// ErrVersionConflict indicates an optimistic-locking mismatch in PostService.Update.
+var ErrVersionConflict = errors.New("post version conflict")
 
 // DuplicateExternalRefError indicates that Create collided with an existing post/page
 // sharing the same (external_source, external_id) unique key.
@@ -569,19 +575,35 @@ func (s *PostService) Update(id string, in PostInput) (*Post, error) {
 	}
 	publicText := PlainTextFromPost(in.Body, in.BodyMarkdown)
 
-	_, err = s.db.Exec(`
+	updateArgs := []any{
+		slug, title, core.NullIfBlank(in.Body), core.NullIfBlank(in.BodyMarkdown), core.NullIfBlank(strings.TrimSpace(in.Excerpt)),
+		postType, status, core.NullIfBlank(parentID), in.SortOrder, core.NullIfBlank(in.Template), core.NullIfBlank(in.Layout),
+		core.NullIfBlank(publishedAt), core.NullIfBlank(in.ScheduledAt), now,
+		hasGateInt, core.NullIfBlank(publicText), id,
+	}
+	updateSQL := `
 		UPDATE posts SET
 			slug = ?, title = ?, body = ?, body_markdown = ?, excerpt = ?,
 			post_type = ?, status = ?, parent_id = ?, sort_order = ?, template = ?, layout = ?,
 			published_at = ?, scheduled_at = ?, updated_at = ?,
 			has_reader_gate = ?, public_text = ?, version = COALESCE(version, 1) + 1
-		WHERE id = ?
-	`, slug, title, core.NullIfBlank(in.Body), core.NullIfBlank(in.BodyMarkdown), core.NullIfBlank(strings.TrimSpace(in.Excerpt)),
-		postType, status, core.NullIfBlank(parentID), in.SortOrder, core.NullIfBlank(in.Template), core.NullIfBlank(in.Layout),
-		core.NullIfBlank(publishedAt), core.NullIfBlank(in.ScheduledAt), now,
-		hasGateInt, core.NullIfBlank(publicText), id)
+		WHERE id = ?`
+	if in.ExpectedVersion > 0 {
+		updateSQL += ` AND COALESCE(version, 1) = ?`
+		updateArgs = append(updateArgs, in.ExpectedVersion)
+	}
+	res, err := s.db.Exec(updateSQL, updateArgs...)
 	if err != nil {
 		return nil, err
+	}
+	if in.ExpectedVersion > 0 {
+		affected, affErr := res.RowsAffected()
+		if affErr != nil {
+			return nil, affErr
+		}
+		if affected == 0 {
+			return nil, ErrVersionConflict
+		}
 	}
 	if postType == "page" && slug != existing.Slug {
 		s.cascadeChildPageSlugs(id, existing.Slug, slug)
@@ -652,7 +674,7 @@ func (s *PostService) Autosave(id, title, body, excerpt, authorID string) error 
 }
 
 func (s *PostService) Trash(id string) error {
-	_, err := s.db.Exec(`UPDATE posts SET status = 'trash', updated_at = ? WHERE id = ?`, core.NowUTC(), id)
+	_, err := s.db.Exec(`UPDATE posts SET status = 'trash', updated_at = ?, version = COALESCE(version, 1) + 1 WHERE id = ?`, core.NowUTC(), id)
 	if err == nil {
 		s.notifyChange()
 	}
@@ -660,7 +682,7 @@ func (s *PostService) Trash(id string) error {
 }
 
 func (s *PostService) Restore(id string) error {
-	_, err := s.db.Exec(`UPDATE posts SET status = 'draft', updated_at = ? WHERE id = ?`, core.NowUTC(), id)
+	_, err := s.db.Exec(`UPDATE posts SET status = 'draft', updated_at = ?, version = COALESCE(version, 1) + 1 WHERE id = ?`, core.NowUTC(), id)
 	if err == nil {
 		s.notifyChange()
 	}
@@ -849,7 +871,7 @@ func (s *PostService) PublishDueScheduled() (int64, error) {
 	now := core.NowUTC()
 	res, err := s.db.Exec(`
 		UPDATE posts
-		SET status = 'published', published_at = COALESCE(published_at, scheduled_at, ?), updated_at = ?
+		SET status = 'published', published_at = COALESCE(published_at, scheduled_at, ?), updated_at = ?, version = COALESCE(version, 1) + 1
 		WHERE status = 'scheduled' AND scheduled_at IS NOT NULL AND scheduled_at != '' AND REPLACE(scheduled_at, 'T', ' ') <= ?
 	`, now, now, now)
 	if err != nil {
@@ -1150,8 +1172,9 @@ func (s *PostService) cascadeChildPageSlugs(parentID, oldPrefix, newPrefix strin
 		leaf := parts[len(parts)-1]
 		nextSlug := s.ensureUniqueSlug(strings.Trim(newPrefix, "/")+"/"+leaf, "page", ch.id)
 		if nextSlug != ch.slug {
-			_, _ = s.db.Exec(`UPDATE posts SET slug = ?, updated_at = ? WHERE id = ?`, nextSlug, now, ch.id)
-			s.cascadeChildPageSlugs(ch.id, ch.slug, nextSlug)
+			if _, err := s.db.Exec(`UPDATE posts SET slug = ?, updated_at = ?, version = COALESCE(version, 1) + 1 WHERE id = ?`, nextSlug, now, ch.id); err == nil {
+				s.cascadeChildPageSlugs(ch.id, ch.slug, nextSlug)
+			}
 		}
 	}
 }
