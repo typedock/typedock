@@ -122,4 +122,4 @@ Documentation lives in [`docs/`](docs/) and is published at [typedock.com](https
 
 ## License
 
-TypeDock is released under the [MIT License](LICENSE).
+TypeDock is released under the [Apache 2.0 License](LICENSE).

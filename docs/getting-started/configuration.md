@@ -9,15 +9,6 @@ When `<data_dir>` is placed outside the web root (for example `/home/user/typedo
 - `<data_dir>/config.json` (`0600`): Sensitive credentials (`db`, `app_key`, mail/storage secrets).
 
 If secrets remain inside a web-accessible `<root>/config.json`, TypeDock displays a warning banner on the Admin dashboard.
-TypeDock loads configuration from `<root>/config.json` (when present), optionally merges secrets from `<data_dir>/config.json`, and applies environment variable overrides on top. **Environment variables always take precedence over `config.json`.**
-
-### Two-Tier Split `config.json` (Recommended for Shared Hosting)
-
-When `<data_dir>` is placed outside the web root (for example `/home/user/typedock-data`), the installer automatically splits configuration into two files:
-- `<root>/config.json`: Secret-free pointer containing only non-sensitive settings such as `data_dir`.
-- `<data_dir>/config.json` (`0600`): Sensitive credentials (`db`, `app_key`, mail/storage secrets).
-
-If secrets remain inside a web-accessible `<root>/config.json`, TypeDock displays a warning banner on the Admin dashboard.
 
 ---
 
@@ -84,10 +75,8 @@ Once at least one user exists in the database, bootstrap variables are ignored s
 
 Official TypeDock builds embed the trusted hybrid public keyring (`internal/update/release_keyring.json`) and verify `checksums.txt.sig` (`Ed25519 + ML-DSA-65`, NIST FIPS 204) before downloading release archives. Update trust anchors (`UPDATE_MANIFEST_URL`, `UPDATE_PUBLIC_KEYS`) must be configured via server environment variables or outside-webroot `config.json` and cannot be overridden from the Admin UI or database.
 
-Update trust anchors (`UPDATE_MANIFEST_URL`, `UPDATE_PUBLIC_KEYS`) must be configured via server environment variables or outside-webroot `config.json` and cannot be overridden from the Admin UI or database.
-
 | Variable | Default | Description |
 |---|---|---|
 | `UPDATE_MANIFEST_URL` | `""` | HTTPS URL to a release manifest JSON (defaults to official GitHub Releases). |
 | `UPDATE_PUBLIC_KEYS` | *(embedded keyring)* | Comma-separated hybrid public keys (`tdpk1:...`) to override the embedded keyring for custom mirrors or key rotation. |
-| `UPDATE_PUBLIC_KEY` | `""` | Single Single hybrid public key (`tdpk1:...`, shorthand merged with `UPDATE_PUBLIC_KEYS`). |
+| `UPDATE_PUBLIC_KEY` | `""` | Single hybrid public key (`tdpk1:...`, shorthand merged with `UPDATE_PUBLIC_KEYS`). |

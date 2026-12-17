@@ -1,0 +1,92 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://typedock.com/schemas/theme.schema.json",
+  "title": "TypeDock Theme Manifest (theme.json)",
+  "description": "Declarative manifest for a TypeDock theme located at themes/<slug>/theme.json.",
+  "type": "object",
+  "required": ["name", "version"],
+  "properties": {
+    "$schema": { "type": "string" },
+    "name": { "type": "string", "minLength": 1 },
+    "version": { "type": "string", "minLength": 1 },
+    "description": { "type": "string" },
+    "author": { "type": "string" },
+    "settings": {
+      "type": "object",
+      "description": "Grouped theme customization settings exposed in Admin and CSS variables.",
+      "additionalProperties": {
+        "type": "object",
+        "properties": {
+          "label": { "type": "string" },
+          "fields": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "object",
+              "required": ["type"],
+              "properties": {
+                "type": {
+                  "type": "string",
+                  "enum": ["color", "select", "boolean", "text", "textarea", "image", "number"]
+                },
+                "label": { "type": "string" },
+                "hint": { "type": "string" },
+                "options": {
+                  "type": "object",
+                  "additionalProperties": { "type": "string" }
+                },
+                "default": {}
+              },
+              "additionalProperties": false
+            }
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    "menus": {
+      "type": "object",
+      "description": "Named navigation menu locations supported by the theme.",
+      "additionalProperties": {
+        "type": "object",
+        "properties": {
+          "label": { "type": "string" },
+          "description": { "type": "string" }
+        },
+        "additionalProperties": false
+      }
+    },
+    "slots": {
+      "type": "object",
+      "description": "Named component slots (e.g. sidebar, after_content, footer).",
+      "additionalProperties": {
+        "type": "object",
+        "properties": {
+          "label": { "type": "string" },
+          "context": {
+            "type": "array",
+            "items": { "type": "string" }
+          },
+          "defaults": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["component"],
+              "properties": {
+                "component": { "type": "string", "minLength": 1 },
+                "params": { "type": "object" }
+              },
+              "additionalProperties": false
+            }
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    "templates": {
+      "type": "object",
+      "description": "Optional custom template labels keyed by layout filename (e.g. page-landing.html).",
+      "additionalProperties": { "type": "string" }
+    }
+  },
+  "additionalProperties": false
+}

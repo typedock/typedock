@@ -3,6 +3,7 @@ package api
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"strconv"
@@ -10,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/typedock/typedock/internal/audit"
 	"github.com/typedock/typedock/internal/auth"
 	"github.com/typedock/typedock/internal/component"
 	"github.com/typedock/typedock/internal/content"
@@ -32,6 +34,7 @@ type Handler struct {
 	ThemeLoader *theme.Loader
 	Components  *component.Registry
 	External    *external.Service
+	Audit       *audit.Service
 	// MediaImportHTTPClient optionally overrides the HTTP client for POST /api/v1/media/import (tests only).
 	// When nil (default), SSRF protection and core.NewSafeHTTPClient are always enforced.
 	MediaImportHTTPClient *http.Client
@@ -64,16 +67,19 @@ func (h *Handler) Register(mux *http.ServeMux) {
 	// /api/v1/manifest exposes CMS version, theme, templates, components, and embed hosts;
 	// require a valid Bearer API key (or authenticated admin session) so automated scanners cannot fingerprint it.
 	mux.HandleFunc("GET /api/v1/manifest", h.withAPIKeyOrSession(h.handleManifest))
+	mux.HandleFunc("GET /api/v1/openapi.json", h.withAPIKeyOrSession(func(w http.ResponseWriter, r *http.Request, _ *auth.User, _ *auth.APIKey) {
+		h.handleOpenAPI(w, r)
+	}))
 
 	// Posts
 	mux.HandleFunc("GET /api/v1/posts", h.withAPIKey("posts:read", func(w http.ResponseWriter, r *http.Request, u *auth.User, k *auth.APIKey) {
-		h.handleContentList(w, r, u, "post")
+		h.handleContentList(w, r, u, k, "post")
 	}))
 	mux.HandleFunc("POST /api/v1/posts", h.withAPIKey("posts:create", func(w http.ResponseWriter, r *http.Request, u *auth.User, k *auth.APIKey) {
 		h.handleContentCreate(w, r, u, k, "post")
 	}))
 	mux.HandleFunc("GET /api/v1/posts/{id}", h.withAPIKey("posts:read", func(w http.ResponseWriter, r *http.Request, u *auth.User, k *auth.APIKey) {
-		h.handleContentGet(w, r, u, "post")
+		h.handleContentGet(w, r, u, k, "post")
 	}))
 	mux.HandleFunc("PUT /api/v1/posts/{id}", h.withAPIKey("", func(w http.ResponseWriter, r *http.Request, u *auth.User, k *auth.APIKey) {
 		h.handleContentUpdate(w, r, u, k, "post")
@@ -87,13 +93,13 @@ func (h *Handler) Register(mux *http.ServeMux) {
 
 	// Pages
 	mux.HandleFunc("GET /api/v1/pages", h.withAPIKey("pages:read", func(w http.ResponseWriter, r *http.Request, u *auth.User, k *auth.APIKey) {
-		h.handleContentList(w, r, u, "page")
+		h.handleContentList(w, r, u, k, "page")
 	}))
 	mux.HandleFunc("POST /api/v1/pages", h.withAPIKey("pages:create", func(w http.ResponseWriter, r *http.Request, u *auth.User, k *auth.APIKey) {
 		h.handleContentCreate(w, r, u, k, "page")
 	}))
 	mux.HandleFunc("GET /api/v1/pages/{id}", h.withAPIKey("pages:read", func(w http.ResponseWriter, r *http.Request, u *auth.User, k *auth.APIKey) {
-		h.handleContentGet(w, r, u, "page")
+		h.handleContentGet(w, r, u, k, "page")
 	}))
 	mux.HandleFunc("PUT /api/v1/pages/{id}", h.withAPIKey("", func(w http.ResponseWriter, r *http.Request, u *auth.User, k *auth.APIKey) {
 		h.handleContentUpdate(w, r, u, k, "page")
@@ -122,6 +128,9 @@ func (h *Handler) Register(mux *http.ServeMux) {
 	mux.HandleFunc("DELETE /api/v1/media/{id}", h.withAPIKey("", h.handleMediaDelete))
 
 	// External Sources on-demand webhook revalidate (authenticated via per-source revalidate_secret)
+	h.registerRevisionAndTermPatchRoutes(mux)
+	h.registerAuditRoutes(mux)
+
 	mux.HandleFunc("POST /api/v1/sources/{slug}/revalidate", h.handleSourceRevalidate)
 }
 
@@ -135,22 +144,22 @@ func (h *Handler) withAPIKey(perm string, fn authedHandler) http.HandlerFunc {
 			return
 		}
 		if perm != "" && (!auth.Can(u, perm) || !key.Allows(perm)) {
-			writeJSONError(w, http.StatusForbidden, "Insufficient permissions for "+perm)
+			writeForbiddenScope(w, "Insufficient permissions for "+perm, perm)
 			return
 		}
 		fn(w, r, u, key)
 	}
 }
 
-func (h *Handler) withAPIKeyOrSession(fn http.HandlerFunc) http.HandlerFunc {
+func (h *Handler) withAPIKeyOrSession(fn authedHandler) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if h.Auth != nil {
 			if u, key, err := h.Auth.AuthenticateBearerRequest(r); err == nil && u != nil && key != nil {
-				fn(w, r)
+				fn(w, r, u, key)
 				return
 			}
 			if u, _, verified, err := h.Auth.AuthenticateRequestFull(r); err == nil && u != nil && (!u.TwoFactorEnabled || verified) {
-				fn(w, r)
+				fn(w, r, u, nil)
 				return
 			}
 		}
@@ -164,6 +173,7 @@ func (h *Handler) handleRoot(w http.ResponseWriter, r *http.Request) {
 		"version": "v1",
 		"endpoints": map[string]string{
 			"manifest":     core.URL(r.Context(), "/api/v1/manifest"),
+			"openapi":      core.URL(r.Context(), "/api/v1/openapi.json"),
 			"posts":        core.URL(r.Context(), "/api/v1/posts"),
 			"pages":        core.URL(r.Context(), "/api/v1/pages"),
 			"categories":   core.URL(r.Context(), "/api/v1/categories"),
@@ -174,7 +184,7 @@ func (h *Handler) handleRoot(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (h *Handler) handleManifest(w http.ResponseWriter, r *http.Request) {
+func (h *Handler) handleManifest(w http.ResponseWriter, r *http.Request, u *auth.User, k *auth.APIKey) {
 	info := h.Site.Info()
 	activeTheme := ""
 	pageTemplates := []map[string]string{}
@@ -229,7 +239,10 @@ func (h *Handler) handleManifest(w http.ResponseWriter, r *http.Request) {
 			"page_templates":      pageTemplates,
 			"post_templates":      postTemplates,
 			"embed_allowed_hosts": embedHosts,
+			"available_scopes":    auth.ValidScopes(),
+			"effective_scopes":    auth.EffectiveScopes(u, k),
 			"endpoints": map[string]string{
+				"openapi":      core.URL(r.Context(), "/api/v1/openapi.json"),
 				"posts":        core.URL(r.Context(), "/api/v1/posts"),
 				"pages":        core.URL(r.Context(), "/api/v1/pages"),
 				"categories":   core.URL(r.Context(), "/api/v1/categories"),
@@ -268,20 +281,35 @@ type contentPayload struct {
 	ExternalURL     *string  `json:"external_url"`
 }
 
-func canReadPost(u *auth.User, postType string, p *content.Post) bool {
+// canEditWithKey enforces both user RBAC and API key scope granularity so service
+// accounts (and least-privilege keys belonging to admins) cannot bypass scope boundaries.
+func canEditWithKey(u *auth.User, k *auth.APIKey, postType, authorID string) bool {
+	if u == nil || !auth.CanEditContent(u, postType, authorID) {
+		return false
+	}
+	if k == nil {
+		return true
+	}
+	if k.Allows(postType + "s:edit_any") {
+		return true
+	}
+	return authorID != "" && authorID == u.ID && k.Allows(postType+"s:edit_own")
+}
+
+func canReadPost(u *auth.User, k *auth.APIKey, postType string, p *content.Post) bool {
 	if p == nil {
 		return false
 	}
-	if p.Status == "published" {
+	if p.Status == "published" && !p.HasReaderGate {
 		return true
 	}
-	if auth.CanEditContent(u, postType, p.AuthorID) {
+	if u != nil && p.AuthorID != "" && p.AuthorID == u.ID {
 		return true
 	}
-	return p.AuthorID != "" && p.AuthorID == u.ID
+	return canEditWithKey(u, k, postType, p.AuthorID)
 }
 
-func (h *Handler) handleContentList(w http.ResponseWriter, r *http.Request, u *auth.User, postType string) {
+func (h *Handler) handleContentList(w http.ResponseWriter, r *http.Request, u *auth.User, k *auth.APIKey, postType string) {
 	q := r.URL.Query()
 	limit, _ := strconv.Atoi(q.Get("limit"))
 	if limit <= 0 || limit > 100 {
@@ -302,7 +330,7 @@ func (h *Handler) handleContentList(w http.ResponseWriter, r *http.Request, u *a
 			return
 		}
 		items := []*content.Post{}
-		if p != nil && p.PostType == postType && canReadPost(u, postType, p) {
+		if p != nil && p.PostType == postType && canReadPost(u, k, postType, p) {
 			items = append(items, p)
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
@@ -320,7 +348,7 @@ func (h *Handler) handleContentList(w http.ResponseWriter, r *http.Request, u *a
 			return
 		}
 		items := []*content.Post{}
-		if p != nil && canReadPost(u, postType, p) {
+		if p != nil && canReadPost(u, k, postType, p) {
 			items = append(items, p)
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
@@ -333,8 +361,9 @@ func (h *Handler) handleContentList(w http.ResponseWriter, r *http.Request, u *a
 	offset := (page - 1) * limit
 	status := strings.TrimSpace(q.Get("status"))
 	authorID := ""
-	// Non-editor users can only list their own non-published content
-	if !auth.Can(u, postType+"s:edit_any") && status != "published" {
+	canReadAny := auth.Can(u, postType+"s:edit_any") && (k == nil || k.Allows(postType+"s:edit_any"))
+	// Callers without edit_any can only list their own non-published content
+	if !canReadAny && status != "published" {
 		authorID = u.ID
 	}
 
@@ -350,11 +379,20 @@ func (h *Handler) handleContentList(w http.ResponseWriter, r *http.Request, u *a
 		h.writeInternalError(w, http.StatusInternalServerError, "failed to list content", err)
 		return
 	}
-	if items == nil {
-		items = []*content.Post{}
+	visible := make([]*content.Post, 0, len(items))
+	filteredOut := 0
+	for _, it := range items {
+		if canReadPost(u, k, postType, it) {
+			visible = append(visible, it)
+		} else {
+			filteredOut++
+		}
+	}
+	if filteredOut > 0 && total >= filteredOut {
+		total -= filteredOut
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"data": items,
+		"data": visible,
 		"meta": map[string]any{
 			"total": total,
 			"page":  page,
@@ -363,17 +401,18 @@ func (h *Handler) handleContentList(w http.ResponseWriter, r *http.Request, u *a
 	})
 }
 
-func (h *Handler) handleContentGet(w http.ResponseWriter, r *http.Request, u *auth.User, postType string) {
+func (h *Handler) handleContentGet(w http.ResponseWriter, r *http.Request, u *auth.User, k *auth.APIKey, postType string) {
 	id := r.PathValue("id")
 	p, err := h.Posts.GetByID(id)
 	if err != nil {
 		h.writeInternalError(w, http.StatusInternalServerError, "failed to load "+postType, err)
 		return
 	}
-	if p == nil || p.PostType != postType || !canReadPost(u, postType, p) {
+	if p == nil || p.PostType != postType || !canReadPost(u, k, postType, p) {
 		writeJSONError(w, http.StatusNotFound, postType+" not found")
 		return
 	}
+	w.Header().Set("ETag", formatPostETag(p.Version))
 	writeJSON(w, http.StatusOK, map[string]any{"data": p})
 }
 
@@ -443,7 +482,7 @@ func (h *Handler) handleContentCreate(w http.ResponseWriter, r *http.Request, u 
 				writeJSONError(w, http.StatusConflict, "external_id already belongs to a "+existing.PostType)
 				return
 			}
-			h.applyContentUpdate(w, u, k, postType, existing, &payload, true)
+			h.applyContentUpdate(w, r, u, k, postType, existing, &payload, true, 0)
 			return
 		}
 	}
@@ -453,14 +492,17 @@ func (h *Handler) handleContentCreate(w http.ResponseWriter, r *http.Request, u 
 		writeJSONError(w, http.StatusUnprocessableEntity, "title is required")
 		return
 	}
+	var warnings []string
 	status := strings.TrimSpace(strVal(payload.Status))
 	if status == "" {
 		status = "draft"
 	}
 	if (status == "published" || status == "scheduled") && (!auth.CanPublishContent(u, postType) || !k.Allows(postType+"s:publish")) {
+		warnings = append(warnings, fmt.Sprintf(`status downgraded from %q to "draft": missing required scope %q`, status, postType+"s:publish"))
 		status = "draft"
 	}
 	if status == "trash" {
+		warnings = append(warnings, `status "trash" is not allowed on create and was downgraded to "draft"`)
 		status = "draft"
 	}
 
@@ -483,6 +525,31 @@ func (h *Handler) handleContentCreate(w http.ResponseWriter, r *http.Request, u 
 	sortOrder := 0
 	if payload.SortOrder != nil {
 		sortOrder = *payload.SortOrder
+	}
+
+	valWarnings, valCode, valErr := h.validateContentInput(
+		postType, "", status, strVal(payload.Slug), parentID,
+		strVal(payload.PublishedAt), strVal(payload.ScheduledAt),
+		payload.CategoryIDs, payload.TagIDs, isValidateOnly(r),
+	)
+	if valCode != 0 {
+		writeJSONError(w, valCode, valErr)
+		return
+	}
+	warnings = append(warnings, valWarnings...)
+
+	if isValidateOnly(r) {
+		resp := map[string]any{
+			"valid":     true,
+			"operation": "create",
+			"post_type": postType,
+			"status":    status,
+		}
+		if len(warnings) > 0 {
+			resp["warnings"] = warnings
+		}
+		writeJSON(w, http.StatusOK, resp)
+		return
 	}
 
 	created, err := h.Posts.Create(content.PostInput{
@@ -518,10 +585,100 @@ func (h *Handler) handleContentCreate(w http.ResponseWriter, r *http.Request, u 
 			writeJSONError(w, http.StatusConflict, "external_id already belongs to a "+dupErr.Existing.PostType)
 			return
 		}
-		h.applyContentUpdate(w, u, k, postType, dupErr.Existing, &payload, true)
+		h.applyContentUpdate(w, r, u, k, postType, dupErr.Existing, &payload, true, 0)
 		return
 	}
-	h.writePostSaveResponse(w, http.StatusCreated, created, err)
+	if created != nil {
+		h.recordAudit(u, k, postType, created.ID, "create", map[string]any{
+			"slug":    created.Slug,
+			"title":   created.Title,
+			"status":  created.Status,
+			"version": created.Version,
+		})
+	}
+	h.writePostSaveResponseWithWarnings(w, http.StatusCreated, created, err, false, warnings)
+}
+
+// validateContentInput runs shared side-effect-free validation for both validate_only=1
+// and real create/update writes so dry validation matches actual persistence behavior.
+func (h *Handler) validateContentInput(
+	postType, existingID, status, slug, parentID, publishedAt, scheduledAt string,
+	categoryIDs, tagIDs []string, strictTaxonomies bool,
+) (warnings []string, errCode int, errMsg string) {
+	switch status {
+	case "", "draft", "published", "scheduled", "trash":
+	default:
+		return nil, http.StatusUnprocessableEntity, "invalid status: " + status
+	}
+
+	if postType == "page" && strings.TrimSpace(parentID) != "" {
+		pid := strings.TrimSpace(parentID)
+		if existingID != "" && pid == existingID {
+			return nil, http.StatusUnprocessableEntity, "page cannot be its own parent"
+		}
+		parent, err := h.Posts.GetByID(pid)
+		if err != nil {
+			return nil, http.StatusInternalServerError, core.PublicError(h.Config, "failed to verify parent page", err)
+		}
+		if parent == nil || parent.PostType != "page" {
+			return nil, http.StatusUnprocessableEntity, "parent_id not found: " + pid
+		}
+	}
+
+	if raw := strings.TrimSpace(publishedAt); raw != "" {
+		if _, err := core.ParseTime(raw); err != nil {
+			return nil, http.StatusUnprocessableEntity, "invalid published_at timestamp: " + raw
+		}
+	}
+	if raw := strings.TrimSpace(scheduledAt); raw != "" {
+		if _, err := core.ParseTime(raw); err != nil {
+			return nil, http.StatusUnprocessableEntity, "invalid scheduled_at timestamp: " + raw
+		}
+	}
+
+	if strictTaxonomies && h.Categories != nil {
+		for _, cid := range categoryIDs {
+			cid = strings.TrimSpace(cid)
+			if cid == "" {
+				continue
+			}
+			c, err := h.Categories.GetByID(cid)
+			if err != nil {
+				return nil, http.StatusInternalServerError, core.PublicError(h.Config, "failed to verify category", err)
+			}
+			if c == nil {
+				return nil, http.StatusUnprocessableEntity, "category_id not found: " + cid
+			}
+		}
+	}
+
+	if strictTaxonomies && h.Tags != nil {
+		for _, tid := range tagIDs {
+			tid = strings.TrimSpace(tid)
+			if tid == "" {
+				continue
+			}
+			tg, err := h.Tags.GetByID(tid)
+			if err != nil {
+				return nil, http.StatusInternalServerError, core.PublicError(h.Config, "failed to verify tag", err)
+			}
+			if tg == nil {
+				return nil, http.StatusUnprocessableEntity, "tag_id not found: " + tid
+			}
+		}
+	}
+
+	if trimmedSlug := strings.Trim(strings.TrimSpace(slug), "/"); trimmedSlug != "" {
+		checkSlug := trimmedSlug
+		if postType == "post" {
+			checkSlug = content.Slugify(trimmedSlug, "post")
+		}
+		if clash, err := h.Posts.GetBySlug(checkSlug, postType, false); err == nil && clash != nil && clash.ID != existingID {
+			warnings = append(warnings, fmt.Sprintf("slug %q already exists and will be suffixed automatically", checkSlug))
+		}
+	}
+
+	return warnings, 0, ""
 }
 
 func (h *Handler) handleContentUpdate(w http.ResponseWriter, r *http.Request, u *auth.User, k *auth.APIKey, postType string) {
@@ -541,20 +698,21 @@ func (h *Handler) handleContentUpdate(w http.ResponseWriter, r *http.Request, u 
 		writeJSONError(w, http.StatusBadRequest, core.PublicError(h.Config, "invalid JSON payload", err))
 		return
 	}
-	h.applyContentUpdate(w, u, k, postType, existing, &payload, false)
-}
-
-func (h *Handler) applyContentUpdate(w http.ResponseWriter, u *auth.User, k *auth.APIKey, postType string, existing *content.Post, payload *contentPayload, isUpsert bool) {
-	if !auth.CanEditContent(u, postType, existing.AuthorID) {
-		writeJSONError(w, http.StatusForbidden, "cannot edit this "+postType)
+	expectedVersion, ok := expectedVersionFromIfMatch(r.Header.Get("If-Match"), existing.Version)
+	if !ok {
+		writePreconditionFailed(w, existing.Version)
 		return
 	}
-	editPerm := postType + "s:edit_any"
-	if existing.AuthorID == u.ID {
-		editPerm = postType + "s:edit_own"
-	}
-	if !k.Allows(editPerm) && !k.Allows(postType+"s:edit_any") {
-		writeJSONError(w, http.StatusForbidden, "api key lacks edit permission")
+	h.applyContentUpdate(w, r, u, k, postType, existing, &payload, false, expectedVersion)
+}
+
+func (h *Handler) applyContentUpdate(w http.ResponseWriter, r *http.Request, u *auth.User, k *auth.APIKey, postType string, existing *content.Post, payload *contentPayload, isUpsert bool, expectedVersion int) {
+	if !canEditWithKey(u, k, postType, existing.AuthorID) {
+		reqScope := postType + "s:edit_any"
+		if existing.AuthorID != "" && existing.AuthorID == u.ID {
+			reqScope = postType + "s:edit_own"
+		}
+		writeForbiddenScope(w, "cannot edit this "+postType, reqScope)
 		return
 	}
 
@@ -616,7 +774,7 @@ func (h *Handler) applyContentUpdate(w http.ResponseWriter, u *auth.User, k *aut
 	if payload.Status != nil {
 		nextStatus := strings.TrimSpace(*payload.Status)
 		if (nextStatus == "published" || nextStatus == "scheduled") && (!auth.CanPublishContent(u, postType) || !k.Allows(postType+"s:publish")) {
-			writeJSONError(w, http.StatusForbidden, "cannot publish "+postType)
+			writeForbiddenScope(w, "cannot publish "+postType, postType+"s:publish")
 			return
 		}
 		if nextStatus == "trash" && existing.Status != "trash" {
@@ -625,7 +783,7 @@ func (h *Handler) applyContentUpdate(w http.ResponseWriter, u *auth.User, k *aut
 				delPerm = "posts:delete_own"
 			}
 			if !auth.CanDeleteContent(u, postType, existing.AuthorID) || (!k.Allows(delPerm) && !k.Allows(postType+"s:delete_any")) {
-				writeJSONError(w, http.StatusForbidden, "cannot trash this "+postType)
+				writeForbiddenScope(w, "cannot trash this "+postType, delPerm)
 				return
 			}
 		}
@@ -645,6 +803,34 @@ func (h *Handler) applyContentUpdate(w http.ResponseWriter, u *auth.User, k *aut
 		}
 	}
 
+	publishedAt := coalescePtr(payload.PublishedAt, existing.PublishedAt)
+	scheduledAt := coalescePtr(payload.ScheduledAt, existing.ScheduledAt)
+
+	valWarnings, valCode, valErr := h.validateContentInput(
+		postType, existing.ID, status, slug, parentID,
+		publishedAt, scheduledAt,
+		catIDs, tagIDs, isValidateOnly(r),
+	)
+	if valCode != 0 {
+		writeJSONError(w, valCode, valErr)
+		return
+	}
+
+	if isValidateOnly(r) {
+		resp := map[string]any{
+			"valid":           true,
+			"operation":       "update",
+			"id":              existing.ID,
+			"current_version": existing.Version,
+			"current_etag":    formatPostETag(existing.Version),
+		}
+		if len(valWarnings) > 0 {
+			resp["warnings"] = valWarnings
+		}
+		writeJSON(w, http.StatusOK, resp)
+		return
+	}
+
 	updated, err := h.Posts.Update(existing.ID, content.PostInput{
 		PostType:        postType,
 		Title:           title,
@@ -658,8 +844,8 @@ func (h *Handler) applyContentUpdate(w http.ResponseWriter, u *auth.User, k *aut
 		Layout:          layout,
 		Status:          status,
 		AuthorID:        existing.AuthorID,
-		PublishedAt:     coalescePtr(payload.PublishedAt, existing.PublishedAt),
-		ScheduledAt:     coalescePtr(payload.ScheduledAt, existing.ScheduledAt),
+		PublishedAt:     publishedAt,
+		ScheduledAt:     scheduledAt,
 		CategoryIDs:     catIDs,
 		TagIDs:          tagIDs,
 		OGImageID:       coalescePtr(payload.OGImageID, existing.OGImageID),
@@ -668,7 +854,16 @@ func (h *Handler) applyContentUpdate(w http.ResponseWriter, u *auth.User, k *aut
 		CanonicalURL:    canonicalURL,
 		Robots:          robots,
 		SaveRevision:    true,
+		ExpectedVersion: expectedVersion,
 	})
+	if errors.Is(err, content.ErrVersionConflict) {
+		latestVer := existing.Version
+		if latest, loadErr := h.Posts.GetByID(existing.ID); loadErr == nil && latest != nil {
+			latestVer = latest.Version
+		}
+		writePreconditionFailed(w, latestVer)
+		return
+	}
 	if err == nil && (payload.ExternalSource != nil || payload.ExternalID != nil || payload.ExternalURL != nil) {
 		if refErr := h.Posts.SetExternalRef(
 			existing.ID,
@@ -680,26 +875,43 @@ func (h *Handler) applyContentUpdate(w http.ResponseWriter, u *auth.User, k *aut
 			return
 		}
 	}
-	h.writePostSaveResponseWithUpsert(w, http.StatusOK, updated, err, isUpsert)
+	if updated != nil {
+		h.recordAudit(u, k, postType, updated.ID, "update", map[string]any{
+			"slug":         updated.Slug,
+			"title":        updated.Title,
+			"status":       updated.Status,
+			"from_version": existing.Version,
+			"to_version":   updated.Version,
+			"upserted":     isUpsert,
+		})
+	}
+	h.writePostSaveResponseWithWarnings(w, http.StatusOK, updated, err, isUpsert, valWarnings)
 }
 
 func (h *Handler) writePostSaveResponse(w http.ResponseWriter, status int, post *content.Post, err error) {
-	h.writePostSaveResponseWithUpsert(w, status, post, err, false)
+	h.writePostSaveResponseWithWarnings(w, status, post, err, false, nil)
 }
 
-func (h *Handler) writePostSaveResponseWithUpsert(w http.ResponseWriter, status int, post *content.Post, err error, upserted bool) {
+func (h *Handler) writePostSaveResponseWithWarnings(w http.ResponseWriter, status int, post *content.Post, err error, upserted bool, warnings []string) {
 	var partial *content.PartialPostSaveError
 	if err != nil && !errors.As(err, &partial) {
 		h.writeInternalError(w, http.StatusBadRequest, "failed to save content", err)
 		return
 	}
+	if post != nil {
+		w.Header().Set("ETag", formatPostETag(post.Version))
+	}
 	response := map[string]any{"data": post}
 	if upserted {
 		response["upserted"] = true
 	}
+	allWarnings := append([]string(nil), warnings...)
 	if partial != nil {
 		response["saved_id"] = partial.PostID
-		response["warnings"] = []string{core.PublicError(h.Config, "content saved with partial reload warning", partial)}
+		allWarnings = append(allWarnings, core.PublicError(h.Config, "content saved with partial reload warning", partial))
+	}
+	if len(allWarnings) > 0 {
+		response["warnings"] = allWarnings
 	}
 	writeJSON(w, status, response)
 }
@@ -715,16 +927,16 @@ func (h *Handler) handleContentDelete(w http.ResponseWriter, r *http.Request, u 
 		writeJSONError(w, http.StatusNotFound, postType+" not found")
 		return
 	}
-	if !auth.CanDeleteContent(u, postType, existing.AuthorID) {
-		writeJSONError(w, http.StatusForbidden, "cannot delete this "+postType)
-		return
-	}
 	delPerm := postType + "s:delete_any"
 	if existing.AuthorID == u.ID && postType == "post" {
 		delPerm = "posts:delete_own"
 	}
+	if !auth.CanDeleteContent(u, postType, existing.AuthorID) {
+		writeForbiddenScope(w, "cannot delete this "+postType, delPerm)
+		return
+	}
 	if !k.Allows(delPerm) && !k.Allows(postType+"s:delete_any") {
-		writeJSONError(w, http.StatusForbidden, "api key lacks delete permission")
+		writeForbiddenScope(w, "api key lacks delete permission", delPerm)
 		return
 	}
 
@@ -737,6 +949,14 @@ func (h *Handler) handleContentDelete(w http.ResponseWriter, r *http.Request, u 
 		h.writeInternalError(w, http.StatusInternalServerError, "failed to delete "+postType, err)
 		return
 	}
+	action := "trash"
+	if r.URL.Query().Get("force") == "1" {
+		action = "delete"
+	}
+	h.recordAudit(u, k, postType, id, action, map[string]any{
+		"slug":  existing.Slug,
+		"title": existing.Title,
+	})
 	writeJSON(w, http.StatusOK, map[string]any{"deleted": true, "id": id})
 }
 
@@ -1012,7 +1232,7 @@ func (h *Handler) handleMediaDelete(w http.ResponseWriter, r *http.Request, u *a
 	canManageAny := auth.Can(u, "media:manage_any") && k.Allows("media:manage_any")
 	canDeleteOwn := auth.Can(u, "media:delete_own") && k.Allows("media:delete_own") && item.UploadedBy != "" && item.UploadedBy == u.ID
 	if !canManageAny && !canDeleteOwn {
-		writeJSONError(w, http.StatusForbidden, "cannot delete media uploaded by another user")
+		writeForbiddenScope(w, "cannot delete media uploaded by another user", "media:manage_any")
 		return
 	}
 	if err := h.Media.Delete(id); err != nil {
@@ -1029,7 +1249,7 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 }
 
 func writeJSONError(w http.ResponseWriter, status int, msg string) {
-	writeJSON(w, status, map[string]any{"error": msg})
+	writeJSON(w, status, classifyAPIError(status, msg))
 }
 
 func strVal(p *string) string {

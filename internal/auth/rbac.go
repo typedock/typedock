@@ -1,6 +1,10 @@
 package auth
 
-import "slices"
+import (
+	"slices"
+	"sort"
+	"strings"
+)
 
 // Role hierarchy: admin > editor > author > contributor.
 var roleHierarchy = []string{"admin", "editor", "author", "contributor"}
@@ -16,11 +20,12 @@ func IsValidRole(role string) bool {
 }
 
 var permissions = map[string][]string{
-	// Site settings
+	// Site settings & audit
 	"settings:manage": {"admin"},
 	"modules:manage":  {"admin"},
 	"users:manage":    {"admin"},
 	"themes:manage":   {"admin"},
+	"audit:read":      {"admin"},
 
 	// Posts
 	"posts:read":       {"admin", "editor", "author", "contributor"},
@@ -65,6 +70,52 @@ var permissions = map[string][]string{
 	"role:editor":      {"admin", "editor"},
 	"role:author":      {"admin", "editor", "author"},
 	"role:contributor": {"admin", "editor", "author", "contributor"},
+}
+
+// ValidScopes returns all supported API key permission scopes sorted alphabetically
+// (excluding internal "role:*" shortcuts).
+func ValidScopes() []string {
+	out := make([]string, 0, len(permissions))
+	for perm := range permissions {
+		if strings.HasPrefix(perm, "role:") {
+			continue
+		}
+		out = append(out, perm)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// EffectiveScopes returns the sorted list of scopes effectively available to (u, k).
+// When k is non-nil, scopes are intersected with the API key's allowed scopes.
+func EffectiveScopes(u *User, k *APIKey) []string {
+	if u == nil {
+		return []string{}
+	}
+	all := ValidScopes()
+	out := make([]string, 0, len(all))
+	for _, sc := range all {
+		if !Can(u, sc) {
+			continue
+		}
+		if k != nil && !k.Allows(sc) {
+			continue
+		}
+		out = append(out, sc)
+	}
+	return out
+}
+
+// IsValidScope reports whether scope is a supported API key permission scope (or "*").
+func IsValidScope(scope string) bool {
+	if scope == "*" {
+		return true
+	}
+	if strings.HasPrefix(scope, "role:") {
+		return false
+	}
+	_, ok := permissions[scope]
+	return ok
 }
 
 // Can checks if the user has the given permission.

@@ -639,6 +639,22 @@ func allMigrations() []Migration {
 				`ALTER TABLE posts ADD COLUMN public_text TEXT NULL`,
 			},
 		},
+		{
+			Version: "20240001000031",
+			Name:    "AddServiceAccountsAndAPIKeyMetadata",
+			SQL: []string{
+				`ALTER TABLE users ADD COLUMN kind VARCHAR(20) NOT NULL DEFAULT 'human'`,
+				`ALTER TABLE api_keys ADD COLUMN purpose VARCHAR(255) NULL`,
+				`ALTER TABLE api_keys ADD COLUMN created_by VARCHAR(255) NULL`,
+			},
+		},
+		{
+			Version: "20240001000032",
+			Name:    "AddPostVersion",
+			SQL: []string{
+				`ALTER TABLE posts ADD COLUMN version INTEGER NOT NULL DEFAULT 1`,
+			},
+		},
 	}
 }
 

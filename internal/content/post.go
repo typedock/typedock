@@ -40,6 +40,7 @@ type Post struct {
 	Robots          string
 	HasReaderGate   bool
 	PublicText      string
+	Version         int
 	Categories      []*Category
 	Tags            []*Tag
 }
@@ -102,7 +103,13 @@ type PostInput struct {
 	ExternalID      string
 	ExternalURL     string
 	SaveRevision    bool
+	// ExpectedVersion enforces atomic optimistic locking in Update when > 0.
+	// If the persisted version differs, Update returns ErrVersionConflict without modifying follow-up tables.
+	ExpectedVersion int
 }
+
+// ErrVersionConflict indicates an optimistic-locking mismatch in PostService.Update.
+var ErrVersionConflict = errors.New("post version conflict")
 
 // DuplicateExternalRefError indicates that Create collided with an existing post/page
 // sharing the same (external_source, external_id) unique key.
@@ -160,7 +167,8 @@ const postSelectSQL = `
 	       COALESCE(sm.canonical_url, '') AS canonical_url,
 	       COALESCE(sm.robots, '') AS robots,
 	       COALESCE(p.has_reader_gate, 0) AS has_reader_gate,
-	       COALESCE(p.public_text, '') AS public_text
+	       COALESCE(p.public_text, '') AS public_text,
+	       COALESCE(p.version, 1) AS version
 	FROM posts p
 	LEFT JOIN users u ON u.id = p.author_id
 	LEFT JOIN seo_meta sm ON sm.target_type = p.post_type AND sm.target_id = p.id
@@ -184,7 +192,7 @@ func scanPost(scanner interface{ Scan(dest ...any) error }) (*Post, error) {
 		&parentID, &p.SortOrder, &tpl, &layout, &p.Locale,
 		&publishedAt, &scheduledAt, &p.CreatedAt, &p.UpdatedAt,
 		&ogImageID, &ogImageURL, &seoTitle, &metaDesc, &canonical, &robots,
-		&hasReaderGate, &publicText,
+		&hasReaderGate, &publicText, &p.Version,
 	)
 	if err != nil {
 		return nil, err
@@ -313,9 +321,9 @@ func (s *PostService) List(f PostFilter) ([]*Post, int, error) {
 		return nil, 0, err
 	}
 
-	orderBy := ` ORDER BY COALESCE(p.published_at, p.created_at) DESC, p.created_at DESC`
+	orderBy := ` ORDER BY COALESCE(p.published_at, p.created_at) DESC, p.created_at DESC, p.id ASC`
 	if f.PostType == "page" {
-		orderBy = ` ORDER BY p.sort_order ASC, p.title ASC, p.created_at DESC`
+		orderBy = ` ORDER BY p.sort_order ASC, p.title ASC, p.created_at DESC, p.id ASC`
 	}
 	limit := f.Limit
 	if limit <= 0 {
@@ -346,6 +354,29 @@ func (s *PostService) List(f PostFilter) ([]*Post, int, error) {
 	}
 	_ = s.hydrateTaxonomies(posts)
 	return posts, total, nil
+}
+
+// ListAll paginates deterministically through all posts matching f without a fixed row cap.
+func (s *PostService) ListAll(f PostFilter) ([]*Post, error) {
+	pageSize := f.Limit
+	if pageSize <= 0 {
+		pageSize = 500
+	}
+	f.Limit = pageSize
+	f.Offset = 0
+	var all []*Post
+	for {
+		batch, total, err := s.List(f)
+		if err != nil {
+			return nil, err
+		}
+		all = append(all, batch...)
+		if len(batch) == 0 || len(all) >= total {
+			break
+		}
+		f.Offset += len(batch)
+	}
+	return all, nil
 }
 
 func buildPostWhere(f PostFilter) (string, []any) {
@@ -567,19 +598,35 @@ func (s *PostService) Update(id string, in PostInput) (*Post, error) {
 	}
 	publicText := PlainTextFromPost(in.Body, in.BodyMarkdown)
 
-	_, err = s.db.Exec(`
+	updateArgs := []any{
+		slug, title, core.NullIfBlank(in.Body), core.NullIfBlank(in.BodyMarkdown), core.NullIfBlank(strings.TrimSpace(in.Excerpt)),
+		postType, status, core.NullIfBlank(parentID), in.SortOrder, core.NullIfBlank(in.Template), core.NullIfBlank(in.Layout),
+		core.NullIfBlank(publishedAt), core.NullIfBlank(in.ScheduledAt), now,
+		hasGateInt, core.NullIfBlank(publicText), id,
+	}
+	updateSQL := `
 		UPDATE posts SET
 			slug = ?, title = ?, body = ?, body_markdown = ?, excerpt = ?,
 			post_type = ?, status = ?, parent_id = ?, sort_order = ?, template = ?, layout = ?,
 			published_at = ?, scheduled_at = ?, updated_at = ?,
-			has_reader_gate = ?, public_text = ?
-		WHERE id = ?
-	`, slug, title, core.NullIfBlank(in.Body), core.NullIfBlank(in.BodyMarkdown), core.NullIfBlank(strings.TrimSpace(in.Excerpt)),
-		postType, status, core.NullIfBlank(parentID), in.SortOrder, core.NullIfBlank(in.Template), core.NullIfBlank(in.Layout),
-		core.NullIfBlank(publishedAt), core.NullIfBlank(in.ScheduledAt), now,
-		hasGateInt, core.NullIfBlank(publicText), id)
+			has_reader_gate = ?, public_text = ?, version = COALESCE(version, 1) + 1
+		WHERE id = ?`
+	if in.ExpectedVersion > 0 {
+		updateSQL += ` AND COALESCE(version, 1) = ?`
+		updateArgs = append(updateArgs, in.ExpectedVersion)
+	}
+	res, err := s.db.Exec(updateSQL, updateArgs...)
 	if err != nil {
 		return nil, err
+	}
+	if in.ExpectedVersion > 0 {
+		affected, affErr := res.RowsAffected()
+		if affErr != nil {
+			return nil, affErr
+		}
+		if affected == 0 {
+			return nil, ErrVersionConflict
+		}
 	}
 	if postType == "page" && slug != existing.Slug {
 		s.cascadeChildPageSlugs(id, existing.Slug, slug)
@@ -641,7 +688,7 @@ func (s *PostService) Autosave(id, title, body, excerpt, authorID string) error 
 	}
 	publicText := PlainTextFromPost(preparedBody, "")
 	now := core.NowUTC()
-	_, err = s.db.Exec(`UPDATE posts SET title = ?, body = ?, excerpt = ?, updated_at = ?, has_reader_gate = ?, public_text = ? WHERE id = ?`,
+	_, err = s.db.Exec(`UPDATE posts SET title = ?, body = ?, excerpt = ?, updated_at = ?, has_reader_gate = ?, public_text = ?, version = COALESCE(version, 1) + 1 WHERE id = ?`,
 		strings.TrimSpace(title), core.NullIfBlank(preparedBody), core.NullIfBlank(strings.TrimSpace(excerpt)), now, hasGateInt, core.NullIfBlank(publicText), id)
 	if err != nil {
 		return err
@@ -650,7 +697,7 @@ func (s *PostService) Autosave(id, title, body, excerpt, authorID string) error 
 }
 
 func (s *PostService) Trash(id string) error {
-	_, err := s.db.Exec(`UPDATE posts SET status = 'trash', updated_at = ? WHERE id = ?`, core.NowUTC(), id)
+	_, err := s.db.Exec(`UPDATE posts SET status = 'trash', updated_at = ?, version = COALESCE(version, 1) + 1 WHERE id = ?`, core.NowUTC(), id)
 	if err == nil {
 		s.notifyChange()
 	}
@@ -658,7 +705,7 @@ func (s *PostService) Trash(id string) error {
 }
 
 func (s *PostService) Restore(id string) error {
-	_, err := s.db.Exec(`UPDATE posts SET status = 'draft', updated_at = ? WHERE id = ?`, core.NowUTC(), id)
+	_, err := s.db.Exec(`UPDATE posts SET status = 'draft', updated_at = ?, version = COALESCE(version, 1) + 1 WHERE id = ?`, core.NowUTC(), id)
 	if err == nil {
 		s.notifyChange()
 	}
@@ -761,7 +808,7 @@ func (s *PostService) RestoreRevisionFiltered(postID, revID, authorID string, fi
 	publicText := PlainTextFromPost(preparedBody, rev.BodyMarkdown)
 	now := core.NowUTC()
 	_, err = s.db.Exec(`
-		UPDATE posts SET title = ?, body = ?, body_markdown = ?, updated_at = ?, has_reader_gate = ?, public_text = ? WHERE id = ?
+		UPDATE posts SET title = ?, body = ?, body_markdown = ?, updated_at = ?, has_reader_gate = ?, public_text = ?, version = COALESCE(version, 1) + 1 WHERE id = ?
 	`, rev.Title, core.NullIfBlank(preparedBody), core.NullIfBlank(rev.BodyMarkdown), now, hasGateInt, core.NullIfBlank(publicText), postID)
 	if err != nil {
 		return nil, err
@@ -847,7 +894,7 @@ func (s *PostService) PublishDueScheduled() (int64, error) {
 	now := core.NowUTC()
 	res, err := s.db.Exec(`
 		UPDATE posts
-		SET status = 'published', published_at = COALESCE(published_at, scheduled_at, ?), updated_at = ?
+		SET status = 'published', published_at = COALESCE(published_at, scheduled_at, ?), updated_at = ?, version = COALESCE(version, 1) + 1
 		WHERE status = 'scheduled' AND scheduled_at IS NOT NULL AND scheduled_at != '' AND REPLACE(scheduled_at, 'T', ' ') <= ?
 	`, now, now, now)
 	if err != nil {
@@ -1148,8 +1195,9 @@ func (s *PostService) cascadeChildPageSlugs(parentID, oldPrefix, newPrefix strin
 		leaf := parts[len(parts)-1]
 		nextSlug := s.ensureUniqueSlug(strings.Trim(newPrefix, "/")+"/"+leaf, "page", ch.id)
 		if nextSlug != ch.slug {
-			_, _ = s.db.Exec(`UPDATE posts SET slug = ?, updated_at = ? WHERE id = ?`, nextSlug, now, ch.id)
-			s.cascadeChildPageSlugs(ch.id, ch.slug, nextSlug)
+			if _, err := s.db.Exec(`UPDATE posts SET slug = ?, updated_at = ?, version = COALESCE(version, 1) + 1 WHERE id = ?`, nextSlug, now, ch.id); err == nil {
+				s.cascadeChildPageSlugs(ch.id, ch.slug, nextSlug)
+			}
 		}
 	}
 }
