@@ -13,6 +13,7 @@
             <li>Sitemap Index: <a href="{{ url('/sitemap.xml') }}" target="_blank" rel="noopener"><code>{{ url('/sitemap.xml') }}</code></a></li>
             <li>RSS 2.0 Feed: <a href="{{ url('/feed') }}" target="_blank" rel="noopener"><code>{{ url('/feed') }}</code></a></li>
             <li>robots.txt: <a href="{{ url('/robots.txt') }}" target="_blank" rel="noopener"><code>{{ url('/robots.txt') }}</code></a></li>
+            <li>llms.txt: <a href="{{ url('/llms.txt') }}" target="_blank" rel="noopener"><code>{{ url('/llms.txt') }}</code></a></li>
         </ul>
     </div>
 </div>
@@ -50,6 +51,11 @@
             <div class="form-group mb-4">
                 <label class="form-label" for="robots_txt">Custom robots.txt (optional, overrides default)</label>
                 <textarea id="robots_txt" name="robots_txt" rows="5" class="form-input" placeholder="User-agent: *&#10;Allow: /">{{ seo_robots_txt }}</textarea>
+            </div>
+
+            <div class="form-group mb-4">
+                <label class="form-label" for="llms_txt">Custom llms.txt (optional, overrides auto-generated output)</label>
+                <textarea id="llms_txt" name="llms_txt" rows="6" class="form-input" placeholder="# Site Name&#10;&#10;&gt; Short site summary">{{ seo_llms_txt }}</textarea>
             </div>
 
             <button type="submit" class="btn btn-primary">Save SEO Settings</button>

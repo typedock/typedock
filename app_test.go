@@ -220,6 +220,85 @@ func TestInstallPublishAndThemeSwitchE2E(t *testing.T) {
 	if !strings.Contains(string(defaultHome), "/sub/themes/default/assets/css/style.css?v=") {
 		t.Errorf("expected default theme CSS after activation")
 	}
+	if !strings.Contains(string(defaultHome), "<title>TypeDock Site</title>") {
+		t.Errorf("expected default theme home <title> to be site name without Posts prefix, got:\n%s", string(defaultHome)[:min(len(defaultHome), 800)])
+	}
+	if !strings.Contains(string(defaultHome), `property="og:title" content="TypeDock Site"`) {
+		t.Errorf("expected home og:title to be site name without Posts prefix")
+	}
+
+	// Posts archive still keeps archive label in <title>
+	postsResp, err := client.Get(base + "/posts")
+	if err != nil || postsResp.StatusCode != 200 {
+		t.Fatalf("GET /posts: status=%v err=%v", postsResp.StatusCode, err)
+	}
+	postsArchiveHTML, err := io.ReadAll(postsResp.Body)
+	if closeErr := postsResp.Body.Close(); closeErr != nil {
+		t.Fatalf("close /posts body: %v", closeErr)
+	}
+	if err != nil {
+		t.Fatalf("read /posts body: %v", err)
+	}
+	if !strings.Contains(string(postsArchiveHTML), "<title>Posts - TypeDock Site</title>") {
+		t.Errorf("expected /posts archive <title> to include Posts label")
+	}
+
+	// llms.txt auto-generated & custom override via SEO settings
+	llmsResp, err := client.Get(base + "/llms.txt")
+	if err != nil || llmsResp.StatusCode != 200 {
+		t.Fatalf("GET /llms.txt: status=%v err=%v", llmsResp.StatusCode, err)
+	}
+	llmsBody, err := io.ReadAll(llmsResp.Body)
+	if closeErr := llmsResp.Body.Close(); closeErr != nil {
+		t.Fatalf("close /llms.txt body: %v", closeErr)
+	}
+	if err != nil {
+		t.Fatalf("read /llms.txt body: %v", err)
+	}
+	if !strings.Contains(string(llmsBody), "# TypeDock Site") || !strings.Contains(string(llmsBody), "/sub/posts/hello-from-go.md") {
+		t.Errorf("unexpected auto-generated /llms.txt:\n%s", string(llmsBody))
+	}
+
+	seoPageResp, err := client.Get(base + "/admin/settings/seo")
+	if err != nil || seoPageResp.StatusCode != 200 {
+		t.Fatalf("GET /admin/settings/seo: status=%v err=%v", seoPageResp.StatusCode, err)
+	}
+	seoPageHTML, err := io.ReadAll(seoPageResp.Body)
+	if closeErr := seoPageResp.Body.Close(); closeErr != nil {
+		t.Fatalf("close /admin/settings/seo body: %v", closeErr)
+	}
+	if err != nil {
+		t.Fatalf("read /admin/settings/seo body: %v", err)
+	}
+	if !strings.Contains(string(seoPageHTML), "/sub/llms.txt") {
+		t.Errorf("expected /llms.txt link on SEO settings page")
+	}
+	seoCSRF := extractCSRF(t, string(seoPageHTML))
+	seoSaveResp, err := client.PostForm(base+"/admin/settings/seo", url.Values{
+		"_csrf_token":    {seoCSRF},
+		"default_robots": {"index, follow"},
+		"llms_txt":       {"# Custom E2E LLMs"},
+	})
+	if err != nil || seoSaveResp.StatusCode != 200 {
+		t.Fatalf("POST /admin/settings/seo: status=%v err=%v", seoSaveResp.StatusCode, err)
+	}
+	if closeErr := seoSaveResp.Body.Close(); closeErr != nil {
+		t.Fatalf("close SEO save body: %v", closeErr)
+	}
+	llmsCustomResp, err := client.Get(base + "/llms.txt")
+	if err != nil || llmsCustomResp.StatusCode != 200 {
+		t.Fatalf("GET custom /llms.txt: status=%v err=%v", llmsCustomResp.StatusCode, err)
+	}
+	llmsCustomBody, err := io.ReadAll(llmsCustomResp.Body)
+	if closeErr := llmsCustomResp.Body.Close(); closeErr != nil {
+		t.Fatalf("close custom /llms.txt body: %v", closeErr)
+	}
+	if err != nil {
+		t.Fatalf("read custom /llms.txt body: %v", err)
+	}
+	if string(llmsCustomBody) != "# Custom E2E LLMs\n" {
+		t.Errorf("expected custom /llms.txt override, got %q", string(llmsCustomBody))
+	}
 
 	// 8. oEmbed API (YouTube)
 	resp, err = client.Get(base + "/admin/api/oembed?url=" + url.QueryEscape("https://www.youtube.com/watch?v=dQw4w9WgXcQ"))

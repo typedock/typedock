@@ -37,7 +37,7 @@ func TestSlugifyPathAndReservedRootSlugs(t *testing.T) {
 	if got := SlugifyPath("legal/privacy", "page"); got != "legal/privacy" {
 		t.Fatalf("SlugifyPath unexpected: %q", got)
 	}
-	if !IsReservedRootSlug("admin") || !IsReservedRootSlug("admin/sub") || !IsReservedRootSlug("/api/v1") {
+	if !IsReservedRootSlug("admin") || !IsReservedRootSlug("admin/sub") || !IsReservedRootSlug("/api/v1") || !IsReservedRootSlug("llms.txt") {
 		t.Fatal("expected reserved root slugs to be detected")
 	}
 	if IsReservedRootSlug("guide") || IsReservedRootSlug("company/about") {
@@ -52,7 +52,8 @@ func TestPostAndCategoryPublicPaths(t *testing.T) {
 		Categories: []*Category{{Slug: "guide", Name: "Guide"}},
 	}
 	postNoCat := &Post{PostType: "post", Slug: "hello"}
-	page := &Post{PostType: "page", Slug: "company/about"}
+	page := &Post{ID: "pg-1", PostType: "page", Slug: "company/about"}
+	homePage := &Post{ID: "pg-home", PostType: "page", Slug: "home"}
 
 	archiveInfo := SiteInfo{PostsArchiveSlug: "blog", PostPermalinkMode: PermalinkModeArchive}
 	if got := PostPublicPath(postWithCat, archiveInfo); got != "/blog/install-go" {
@@ -63,6 +64,17 @@ func TestPostAndCategoryPublicPaths(t *testing.T) {
 	}
 	if got := PostPublicPath(page, archiveInfo); got != "/company/about" {
 		t.Fatalf("page URL = %q", got)
+	}
+	if got := PostPublicPath(homePage, archiveInfo); got != "/home" {
+		t.Fatalf("non-static-home page URL = %q", got)
+	}
+
+	homePageInfo := SiteInfo{PostsArchiveSlug: "blog", PostPermalinkMode: PermalinkModeArchive, HomeMode: "page", HomePageID: "pg-home"}
+	if got := PostPublicPath(homePage, homePageInfo); got != "/" {
+		t.Fatalf("static home page URL = %q, want /", got)
+	}
+	if got := PostPublicPath(page, homePageInfo); got != "/company/about" {
+		t.Fatalf("non-home page URL in static home mode = %q", got)
 	}
 
 	catInfo := SiteInfo{PostsArchiveSlug: "blog", PostPermalinkMode: PermalinkModeCategory}

@@ -22,6 +22,8 @@ type RenderContext struct {
 	BasePath          string
 	PostsArchiveSlug  string
 	PostPermalinkMode string
+	HomeMode          string
+	HomePageID        string
 	CurrentPath       string
 	Query             string
 	Request           *http.Request
@@ -82,6 +84,8 @@ func (rc *RenderContext) AbsoluteURL(p string) string {
 func (rc *RenderContext) PostPath(p *content.Post) string {
 	archiveSlug := "posts"
 	mode := content.PermalinkModeArchive
+	homeMode := ""
+	homePageID := ""
 	if rc != nil {
 		if rc.PostsArchiveSlug != "" {
 			archiveSlug = rc.PostsArchiveSlug
@@ -89,10 +93,14 @@ func (rc *RenderContext) PostPath(p *content.Post) string {
 		if rc.PostPermalinkMode != "" {
 			mode = rc.PostPermalinkMode
 		}
+		homeMode = rc.HomeMode
+		homePageID = rc.HomePageID
 	}
 	return content.PostPublicPath(p, content.SiteInfo{
 		PostsArchiveSlug:  archiveSlug,
 		PostPermalinkMode: mode,
+		HomeMode:          homeMode,
+		HomePageID:        homePageID,
 	})
 }
 
