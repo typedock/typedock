@@ -162,14 +162,53 @@ func (h *Handler) handleCatchAll(w http.ResponseWriter, r *http.Request) {
 	h.render404(w, r)
 }
 
+func isStaticHomePage(p *content.Post, info content.SiteInfo) bool {
+	return p != nil && info.HomeMode == "page" && info.HomePageID != "" && p.ID == info.HomePageID
+}
+
+func (h *Handler) renderStaticHomePage(w http.ResponseWriter, r *http.Request, homePage *content.Post, isPreview bool) {
+	rc := h.newRenderContext(r, "home", homePage, nil)
+	if h.applyReaderGate(w, r, homePage, rc, isPreview) {
+		return
+	}
+	layout := "page.html"
+	if strings.TrimSpace(homePage.Template) != "" {
+		if custom := h.Engine.ResolveLayout("page", homePage.Template); custom != "page.html" {
+			layout = custom
+		} else if h.Engine.HasLayout("home.html") {
+			layout = "home.html"
+		}
+	} else if h.Engine.HasLayout("home.html") {
+		layout = "home.html"
+	}
+	h.renderLayout(w, r, layout, map[string]any{
+		"body_class":   "home page",
+		"page":         h.buildPostView(homePage, rc),
+		"preview_mode": isPreview,
+	}, rc, http.StatusOK)
+}
+
 func (h *Handler) tryServeStaticPage(w http.ResponseWriter, r *http.Request, p string) bool {
+	siteInfo := h.Site.Info()
 	pagePost, err := h.Posts.GetBySlug(p, "page", true)
 	if err == nil && pagePost != nil {
+		if isStaticHomePage(pagePost, siteInfo) {
+			if pu := h.previewUser(r); pu != nil && auth.CanEditContent(pu, pagePost.PostType, pagePost.AuthorID) {
+				h.renderStaticHomePage(w, r, pagePost, true)
+				return true
+			}
+			http.Redirect(w, r, core.URL(r.Context(), "/"), http.StatusMovedPermanently)
+			return true
+		}
 		h.renderSinglePage(w, r, pagePost, false)
 		return true
 	}
 	if pu := h.previewUser(r); pu != nil {
 		if cand, cerr := h.Posts.GetBySlug(p, "page", false); cerr == nil && cand != nil && auth.CanEditContent(pu, cand.PostType, cand.AuthorID) {
+			if isStaticHomePage(cand, siteInfo) {
+				h.renderStaticHomePage(w, r, cand, true)
+				return true
+			}
 			h.renderSinglePage(w, r, cand, true)
 			return true
 		}
@@ -198,26 +237,19 @@ func (h *Handler) renderHome(w http.ResponseWriter, r *http.Request, pageNum int
 
 	// Static page home mode
 	if siteInfo.HomeMode == "page" && siteInfo.HomePageID != "" && pageNum == 1 {
-		if homePage, err := h.Posts.GetByID(siteInfo.HomePageID); err == nil && homePage != nil && homePage.Status == "published" {
-			rc.Post = homePage
-			if h.applyReaderGate(w, r, homePage, rc, false) {
+		if homePage, err := h.Posts.GetByID(siteInfo.HomePageID); err == nil && homePage != nil {
+			if homePage.Status == "published" {
+				isPreview := false
+				if pu := h.previewUser(r); pu != nil && auth.CanEditContent(pu, homePage.PostType, homePage.AuthorID) {
+					isPreview = true
+				}
+				h.renderStaticHomePage(w, r, homePage, isPreview)
 				return
 			}
-			layout := "page.html"
-			if strings.TrimSpace(homePage.Template) != "" {
-				if custom := h.Engine.ResolveLayout("page", homePage.Template); custom != "page.html" {
-					layout = custom
-				} else if h.Engine.HasLayout("home.html") {
-					layout = "home.html"
-				}
-			} else if h.Engine.HasLayout("home.html") {
-				layout = "home.html"
+			if pu := h.previewUser(r); pu != nil && auth.CanEditContent(pu, homePage.PostType, homePage.AuthorID) {
+				h.renderStaticHomePage(w, r, homePage, true)
+				return
 			}
-			h.renderLayout(w, r, layout, map[string]any{
-				"body_class": "home page",
-				"page":       h.buildPostView(homePage, rc),
-			}, rc, http.StatusOK)
-			return
 		}
 	}
 
@@ -240,7 +272,6 @@ func (h *Handler) renderHome(w http.ResponseWriter, r *http.Request, pageNum int
 	}
 	h.renderLayout(w, r, layout, map[string]any{
 		"body_class":          "home archive",
-		"archive_title":       siteInfo.PostsArchiveLabel,
 		"archive_description": siteInfo.Description,
 		"posts":               h.buildPostViews(posts, rc),
 		"pagination":          buildPagination(pageNum, perPage, total, rc.URL("/page/"), rc.URL("/")),
@@ -384,9 +415,12 @@ func (h *Handler) renderSinglePage(w http.ResponseWriter, r *http.Request, pageP
 		{"label": "Home", "url": rc.URL("/")},
 	}
 	for _, anc := range ancestors {
+		if rc.PostPath(anc) == "/" {
+			continue
+		}
 		crumbs = append(crumbs, map[string]any{
 			"label": anc.Title,
-			"url":   rc.URL("/" + content.EncodeSlugPath(anc.Slug)),
+			"url":   rc.PostURL(anc),
 		})
 	}
 	crumbs = append(crumbs, map[string]any{"label": pagePost.Title, "url": ""})
@@ -591,6 +625,8 @@ func (h *Handler) newRenderContext(r *http.Request, pageType string, post *conte
 		BasePath:          core.BasePath(r.Context()),
 		PostsArchiveSlug:  siteInfo.PostsArchiveSlug,
 		PostPermalinkMode: siteInfo.PostPermalinkMode,
+		HomeMode:          siteInfo.HomeMode,
+		HomePageID:        siteInfo.HomePageID,
 		CurrentPath:       r.URL.Path,
 		Query:             strings.TrimSpace(r.URL.Query().Get("q")),
 		Request:           r,

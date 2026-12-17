@@ -11,6 +11,11 @@ function escapeHtml(str) {
 
 const HIDDEN_SUMMARY_KEYS = new Set(['passcode', 'passcode_hash', 'passcode_ver', 'clear_passcode'])
 
+function cloneParamsObject(params) {
+  if (!params || typeof params !== 'object' || Array.isArray(params)) return {}
+  return { ...params }
+}
+
 function summarizeParams(params) {
   const obj = params || {}
   const parts = []
@@ -68,8 +73,22 @@ export const ComponentBlock = Node.create({
 
   addAttributes() {
     return {
-      component: { default: '' },
-      params: { default: {} },
+      component: {
+        default: '',
+        parseHTML: (el) => el.getAttribute('data-component') || '',
+      },
+      params: {
+        default: {},
+        parseHTML: (el) => {
+          const raw = el.getAttribute('data-params')
+          if (!raw) return {}
+          try {
+            return cloneParamsObject(JSON.parse(raw))
+          } catch (_) {
+            return {}
+          }
+        },
+      },
     }
   },
 
@@ -95,7 +114,7 @@ export const ComponentBlock = Node.create({
           chain()
             .insertContent({
               type: 'componentBlock',
-              attrs: { component, params },
+              attrs: { component, params: cloneParamsObject(params) },
             })
             .run(),
     }
@@ -107,7 +126,7 @@ export const ComponentBlock = Node.create({
       dom.className = 'component-block'
       dom.contentEditable = 'false'
 
-      const def = window.typedockComponentDefs?.[node.attrs.component]
+      let currentNode = node
 
       const render = (attrs) => {
         const d = window.typedockComponentDefs?.[attrs.component]
@@ -122,21 +141,41 @@ export const ComponentBlock = Node.create({
             </div>
           </div>
         `
-        dom.querySelector('.component-edit').addEventListener('click', () => {
-          openComponentParamsModal(attrs.component, attrs.params, (newParams) => {
+        dom.querySelector('.component-edit').addEventListener('click', (e) => {
+          e.preventDefault()
+          e.stopPropagation()
+          openComponentParamsModal(currentNode.attrs.component, currentNode.attrs.params, (newParams) => {
             if (typeof getPos !== 'function') return
-            editor.chain().focus().updateAttributes('componentBlock', { params: newParams }).run()
+            const pos = getPos()
+            if (typeof pos !== 'number') return
+            editor
+              .chain()
+              .focus()
+              .command(({ tr, state }) => {
+                const target = state.doc.nodeAt(pos)
+                if (!target || target.type.name !== 'componentBlock') return false
+                tr.setNodeMarkup(pos, undefined, {
+                  ...target.attrs,
+                  params: cloneParamsObject(newParams),
+                })
+                return true
+              })
+              .run()
           })
         })
-        dom.querySelector('.component-delete').addEventListener('click', () => {
+        dom.querySelector('.component-delete').addEventListener('click', (e) => {
+          e.preventDefault()
+          e.stopPropagation()
           if (typeof getPos !== 'function') return
           const pos = getPos()
-          editor.chain().focus().deleteRange({ from: pos, to: pos + node.nodeSize }).run()
+          if (typeof pos !== 'number') return
+          const target = editor.state.doc.nodeAt(pos)
+          if (!target || target.type.name !== 'componentBlock') return
+          editor.chain().focus().deleteRange({ from: pos, to: pos + target.nodeSize }).run()
         })
       }
 
-      render(node.attrs)
-      void def
+      render(currentNode.attrs)
 
       return {
         dom,
@@ -144,6 +183,7 @@ export const ComponentBlock = Node.create({
         ignoreMutation: () => true,
         update: (updatedNode) => {
           if (updatedNode.type.name !== 'componentBlock') return false
+          currentNode = updatedNode
           render(updatedNode.attrs)
           return true
         },
@@ -203,14 +243,22 @@ export function openComponentParamsModal(componentType, currentParams, onSave) {
       fields += `<label class="form-group"><span>${label}</span>
         <input type="password" name="${escapeHtml(p.name)}" value="" autocomplete="new-password" placeholder="${escapeHtml(ph)}">${hint}</label>`
     } else if (p.type === 'select') {
-      const opts = normalizeOptions(p.options)
+      const normalizedOpts = normalizeOptions(p.options)
+      const valStr = String(val)
+      let matched = false
+      let opts = normalizedOpts
         .map((o) => {
           const v = typeof o === 'object' ? o.value : o
           const lbl = typeof o === 'object' ? o.label : o
-          const sel = String(v) === String(val) ? 'selected' : ''
+          const isSel = String(v) === valStr
+          if (isSel) matched = true
+          const sel = isSel ? 'selected' : ''
           return `<option value="${escapeHtml(v)}" ${sel}>${escapeHtml(lbl)}</option>`
         })
         .join('')
+      if (!matched && valStr !== '') {
+        opts += `<option value="${escapeHtml(valStr)}" selected>${escapeHtml(valStr)}</option>`
+      }
       fields += `<label class="form-group"><span>${label}</span>
         <select name="${escapeHtml(p.name)}">${opts}</select>${hint}</label>`
     } else if (p.type === 'textarea') {
@@ -242,7 +290,7 @@ export function openComponentParamsModal(componentType, currentParams, onSave) {
   modal.querySelector('[data-action="cancel"]').addEventListener('click', close)
   modal.querySelector('[data-action="save"]').addEventListener('click', () => {
     const form = modal.querySelector('form')
-    const out = {}
+    const out = cloneParamsObject(currentParams)
     for (const p of params) {
       if (p.type === 'multiselect') {
         const items = form.querySelectorAll(`input[data-multiselect-item="${CSS.escape(p.name)}"]:checked`)
@@ -257,7 +305,10 @@ export function openComponentParamsModal(componentType, currentParams, onSave) {
         out[p.name] = Number.isFinite(n) ? n : null
       } else out[p.name] = el.value
     }
-    if (!out.clear_passcode) {
+    if (out.clear_passcode) {
+      delete out.passcode_hash
+      delete out.passcode_ver
+    } else {
       if (currentParams?.passcode_hash) out.passcode_hash = currentParams.passcode_hash
       if (currentParams?.passcode_ver) out.passcode_ver = currentParams.passcode_ver
     }

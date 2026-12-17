@@ -85,6 +85,7 @@ func TestMountPathNormalizationAndValidation(t *testing.T) {
 		"/posts/extra",
 		"/sitemap-sources.xml",
 		"/robots.txt",
+		"/llms.txt",
 		"/healthz",
 		"/e",
 		"/embeds",

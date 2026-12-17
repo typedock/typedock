@@ -33,6 +33,7 @@ var reservedRootSlugs = map[string]bool{
 	"page":                   true,
 	"feed":                   true,
 	"robots.txt":             true,
+	"llms.txt":               true,
 	"sitemap.xml":            true,
 	"sitemap-posts.xml":      true,
 	"sitemap-pages.xml":      true,
@@ -76,6 +77,9 @@ func PostPublicPath(p *Post, info SiteInfo) string {
 		return "/"
 	}
 	if p.PostType == "page" {
+		if info.HomeMode == "page" && info.HomePageID != "" && p.ID == info.HomePageID {
+			return "/"
+		}
 		return "/" + EncodeSlugPath(p.Slug)
 	}
 	if NormalizePermalinkMode(info.PostPermalinkMode) == PermalinkModeCategory && len(p.Categories) > 0 && p.Categories[0] != nil && p.Categories[0].Slug != "" {
