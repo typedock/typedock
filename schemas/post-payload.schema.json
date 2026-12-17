@@ -1,0 +1,44 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://typedock.com/schemas/post-payload.schema.json",
+  "title": "TypeDock Post/Page API Payload",
+  "description": "Request body schema for POST/PUT/PATCH /api/v1/posts and /api/v1/pages.",
+  "type": "object",
+  "properties": {
+    "$schema": { "type": "string" },
+    "title": { "type": "string", "minLength": 1 },
+    "slug": { "type": "string" },
+    "body": { "type": "string", "description": "Tiptap 3 JSON AST serialized as a string." },
+    "body_html": { "type": "string" },
+    "body_markdown": { "type": "string" },
+    "excerpt": { "type": "string" },
+    "parent_id": { "type": "string", "description": "Pages only: parent page ID." },
+    "parent_slug": { "type": "string", "description": "Pages only: parent page slug (resolved to parent_id)." },
+    "sort_order": { "type": "integer" },
+    "template": { "type": "string" },
+    "layout": { "type": "string" },
+    "status": {
+      "type": "string",
+      "enum": ["draft", "published", "scheduled", "trash"]
+    },
+    "published_at": { "type": "string", "format": "date-time" },
+    "scheduled_at": { "type": "string", "format": "date-time" },
+    "category_ids": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "tag_ids": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "og_image_id": { "type": "string" },
+    "seo_title": { "type": "string" },
+    "meta_description": { "type": "string" },
+    "canonical_url": { "type": "string" },
+    "robots": { "type": "string" },
+    "external_source": { "type": "string", "description": "Optional namespace for external_id upsert." },
+    "external_id": { "type": "string", "description": "Client-owned stable ID enabling idempotent POST upsert." },
+    "external_url": { "type": "string" }
+  },
+  "additionalProperties": false
+}

@@ -1,0 +1,243 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://typedock.com/schemas/site-state.schema.json",
+  "title": "TypeDock Declarative Site State (typedock/v1)",
+  "description": "JSON document consumed by `typedock -cli apply -file <path>` and produced by `typedock -cli export-state`. Omitted top-level sections are left untouched; deletions only occur in sections where `prune: true` is explicitly set. Secret values must use `${env:VAR_NAME}` references (resolved CLI-side only and masked on export).",
+  "type": "object",
+  "required": ["apiVersion"],
+  "properties": {
+    "$schema": { "type": "string" },
+    "apiVersion": {
+      "type": "string",
+      "const": "typedock/v1"
+    },
+    "site": {
+      "type": "object",
+      "properties": {
+        "name": { "type": "string" },
+        "description": { "type": "string" },
+        "language": { "type": "string" },
+        "admin_locale": { "type": "string" },
+        "timezone": { "type": "string" },
+        "home_mode": { "type": "string", "enum": ["archive", "page"] },
+        "home_page_slug": { "type": "string", "description": "Slug of the static page to use when home_mode is 'page'." },
+        "posts_archive_slug": { "type": "string" },
+        "posts_archive_label": { "type": "string" },
+        "post_permalink_mode": { "type": "string", "enum": ["archive", "category"] },
+        "posts_per_page": { "type": "integer", "minimum": 1, "maximum": 100 },
+        "embed_allowed_hosts": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "seo": {
+          "type": "object",
+          "properties": {
+            "default_robots": { "type": "string" },
+            "robots_disallow_all": { "type": "boolean" },
+            "twitter_handle": { "type": "string" },
+            "default_og_image": { "type": "string" },
+            "llms_txt": { "type": "string" }
+          },
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
+    },
+    "theme": {
+      "type": "object",
+      "properties": {
+        "slug": { "type": "string", "minLength": 1 },
+        "settings": {
+          "type": "object",
+          "description": "Nested map of theme setting group -> field -> value.",
+          "additionalProperties": {
+            "type": "object"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "plugins": {
+      "type": "object",
+      "description": "Map of plugin slug -> enabled state and optional settings.",
+      "additionalProperties": {
+        "type": "object",
+        "properties": {
+          "enabled": { "type": "boolean" },
+          "settings": {
+            "type": "object",
+            "description": "Optional plugin option values (use `${env:VAR}` for secrets)."
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    "taxonomies": {
+      "type": "object",
+      "properties": {
+        "prune": { "type": "boolean", "default": false },
+        "categories": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["name", "slug"],
+            "properties": {
+              "name": { "type": "string", "minLength": 1 },
+              "slug": { "type": "string", "minLength": 1 },
+              "description": { "type": "string" },
+              "parent_slug": { "type": "string" },
+              "sort_order": { "type": "integer" }
+            },
+            "additionalProperties": false
+          }
+        },
+        "tags": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["name", "slug"],
+            "properties": {
+              "name": { "type": "string", "minLength": 1 },
+              "slug": { "type": "string", "minLength": 1 }
+            },
+            "additionalProperties": false
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "pages": {
+      "type": "object",
+      "properties": {
+        "prune": { "type": "boolean", "default": false },
+        "items": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/ContentItem" }
+        }
+      },
+      "additionalProperties": false
+    },
+    "posts": {
+      "type": "object",
+      "properties": {
+        "prune": { "type": "boolean", "default": false },
+        "items": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/ContentItem" }
+        }
+      },
+      "additionalProperties": false
+    },
+    "menus": {
+      "type": "object",
+      "description": "Map of menu location slug (e.g. 'header', 'footer') to menu definition.",
+      "additionalProperties": {
+        "type": "object",
+        "properties": {
+          "name": { "type": "string" },
+          "prune": { "type": "boolean", "default": false },
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["label"],
+              "properties": {
+                "label": { "type": "string", "minLength": 1 },
+                "page": { "type": "string", "description": "Target page slug (resolved to page ID)." },
+                "url": { "type": "string", "description": "Explicit URL when not referencing a page." },
+                "target": { "type": "string", "enum": ["_self", "_blank"] }
+              },
+              "additionalProperties": false
+            }
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    "slots": {
+      "type": "object",
+      "description": "Map of slot name (e.g. 'sidebar', 'after_content', 'footer') to ordered component placements.",
+      "additionalProperties": {
+        "type": "object",
+        "properties": {
+          "prune": { "type": "boolean", "default": false },
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["component"],
+              "properties": {
+                "component": { "type": "string", "minLength": 1 },
+                "params": { "type": "object" },
+                "enabled": { "type": "boolean", "default": true }
+              },
+              "additionalProperties": false
+            }
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    "external_sources": {
+      "type": "object",
+      "properties": {
+        "prune": { "type": "boolean", "default": false },
+        "items": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["slug", "name", "provider"],
+            "properties": {
+              "slug": { "type": "string", "minLength": 1 },
+              "name": { "type": "string", "minLength": 1 },
+              "description": { "type": "string" },
+              "provider": { "type": "string", "minLength": 1 },
+              "status": { "type": "string", "enum": ["active", "inactive", "disabled"] },
+              "scale_mode": { "type": "string", "enum": ["collection", "query"] },
+              "expose_pages": { "type": "boolean" },
+              "mount_path": { "type": "string" },
+              "cache_ttl_seconds": { "type": "integer", "minimum": 0 },
+              "config": { "type": "object" },
+              "field_mapping": { "type": "object" },
+              "detail_template": { "type": "string" },
+              "credentials": {
+                "type": "object",
+                "description": "Secret credentials using `${env:VAR_NAME}` references only.",
+                "additionalProperties": { "type": "string" }
+              }
+            },
+            "additionalProperties": false
+          }
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  "$defs": {
+    "ContentItem": {
+      "type": "object",
+      "required": ["external_id", "title"],
+      "properties": {
+        "external_id": { "type": "string", "minLength": 1 },
+        "slug": { "type": "string" },
+        "title": { "type": "string", "minLength": 1 },
+        "status": { "type": "string", "enum": ["draft", "published", "scheduled"] },
+        "body": { "type": "string", "description": "Tiptap JSON string." },
+        "body_markdown": { "type": "string" },
+        "body_markdown_file": { "type": "string", "description": "Relative path to a Markdown file (CLI-only)." },
+        "excerpt": { "type": "string" },
+        "parent_slug": { "type": "string" },
+        "sort_order": { "type": "integer" },
+        "template": { "type": "string" },
+        "categories": { "type": "array", "items": { "type": "string" }, "description": "Category slugs." },
+        "tags": { "type": "array", "items": { "type": "string" }, "description": "Tag slugs." },
+        "seo_title": { "type": "string" },
+        "meta_description": { "type": "string" },
+        "canonical_url": { "type": "string" },
+        "robots": { "type": "string" }
+      },
+      "additionalProperties": false
+    }
+  },
+  "additionalProperties": false
+}

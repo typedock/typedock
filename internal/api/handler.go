@@ -64,6 +64,7 @@ func (h *Handler) Register(mux *http.ServeMux) {
 	// /api/v1/manifest exposes CMS version, theme, templates, components, and embed hosts;
 	// require a valid Bearer API key (or authenticated admin session) so automated scanners cannot fingerprint it.
 	mux.HandleFunc("GET /api/v1/manifest", h.withAPIKeyOrSession(h.handleManifest))
+	mux.HandleFunc("GET /api/v1/openapi.json", h.withAPIKeyOrSession(h.handleOpenAPI))
 
 	// Posts
 	mux.HandleFunc("GET /api/v1/posts", h.withAPIKey("posts:read", func(w http.ResponseWriter, r *http.Request, u *auth.User, k *auth.APIKey) {
@@ -166,6 +167,7 @@ func (h *Handler) handleRoot(w http.ResponseWriter, r *http.Request) {
 		"version": "v1",
 		"endpoints": map[string]string{
 			"manifest":     core.URL(r.Context(), "/api/v1/manifest"),
+			"openapi":      core.URL(r.Context(), "/api/v1/openapi.json"),
 			"posts":        core.URL(r.Context(), "/api/v1/posts"),
 			"pages":        core.URL(r.Context(), "/api/v1/pages"),
 			"categories":   core.URL(r.Context(), "/api/v1/categories"),
@@ -232,6 +234,7 @@ func (h *Handler) handleManifest(w http.ResponseWriter, r *http.Request) {
 			"post_templates":      postTemplates,
 			"embed_allowed_hosts": embedHosts,
 			"endpoints": map[string]string{
+				"openapi":      core.URL(r.Context(), "/api/v1/openapi.json"),
 				"posts":        core.URL(r.Context(), "/api/v1/posts"),
 				"pages":        core.URL(r.Context(), "/api/v1/pages"),
 				"categories":   core.URL(r.Context(), "/api/v1/categories"),
@@ -1031,7 +1034,7 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 }
 
 func writeJSONError(w http.ResponseWriter, status int, msg string) {
-	writeJSON(w, status, map[string]any{"error": msg})
+	writeJSON(w, status, classifyAPIError(status, msg))
 }
 
 func strVal(p *string) string {
