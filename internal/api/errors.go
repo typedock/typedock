@@ -15,19 +15,6 @@ type APIError struct {
 	Retryable bool   `json:"retryable"`
 }
 
-func writeStructuredError(w http.ResponseWriter, status int, code, field, msg, hint string, retryable bool) {
-	if code == "" {
-		code = defaultErrorCode(status)
-	}
-	writeJSON(w, status, APIError{
-		Error:     msg,
-		Code:      code,
-		Field:     field,
-		Hint:      hint,
-		Retryable: retryable,
-	})
-}
-
 func classifyAPIError(status int, msg string) APIError {
 	lower := strings.ToLower(strings.TrimSpace(msg))
 	ae := APIError{
