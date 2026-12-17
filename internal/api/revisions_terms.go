@@ -114,6 +114,7 @@ func (h *Handler) handleCategoryPatch(w http.ResponseWriter, r *http.Request, u 
 		h.writeInternalError(w, http.StatusInternalServerError, "failed to reload category", err)
 		return
 	}
+	h.recordAudit(u, k, "category", id, "update", map[string]any{"name": name, "slug": slug})
 	writeJSON(w, http.StatusOK, map[string]any{"data": updated})
 }
 
@@ -161,6 +162,7 @@ func (h *Handler) handleTagPatch(w http.ResponseWriter, r *http.Request, u *auth
 		h.writeInternalError(w, http.StatusInternalServerError, "failed to reload tag", err)
 		return
 	}
+	h.recordAudit(u, k, "tag", id, "update", map[string]any{"name": name, "slug": slug})
 	writeJSON(w, http.StatusOK, map[string]any{"data": updated})
 }
 
@@ -237,6 +239,10 @@ func (h *Handler) handleContentRevisionRestore(w http.ResponseWriter, r *http.Re
 	if err != nil {
 		h.writeInternalError(w, http.StatusBadRequest, "failed to restore revision", err)
 		return
+	}
+	if restored != nil {
+		w.Header().Set("ETag", formatPostETag(restored.Version))
+		h.recordAudit(u, k, postType, id, "restore_revision", map[string]any{"revision_id": revID, "version": restored.Version})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"data":                 restored,

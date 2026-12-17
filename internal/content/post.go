@@ -40,6 +40,7 @@ type Post struct {
 	Robots          string
 	HasReaderGate   bool
 	PublicText      string
+	Version         int
 	Categories      []*Category
 	Tags            []*Tag
 }
@@ -160,7 +161,8 @@ const postSelectSQL = `
 	       COALESCE(sm.canonical_url, '') AS canonical_url,
 	       COALESCE(sm.robots, '') AS robots,
 	       COALESCE(p.has_reader_gate, 0) AS has_reader_gate,
-	       COALESCE(p.public_text, '') AS public_text
+	       COALESCE(p.public_text, '') AS public_text,
+	       COALESCE(p.version, 1) AS version
 	FROM posts p
 	LEFT JOIN users u ON u.id = p.author_id
 	LEFT JOIN seo_meta sm ON sm.target_type = p.post_type AND sm.target_id = p.id
@@ -184,7 +186,7 @@ func scanPost(scanner interface{ Scan(dest ...any) error }) (*Post, error) {
 		&parentID, &p.SortOrder, &tpl, &layout, &p.Locale,
 		&publishedAt, &scheduledAt, &p.CreatedAt, &p.UpdatedAt,
 		&ogImageID, &ogImageURL, &seoTitle, &metaDesc, &canonical, &robots,
-		&hasReaderGate, &publicText,
+		&hasReaderGate, &publicText, &p.Version,
 	)
 	if err != nil {
 		return nil, err
@@ -572,7 +574,7 @@ func (s *PostService) Update(id string, in PostInput) (*Post, error) {
 			slug = ?, title = ?, body = ?, body_markdown = ?, excerpt = ?,
 			post_type = ?, status = ?, parent_id = ?, sort_order = ?, template = ?, layout = ?,
 			published_at = ?, scheduled_at = ?, updated_at = ?,
-			has_reader_gate = ?, public_text = ?
+			has_reader_gate = ?, public_text = ?, version = COALESCE(version, 1) + 1
 		WHERE id = ?
 	`, slug, title, core.NullIfBlank(in.Body), core.NullIfBlank(in.BodyMarkdown), core.NullIfBlank(strings.TrimSpace(in.Excerpt)),
 		postType, status, core.NullIfBlank(parentID), in.SortOrder, core.NullIfBlank(in.Template), core.NullIfBlank(in.Layout),
@@ -641,7 +643,7 @@ func (s *PostService) Autosave(id, title, body, excerpt, authorID string) error 
 	}
 	publicText := PlainTextFromPost(preparedBody, "")
 	now := core.NowUTC()
-	_, err = s.db.Exec(`UPDATE posts SET title = ?, body = ?, excerpt = ?, updated_at = ?, has_reader_gate = ?, public_text = ? WHERE id = ?`,
+	_, err = s.db.Exec(`UPDATE posts SET title = ?, body = ?, excerpt = ?, updated_at = ?, has_reader_gate = ?, public_text = ?, version = COALESCE(version, 1) + 1 WHERE id = ?`,
 		strings.TrimSpace(title), core.NullIfBlank(preparedBody), core.NullIfBlank(strings.TrimSpace(excerpt)), now, hasGateInt, core.NullIfBlank(publicText), id)
 	if err != nil {
 		return err
@@ -761,7 +763,7 @@ func (s *PostService) RestoreRevisionFiltered(postID, revID, authorID string, fi
 	publicText := PlainTextFromPost(preparedBody, rev.BodyMarkdown)
 	now := core.NowUTC()
 	_, err = s.db.Exec(`
-		UPDATE posts SET title = ?, body = ?, body_markdown = ?, updated_at = ?, has_reader_gate = ?, public_text = ? WHERE id = ?
+		UPDATE posts SET title = ?, body = ?, body_markdown = ?, updated_at = ?, has_reader_gate = ?, public_text = ?, version = COALESCE(version, 1) + 1 WHERE id = ?
 	`, rev.Title, core.NullIfBlank(preparedBody), core.NullIfBlank(rev.BodyMarkdown), now, hasGateInt, core.NullIfBlank(publicText), postID)
 	if err != nil {
 		return nil, err

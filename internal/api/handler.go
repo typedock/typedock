@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/typedock/typedock/internal/audit"
 	"github.com/typedock/typedock/internal/auth"
 	"github.com/typedock/typedock/internal/component"
 	"github.com/typedock/typedock/internal/content"
@@ -32,6 +33,7 @@ type Handler struct {
 	ThemeLoader *theme.Loader
 	Components  *component.Registry
 	External    *external.Service
+	Audit       *audit.Service
 	// MediaImportHTTPClient optionally overrides the HTTP client for POST /api/v1/media/import (tests only).
 	// When nil (default), SSRF protection and core.NewSafeHTTPClient are always enforced.
 	MediaImportHTTPClient *http.Client
@@ -124,6 +126,7 @@ func (h *Handler) Register(mux *http.ServeMux) {
 
 	// External Sources on-demand webhook revalidate (authenticated via per-source revalidate_secret)
 	h.registerRevisionAndTermPatchRoutes(mux)
+	h.registerAuditRoutes(mux)
 
 	mux.HandleFunc("POST /api/v1/sources/{slug}/revalidate", h.handleSourceRevalidate)
 }
@@ -379,6 +382,7 @@ func (h *Handler) handleContentGet(w http.ResponseWriter, r *http.Request, u *au
 		writeJSONError(w, http.StatusNotFound, postType+" not found")
 		return
 	}
+	w.Header().Set("ETag", formatPostETag(p.Version))
 	writeJSON(w, http.StatusOK, map[string]any{"data": p})
 }
 
@@ -448,7 +452,7 @@ func (h *Handler) handleContentCreate(w http.ResponseWriter, r *http.Request, u 
 				writeJSONError(w, http.StatusConflict, "external_id already belongs to a "+existing.PostType)
 				return
 			}
-			h.applyContentUpdate(w, u, k, postType, existing, &payload, true)
+			h.applyContentUpdate(w, r, u, k, postType, existing, &payload, true)
 			return
 		}
 	}
@@ -490,6 +494,16 @@ func (h *Handler) handleContentCreate(w http.ResponseWriter, r *http.Request, u 
 		sortOrder = *payload.SortOrder
 	}
 
+	if isValidateOnly(r) {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"valid":     true,
+			"operation": "create",
+			"post_type": postType,
+			"status":    status,
+		})
+		return
+	}
+
 	created, err := h.Posts.Create(content.PostInput{
 		PostType:        postType,
 		Title:           title,
@@ -523,8 +537,16 @@ func (h *Handler) handleContentCreate(w http.ResponseWriter, r *http.Request, u 
 			writeJSONError(w, http.StatusConflict, "external_id already belongs to a "+dupErr.Existing.PostType)
 			return
 		}
-		h.applyContentUpdate(w, u, k, postType, dupErr.Existing, &payload, true)
+		h.applyContentUpdate(w, r, u, k, postType, dupErr.Existing, &payload, true)
 		return
+	}
+	if created != nil {
+		h.recordAudit(u, k, postType, created.ID, "create", map[string]any{
+			"slug":    created.Slug,
+			"title":   created.Title,
+			"status":  created.Status,
+			"version": created.Version,
+		})
 	}
 	h.writePostSaveResponse(w, http.StatusCreated, created, err)
 }
@@ -546,10 +568,14 @@ func (h *Handler) handleContentUpdate(w http.ResponseWriter, r *http.Request, u 
 		writeJSONError(w, http.StatusBadRequest, core.PublicError(h.Config, "invalid JSON payload", err))
 		return
 	}
-	h.applyContentUpdate(w, u, k, postType, existing, &payload, false)
+	if ifMatch := r.Header.Get("If-Match"); !matchesIfMatch(ifMatch, existing.Version) {
+		writePreconditionFailed(w, existing.Version)
+		return
+	}
+	h.applyContentUpdate(w, r, u, k, postType, existing, &payload, false)
 }
 
-func (h *Handler) applyContentUpdate(w http.ResponseWriter, u *auth.User, k *auth.APIKey, postType string, existing *content.Post, payload *contentPayload, isUpsert bool) {
+func (h *Handler) applyContentUpdate(w http.ResponseWriter, r *http.Request, u *auth.User, k *auth.APIKey, postType string, existing *content.Post, payload *contentPayload, isUpsert bool) {
 	if !auth.CanEditContent(u, postType, existing.AuthorID) {
 		writeJSONError(w, http.StatusForbidden, "cannot edit this "+postType)
 		return
@@ -650,6 +676,17 @@ func (h *Handler) applyContentUpdate(w http.ResponseWriter, u *auth.User, k *aut
 		}
 	}
 
+	if isValidateOnly(r) {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"valid":           true,
+			"operation":       "update",
+			"id":              existing.ID,
+			"current_version": existing.Version,
+			"current_etag":    formatPostETag(existing.Version),
+		})
+		return
+	}
+
 	updated, err := h.Posts.Update(existing.ID, content.PostInput{
 		PostType:        postType,
 		Title:           title,
@@ -685,6 +722,16 @@ func (h *Handler) applyContentUpdate(w http.ResponseWriter, u *auth.User, k *aut
 			return
 		}
 	}
+	if updated != nil {
+		h.recordAudit(u, k, postType, updated.ID, "update", map[string]any{
+			"slug":         updated.Slug,
+			"title":        updated.Title,
+			"status":       updated.Status,
+			"from_version": existing.Version,
+			"to_version":   updated.Version,
+			"upserted":     isUpsert,
+		})
+	}
 	h.writePostSaveResponseWithUpsert(w, http.StatusOK, updated, err, isUpsert)
 }
 
@@ -697,6 +744,9 @@ func (h *Handler) writePostSaveResponseWithUpsert(w http.ResponseWriter, status 
 	if err != nil && !errors.As(err, &partial) {
 		h.writeInternalError(w, http.StatusBadRequest, "failed to save content", err)
 		return
+	}
+	if post != nil {
+		w.Header().Set("ETag", formatPostETag(post.Version))
 	}
 	response := map[string]any{"data": post}
 	if upserted {
@@ -742,6 +792,14 @@ func (h *Handler) handleContentDelete(w http.ResponseWriter, r *http.Request, u 
 		h.writeInternalError(w, http.StatusInternalServerError, "failed to delete "+postType, err)
 		return
 	}
+	action := "trash"
+	if r.URL.Query().Get("force") == "1" {
+		action = "delete"
+	}
+	h.recordAudit(u, k, postType, id, action, map[string]any{
+		"slug":  existing.Slug,
+		"title": existing.Title,
+	})
 	writeJSON(w, http.StatusOK, map[string]any{"deleted": true, "id": id})
 }
 

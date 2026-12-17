@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/typedock/typedock/internal/audit"
 	"github.com/typedock/typedock/internal/cache"
 	"github.com/typedock/typedock/internal/component"
 	"github.com/typedock/typedock/internal/content"
@@ -41,7 +42,13 @@ func buildStateEngine(cfg *core.Config, database *db.DB) *state.Engine {
 	native.RegisterAll(pluginMgr)
 	pluginMgr.BootAll()
 
+	auditSvc := audit.NewService(database)
 	return &state.Engine{
+		OnAudit: func(rec state.ChangeRecord) {
+			if err := auditSvc.Record(rec.Resource, rec.Key, rec.Action, rec.Diff, "", "cli:apply"); err != nil {
+				slog.Warn("failed to record cli apply audit entry", "resource", rec.Resource, "key", rec.Key, "err", err)
+			}
+		},
 		DB:            database,
 		Config:        cfg,
 		Site:          siteSvc,

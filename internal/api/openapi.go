@@ -469,6 +469,27 @@ func BuildOpenAPISpec(basePath string) map[string]any {
 				},
 			},
 		},
+		"/api/v1/audit": map[string]any{
+			"get": map[string]any{
+				"operationId": "list_audit_log",
+				"summary":     "List recorded audit log entries from change_log",
+				"security":    bearerSec,
+				"x-scope":     "settings:manage",
+				"parameters": []map[string]any{
+					{"name": "target_type", "in": "query", "schema": map[string]any{"type": "string"}},
+					{"name": "target_id", "in": "query", "schema": map[string]any{"type": "string"}},
+					{"name": "action", "in": "query", "schema": map[string]any{"type": "string"}},
+					{"name": "user_id", "in": "query", "schema": map[string]any{"type": "string"}},
+					{"name": "page", "in": "query", "schema": map[string]any{"type": "integer", "minimum": 1}},
+					{"name": "per_page", "in": "query", "schema": map[string]any{"type": "integer", "minimum": 1, "maximum": 100}},
+				},
+				"responses": map[string]any{
+					"200": okJSON("Paginated audit log entries", map[string]any{"type": "object"}),
+					"401": errResp,
+					"403": errResp,
+				},
+			},
+		},
 		"/api/v1/sources/{slug}/revalidate": map[string]any{
 			"post": map[string]any{
 				"operationId": "revalidate_external_source",

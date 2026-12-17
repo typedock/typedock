@@ -648,6 +648,13 @@ func allMigrations() []Migration {
 				`ALTER TABLE api_keys ADD COLUMN created_by VARCHAR(255) NULL`,
 			},
 		},
+		{
+			Version: "20240001000032",
+			Name:    "AddPostVersion",
+			SQL: []string{
+				`ALTER TABLE posts ADD COLUMN version INTEGER NOT NULL DEFAULT 1`,
+			},
+		},
 	}
 }
 
