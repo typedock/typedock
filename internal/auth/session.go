@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"strings"
 	"sync"
@@ -24,12 +25,15 @@ const (
 	Pending2FASessionLifetime = 15 * time.Minute
 	MaxLoginAttempts          = 5
 	LockoutDuration           = 15 * time.Minute
+
+	serviceAccountPasswordSentinel = "!service-account-no-login!"
 )
 
 var (
-	ErrInvalidCredentials = errors.New("invalid email or password")
-	ErrAccountLocked      = errors.New("account temporarily locked due to too many failed login attempts")
-	ErrUserNotFound       = errors.New("user not found")
+	ErrInvalidCredentials  = errors.New("invalid email or password")
+	ErrAccountLocked       = errors.New("account temporarily locked due to too many failed login attempts")
+	ErrUserNotFound        = errors.New("user not found")
+	ErrServiceAccountLogin = errors.New("service accounts cannot log in interactively")
 )
 
 // Service manages user accounts, password hashing, lockout, and DB-backed sessions.
@@ -96,6 +100,11 @@ func (s *Service) Authenticate(email, password string) (*User, error) {
 			return nil, ErrInvalidCredentials
 		}
 		return nil, err
+	}
+
+	// Service accounts are API-key-only and can never log in interactively.
+	if u.IsServiceAccount() {
+		return nil, ErrInvalidCredentials
 	}
 
 	// Check lockout; if a previous lockout window has expired, clear stale count.
@@ -185,6 +194,14 @@ func (s *Service) CreateSession(w http.ResponseWriter, r *http.Request, userID s
 // CreateSessionWith2FA inserts a new session row with explicit two_factor_verified state.
 // Unverified pre-2FA sessions are restricted to Pending2FASessionLifetime (15 minutes).
 func (s *Service) CreateSessionWith2FA(w http.ResponseWriter, r *http.Request, userID string, twoFactorVerified bool) (string, error) {
+	u, err := s.GetUserByID(userID)
+	if err != nil {
+		return "", err
+	}
+	if u.IsServiceAccount() {
+		return "", ErrServiceAccountLogin
+	}
+
 	rawToken, err := randomHex(32)
 	if err != nil {
 		return "", err
@@ -305,6 +322,12 @@ func (s *Service) AuthenticateRequestFull(r *http.Request) (*User, string, bool,
 		}
 		return nil, "", false, err
 	}
+	if u.IsServiceAccount() {
+		if _, delErr := s.db.Exec(`DELETE FROM sessions WHERE id = ?`, sessionID); delErr != nil {
+			slog.Debug("delete service account session failed", "err", delErr)
+		}
+		return nil, "", false, nil
+	}
 	return u, cookie.Value, verifiedInt != 0, nil
 }
 
@@ -404,7 +427,7 @@ func (s *Service) ListUsers() ([]*User, error) {
 	return out, rows.Err()
 }
 
-// CreateUser creates a new user account.
+// CreateUser creates a new human user account.
 func (s *Service) CreateUser(email, name, password, role, slug string) (*User, error) {
 	email = strings.TrimSpace(strings.ToLower(email))
 	if email == "" || !strings.Contains(email, "@") {
@@ -431,13 +454,60 @@ func (s *Service) CreateUser(email, name, password, role, slug string) (*User, e
 	id := core.NewID()
 	now := core.NowUTC()
 	_, err = s.db.Exec(`
-		INSERT INTO users (id, email, password_hash, name, display_name, slug, role, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-	`, id, email, hash, name, name, slug, role, now, now)
+		INSERT INTO users (id, email, password_hash, name, display_name, slug, role, kind, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`, id, email, hash, name, name, slug, role, UserKindHuman, now, now)
 	if err != nil {
 		return nil, err
 	}
 	return s.GetUserByID(id)
+}
+
+// CreateServiceAccount creates a non-interactive service account (kind = "service").
+// Service accounts cannot log in to the admin panel; their effective API permissions
+// are strictly constrained by the scopes assigned to each API key.
+func (s *Service) CreateServiceAccount(name string) (*User, error) {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return nil, errors.New("service account name is required")
+	}
+	id := core.NewID()
+	now := core.NowUTC()
+	shortID := id
+	if len(shortID) > 8 {
+		shortID = shortID[:8]
+	}
+	slug := "sa-" + slugifyBasic(name) + "-" + shortID
+	email := fmt.Sprintf("sa-%s@service.typedock.local", id)
+	_, err := s.db.Exec(`
+		INSERT INTO users (id, email, password_hash, name, display_name, slug, role, kind, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`, id, email, serviceAccountPasswordSentinel, name, name, slug, "admin", UserKindService, now, now)
+	if err != nil {
+		return nil, fmt.Errorf("create service account: %w", err)
+	}
+	return s.GetUserByID(id)
+}
+
+// FindOrCreateServiceAccount returns an existing service account matching name (case-insensitive)
+// or creates a new one if none exists.
+func (s *Service) FindOrCreateServiceAccount(name string) (*User, error) {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return nil, errors.New("service account name is required")
+	}
+	row := s.db.QueryRow(
+		`SELECT `+userSelectColumns+` FROM users WHERE kind = ? AND LOWER(name) = LOWER(?) LIMIT 1`,
+		UserKindService, name,
+	)
+	u, err := scanUser(row)
+	if err == nil && u != nil {
+		return u, nil
+	}
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return nil, err
+	}
+	return s.CreateServiceAccount(name)
 }
 
 // UpdateUser updates profile, role, and optionally password.
@@ -450,6 +520,9 @@ func (s *Service) UpdateUser(id string, name, displayName, email, slug, role, bi
 	var prevRole string
 	if prev, err := s.GetUserByID(id); err == nil && prev != nil {
 		prevRole = prev.Role
+		if prev.IsServiceAccount() && newPassword != "" {
+			return ErrServiceAccountLogin
+		}
 	}
 
 	if newPassword != "" {

@@ -22,6 +22,7 @@ import (
 	"github.com/typedock/typedock/internal/api"
 	"github.com/typedock/typedock/internal/auth"
 	"github.com/typedock/typedock/internal/cache"
+	"github.com/typedock/typedock/internal/cli"
 	"github.com/typedock/typedock/internal/component"
 	"github.com/typedock/typedock/internal/content"
 	"github.com/typedock/typedock/internal/core"
@@ -166,35 +167,39 @@ func (ra *reloadableApp) Close() {
 }
 
 func main() {
+	globalArgs, cliCmd, cliArgs, hasCLI := cli.SplitGlobalAndCLIArgs(os.Args[1:])
+
+	fs := flag.NewFlagSet(os.Args[0], flag.ExitOnError)
 	var (
-		httpAddr  = flag.String("http", ":8080", "HTTP listen address (standalone mode)")
-		forceFCGI = flag.Bool("fcgi", false, "Force FastCGI mode")
-		forceCGI  = flag.Bool("cgi", false, "Force CGI mode")
-		rootDir   = flag.String("root", "", "Application root directory (defaults to executable or working dir)")
-		dataDir   = flag.String("data", "", "Override storage/data directory")
-		cliCmd    = flag.String("cli", "", "Run CLI command: migrate, seed, queue-work, check-update, update, rollback, version")
-		seedEmail = flag.String("email", "admin@example.com", "Admin email for -cli seed")
-		seedPass  = flag.String("password", "", "Admin password for -cli seed (defaults to TYPEDOCK_ADMIN_PASSWORD or a generated random password)")
-		seedDemo  = flag.Bool("demo", true, "Include demo content for -cli seed")
+		httpAddr  = fs.String("http", ":8080", "HTTP listen address (standalone mode)")
+		forceFCGI = fs.Bool("fcgi", false, "Force FastCGI mode")
+		forceCGI  = fs.Bool("cgi", false, "Force CGI mode")
+		rootDir   = fs.String("root", "", "Application root directory (defaults to executable or working dir)")
+		dataDir   = fs.String("data", "", "Override storage/data directory")
+		_         = fs.String("cli", "", "Run CLI command: migrate, seed, apikey, queue-work, check-update, update, rollback, version")
 	)
-	flag.Parse()
+	if err := fs.Parse(globalArgs); err != nil {
+		os.Exit(1)
+	}
 
 	httpFlagSet := false
-	flag.Visit(func(f *flag.Flag) {
+	fs.Visit(func(f *flag.Flag) {
 		if f.Name == "http" {
 			httpFlagSet = true
 		}
 	})
 	listenAddr := resolveHTTPAddr(*httpAddr, httpFlagSet)
 
-	if *cliCmd == "version" {
-		fmt.Printf("typedock %s\n", core.Version)
-		return
-	}
-
-	resolvedRoot := resolveRootDir(*rootDir)
-
-	if *cliCmd != "" {
+	if hasCLI {
+		if cliCmd == "" {
+			fmt.Fprintln(os.Stderr, "cli error: missing command after -cli")
+			os.Exit(1)
+		}
+		if cliCmd == "version" {
+			fmt.Printf("typedock %s\n", core.Version)
+			return
+		}
+		resolvedRoot := resolveRootDir(*rootDir)
 		cfg, err := core.LoadConfig(resolvedRoot, *dataDir)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "failed to load config: %v\n", err)
@@ -211,12 +216,16 @@ func main() {
 		}
 		defer database.Close()
 
-		if err := runCLI(*cliCmd, cfg, database, *seedEmail, *seedPass, *seedDemo); err != nil {
-			fmt.Fprintf(os.Stderr, "cli error: %v\n", err)
-			os.Exit(1)
+		if err := runCLI(cliCmd, cliArgs, cfg, database); err != nil {
+			if msg := err.Error(); msg != "" {
+				fmt.Fprintf(os.Stderr, "cli error: %s\n", msg)
+			}
+			os.Exit(cli.ExitCode(err))
 		}
 		return
 	}
+
+	resolvedRoot := resolveRootDir(*rootDir)
 
 	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{
 		Level: slog.LevelInfo,
@@ -482,7 +491,7 @@ func buildApp(
 	return handler, queueSvc, authSvc, nil
 }
 
-func runCLI(cmd string, cfg *core.Config, database *db.DB, email, pass string, demo bool) error {
+func runCLI(cmd string, args []string, cfg *core.Config, database *db.DB) error {
 	switch cmd {
 	case "migrate":
 		res, err := database.Migrate()
@@ -495,6 +504,14 @@ func runCLI(cmd string, cfg *core.Config, database *db.DB, email, pass string, d
 		}
 		return nil
 	case "seed":
+		seedFS := flag.NewFlagSet("seed", flag.ContinueOnError)
+		seedEmail := seedFS.String("email", "admin@example.com", "Admin email for -cli seed")
+		seedPass := seedFS.String("password", "", "Admin password for -cli seed")
+		seedDemo := seedFS.Bool("demo", true, "Include demo content for -cli seed")
+		if err := seedFS.Parse(args); err != nil {
+			return err
+		}
+		email, pass, demo := *seedEmail, *seedPass, *seedDemo
 		if _, err := database.Migrate(); err != nil {
 			return err
 		}
@@ -533,6 +550,12 @@ func runCLI(cmd string, cfg *core.Config, database *db.DB, email, pass string, d
 			fmt.Println("Seeded site options & demo content (admin user already exists)")
 		}
 		return nil
+	case "apikey":
+		if _, err := database.Migrate(); err != nil {
+			return err
+		}
+		authSvc := auth.NewService(database, cfg.SessionSecret)
+		return cli.RunAPIKey(args, authSvc, os.Stdout, os.Stderr)
 	case "queue-work":
 		if _, err := database.Migrate(); err != nil {
 			return err
@@ -611,7 +634,7 @@ func runCLI(cmd string, cfg *core.Config, database *db.DB, email, pass string, d
 		fmt.Println("Rolled back binary and admin assets from previous backup")
 		return nil
 	default:
-		return fmt.Errorf("unknown cli command: %q (supported: migrate, seed, queue-work, check-update, update, rollback, version)", cmd)
+		return fmt.Errorf("unknown cli command: %q (supported: migrate, seed, apikey, queue-work, check-update, update, rollback, version)", cmd)
 	}
 }
 

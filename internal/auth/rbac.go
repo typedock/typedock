@@ -1,6 +1,10 @@
 package auth
 
-import "slices"
+import (
+	"slices"
+	"sort"
+	"strings"
+)
 
 // Role hierarchy: admin > editor > author > contributor.
 var roleHierarchy = []string{"admin", "editor", "author", "contributor"}
@@ -65,6 +69,32 @@ var permissions = map[string][]string{
 	"role:editor":      {"admin", "editor"},
 	"role:author":      {"admin", "editor", "author"},
 	"role:contributor": {"admin", "editor", "author", "contributor"},
+}
+
+// ValidScopes returns all supported API key permission scopes sorted alphabetically
+// (excluding internal "role:*" shortcuts).
+func ValidScopes() []string {
+	out := make([]string, 0, len(permissions))
+	for perm := range permissions {
+		if strings.HasPrefix(perm, "role:") {
+			continue
+		}
+		out = append(out, perm)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// IsValidScope reports whether scope is a supported API key permission scope (or "*").
+func IsValidScope(scope string) bool {
+	if scope == "*" {
+		return true
+	}
+	if strings.HasPrefix(scope, "role:") {
+		return false
+	}
+	_, ok := permissions[scope]
+	return ok
 }
 
 // Can checks if the user has the given permission.
