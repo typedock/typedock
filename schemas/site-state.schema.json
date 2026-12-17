@@ -34,9 +34,9 @@
           "properties": {
             "default_robots": { "type": "string" },
             "robots_disallow_all": { "type": "boolean" },
+            "robots_txt": { "type": "string" },
             "twitter_handle": { "type": "string" },
-            "default_og_image": { "type": "string" },
-            "llms_txt": { "type": "string" }
+            "default_og_image": { "type": "string" }
           },
           "additionalProperties": false
         }
@@ -66,7 +66,7 @@
           "enabled": { "type": "boolean" },
           "settings": {
             "type": "object",
-            "description": "Optional plugin option values (use `${env:VAR}` for secrets)."
+            "description": "Optional plugin option values stored under `plugin.<slug>.<key>` (use `${env:VAR}` for secrets)."
           }
         },
         "additionalProperties": false
@@ -145,7 +145,8 @@
                 "label": { "type": "string", "minLength": 1 },
                 "page": { "type": "string", "description": "Target page slug (resolved to page ID)." },
                 "url": { "type": "string", "description": "Explicit URL when not referencing a page." },
-                "target": { "type": "string", "enum": ["_self", "_blank"] }
+                "css_class": { "type": "string" },
+                "icon": { "type": "string" }
               },
               "additionalProperties": false
             }
@@ -169,7 +170,15 @@
               "properties": {
                 "component": { "type": "string", "minLength": 1 },
                 "params": { "type": "object" },
-                "enabled": { "type": "boolean", "default": true }
+                "conditions": {
+                  "type": "object",
+                  "properties": {
+                    "page_types": { "type": "array", "items": { "type": "string" } },
+                    "exclude_paths": { "type": "array", "items": { "type": "string" } },
+                    "include_paths": { "type": "array", "items": { "type": "string" } }
+                  },
+                  "additionalProperties": false
+                }
               },
               "additionalProperties": false
             }
@@ -193,17 +202,27 @@
               "description": { "type": "string" },
               "provider": { "type": "string", "minLength": 1 },
               "status": { "type": "string", "enum": ["active", "inactive", "disabled"] },
-              "scale_mode": { "type": "string", "enum": ["collection", "query"] },
-              "expose_pages": { "type": "boolean" },
               "mount_path": { "type": "string" },
+              "include_in_sitemap": { "type": "boolean" },
+              "refresh_interval_minutes": { "type": "integer", "minimum": 0 },
               "cache_ttl_seconds": { "type": "integer", "minimum": 0 },
-              "config": { "type": "object" },
-              "field_mapping": { "type": "object" },
+              "config": {
+                "type": "object",
+                "additionalProperties": { "type": "string" }
+              },
+              "field_mapping": {
+                "type": "object",
+                "additionalProperties": { "type": "string" }
+              },
               "detail_template": { "type": "string" },
               "credentials": {
                 "type": "object",
                 "description": "Secret credentials using `${env:VAR_NAME}` references only.",
                 "additionalProperties": { "type": "string" }
+              },
+              "revalidate_secret": {
+                "type": "string",
+                "description": "Webhook revalidate secret using `${env:VAR_NAME}` reference only."
               }
             },
             "additionalProperties": false
@@ -229,6 +248,7 @@
         "parent_slug": { "type": "string" },
         "sort_order": { "type": "integer" },
         "template": { "type": "string" },
+        "layout": { "type": "string" },
         "categories": { "type": "array", "items": { "type": "string" }, "description": "Category slugs." },
         "tags": { "type": "array", "items": { "type": "string" }, "description": "Tag slugs." },
         "seo_title": { "type": "string" },

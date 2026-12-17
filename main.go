@@ -176,7 +176,7 @@ func main() {
 		forceCGI  = fs.Bool("cgi", false, "Force CGI mode")
 		rootDir   = fs.String("root", "", "Application root directory (defaults to executable or working dir)")
 		dataDir   = fs.String("data", "", "Override storage/data directory")
-		_         = fs.String("cli", "", "Run CLI command: migrate, seed, apikey, queue-work, check-update, update, rollback, version")
+		_         = fs.String("cli", "", "Run CLI command: migrate, seed, apikey, apply, export-state, queue-work, check-update, update, rollback, version")
 	)
 	if err := fs.Parse(globalArgs); err != nil {
 		os.Exit(1)
@@ -556,6 +556,16 @@ func runCLI(cmd string, args []string, cfg *core.Config, database *db.DB) error 
 		}
 		authSvc := auth.NewService(database, cfg.SessionSecret)
 		return cli.RunAPIKey(args, authSvc, os.Stdout, os.Stderr)
+	case "apply":
+		if _, err := database.Migrate(); err != nil {
+			return err
+		}
+		return cli.RunApply(args, buildStateEngine(cfg, database), os.Stdout, os.Stderr)
+	case "export-state":
+		if _, err := database.Migrate(); err != nil {
+			return err
+		}
+		return cli.RunExportState(args, buildStateEngine(cfg, database), os.Stdout, os.Stderr)
 	case "queue-work":
 		if _, err := database.Migrate(); err != nil {
 			return err
@@ -634,7 +644,7 @@ func runCLI(cmd string, args []string, cfg *core.Config, database *db.DB) error 
 		fmt.Println("Rolled back binary and admin assets from previous backup")
 		return nil
 	default:
-		return fmt.Errorf("unknown cli command: %q (supported: migrate, seed, apikey, queue-work, check-update, update, rollback, version)", cmd)
+		return fmt.Errorf("unknown cli command: %q (supported: migrate, seed, apikey, apply, export-state, queue-work, check-update, update, rollback, version)", cmd)
 	}
 }
 
