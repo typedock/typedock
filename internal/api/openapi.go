@@ -216,8 +216,84 @@ func BuildOpenAPISpec(basePath string) map[string]any {
 		return collection, item, revisions, restore
 	}
 
+	taxonomyOps := func(singular, plural, titleSingular, manageScope, schemaRef, patchSummary string) (map[string]any, map[string]any) {
+		collection := map[string]any{
+			"get": map[string]any{
+				"operationId": "list_" + plural,
+				"summary":     "List " + plural + " (or filter by ?slug=)",
+				"security":    bearerSec,
+				"x-scope":     "posts:read",
+				"parameters":  []map[string]any{{"name": "slug", "in": "query", "schema": map[string]any{"type": "string"}}},
+				"responses": map[string]any{
+					"200": okJSON(titleSingular+" list", map[string]any{"type": "object"}),
+					"401": errResp,
+					"403": errResp,
+				},
+			},
+			"post": map[string]any{
+				"operationId": "create_" + singular,
+				"summary":     "Create a " + singular + " (idempotent by normalized slug)",
+				"security":    bearerSec,
+				"x-scope":     manageScope,
+				"requestBody": jsonBody(schemaRef, true),
+				"responses": map[string]any{
+					"200": okJSON("Existing "+singular+" returned", map[string]any{"type": "object"}),
+					"201": okJSON("Created "+singular, map[string]any{"type": "object"}),
+					"400": errResp,
+					"401": errResp,
+					"403": errResp,
+					"422": errResp,
+				},
+			},
+		}
+
+		item := map[string]any{
+			"patch": map[string]any{
+				"operationId": "patch_" + singular,
+				"summary":     patchSummary,
+				"security":    bearerSec,
+				"x-scope":     manageScope,
+				"parameters":  []map[string]any{idParam},
+				"requestBody": jsonBody(schemaRef, true),
+				"responses": map[string]any{
+					"200": okJSON("Updated "+singular, map[string]any{"type": "object"}),
+					"400": errResp,
+					"401": errResp,
+					"403": errResp,
+					"404": errResp,
+					"422": errResp,
+				},
+			},
+			"delete": map[string]any{
+				"operationId": "delete_" + singular,
+				"summary":     "Delete a " + singular + " by ID",
+				"security":    bearerSec,
+				"x-scope":     manageScope,
+				"parameters":  []map[string]any{idParam},
+				"responses": map[string]any{
+					"200": okJSON("Deleted "+singular, map[string]any{"type": "object"}),
+					"401": errResp,
+					"403": errResp,
+					"404": errResp,
+				},
+			},
+		}
+
+		return collection, item
+	}
+
 	postsCol, postsItem, postsRevs, postsRestore := contentOps("post", "posts")
 	pagesCol, pagesItem, pagesRevs, pagesRestore := contentOps("page", "pages")
+	categoriesCol, categoriesItem := taxonomyOps(
+		"category", "categories", "Category", "categories:manage",
+		"#/components/schemas/CategoryPayload",
+		"Partially update a category (name, slug, description, parent_id, sort_order)",
+	)
+	tagsCol, tagsItem := taxonomyOps(
+		"tag", "tags", "Tag", "tags:manage",
+		"#/components/schemas/TagPayload",
+		"Partially update a tag (name, slug)",
+	)
 
 	paths := map[string]any{
 		"/api/v1": map[string]any{
@@ -259,126 +335,10 @@ func BuildOpenAPISpec(basePath string) map[string]any {
 		"/api/v1/pages/{id}":                         pagesItem,
 		"/api/v1/pages/{id}/revisions":               pagesRevs,
 		"/api/v1/pages/{id}/revisions/{rev}/restore": pagesRestore,
-		"/api/v1/categories": map[string]any{
-			"get": map[string]any{
-				"operationId": "list_categories",
-				"summary":     "List categories (or filter by ?slug=)",
-				"security":    bearerSec,
-				"x-scope":     "posts:read",
-				"parameters":  []map[string]any{{"name": "slug", "in": "query", "schema": map[string]any{"type": "string"}}},
-				"responses": map[string]any{
-					"200": okJSON("Category list", map[string]any{"type": "object"}),
-					"401": errResp,
-					"403": errResp,
-				},
-			},
-			"post": map[string]any{
-				"operationId": "create_category",
-				"summary":     "Create a category (idempotent by normalized slug)",
-				"security":    bearerSec,
-				"x-scope":     "categories:manage",
-				"requestBody": jsonBody("#/components/schemas/CategoryPayload", true),
-				"responses": map[string]any{
-					"200": okJSON("Existing category returned", map[string]any{"type": "object"}),
-					"201": okJSON("Created category", map[string]any{"type": "object"}),
-					"400": errResp,
-					"401": errResp,
-					"403": errResp,
-					"422": errResp,
-				},
-			},
-		},
-		"/api/v1/categories/{id}": map[string]any{
-			"patch": map[string]any{
-				"operationId": "patch_category",
-				"summary":     "Partially update a category (name, slug, description, parent_id, sort_order)",
-				"security":    bearerSec,
-				"x-scope":     "categories:manage",
-				"parameters":  []map[string]any{idParam},
-				"requestBody": jsonBody("#/components/schemas/CategoryPayload", true),
-				"responses": map[string]any{
-					"200": okJSON("Updated category", map[string]any{"type": "object"}),
-					"400": errResp,
-					"401": errResp,
-					"403": errResp,
-					"404": errResp,
-					"422": errResp,
-				},
-			},
-			"delete": map[string]any{
-				"operationId": "delete_category",
-				"summary":     "Delete a category by ID",
-				"security":    bearerSec,
-				"x-scope":     "categories:manage",
-				"parameters":  []map[string]any{idParam},
-				"responses": map[string]any{
-					"200": okJSON("Deleted category", map[string]any{"type": "object"}),
-					"401": errResp,
-					"403": errResp,
-					"404": errResp,
-				},
-			},
-		},
-		"/api/v1/tags": map[string]any{
-			"get": map[string]any{
-				"operationId": "list_tags",
-				"summary":     "List tags (or filter by ?slug=)",
-				"security":    bearerSec,
-				"x-scope":     "posts:read",
-				"parameters":  []map[string]any{{"name": "slug", "in": "query", "schema": map[string]any{"type": "string"}}},
-				"responses": map[string]any{
-					"200": okJSON("Tag list", map[string]any{"type": "object"}),
-					"401": errResp,
-					"403": errResp,
-				},
-			},
-			"post": map[string]any{
-				"operationId": "create_tag",
-				"summary":     "Create a tag (idempotent by normalized slug)",
-				"security":    bearerSec,
-				"x-scope":     "tags:manage",
-				"requestBody": jsonBody("#/components/schemas/TagPayload", true),
-				"responses": map[string]any{
-					"200": okJSON("Existing tag returned", map[string]any{"type": "object"}),
-					"201": okJSON("Created tag", map[string]any{"type": "object"}),
-					"400": errResp,
-					"401": errResp,
-					"403": errResp,
-					"422": errResp,
-				},
-			},
-		},
-		"/api/v1/tags/{id}": map[string]any{
-			"patch": map[string]any{
-				"operationId": "patch_tag",
-				"summary":     "Partially update a tag (name, slug)",
-				"security":    bearerSec,
-				"x-scope":     "tags:manage",
-				"parameters":  []map[string]any{idParam},
-				"requestBody": jsonBody("#/components/schemas/TagPayload", true),
-				"responses": map[string]any{
-					"200": okJSON("Updated tag", map[string]any{"type": "object"}),
-					"400": errResp,
-					"401": errResp,
-					"403": errResp,
-					"404": errResp,
-					"422": errResp,
-				},
-			},
-			"delete": map[string]any{
-				"operationId": "delete_tag",
-				"summary":     "Delete a tag by ID",
-				"security":    bearerSec,
-				"x-scope":     "tags:manage",
-				"parameters":  []map[string]any{idParam},
-				"responses": map[string]any{
-					"200": okJSON("Deleted tag", map[string]any{"type": "object"}),
-					"401": errResp,
-					"403": errResp,
-					"404": errResp,
-				},
-			},
-		},
+		"/api/v1/categories":                         categoriesCol,
+		"/api/v1/categories/{id}":                    categoriesItem,
+		"/api/v1/tags":                               tagsCol,
+		"/api/v1/tags/{id}":                          tagsItem,
 		"/api/v1/media": map[string]any{
 			"get": map[string]any{
 				"operationId": "list_media",

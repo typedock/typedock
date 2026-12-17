@@ -1071,35 +1071,23 @@ func (e *Engine) reconcileContent(
 			diff["robots"] = map[string]any{"from": existing.Robots, "to": in.Robots}
 		}
 		if item.Categories != nil {
-			curCatSlugs := make([]string, 0, len(existing.Categories))
+			cur := make([]string, 0, len(existing.Categories))
 			for _, c := range existing.Categories {
-				curCatSlugs = append(curCatSlugs, c.Slug)
+				cur = append(cur, c.Slug)
 			}
-			wantCatSlugs := make([]string, 0, len(item.Categories))
-			for _, cs := range item.Categories {
-				wantCatSlugs = append(wantCatSlugs, content.Slugify(cs, cs))
-			}
-			sort.Strings(curCatSlugs)
-			sort.Strings(wantCatSlugs)
-			if !slices.Equal(curCatSlugs, wantCatSlugs) {
+			if from, to, changed := diffNormalizedSlugSet(cur, item.Categories); changed {
 				in.CategoryIDs = catIDs
-				diff["categories"] = map[string]any{"from": curCatSlugs, "to": wantCatSlugs}
+				diff["categories"] = map[string]any{"from": from, "to": to}
 			}
 		}
 		if item.Tags != nil {
-			curTagSlugs := make([]string, 0, len(existing.Tags))
+			cur := make([]string, 0, len(existing.Tags))
 			for _, t := range existing.Tags {
-				curTagSlugs = append(curTagSlugs, t.Slug)
+				cur = append(cur, t.Slug)
 			}
-			wantTagSlugs := make([]string, 0, len(item.Tags))
-			for _, ts := range item.Tags {
-				wantTagSlugs = append(wantTagSlugs, content.Slugify(ts, ts))
-			}
-			sort.Strings(curTagSlugs)
-			sort.Strings(wantTagSlugs)
-			if !slices.Equal(curTagSlugs, wantTagSlugs) {
+			if from, to, changed := diffNormalizedSlugSet(cur, item.Tags); changed {
 				in.TagIDs = tagIDs
-				diff["tags"] = map[string]any{"from": curTagSlugs, "to": wantTagSlugs}
+				diff["tags"] = map[string]any{"from": from, "to": to}
 			}
 		}
 
@@ -1794,4 +1782,15 @@ func sortPagesParentFirst(items []ContentItemSpec) []ContentItemSpec {
 		remaining = next
 	}
 	return out
+}
+
+func diffNormalizedSlugSet(current, desired []string) (from, to []string, changed bool) {
+	from = append([]string(nil), current...)
+	to = make([]string, 0, len(desired))
+	for _, s := range desired {
+		to = append(to, content.Slugify(s, s))
+	}
+	sort.Strings(from)
+	sort.Strings(to)
+	return from, to, !slices.Equal(from, to)
 }

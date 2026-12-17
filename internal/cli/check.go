@@ -2,7 +2,6 @@ package cli
 
 import (
 	"encoding/json"
-	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -222,38 +221,31 @@ func parseValidateArgs(name string, args []string, stderr io.Writer) (target str
 	return strings.TrimSpace(posArgs[0]), *jsonFlag, nil
 }
 
-// RunTheme executes `-cli theme validate <slug|dir> [-json]`.
-func RunTheme(args []string, cfg *core.Config, stdout, stderr io.Writer) error {
+func runValidateCommand(kind, baseDir string, validateFn func(string) []CheckItem, args []string, stdout, stderr io.Writer) error {
 	if len(args) == 0 || args[0] != "validate" {
-		return &ExitError{Code: 1, Err: errors.New("usage: typedock -cli theme validate <slug|dir> [-json]")}
+		return &ExitError{Code: 1, Err: fmt.Errorf("usage: typedock -cli %s validate <slug|dir> [-json]", kind)}
 	}
-	target, jsonOut, err := parseValidateArgs("theme validate", args[1:], stderr)
+	cmdName := kind + " validate"
+	target, jsonOut, err := parseValidateArgs(cmdName, args[1:], stderr)
 	if err != nil {
 		return &ExitError{Code: 1, Err: err}
 	}
-	dir := resolveThemeOrPluginDir(target, cfg.ThemesDir)
-	rep := newCheckReport("theme validate")
-	for _, it := range ValidateThemeDir(dir) {
+	dir := resolveThemeOrPluginDir(target, baseDir)
+	rep := newCheckReport(cmdName)
+	for _, it := range validateFn(dir) {
 		rep.add(it)
 	}
 	return rep.emitAndExit(stdout, jsonOut)
 }
 
+// RunTheme executes `-cli theme validate <slug|dir> [-json]`.
+func RunTheme(args []string, cfg *core.Config, stdout, stderr io.Writer) error {
+	return runValidateCommand("theme", cfg.ThemesDir, ValidateThemeDir, args, stdout, stderr)
+}
+
 // RunPlugin executes `-cli plugin validate <slug|dir> [-json]`.
 func RunPlugin(args []string, cfg *core.Config, stdout, stderr io.Writer) error {
-	if len(args) == 0 || args[0] != "validate" {
-		return &ExitError{Code: 1, Err: errors.New("usage: typedock -cli plugin validate <slug|dir> [-json]")}
-	}
-	target, jsonOut, err := parseValidateArgs("plugin validate", args[1:], stderr)
-	if err != nil {
-		return &ExitError{Code: 1, Err: err}
-	}
-	dir := resolveThemeOrPluginDir(target, cfg.PluginsDir)
-	rep := newCheckReport("plugin validate")
-	for _, it := range ValidatePluginDir(dir) {
-		rep.add(it)
-	}
-	return rep.emitAndExit(stdout, jsonOut)
+	return runValidateCommand("plugin", cfg.PluginsDir, ValidatePluginDir, args, stdout, stderr)
 }
 
 func resolveThemeOrPluginDir(target, baseDir string) string {
