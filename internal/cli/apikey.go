@@ -15,7 +15,8 @@ import (
 
 type apiKeyCreateOutput struct {
 	ID               string   `json:"id"`
-	Key              string   `json:"key"`
+	Key              string   `json:"key,omitempty"`
+	KeyFile          string   `json:"key_file,omitempty"`
 	KeyPrefix        string   `json:"key_prefix"`
 	Name             string   `json:"name"`
 	ServiceAccountID string   `json:"service_account_id"`
@@ -70,6 +71,7 @@ func runAPIKeyCreate(args []string, authSvc *auth.Service, stdout, stderr io.Wri
 		expires   = fs.String("expires", "", "Expiry duration or timestamp, e.g. 90d, 24h, 2027-01-01 (required)")
 		purpose   = fs.String("purpose", "", "Purpose of this API key (defaults to 'service account: <name>')")
 		createdBy = fs.String("created-by", "", "Creator identifier (defaults to cli:<os-user>)")
+		outFile   = fs.String("out", "", "Write plaintext API key JSON to a 0600 file and omit plaintext from stdout")
 		asJSON    = fs.Bool("json", false, "Output JSON")
 	)
 	if err := fs.Parse(args); err != nil {
@@ -108,6 +110,13 @@ func runAPIKeyCreate(args []string, authSvc *auth.Service, stdout, stderr io.Wri
 		resolvedCreator = defaultCLICreator()
 	}
 
+	targetFile := strings.TrimSpace(*outFile)
+	if targetFile != "" {
+		if err := rejectSymlink(targetFile); err != nil {
+			return err
+		}
+	}
+
 	sa, err := authSvc.FindOrCreateServiceAccount(trimmedName)
 	if err != nil {
 		return err
@@ -140,6 +149,24 @@ func runAPIKeyCreate(args []string, authSvc *auth.Service, stdout, stderr io.Wri
 		ExpiresAt:        keyRec.ExpiresAt,
 		CreatedAt:        keyRec.CreatedAt,
 	}
+
+	if targetFile != "" {
+		if err := WritePrivateJSONFile(targetFile, out); err != nil {
+			revokeErr := authSvc.RevokeAPIKey(keyRec.ID, "")
+			return errors.Join(fmt.Errorf("write api key file %q: %w", targetFile, err), revokeErr)
+		}
+		out.Key = ""
+		out.KeyFile = targetFile
+		if *asJSON {
+			return WriteJSON(stdout, out)
+		}
+		_, err = fmt.Fprintf(stdout,
+			"Created API key (written to 0600 file; plaintext omitted from stdout):\n  id:         %s\n  name:       %s\n  key_prefix: %s\n  key_file:   %s\n  scopes:     %s\n  purpose:    %s\n  created_by: %s\n  expires_at: %s\n",
+			out.ID, out.Name, out.KeyPrefix, out.KeyFile, strings.Join(out.Scopes, ","), out.Purpose, out.CreatedBy, out.ExpiresAt,
+		)
+		return err
+	}
+
 	if *asJSON {
 		return WriteJSON(stdout, out)
 	}

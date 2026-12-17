@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -90,12 +89,7 @@ func RunExportState(args []string, engine *state.Engine, stdout, stderr io.Write
 		return &ExitError{Code: 1, Err: err}
 	}
 	if target := strings.TrimSpace(*outPath); target != "" {
-		b, err := json.MarshalIndent(doc, "", "  ")
-		if err != nil {
-			return &ExitError{Code: 1, Err: err}
-		}
-		b = append(b, '\n')
-		if err := os.WriteFile(target, b, 0o600); err != nil {
+		if err := WritePrivateJSONFile(target, doc); err != nil {
 			return &ExitError{Code: 1, Err: fmt.Errorf("write %q: %w", target, err)}
 		}
 		return nil

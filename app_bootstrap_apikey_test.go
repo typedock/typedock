@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -24,7 +25,7 @@ func TestBootstrapAPIKeyFileEndToEnd(t *testing.T) {
 
 	t.Setenv("TYPEDOCK_SITE_NAME", "Headless Agent Site")
 	t.Setenv("TYPEDOCK_BOOTSTRAP_API_KEY_FILE", keyPath)
-	t.Setenv("TYPEDOCK_BOOTSTRAP_SCOPES", "posts:create,posts:read,pages:create")
+	t.Setenv("TYPEDOCK_BOOTSTRAP_SCOPES", "posts:create,posts:read,posts:edit_own,posts:publish,pages:create")
 	t.Setenv("TYPEDOCK_BOOTSTRAP_API_KEY_EXPIRES", "30d")
 
 	cfg := core.DefaultConfig(wd)
@@ -54,13 +55,15 @@ func TestBootstrapAPIKeyFileEndToEnd(t *testing.T) {
 		t.Fatalf("expected bootstrapFromEnv to bootstrap empty DB")
 	}
 
-	// Verify file permissions (0600) and JSON payload
+	// Verify file permissions (0600 on Unix) and JSON payload
 	info, err := os.Stat(keyPath)
 	if err != nil {
 		t.Fatalf("stat key file: %v", err)
 	}
-	if perm := info.Mode().Perm(); perm != 0o600 {
-		t.Fatalf("key file mode = %o, want 0600", perm)
+	if runtime.GOOS != "windows" {
+		if perm := info.Mode().Perm(); perm != 0o600 {
+			t.Fatalf("key file mode = %o, want 0600", perm)
+		}
 	}
 	raw, err := os.ReadFile(keyPath)
 	if err != nil {
@@ -83,7 +86,8 @@ func TestBootstrapAPIKeyFileEndToEnd(t *testing.T) {
 		t.Fatalf("second bootstrapFromEnv should be a no-op")
 	}
 
-	// Use the issued key directly against the live HTTP API without ever opening Admin UI
+	// End-to-end headless flow without ever opening Admin UI:
+	// env bootstrap -> read key file -> POST draft -> PATCH publish with If-Match -> GET public .md
 	handler, err := buildAppHandler(cfg, database, nil)
 	if err != nil {
 		t.Fatalf("buildAppHandler: %v", err)
@@ -91,7 +95,8 @@ func TestBootstrapAPIKeyFileEndToEnd(t *testing.T) {
 	srv := httptest.NewServer(handler)
 	defer srv.Close()
 
-	req, err := http.NewRequest(http.MethodPost, srv.URL+"/api/v1/posts", strings.NewReader(`{
+	// 1. Create draft post
+	createReq, err := http.NewRequest(http.MethodPost, srv.URL+"/api/v1/posts", strings.NewReader(`{
 		"external_id": "boot-post-1",
 		"title": "Published via Bootstrap Service Account",
 		"slug": "bootstrap-post",
@@ -101,9 +106,9 @@ func TestBootstrapAPIKeyFileEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewRequest: %v", err)
 	}
-	req.Header.Set("Authorization", "Bearer "+payload.Key)
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := http.DefaultClient.Do(req)
+	createReq.Header.Set("Authorization", "Bearer "+payload.Key)
+	createReq.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(createReq)
 	if err != nil {
 		t.Fatalf("POST /api/v1/posts: %v", err)
 	}
@@ -115,8 +120,58 @@ func TestBootstrapAPIKeyFileEndToEnd(t *testing.T) {
 	if resp.StatusCode != http.StatusCreated {
 		t.Fatalf("POST /api/v1/posts status = %d, want 201: %s", resp.StatusCode, string(bodyBytes))
 	}
+	var created struct {
+		Data struct {
+			ID string `json:"ID"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(bodyBytes, &created); err != nil {
+		t.Fatalf("decode created post: %v", err)
+	}
+	etag := resp.Header.Get("ETag")
+	if created.Data.ID == "" || etag == "" {
+		t.Fatalf("expected data.ID and ETag header in create response: etag=%q body=%s", etag, string(bodyBytes))
+	}
 
-	// Out-of-scope endpoint must be denied with 403
+	// 2. Publish draft via PATCH with optimistic-locking If-Match header
+	pubReq, err := http.NewRequest(http.MethodPatch, srv.URL+"/api/v1/posts/"+created.Data.ID, strings.NewReader(`{"status":"published"}`))
+	if err != nil {
+		t.Fatalf("NewRequest PATCH: %v", err)
+	}
+	pubReq.Header.Set("Authorization", "Bearer "+payload.Key)
+	pubReq.Header.Set("Content-Type", "application/json")
+	pubReq.Header.Set("If-Match", etag)
+	pubResp, err := http.DefaultClient.Do(pubReq)
+	if err != nil {
+		t.Fatalf("PATCH /api/v1/posts/%s: %v", created.Data.ID, err)
+	}
+	pubBody, err := io.ReadAll(pubResp.Body)
+	pubCloseErr := pubResp.Body.Close()
+	if err != nil || pubCloseErr != nil {
+		t.Fatalf("read/close patch body: %v / %v", err, pubCloseErr)
+	}
+	if pubResp.StatusCode != http.StatusOK {
+		t.Fatalf("PATCH publish status = %d, want 200: %s", pubResp.StatusCode, string(pubBody))
+	}
+
+	// 3. Verify public Markdown endpoint serves the published post
+	mdResp, err := http.Get(srv.URL + "/posts/bootstrap-post.md")
+	if err != nil {
+		t.Fatalf("GET /posts/bootstrap-post.md: %v", err)
+	}
+	mdBody, err := io.ReadAll(mdResp.Body)
+	mdCloseErr := mdResp.Body.Close()
+	if err != nil || mdCloseErr != nil {
+		t.Fatalf("read/close md body: %v / %v", err, mdCloseErr)
+	}
+	if mdResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /posts/bootstrap-post.md status = %d, want 200: %s", mdResp.StatusCode, string(mdBody))
+	}
+	if !strings.Contains(string(mdBody), "Hello from an autonomous agent.") {
+		t.Fatalf("expected markdown output to contain post body, got:\n%s", string(mdBody))
+	}
+
+	// 4. Out-of-scope endpoint must be denied with 403
 	forbidReq, err := http.NewRequest(http.MethodPost, srv.URL+"/api/v1/categories", strings.NewReader(`{"name":"Denied"}`))
 	if err != nil {
 		t.Fatalf("NewRequest: %v", err)

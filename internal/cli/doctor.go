@@ -103,6 +103,8 @@ func (r *CheckReport) emitAndExit(w io.Writer, jsonOut bool) error {
 
 // RunDoctor executes `-cli doctor [-json]`.
 // Exit codes: 0 = all ok, 2 = warnings present, 1 = errors present.
+// Security note: doctor output includes local filesystem paths and deployment diagnostics;
+// treat it as operator-only output and avoid pasting it verbatim into public CI logs.
 func RunDoctor(args []string, cfg *core.Config, database *db.DB, authSvc *auth.Service, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
 	fs.SetOutput(stderr)

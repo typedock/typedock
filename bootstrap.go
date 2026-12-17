@@ -1,11 +1,9 @@
 package main
 
 import (
-	"encoding/json"
 	"fmt"
 	"log/slog"
 	"os"
-	"path/filepath"
 	"strings"
 
 	"github.com/typedock/typedock/internal/auth"
@@ -174,7 +172,7 @@ func bootstrapFromEnv(database *db.DB, logger *slog.Logger) (bool, error) {
 			ExpiresAt:        keyRec.ExpiresAt,
 			CreatedAt:        keyRec.CreatedAt,
 		}
-		if err := writeSecretJSONFile(keyFile, payload); err != nil {
+		if err := cli.WritePrivateJSONFile(keyFile, payload); err != nil {
 			return false, fmt.Errorf("write TYPEDOCK_BOOTSTRAP_API_KEY_FILE: %w", err)
 		}
 		if logger != nil {
@@ -210,51 +208,6 @@ func bootstrapFromEnv(database *db.DB, logger *slog.Logger) (bool, error) {
 		)
 	}
 	return true, nil
-}
-
-func writeSecretJSONFile(path string, v any) error {
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return err
-	}
-	data, err := json.MarshalIndent(v, "", "  ")
-	if err != nil {
-		return err
-	}
-	data = append(data, '\n')
-	tmpFile, err := os.CreateTemp(dir, ".typedock-key-*")
-	if err != nil {
-		return err
-	}
-	tmpPath := tmpFile.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			if rmErr := os.Remove(tmpPath); rmErr != nil && !os.IsNotExist(rmErr) {
-				slog.Debug("remove temp key file failed", "path", tmpPath, "err", rmErr)
-			}
-		}
-	}()
-	if err := tmpFile.Chmod(0o600); err != nil {
-		if closeErr := tmpFile.Close(); closeErr != nil {
-			slog.Debug("close temp key file failed", "err", closeErr)
-		}
-		return err
-	}
-	if _, err := tmpFile.Write(data); err != nil {
-		if closeErr := tmpFile.Close(); closeErr != nil {
-			slog.Debug("close temp key file failed", "err", closeErr)
-		}
-		return err
-	}
-	if err := tmpFile.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(tmpPath, path); err != nil {
-		return err
-	}
-	cleanup = false
-	return os.Chmod(path, 0o600)
 }
 
 func parseEnvBool(v string) bool {
