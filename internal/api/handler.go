@@ -122,6 +122,8 @@ func (h *Handler) Register(mux *http.ServeMux) {
 	mux.HandleFunc("DELETE /api/v1/media/{id}", h.withAPIKey("", h.handleMediaDelete))
 
 	// External Sources on-demand webhook revalidate (authenticated via per-source revalidate_secret)
+	h.registerRevisionAndTermPatchRoutes(mux)
+
 	mux.HandleFunc("POST /api/v1/sources/{slug}/revalidate", h.handleSourceRevalidate)
 }
 
