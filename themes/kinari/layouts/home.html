@@ -19,7 +19,7 @@
 
 {% if page %}
 <div class="container page-grid">
-    <article class="page">
+    <article class="page"{% if is_fallback %} lang="{{ fallback_from }}" dir="{{ fallback_dir }}"{% endif %}>
         <div class="slot-before-content">{{ slot("before_content") }}</div>
         <div class="entry-content">{{ page.rendered_body|safe }}</div>
         <div class="home-bottom">{{ slot("home_bottom") }}</div>

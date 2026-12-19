@@ -672,3 +672,206 @@ func TestPublicTranslationsE2E(t *testing.T) {
 		})
 	}
 }
+
+func TestUntranslatedContentFallbackE2E(t *testing.T) {
+	cfg := core.DefaultConfig(".")
+	cfg.DataDir = t.TempDir()
+	cfg.DBSQLitePath = filepath.Join(cfg.DataDir, "fallback.db")
+	cfg.AppBasePath = "/blog"
+	if err := cfg.EnsureDirs(); err != nil {
+		t.Fatal(err)
+	}
+	database, err := db.Open(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := database.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	if _, err := database.Migrate(); err != nil {
+		t.Fatal(err)
+	}
+	adminID, err := database.SeedInitial(db.SeedOptions{
+		AdminEmail: "admin@example.test", AdminPassword: "fallback-test-password", SiteLanguage: "en", ActiveTheme: "kinari",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	site := content.NewSiteService(database)
+	if err := site.SetPublicLocale("ja", "日本語", true); err != nil {
+		t.Fatal(err)
+	}
+	if err := site.Set("site.post_permalink_mode", "category", "general"); err != nil {
+		t.Fatal(err)
+	}
+	cat, err := content.NewCategoryService(database).Create("Docs", "docs", "", "", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	posts := content.NewPostService(database)
+	create := func(in content.PostInput) *content.Post {
+		t.Helper()
+		in.AuthorID = adminID
+		post, err := posts.Create(in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return post
+	}
+	gated := create(content.PostInput{
+		Title: "Original language article", Slug: "entry", PostType: "post", Status: "published",
+		Body:         makeGatedPostBody("Original teaser", map[string]any{"passcode": "fallback-pass"}, "", "FALLBACK_LOCKED_BODY", false),
+		CanonicalURL: "https://canonical.example.test/override", CategoryIDs: []string{cat.ID},
+	})
+	create(content.PostInput{Title: "English page", Slug: "about", BodyMarkdown: "Original page body", PostType: "page", Status: "published"})
+	create(content.PostInput{Title: "Draft article", Slug: "draft", PostType: "post", Status: "draft"})
+	home := create(content.PostInput{Title: "English homepage", Slug: "front", PostType: "page", Status: "published"})
+	create(content.PostInput{
+		Title: "Shadowed article", Slug: "shadowed", PostType: "post", Status: "published",
+		CategoryIDs: []string{cat.ID},
+	})
+	create(content.PostInput{
+		Title: "Page owning the default path", Slug: "docs/shadowed", PostType: "page", Status: "published",
+	})
+	other := create(content.PostInput{Title: "English guide", Slug: "guide", PostType: "post", Status: "published"})
+	create(content.PostInput{
+		Title: "Japanese guide", Slug: "guide-japanese", PostType: "post", Status: "published",
+		Locale: "ja", TranslationGroupID: other.TranslationGroupID,
+	})
+	if err := site.SetMany("general", []content.Option{
+		{Key: "site.home_mode", Value: "page"},
+		{Key: "site.home_page_id", Value: home.ID},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	handler, _, authSvc, err := buildApp(cfg, database, nil, nil, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	send := func(method, path string, form url.Values, cookies []*http.Cookie) *httptest.ResponseRecorder {
+		t.Helper()
+		req := httptest.NewRequest(method, "http://example.com"+path, strings.NewReader(form.Encode()))
+		if method == http.MethodPost {
+			req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		}
+		for _, cookie := range cookies {
+			req.AddCookie(cookie)
+		}
+		res := httptest.NewRecorder()
+		handler.ServeHTTP(res, req)
+		return res
+	}
+	const articlePath = "/blog/ja/docs/entry"
+	if res := send(http.MethodGet, articlePath, nil, nil); res.Code != http.StatusNotFound {
+		t.Fatalf("strict mode status = %d", res.Code)
+	}
+	session := httptest.NewRecorder()
+	sessionReq := httptest.NewRequest(http.MethodGet, "/blog/admin/settings/general", nil)
+	sessionReq = sessionReq.WithContext(core.WithBasePath(sessionReq.Context(), "/blog"))
+	if _, err := authSvc.CreateSession(session, sessionReq, adminID); err != nil {
+		t.Fatal(err)
+	}
+	sessionResult := session.Result()
+	defer func() {
+		if err := sessionResult.Body.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	const settingsPath = "/blog/admin/settings/general"
+	settings := send(http.MethodGet, settingsPath, nil, sessionResult.Cookies())
+	if settings.Code != http.StatusOK || !strings.Contains(settings.Body.String(), `value="404" selected`) {
+		t.Fatal("general settings should display 404 as the default")
+	}
+	settingsResult := settings.Result()
+	defer func() {
+		if err := settingsResult.Body.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	settingCookies := append(sessionResult.Cookies(), settingsResult.Cookies()...)
+	saved := send(http.MethodPost, settingsPath, url.Values{
+		"_csrf_token":              {extractCSRF(t, settings.Body.String())},
+		"missing_translation_mode": {"fallback"}, "site_name": {"TypeDock"},
+		"home_mode": {"page"}, "home_page_id": {home.ID},
+		"post_permalink_mode": {"category"}, "posts_archive_slug": {"posts"},
+		"posts_per_page": {"10"}, "posts_archive_label": {"Posts"},
+	}, settingCookies)
+	if saved.Code != http.StatusFound || saved.Header().Get("Location") != settingsPath {
+		t.Fatalf("saving fallback settings returned HTTP %d", saved.Code)
+	}
+	if res := send(http.MethodGet, settingsPath, nil, settingCookies); res.Code != http.StatusOK || !strings.Contains(res.Body.String(), `value="fallback" selected`) {
+		t.Fatal("general settings should display the saved fallback mode")
+	}
+
+	for _, tc := range []struct {
+		path, canonical, want string
+		status                int
+	}{
+		{articlePath, "http://example.com/blog/docs/entry", "Original teaser", http.StatusOK},
+		{"/blog/ja/about", "http://example.com/blog/about", "Original page body", http.StatusOK},
+		{"/blog/ja/", "http://example.com/blog/", "English homepage", http.StatusOK},
+		{"/blog/ja/posts/draft", "", "", http.StatusNotFound},
+		{"/blog/ja/posts/guide", "", "/blog/ja/posts/guide-japanese", http.StatusNotFound},
+		{"/blog/ja/wrong/entry", "", "", http.StatusNotFound},
+		{"/blog/ja/docs/shadowed", "http://example.com/blog/docs/shadowed", "Page owning the default path", http.StatusOK},
+		{articlePath + "?preview=1", "", "", http.StatusNotFound},
+	} {
+		t.Run(tc.path, func(t *testing.T) {
+			res := send(http.MethodGet, tc.path, nil, nil)
+			body := res.Body.String()
+			if res.Code != tc.status || !strings.Contains(body, tc.want) {
+				t.Fatalf("got HTTP %d, expected %d and %q in body", res.Code, tc.status, tc.want)
+			}
+			if tc.canonical != "" && (!strings.Contains(body, `<link rel="canonical" href="`+tc.canonical+`">`) ||
+				strings.Contains(body, `rel="alternate" hreflang=`) || !strings.Contains(body, `class="translation-fallback container"`)) {
+				t.Fatal("fallback HTML is missing its original canonical or language notice, or advertises hreflang")
+			}
+			if strings.Contains(body, "FALLBACK_LOCKED_BODY") {
+				t.Fatal("fallback exposed gated content to a visitor")
+			}
+		})
+	}
+
+	res := send(http.MethodGet, articlePath, nil, nil)
+	if res.Header().Get("Cache-Control") != "private, no-store" || !strings.Contains(res.Header().Get("Vary"), "Cookie") ||
+		!strings.Contains(res.Body.String(), `name="return_to" value="`+articlePath+`"`) {
+		t.Fatal("HTML fallback failed to preserve the reader gate cache policy or localized return URL")
+	}
+	md := send(http.MethodGet, articlePath+".md", nil, nil)
+	if md.Code != http.StatusOK || md.Header().Get("Content-Language") != "en" ||
+		md.Header().Get("Link") != `<http://example.com/blog/docs/entry.md>; rel="canonical"` ||
+		md.Header().Get("Cache-Control") != "private, no-store" || !strings.Contains(md.Body.String(), "Original teaser") ||
+		strings.Contains(md.Body.String(), "FALLBACK_LOCKED_BODY") {
+		t.Fatal("Markdown did not render a locked, canonical fallback")
+	}
+
+	unlock := send(http.MethodPost, "/blog/_reader/unlock", url.Values{
+		"post_id": {gated.ID}, "passcode": {"fallback-pass"}, "return_to": {articlePath},
+	}, nil)
+	if unlock.Code != http.StatusSeeOther || unlock.Header().Get("Location") != articlePath {
+		t.Fatalf("reader unlock returned %d and Location %q", unlock.Code, unlock.Header().Get("Location"))
+	}
+	unlockResponse := unlock.Result()
+	defer func() {
+		if err := unlockResponse.Body.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	for _, path := range []string{articlePath, articlePath + ".md"} {
+		res := send(http.MethodGet, path, nil, unlockResponse.Cookies())
+		if res.Code != http.StatusOK || res.Header().Get("Cache-Control") != "private, no-store" ||
+			!strings.Contains(res.Body.String(), "FALLBACK_LOCKED_BODY") {
+			t.Fatalf("unlocked fallback at %s did not preserve gated content and cache policy", path)
+		}
+	}
+
+	for _, path := range []string{"/blog/ja/feed.xml", "/blog/sitemap-posts.xml", "/blog/ja/llms.txt"} {
+		res := send(http.MethodGet, path, nil, nil)
+		if res.Code != http.StatusOK || strings.Contains(res.Body.String(), articlePath) {
+			t.Fatalf("fallback leaked into public discovery output at %s", path)
+		}
+	}
+}

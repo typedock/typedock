@@ -52,6 +52,12 @@ Read `GET /api/v1/manifest` for the enabled public languages and default. Create
 
 Use `?locale=ja&slug=hello` for a language-specific lookup or `?translation_group_id=<id>` to list visible siblings. Omit `locale` on an update to preserve the current language. A conflict returns HTTP 409 with a machine-readable code and field. An existing resource ID is included when the API key can read it. Use `tags` in the media import JSON or repeated `tags` fields in multipart uploads.
 
+### Untranslated public URLs
+
+The default response for missing translations is HTTP 404. Site administrators can choose to show the published original from **Settings → General → Untranslated content**. Fallback applies when the requested path matches the original's public permalink, no published translation is available in the requested language, and the original belongs to the default language. Static homepages use the configured home page. HTML and Markdown apply the original's reader access rules. Feeds, search, and sitemaps continue to list published translations only for their applicable languages.
+
+Themes can use `is_fallback`, `fallback_from`, `fallback_url`, and `fallback_dir` to explain the language change and annotate the original article. The surrounding page uses the requested locale. The fallback response points its canonical link at the original URL.
+
 ## Migrating from WordPress with an AI Agent
 
 - For standard WordPress posts/pages/media, use the built-in `import-wordpress` native module from Admin.

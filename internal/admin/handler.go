@@ -1808,13 +1808,21 @@ func (h *Handler) handleSettingsGeneralGet(w http.ResponseWriter, r *http.Reques
 		http.Error(w, core.PublicError(h.Config, "Failed to load public languages", err), http.StatusInternalServerError)
 		return
 	}
+	activeLocaleCount := 0
+	for _, locale := range locales {
+		if locale.Active {
+			activeLocaleCount++
+		}
+	}
 	h.render(w, r, "settings_general.html", "settings", map[string]any{
-		"public_locales":      locales,
-		"pages":               pages,
-		"timezones":           CommonTimezones,
-		"favicon_media_id":    favMediaID,
-		"favicon_preview_url": favPreviewURL,
-		"default_favicon_url": defaultFaviconURL,
+		"multilingual":             activeLocaleCount > 1,
+		"public_locales":           locales,
+		"missing_translation_mode": h.Site.GetString(content.MissingTranslationModeOption, content.MissingTranslationNotFound),
+		"pages":                    pages,
+		"timezones":                CommonTimezones,
+		"favicon_media_id":         favMediaID,
+		"favicon_preview_url":      favPreviewURL,
+		"default_favicon_url":      defaultFaviconURL,
 	})
 }
 
@@ -1842,6 +1850,18 @@ func (h *Handler) handleSettingsGeneralPost(w http.ResponseWriter, r *http.Reque
 		content.Option{Key: "site.post_permalink_mode", Value: permalinkMode},
 		content.Option{Key: "site.posts_per_page", Value: ppp},
 	)
+
+	if mode := r.PostFormValue("missing_translation_mode"); mode != "" {
+		switch mode {
+		case content.MissingTranslationNotFound, content.MissingTranslationFallback:
+			opts = append(opts, content.Option{Key: content.MissingTranslationModeOption, Value: mode})
+		default:
+			translate := h.locales.translator(h.adminLanguage(r))
+			setFlash(w, r, "error", translate.Text("settings.languages.invalid_missing_translation", nil))
+			http.Redirect(w, r, core.URL(r.Context(), "/admin/settings/general"), http.StatusFound)
+			return
+		}
+	}
 
 	if _, hasEmbedHosts := r.PostForm["embed_allowed_hosts"]; hasEmbedHosts {
 		normalized := strings.Join(content.ParseEmbedAllowedHosts(r.FormValue("embed_allowed_hosts")), "\n")

@@ -591,5 +591,9 @@
   "editor.language": "Content language",
   "editor.parent_untranslated": "The parent page has no translation in this language. Choose a parent here or create its translation first.",
   "editor.media.show_all": "Show media in all languages",
-  "editor.translate_parent": "Translate the parent page"
+  "editor.translate_parent": "Translate the parent page",
+  "settings.languages.missing_translation": "Untranslated content",
+  "settings.languages.missing_translation_404": "Show a 404 page",
+  "settings.languages.missing_translation_fallback": "Show the original in the default language",
+  "settings.languages.invalid_missing_translation": "Select a valid setting for untranslated content."
 }

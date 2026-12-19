@@ -27,6 +27,7 @@ type LocaleLink struct {
 type RenderContext struct {
 	Locale            string
 	DefaultLocale     string
+	FallbackFrom      string
 	Locales           []LocaleLink
 	PageType          string // "home" | "archive" | "post" | "page" | "search" | "author" | "category" | "tag"
 	Post              *content.Post

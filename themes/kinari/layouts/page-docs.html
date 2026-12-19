@@ -7,7 +7,7 @@
         {{ component("search_form") }}
         {{ component("page_tree") }}
     </aside>
-    <article class="td-docs-main page">
+    <article class="td-docs-main page"{% if is_fallback %} lang="{{ fallback_from }}" dir="{{ fallback_dir }}"{% endif %}>
         {% include "../partials/breadcrumb.html" %}
         <header class="entry-header">
             <h1 class="entry-title">{{ page.title }}</h1>

@@ -591,5 +591,9 @@
   "editor.language": "記事の言語",
   "editor.parent_untranslated": "この言語の親ページがありません。親ページを選ぶか、先に親ページの翻訳を作成してください。",
   "editor.media.show_all": "すべての言語のメディアを表示",
-  "editor.translate_parent": "親ページの翻訳を作成"
+  "editor.translate_parent": "親ページの翻訳を作成",
+  "settings.languages.missing_translation": "未翻訳コンテンツの表示",
+  "settings.languages.missing_translation_404": "404 ページを表示",
+  "settings.languages.missing_translation_fallback": "既定言語の原文を表示",
+  "settings.languages.invalid_missing_translation": "未翻訳コンテンツの表示方法を選択してください。"
 }

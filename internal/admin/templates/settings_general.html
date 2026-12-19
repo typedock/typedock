@@ -45,6 +45,15 @@
                 {% endif %}
             </select>
         </div>
+        {% if multilingual %}
+        <div class="form-group">
+            <label for="missing-translation-mode">{{ t('settings.languages.missing_translation') }}</label>
+            <select id="missing-translation-mode" name="missing_translation_mode">
+                <option value="404" {% if missing_translation_mode != "fallback" %}selected{% endif %}>{{ t('settings.languages.missing_translation_404') }}</option>
+                <option value="fallback" {% if missing_translation_mode == "fallback" %}selected{% endif %}>{{ t('settings.languages.missing_translation_fallback') }}</option>
+            </select>
+        </div>
+        {% endif %}
         <div class="form-group">
             <label>{{ t('settings.general.timezone') }}</label>
             <select name="site_timezone">

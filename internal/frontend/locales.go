@@ -139,37 +139,118 @@ func (h *Handler) renderMissingTranslation(w http.ResponseWriter, r *http.Reques
 	}, rc, http.StatusNotFound)
 }
 
-// renderMissingPath only suggests translations when exactly one public group owns the path.
-func (h *Handler) renderMissingPath(w http.ResponseWriter, r *http.Request, slug, postType string) {
+// missingPath identifies the published translation group owning an exact public path.
+func (h *Handler) missingPath(r *http.Request, slug, postType string, markdown bool) (string, *content.Post, error) {
 	langs, err := h.Site.PublicLocales()
 	if err != nil || len(langs) < 2 {
-		h.render404(w, r)
-		return
+		return "", nil, err
 	}
 	info := h.Site.Info()
 	active := make(map[string]bool, len(langs))
 	for _, lang := range langs {
 		active[lang.Code] = true
 	}
-	group := ""
 	posts, err := h.Posts.ListAll(content.PostFilter{Slug: slug, PostType: postType, Status: "published"})
 	if err != nil {
-		h.render404(w, r)
-		return
+		return "", nil, err
 	}
+	requestPath := strings.TrimRight(r.URL.EscapedPath(), "/")
+	if markdown {
+		requestPath = strings.TrimSuffix(requestPath, ".md")
+	}
+	group := ""
+	var original *content.Post
 	for _, post := range posts {
-		if !active[post.Locale] || content.PostPublicPath(post, info) != strings.TrimRight(r.URL.EscapedPath(), "/") {
+		if !active[post.Locale] || content.PostPublicPath(post, info) != requestPath {
 			continue
 		}
 		if group != "" && group != post.TranslationGroupID {
-			h.render404(w, r)
-			return
+			return "", nil, nil
 		}
 		group = post.TranslationGroupID
+		if post.Locale == info.Language {
+			original = post
+		}
 	}
-	if group == "" {
+	return group, original, nil
+}
+
+func (h *Handler) renderMissingPath(w http.ResponseWriter, r *http.Request, slug, postType string) {
+	group, source, err := h.missingPath(r, slug, postType, false)
+	if err != nil || group == "" {
 		h.render404(w, r)
 		return
 	}
+	if source != nil && h.fallbackEnabled(r) {
+		available, err := h.canFallbackTo(r, source, false)
+		if err != nil {
+			http.Error(w, core.PublicError(h.Config, "Failed to load translations", err), http.StatusInternalServerError)
+			return
+		}
+		if available {
+			if source.PostType == "page" {
+				h.renderSinglePage(w, r, source, false)
+			} else {
+				h.renderSinglePost(w, r, source, false)
+			}
+			return
+		}
+	}
 	h.renderMissingTranslation(w, r, group, false)
+}
+
+func (h *Handler) fallbackEnabled(r *http.Request) bool {
+	locale := i18n.Locale(r.Context())
+	return locale != "" && locale != h.Site.Info().Language && r.URL.Query().Get("preview") != "1" &&
+		h.Site.GetString(content.MissingTranslationModeOption, content.MissingTranslationNotFound) == content.MissingTranslationFallback
+}
+
+// A published translation already available at a different path takes priority over fallback.
+func (h *Handler) canFallbackTo(r *http.Request, source *content.Post, markdown bool) (bool, error) {
+	// In category permalink mode a fixed page can own the article's apparent HTML URL.
+	if !markdown && source.PostType == "post" && h.Site.Info().PostPermalinkMode == content.PermalinkModeCategory {
+		page, err := h.Posts.GetBySlugInLocale(source.Locale, strings.Trim(r.URL.Path, "/"), "page", true)
+		if err != nil || page != nil {
+			return false, err
+		}
+	}
+	translations, _, err := h.Posts.List(content.PostFilter{
+		PostType: source.PostType, TranslationGroupID: source.TranslationGroupID,
+		Locale: i18n.Locale(r.Context()), Status: "published", Limit: 1,
+	})
+	return err == nil && len(translations) == 0, err
+}
+
+// serveFallbackCategoryPost handles a source category that has no local archive route.
+func (h *Handler) serveFallbackCategoryPost(w http.ResponseWriter, r *http.Request, slug string) bool {
+	markdown := strings.HasSuffix(slug, ".md")
+	return h.servePostFallback(w, r, strings.TrimSuffix(slug, ".md"), markdown)
+}
+
+func (h *Handler) servePostFallback(w http.ResponseWriter, r *http.Request, slug string, markdown bool) bool {
+	if !h.fallbackEnabled(r) {
+		return false
+	}
+	_, source, err := h.missingPath(r, slug, "post", markdown)
+	if err != nil {
+		http.Error(w, core.PublicError(h.Config, "Failed to load translations", err), http.StatusInternalServerError)
+		return true
+	}
+	if source == nil {
+		return false
+	}
+	available, err := h.canFallbackTo(r, source, markdown)
+	if err != nil {
+		http.Error(w, core.PublicError(h.Config, "Failed to load translations", err), http.StatusInternalServerError)
+		return true
+	}
+	if !available {
+		return false
+	}
+	if markdown {
+		h.renderPostMarkdown(w, r, source, true)
+	} else {
+		h.renderSinglePost(w, r, source, false)
+	}
+	return true
 }

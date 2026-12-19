@@ -8,6 +8,8 @@
   "home.latest": "最新の記事",
   "home.welcome": "ようこそ",
   "language.available": "このコンテンツは次の言語で提供されています。",
+  "language.fallback_notice": "この言語の翻訳がないため、原文（{{locale}}）を表示しています。",
+  "language.fallback_original": "原文のページを開く",
   "language.switch": "言語",
   "nav.breadcrumb": "パンくずリスト",
   "nav.docs": "ドキュメントナビゲーション",

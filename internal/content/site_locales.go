@@ -12,6 +12,12 @@ import (
 	"github.com/typedock/typedock/internal/i18n"
 )
 
+const (
+	MissingTranslationModeOption = "i18n.missing_translation_mode"
+	MissingTranslationNotFound   = "404"
+	MissingTranslationFallback   = "fallback"
+)
+
 // PublicLocale is a configured language for the public website.
 type PublicLocale struct {
 	Code   string `json:"code"`

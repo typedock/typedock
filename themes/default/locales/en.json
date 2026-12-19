@@ -8,6 +8,8 @@
   "home.latest": "Latest stories",
   "home.welcome": "Welcome",
   "language.available": "This content is available in these languages.",
+  "language.fallback_notice": "A translation is unavailable. You are viewing the original ({{locale}}).",
+  "language.fallback_original": "Open original",
   "language.switch": "Languages",
   "nav.breadcrumb": "Breadcrumb",
   "nav.docs": "Documentation navigation",
