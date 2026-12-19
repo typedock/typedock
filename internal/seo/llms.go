@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/typedock/typedock/internal/content"
+	"github.com/typedock/typedock/internal/i18n"
 )
 
 const (
@@ -41,7 +42,11 @@ func (s *Service) RenderLlmsTxt(r *http.Request) (string, error) {
 		return b.String(), nil
 	}
 
-	if custom != "" {
+	locale := i18n.Locale(r.Context())
+	if locale == "" {
+		locale = info.Language
+	}
+	if custom != "" && locale == info.Language {
 		return custom + "\n", nil
 	}
 
@@ -53,6 +58,7 @@ func (s *Service) RenderLlmsTxt(r *http.Request) (string, error) {
 
 	if s.Posts != nil {
 		pages, _, err := s.Posts.List(content.PostFilter{
+			Locale:   locale,
 			PostType: "page",
 			Status:   "published",
 			Limit:    llmsMaxPages,
@@ -66,11 +72,12 @@ func (s *Service) RenderLlmsTxt(r *http.Request) (string, error) {
 				continue
 			}
 			relPath := content.PostPublicPath(p, info)
-			pageLines = append(pageLines, formatLlmsItem(p.Title, s.AbsoluteURL(r, relPath), llmsPostSummary(p)))
+			pageLines = append(pageLines, formatLlmsItem(p.Title, s.AbsoluteLocalizedURL(r, relPath, locale, info.Language), llmsPostSummary(p)))
 		}
 		writeLlmsSection(&b, "Pages", pageLines)
 
 		posts, _, err := s.Posts.List(content.PostFilter{
+			Locale:   locale,
 			PostType: "post",
 			Status:   "published",
 			Limit:    llmsMaxPosts,
@@ -83,13 +90,13 @@ func (s *Service) RenderLlmsTxt(r *http.Request) (string, error) {
 			if strings.Contains(strings.ToLower(p.Robots), "noindex") {
 				continue
 			}
-			mdURL := s.AbsoluteURL(r, content.PostPublicPath(p, info)+".md")
+			mdURL := s.AbsoluteLocalizedURL(r, content.PostPublicPath(p, info)+".md", locale, info.Language)
 			postLines = append(postLines, formatLlmsItem(p.Title, mdURL, llmsPostSummary(p)))
 		}
 		writeLlmsSection(&b, "Posts", postLines)
 	}
 
-	if s.External != nil {
+	if s.External != nil && locale == info.Language {
 		sources, err := s.External.ListMounted()
 		if err != nil {
 			return "", err
@@ -110,7 +117,7 @@ func (s *Service) RenderLlmsTxt(r *http.Request) (string, error) {
 
 	optionalLines := []string{
 		formatLlmsItem("Sitemap", s.AbsoluteURL(r, "/sitemap.xml"), "XML sitemap index"),
-		formatLlmsItem("RSS Feed", s.AbsoluteURL(r, "/feed"), "Latest published posts in RSS 2.0"),
+		formatLlmsItem("RSS Feed", s.AbsoluteLocalizedURL(r, "/feed", locale, info.Language), "Latest published posts in RSS 2.0"),
 	}
 	writeLlmsSection(&b, "Optional", optionalLines)
 

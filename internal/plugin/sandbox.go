@@ -23,6 +23,7 @@ import (
 	"github.com/typedock/typedock/internal/auth"
 	"github.com/typedock/typedock/internal/component"
 	"github.com/typedock/typedock/internal/core"
+	"github.com/typedock/typedock/internal/i18n"
 	"github.com/typedock/typedock/internal/mail"
 )
 
@@ -67,6 +68,7 @@ type JSRuntime struct {
 	manifest *Manifest
 	manager  *Manager
 	kv       *PluginKV
+	locales  i18n.Files
 	timeout  time.Duration
 	maxWall  time.Duration
 	logger   *slog.Logger
@@ -461,11 +463,39 @@ func (rt *JSRuntime) Load() error {
 	})
 }
 
+func (rt *JSRuntime) publicLocale(locale string) string {
+	if locale = i18n.Normalize(locale); locale != "" {
+		return locale
+	}
+	if rt.manager.Site != nil {
+		if locale := i18n.Normalize(rt.manager.Site.Info().Language); locale != "" {
+			return locale
+		}
+	}
+	return "en"
+}
+
+func (rt *JSRuntime) translator(locale string) i18n.Translator {
+	if rt.manifest.Dir == "" {
+		return nil
+	}
+	dir, err := resolveContainedPluginPath(rt.manifest.Dir, "locales")
+	if err != nil {
+		return nil
+	}
+	return rt.locales.Translator(dir, locale)
+}
+
 func (rt *JSRuntime) buildContextObject() *goja.Object {
 	obj := rt.vm.NewObject()
 	slug := rt.manifest.Slug
 
 	_ = obj.Set("slug", slug)
+	if err := obj.Set("t", func(locale, key string, vars ...map[string]any) string {
+		return rt.translator(locale).Text(key, translationVars(vars))
+	}); err != nil {
+		slog.Warn("failed to bind ctx.t", "plugin", slug, "err", err)
+	}
 	_ = obj.Set("newId", func() string { return core.NewID() })
 	_ = obj.Set("now", func() string { return core.NowUTC() })
 	_ = obj.Set("escapeHtml", func(s string) string { return html.EscapeString(s) })
@@ -885,14 +915,26 @@ func (rt *JSRuntime) buildContextObject() *goja.Object {
 			Description: "Provided by plugin " + rt.manifest.Name,
 			RenderDirect: func(rc *component.RenderContext, params map[string]any) (string, error) {
 				var htmlOut string
-				err := rt.withTimeout(func() error {
+				ctx := context.Background()
+				if rc.Request != nil {
+					ctx = rc.Request.Context()
+				}
+				err := rt.withBudgetsContext(ctx, rt.timeout, rt.maxWall, func() error {
+					locale := rt.publicLocale(rc.Locale)
+					translate := rt.translator(locale)
 					ctxArg := map[string]any{
-						"pageType":    rc.PageType,
-						"origin":      rc.Origin,
-						"basePath":    rc.BasePath,
-						"currentPath": rc.CurrentPath,
-						"currentUrl":  rc.AbsoluteURL(rc.CurrentPath),
-						"query":       rc.Query,
+						"locale": locale,
+						"t": func(key string, vars ...map[string]any) string {
+							return translate.Text(key, translationVars(vars))
+						},
+						"isFallback":   rc.FallbackFrom != "",
+						"fallbackFrom": rc.FallbackFrom,
+						"pageType":     rc.PageType,
+						"origin":       rc.Origin,
+						"basePath":     rc.BasePath,
+						"currentPath":  rc.CurrentPath,
+						"currentUrl":   rc.AbsoluteURL(rc.CurrentPath),
+						"query":        rc.Query,
 						"addJsonLd": func(node map[string]any) {
 							if rc == nil || len(node) == 0 {
 								return
@@ -1143,6 +1185,10 @@ func (rt *JSRuntime) buildContextObject() *goja.Object {
 		rt.manager.registerEventListenerContext(slug, event, rt.wrapPayloadCallable(fn))
 	})
 	setCtxProp("emit", func(event string, payload ...map[string]any) []map[string]any {
+		event = strings.TrimSpace(event)
+		if hostPostEvent(event) {
+			panic(rt.vm.NewTypeError("content lifecycle events are emitted by TypeDock"))
+		}
 		var p map[string]any
 		if len(payload) > 0 {
 			p = payload[0]
@@ -1371,6 +1417,13 @@ func (rt *JSRuntime) wrapPayloadCallable(fn goja.Callable) contextPayloadHandler
 	}
 }
 
+func translationVars(vars []map[string]any) map[string]any {
+	if len(vars) == 0 {
+		return nil
+	}
+	return vars[0]
+}
+
 func (rt *JSRuntime) wrapHTTPCallable(fn goja.Callable, isAdmin bool) RouteHandler {
 	return func(w http.ResponseWriter, r *http.Request) {
 		reqMap := buildJSRequest(w, r)
@@ -1380,6 +1433,17 @@ func (rt *JSRuntime) wrapHTTPCallable(fn goja.Callable, isAdmin bool) RouteHandl
 		callCtx := r.Context()
 		if !isAdmin {
 			callCtx = withHTTPContext(callCtx, w, r)
+		}
+		locale := i18n.Locale(callCtx)
+		if !isAdmin {
+			locale = rt.publicLocale(locale)
+		} else if locale == "" {
+			locale = "en"
+		}
+		translate := rt.translator(locale)
+		reqMap["locale"] = locale
+		reqMap["t"] = func(key string, vars ...map[string]any) string {
+			return translate.Text(key, translationVars(vars))
 		}
 		var outVal goja.Value
 		err := rt.withBudgetsContext(callCtx, rt.timeout, rt.maxWall, func() error {

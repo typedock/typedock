@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/typedock/typedock/internal/core"
+	"github.com/typedock/typedock/internal/i18n"
 	"github.com/typedock/typedock/internal/plugin"
 )
 
@@ -151,5 +152,11 @@ func (h *Handler) handlePluginFrame(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	h.Plugins.HandleAdminFrame(w, r)
+	w.Header().Set("Cache-Control", "private, no-store")
+	w.Header().Add("Vary", "Cookie")
+	w.Header().Add("Vary", "Accept-Language")
+	locale := h.adminLanguage(r)
+	ctx := i18n.WithLocale(r.Context(), locale)
+	ctx = i18n.WithTranslator(ctx, h.locales.translator(locale))
+	h.Plugins.HandleAdminFrame(w, r.WithContext(ctx))
 }

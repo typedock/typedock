@@ -1,13 +1,16 @@
 package db
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 
 	"golang.org/x/crypto/bcrypt"
 
 	"github.com/typedock/typedock/internal/core"
+	"github.com/typedock/typedock/internal/i18n"
 )
 
 // SeedOptions configures initial site installation and optional demo content.
@@ -56,9 +59,27 @@ func (d *DB) SeedInitial(opts SeedOptions) (string, error) {
 	if opts.SiteName == "" {
 		opts.SiteName = "TypeDock"
 	}
-	opts.SiteLanguage = strings.TrimSpace(opts.SiteLanguage)
-	if opts.SiteLanguage == "" {
-		opts.SiteLanguage = "en"
+	requestedLocale := strings.TrimSpace(opts.SiteLanguage)
+	currentLocale, err := d.SiteLocale(context.Background())
+	if err != nil {
+		return "", err
+	}
+	var installed int
+	if err := d.QueryRow(`SELECT CASE WHEN EXISTS (SELECT 1 FROM users)
+		OR EXISTS (SELECT 1 FROM posts) OR EXISTS (SELECT 1 FROM locales WHERE is_active = 1 AND code <> ?)
+		THEN 1 ELSE 0 END`, currentLocale).Scan(&installed); err != nil {
+		return "", fmt.Errorf("check whether the site is already installed: %w", err)
+	}
+	opts.SiteLanguage = currentLocale
+	if requestedLocale != "" {
+		locale := i18n.Normalize(requestedLocale)
+		if locale == "" || len(locale) > 10 {
+			return "", fmt.Errorf("invalid public language %q", requestedLocale)
+		}
+		if installed == 1 && locale != currentLocale {
+			return "", errors.New("the default public language can only be selected during setup")
+		}
+		opts.SiteLanguage = locale
 	}
 	if opts.ActiveTheme == "" {
 		opts.ActiveTheme = "default"
@@ -90,15 +111,11 @@ func (d *DB) SeedInitial(opts SeedOptions) (string, error) {
 		}
 	}
 
-	// Ensure default locales
-	enDefault, jaDefault := 1, 0
-	if opts.SiteLanguage == "ja" {
-		enDefault, jaDefault = 0, 1
+	if installed == 0 {
+		if err := d.seedPublicLocales(opts.SiteLanguage); err != nil {
+			return "", err
+		}
 	}
-	_, _ = d.Exec(`
-		INSERT OR IGNORE INTO locales (code, name, is_default, is_active, sort_order, created_at)
-		VALUES ('en', 'English', ?, 1, 0, ?), ('ja', '日本語', ?, 1, 1, ?)
-	`, enDefault, core.NowUTC(), jaDefault, core.NowUTC())
 
 	var adminID string
 	if opts.AdminEmail != "" && opts.AdminPassword != "" {
@@ -183,12 +200,15 @@ func (d *DB) seedDemoContent(authorID, locale string) error {
 	var existing int
 	_ = d.QueryRow(`SELECT COUNT(*) FROM posts WHERE slug = 'welcome-to-typedock' AND post_type = 'post'`).Scan(&existing)
 	if existing == 0 {
-		_, err := d.Exec(`
-			INSERT INTO posts (id, slug, title, body, excerpt, post_type, status, author_id, locale, published_at, created_at, updated_at)
-			VALUES (?, 'welcome-to-typedock', 'Welcome to TypeDock', ?, 'Getting started with TypeDock single-binary CMS.', 'post', 'published', ?, ?, ?, ?, ?)
-		`, postID, welcomeBody, authorArg, locale, now, now, now)
-		if err != nil {
+		if err := d.AddTranslationGroup(postID, "post"); err != nil {
 			return err
+		}
+		_, err := d.Exec(`
+			INSERT INTO posts (id, slug, title, body, excerpt, post_type, status, author_id, locale, translation_group_id, published_at, created_at, updated_at)
+			VALUES (?, 'welcome-to-typedock', 'Welcome to TypeDock', ?, 'Getting started with TypeDock single-binary CMS.', 'post', 'published', ?, ?, ?, ?, ?, ?)
+		`, postID, welcomeBody, authorArg, locale, postID, now, now, now)
+		if err != nil {
+			return errors.Join(err, d.RemoveUnusedTranslationGroup(postID))
 		}
 		_, _ = d.Exec(`INSERT OR IGNORE INTO post_categories (post_id, category_id) VALUES (?, ?)`, postID, catID)
 		_, _ = d.Exec(`INSERT OR IGNORE INTO post_tags (post_id, tag_id) VALUES (?, ?), (?, ?)`, postID, tagGoID, postID, tagCmsID)
@@ -199,10 +219,16 @@ func (d *DB) seedDemoContent(authorID, locale string) error {
 	_ = d.QueryRow(`SELECT COUNT(*) FROM posts WHERE slug = 'about' AND post_type = 'page'`).Scan(&aboutExists)
 	if aboutExists == 0 {
 		aboutBody := `{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"This site is powered by TypeDock, a fast, single-binary CMS built with Go."}]}]}`
-		_, _ = d.Exec(`
-			INSERT INTO posts (id, slug, title, body, excerpt, post_type, status, author_id, locale, published_at, created_at, updated_at)
-			VALUES (?, 'about', 'About', ?, 'About this site.', 'page', 'published', ?, ?, ?, ?, ?)
-		`, core.NewID(), aboutBody, authorArg, locale, now, now, now)
+		pageID := core.NewID()
+		if err := d.AddTranslationGroup(pageID, "page"); err != nil {
+			return err
+		}
+		if _, err := d.Exec(`
+			INSERT INTO posts (id, slug, title, body, excerpt, post_type, status, author_id, locale, translation_group_id, published_at, created_at, updated_at)
+			VALUES (?, 'about', 'About', ?, 'About this site.', 'page', 'published', ?, ?, ?, ?, ?, ?)
+		`, pageID, aboutBody, authorArg, locale, pageID, now, now, now); err != nil {
+			return errors.Join(err, d.RemoveUnusedTranslationGroup(pageID))
+		}
 	}
 
 	// Primary menu

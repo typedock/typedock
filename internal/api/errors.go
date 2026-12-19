@@ -11,6 +11,7 @@ type APIError struct {
 	Error         string `json:"error"`
 	Code          string `json:"code"`
 	Field         string `json:"field,omitempty"`
+	ExistingID    string `json:"existing_id,omitempty"`
 	Hint          string `json:"hint,omitempty"`
 	RequiredScope string `json:"required_scope,omitempty"`
 	Retryable     bool   `json:"retryable"`

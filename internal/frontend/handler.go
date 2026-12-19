@@ -18,6 +18,7 @@ import (
 	"github.com/typedock/typedock/internal/core"
 	"github.com/typedock/typedock/internal/db"
 	"github.com/typedock/typedock/internal/external"
+	"github.com/typedock/typedock/internal/i18n"
 	"github.com/typedock/typedock/internal/reader"
 	"github.com/typedock/typedock/internal/seo"
 	"github.com/typedock/typedock/internal/theme"
@@ -107,10 +108,10 @@ func (h *Handler) handleCatchAll(w http.ResponseWriter, r *http.Request) {
 		}
 		// In category permalink mode, redirect legacy /{posts_slug}/{slug} -> /{category}/{slug} for categorized posts
 		if catMode && r.URL.Query().Get("preview") != "1" {
-			if post, err := h.Posts.GetBySlug(slug, "post", true); err == nil && post != nil && len(post.Categories) > 0 {
+			if post, err := h.Posts.GetBySlugInLocale(i18n.Locale(r.Context()), slug, "post", true); err == nil && post != nil && len(post.Categories) > 0 {
 				canon := content.PostPublicPath(post, siteInfo)
 				if strings.Trim(canon, "/") != p {
-					http.Redirect(w, r, core.URL(r.Context(), canon), http.StatusMovedPermanently)
+					http.Redirect(w, r, h.publicURL(r, canon), http.StatusMovedPermanently)
 					return
 				}
 			}
@@ -121,7 +122,7 @@ func (h *Handler) handleCatchAll(w http.ResponseWriter, r *http.Request) {
 
 	// Category permalink mode routes: /{category}, /{category}/page/{n}, /{category}/{slug}(.md)
 	if catMode && h.Categories != nil {
-		if cat, err := h.Categories.GetBySlug(parts[0]); err == nil && cat != nil {
+		if cat, err := h.Categories.GetBySlugInLocale(i18n.Locale(r.Context()), parts[0]); err == nil && cat != nil {
 			if len(parts) == 1 {
 				h.renderArchive(w, r, content.PostFilter{
 					PostType:   "post",
@@ -155,19 +156,33 @@ func (h *Handler) handleCatchAll(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Mounted External Sources (longest-prefix match; published static pages take exact-match precedence)
-	if h.tryServeExternalSource(w, r, "/"+p) {
+	if i18n.Locale(r.Context()) == siteInfo.Language && h.tryServeExternalSource(w, r, "/"+p) {
 		return
 	}
 
-	h.render404(w, r)
+	if catMode && len(parts) == 2 && h.serveFallbackCategoryPost(w, r, parts[1]) {
+		return
+	}
+	h.renderMissingPath(w, r, p, "")
 }
 
-func isStaticHomePage(p *content.Post, info content.SiteInfo) bool {
-	return p != nil && info.HomeMode == "page" && info.HomePageID != "" && p.ID == info.HomePageID
+func (h *Handler) isStaticHomePage(p *content.Post, info content.SiteInfo) bool {
+	if p == nil || info.HomeMode != "page" || info.HomePageID == "" {
+		return false
+	}
+	if p.ID == info.HomePageID {
+		return true
+	}
+	if p.Locale == info.Language {
+		return false
+	}
+	home, err := h.Posts.GetByID(info.HomePageID)
+	return err == nil && home != nil && home.TranslationGroupID == p.TranslationGroupID
 }
 
 func (h *Handler) renderStaticHomePage(w http.ResponseWriter, r *http.Request, homePage *content.Post, isPreview bool) {
 	rc := h.newRenderContext(r, "home", homePage, nil)
+	rc.HomePageID = homePage.ID
 	if h.applyReaderGate(w, r, homePage, rc, isPreview) {
 		return
 	}
@@ -190,22 +205,26 @@ func (h *Handler) renderStaticHomePage(w http.ResponseWriter, r *http.Request, h
 
 func (h *Handler) tryServeStaticPage(w http.ResponseWriter, r *http.Request, p string) bool {
 	siteInfo := h.Site.Info()
-	pagePost, err := h.Posts.GetBySlug(p, "page", true)
+	pagePost, err := h.Posts.GetBySlugInLocale(i18n.Locale(r.Context()), p, "page", true)
+	if err != nil && h.fallbackEnabled(r) {
+		http.Error(w, core.PublicError(h.Config, "Failed to load page", err), http.StatusInternalServerError)
+		return true
+	}
 	if err == nil && pagePost != nil {
-		if isStaticHomePage(pagePost, siteInfo) {
+		if h.isStaticHomePage(pagePost, siteInfo) {
 			if pu := h.previewUser(r); pu != nil && auth.CanEditContent(pu, pagePost.PostType, pagePost.AuthorID) {
 				h.renderStaticHomePage(w, r, pagePost, true)
 				return true
 			}
-			http.Redirect(w, r, core.URL(r.Context(), "/"), http.StatusMovedPermanently)
+			http.Redirect(w, r, h.publicURL(r, "/"), http.StatusMovedPermanently)
 			return true
 		}
 		h.renderSinglePage(w, r, pagePost, false)
 		return true
 	}
 	if pu := h.previewUser(r); pu != nil {
-		if cand, cerr := h.Posts.GetBySlug(p, "page", false); cerr == nil && cand != nil && auth.CanEditContent(pu, cand.PostType, cand.AuthorID) {
-			if isStaticHomePage(cand, siteInfo) {
+		if cand, cerr := h.Posts.GetBySlugInLocale(i18n.Locale(r.Context()), p, "page", false); cerr == nil && cand != nil && auth.CanEditContent(pu, cand.PostType, cand.AuthorID) {
+			if h.isStaticHomePage(cand, siteInfo) {
 				h.renderStaticHomePage(w, r, cand, true)
 				return true
 			}
@@ -237,17 +256,35 @@ func (h *Handler) renderHome(w http.ResponseWriter, r *http.Request, pageNum int
 
 	// Static page home mode
 	if siteInfo.HomeMode == "page" && siteInfo.HomePageID != "" && pageNum == 1 {
-		if homePage, err := h.Posts.GetByID(siteInfo.HomePageID); err == nil && homePage != nil {
-			if homePage.Status == "published" {
-				isPreview := false
-				if pu := h.previewUser(r); pu != nil && auth.CanEditContent(pu, homePage.PostType, homePage.AuthorID) {
-					isPreview = true
+		homePage, err := h.Posts.GetByID(siteInfo.HomePageID)
+		if err != nil {
+			http.Error(w, core.PublicError(h.Config, "Failed to load homepage", err), http.StatusInternalServerError)
+			return
+		}
+		if homePage != nil {
+			if homePage.Locale != rc.Locale {
+				pages, _, err := h.Posts.List(content.PostFilter{
+					PostType: "page", Locale: rc.Locale, TranslationGroupID: homePage.TranslationGroupID,
+					Status: "published", Limit: 1,
+				})
+				if err != nil {
+					http.Error(w, core.PublicError(h.Config, "Failed to load homepage", err), http.StatusInternalServerError)
+					return
 				}
-				h.renderStaticHomePage(w, r, homePage, isPreview)
-				return
+				if len(pages) == 0 {
+					if h.fallbackEnabled(r) && homePage.Locale == siteInfo.Language && homePage.Status == "published" {
+						h.renderStaticHomePage(w, r, homePage, false)
+						return
+					}
+					h.renderMissingTranslation(w, r, homePage.TranslationGroupID, true)
+					return
+				}
+				homePage = pages[0]
 			}
-			if pu := h.previewUser(r); pu != nil && auth.CanEditContent(pu, homePage.PostType, homePage.AuthorID) {
-				h.renderStaticHomePage(w, r, homePage, true)
+			pu := h.previewUser(r)
+			isPreview := pu != nil && auth.CanEditContent(pu, homePage.PostType, homePage.AuthorID)
+			if homePage.Status == "published" || isPreview {
+				h.renderStaticHomePage(w, r, homePage, isPreview)
 				return
 			}
 		}
@@ -256,6 +293,7 @@ func (h *Handler) renderHome(w http.ResponseWriter, r *http.Request, pageNum int
 	perPage := siteInfo.PostsPerPage
 	offset := (pageNum - 1) * perPage
 	posts, total, err := h.Posts.List(content.PostFilter{
+		Locale:   i18n.Locale(r.Context()),
 		PostType: "post",
 		Status:   "published",
 		Limit:    perPage,
@@ -284,6 +322,7 @@ func (h *Handler) renderArchive(w http.ResponseWriter, r *http.Request, filter c
 	}
 	siteInfo := h.Site.Info()
 	perPage := siteInfo.PostsPerPage
+	filter.Locale = i18n.Locale(r.Context())
 	filter.Limit = perPage
 	filter.Offset = (pageNum - 1) * perPage
 
@@ -320,17 +359,21 @@ func (h *Handler) previewUser(r *http.Request) *auth.User {
 
 func (h *Handler) handleSinglePost(w http.ResponseWriter, r *http.Request, slug string, matchedCatSlug string) {
 	isPreview := false
-	post, err := h.Posts.GetBySlug(slug, "post", true)
+	post, err := h.Posts.GetBySlugInLocale(i18n.Locale(r.Context()), slug, "post", true)
+	if err != nil && h.fallbackEnabled(r) {
+		http.Error(w, core.PublicError(h.Config, "Failed to load article", err), http.StatusInternalServerError)
+		return
+	}
 	if err != nil || post == nil {
 		if pu := h.previewUser(r); pu != nil {
-			if cand, cerr := h.Posts.GetBySlug(slug, "post", false); cerr == nil && cand != nil && auth.CanEditContent(pu, cand.PostType, cand.AuthorID) {
+			if cand, cerr := h.Posts.GetBySlugInLocale(i18n.Locale(r.Context()), slug, "post", false); cerr == nil && cand != nil && auth.CanEditContent(pu, cand.PostType, cand.AuthorID) {
 				post = cand
 				isPreview = true
 			}
 		}
 	}
 	if post == nil {
-		h.render404(w, r)
+		h.renderMissingPath(w, r, slug, "post")
 		return
 	}
 	siteInfo := h.Site.Info()
@@ -339,11 +382,16 @@ func (h *Handler) handleSinglePost(w http.ResponseWriter, r *http.Request, slug 
 		canon := content.PostPublicPath(post, siteInfo)
 		current := "/" + content.EncodeSlugPath(matchedCatSlug) + "/" + content.EncodeSlugPath(post.Slug)
 		if canon != current {
-			http.Redirect(w, r, core.URL(r.Context(), canon), http.StatusMovedPermanently)
+			http.Redirect(w, r, h.publicURL(r, canon), http.StatusMovedPermanently)
 			return
 		}
 	}
 
+	h.renderSinglePost(w, r, post, isPreview)
+}
+
+func (h *Handler) renderSinglePost(w http.ResponseWriter, r *http.Request, post *content.Post, isPreview bool) {
+	siteInfo := h.Site.Info()
 	rc := h.newRenderContext(r, "post", post, nil)
 	if h.applyReaderGate(w, r, post, rc, isPreview) {
 		return
@@ -355,7 +403,7 @@ func (h *Handler) handleSinglePost(w http.ResponseWriter, r *http.Request, slug 
 		cat := post.Categories[0]
 		crumbs = append(crumbs, map[string]any{
 			"label": cat.Name,
-			"url":   rc.CategoryURL(cat.Slug),
+			"url":   rc.URLForLocale(post.Locale, content.CategoryPublicPath(cat.Slug, siteInfo)),
 		})
 	} else {
 		crumbs = append(crumbs, map[string]any{
@@ -375,13 +423,25 @@ func (h *Handler) handleSinglePost(w http.ResponseWriter, r *http.Request, slug 
 }
 
 func (h *Handler) handlePostMarkdown(w http.ResponseWriter, r *http.Request, slug string) {
-	post, err := h.Posts.GetBySlug(slug, "post", true)
-	if err != nil || post == nil {
+	post, err := h.Posts.GetBySlugInLocale(i18n.Locale(r.Context()), slug, "post", true)
+	if err != nil {
 		http.NotFound(w, r)
 		return
 	}
+	if post != nil {
+		h.renderPostMarkdown(w, r, post, false)
+		return
+	}
+	if h.servePostFallback(w, r, slug, true) {
+		return
+	}
+	http.NotFound(w, r)
+}
+
+func (h *Handler) renderPostMarkdown(w http.ResponseWriter, r *http.Request, post *content.Post, isFallback bool) {
 	allowGated := !post.HasReaderGate
 	if post.HasReaderGate {
+		r = h.readerRequest(r)
 		w.Header().Set("Cache-Control", "private, no-store")
 		w.Header().Add("Vary", "Cookie")
 		if h.Reader != nil {
@@ -397,6 +457,15 @@ func (h *Handler) handlePostMarkdown(w http.ResponseWriter, r *http.Request, slu
 				}
 			}
 		}
+	}
+	if isFallback {
+		w.Header().Set("Content-Language", post.Locale)
+		path := content.PostPublicPath(post, h.Site.Info()) + ".md"
+		canonical := core.URL(r.Context(), path)
+		if h.SEO != nil {
+			canonical = h.SEO.AbsoluteURL(r, path)
+		}
+		w.Header().Set("Link", "<"+canonical+">; rel=\"canonical\"")
 	}
 	w.Header().Set("Content-Type", "text/markdown; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
@@ -451,7 +520,7 @@ func (h *Handler) renderSinglePage(w http.ResponseWriter, r *http.Request, pageP
 
 func (h *Handler) handleCategory(w http.ResponseWriter, r *http.Request) {
 	slug := r.PathValue("slug")
-	cat, err := h.Categories.GetBySlug(slug)
+	cat, err := h.Categories.GetBySlugInLocale(i18n.Locale(r.Context()), slug)
 	if err != nil || cat == nil {
 		h.render404(w, r)
 		return
@@ -465,7 +534,7 @@ func (h *Handler) handleCategory(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) handleTag(w http.ResponseWriter, r *http.Request) {
 	slug := r.PathValue("slug")
-	tag, err := h.Tags.GetBySlug(slug)
+	tag, err := h.Tags.GetBySlugInLocale(i18n.Locale(r.Context()), slug)
 	if err != nil || tag == nil {
 		h.render404(w, r)
 		return
@@ -488,6 +557,7 @@ func (h *Handler) handleAuthor(w http.ResponseWriter, r *http.Request) {
 	pageNum := parsePageQuery(r)
 	perPage := siteInfo.PostsPerPage
 	posts, total, err := h.Posts.List(content.PostFilter{
+		Locale:   i18n.Locale(r.Context()),
 		PostType: "post",
 		Status:   "published",
 		AuthorID: author.ID,
@@ -532,6 +602,7 @@ func (h *Handler) handleSearch(w http.ResponseWriter, r *http.Request) {
 	var total int
 	if q != "" {
 		posts, total, _ = h.Posts.List(content.PostFilter{
+			Locale:       i18n.Locale(r.Context()),
 			PostType:     filterPostType,
 			Status:       "published",
 			Query:        q,
@@ -569,10 +640,18 @@ func (h *Handler) render404(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) renderLayout(w http.ResponseWriter, r *http.Request, layout string, data map[string]any, rc *component.RenderContext, status int) {
+	if data == nil {
+		data = map[string]any{}
+	}
+	rc.Locales = h.localeLinks(rc)
+	data["locales"] = rc.Locales
+	data["is_fallback"] = rc.FallbackFrom != ""
+	data["fallback_from"] = rc.FallbackFrom
+	if rc.FallbackFrom != "" {
+		data["fallback_url"] = rc.PostURL(rc.Post)
+		data["fallback_dir"] = i18n.Dir(rc.FallbackFrom)
+	}
 	if h.SEO != nil {
-		if data == nil {
-			data = map[string]any{}
-		}
 		titleOv, _ := data["archive_title"].(string)
 		descOv, _ := data["archive_description"].(string)
 		var crumbs []seo.Breadcrumb
@@ -587,6 +666,21 @@ func (h *Handler) renderLayout(w http.ResponseWriter, r *http.Request, layout st
 			}
 		}
 		meta := h.SEO.BuildMeta(r, rc.PageType, rc.Post, titleOv, descOv, crumbs)
+		if rc.FallbackFrom != "" {
+			meta.Canonical = h.SEO.AbsoluteURL(r, rc.PostURL(rc.Post))
+			meta.Locale = rc.FallbackFrom
+		} else if status == http.StatusOK && r.URL.Query().Get("preview") != "1" && !strings.Contains(strings.ToLower(meta.Robots), "noindex") {
+			for _, link := range rc.Locales {
+				if !link.Indexable {
+					continue
+				}
+				href := h.SEO.AbsoluteURL(r, link.URL)
+				meta.Alternates = append(meta.Alternates, seo.Alternate{Locale: link.Code, URL: href})
+				if link.Code == rc.DefaultLocale {
+					meta.Alternates = append(meta.Alternates, seo.Alternate{Locale: "x-default", URL: href})
+				}
+			}
+		}
 		if rc != nil && len(rc.JSONLD) > 0 && rc.Post != nil {
 			meta.ExtraGraph = rc.JSONLD
 		}
@@ -617,8 +711,19 @@ func (h *Handler) renderLayout(w http.ResponseWriter, r *http.Request, layout st
 
 func (h *Handler) newRenderContext(r *http.Request, pageType string, post *content.Post, author *auth.User) *component.RenderContext {
 	siteInfo := h.Site.Info()
+	locale := i18n.Locale(r.Context())
+	if locale == "" {
+		locale = siteInfo.Language
+	}
+	fallbackFrom := ""
+	if post != nil && post.Locale == siteInfo.Language && post.Locale != locale {
+		fallbackFrom = post.Locale
+	}
 	return &component.RenderContext{
 		PageType:          pageType,
+		Locale:            locale,
+		DefaultLocale:     siteInfo.Language,
+		FallbackFrom:      fallbackFrom,
 		Post:              post,
 		Author:            author,
 		Origin:            core.RequestOrigin(r),
@@ -648,6 +753,8 @@ func (h *Handler) applyReaderGate(w http.ResponseWriter, r *http.Request, post *
 	if h.Reader == nil {
 		return false
 	}
+	r = h.readerRequest(r)
+	rc.Request = r
 	readerCtx, redirected := h.Reader.Resolve(w, r)
 	if redirected {
 		return true

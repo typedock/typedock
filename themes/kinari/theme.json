@@ -94,6 +94,11 @@
         }
     },
     "slots": {
+        "translation_fallback": {
+            "label": "Translation Fallback",
+            "context": ["all"],
+            "defaults": []
+        },
         "home_hero": {
             "label": "Home — Hero",
             "context": ["home"],

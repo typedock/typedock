@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="{{ site.locale|default:'ja' }}">
+<html lang="{{ site.locale }}" dir="{{ site.dir }}">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
@@ -24,12 +24,13 @@
     {% block head %}{% endblock %}
 </head>
 <body class="{{ body_class|default:'' }} sidebar--{{ theme.sidebar|default:'right' }} width--{{ theme.width|default:'normal' }} font-style--{{ theme.font_family|default:'serif' }}">
-<a class="skip-link" href="#main">Skip to content</a>
+<a class="skip-link" href="#main">{{ t('nav.skip') }}</a>
 
 <header class="site-header header--{{ theme.header_layout|default:'left' }} {% if theme.header_sticky %}is-sticky{% endif %}">
     {% include "../partials/header.html" %}
 </header>
 
+{% include "../partials/translation-fallback.html" %}
 <main id="main" class="site-main">
     {% block content %}{% endblock %}
 </main>

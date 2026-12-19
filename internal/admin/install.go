@@ -311,6 +311,10 @@ func (h *Handler) handleInstallPost(w http.ResponseWriter, r *http.Request) {
 
 	siteName := strings.TrimSpace(r.FormValue("site_name"))
 	siteDesc := strings.TrimSpace(r.FormValue("site_description"))
+	siteLanguage := strings.TrimSpace(r.PostFormValue("site_language"))
+	if siteLanguage == "" {
+		siteLanguage = "en"
+	}
 	themeSlug := strings.TrimSpace(r.FormValue("theme"))
 	adminName := strings.TrimSpace(r.FormValue("admin_name"))
 	adminEmail := strings.TrimSpace(r.FormValue("admin_email"))
@@ -321,6 +325,7 @@ func (h *Handler) handleInstallPost(w http.ResponseWriter, r *http.Request) {
 	formOverrides := map[string]any{
 		"site_name":         siteName,
 		"site_description":  siteDesc,
+		"site_language":     siteLanguage,
 		"selected_theme":    themeSlug,
 		"admin_name":        adminName,
 		"admin_email":       adminEmail,
@@ -358,6 +363,7 @@ func (h *Handler) handleInstallPost(w http.ResponseWriter, r *http.Request) {
 	seedOpts := db.SeedOptions{
 		SiteName:        siteName,
 		SiteDescription: siteDesc,
+		SiteLanguage:    siteLanguage,
 		ActiveTheme:     themeSlug,
 		AdminEmail:      adminEmail,
 		AdminName:       adminName,

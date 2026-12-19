@@ -114,8 +114,17 @@ func (h *Handler) render(w http.ResponseWriter, r *http.Request, tplName, active
 	}
 
 	siteInfo := h.Site.Info()
-	adminLocale := resolveAdminLocale(r, siteInfo)
+	supported := h.locales.languages()
+	adminLocale := resolveAdminLocale(r, siteInfo.AdminLocale, supported)
+	translate := h.locales.translator(adminLocale)
 	user := auth.CurrentUser(r.Context())
+	preferredLocale := ""
+	if user != nil {
+		preferredLocale = user.AdminLocale
+		if preferredLocale == "" && supported[siteInfo.AdminLocale] != "" {
+			preferredLocale = siteInfo.AdminLocale
+		}
+	}
 	initial := "A"
 	if user != nil && user.Name != "" {
 		initial = strings.ToUpper(string([]rune(user.Name)[0:1]))
@@ -142,7 +151,6 @@ func (h *Handler) render(w http.ResponseWriter, r *http.Request, tplName, active
 			"name":                siteInfo.Name,
 			"description":         siteInfo.Description,
 			"locale":              siteInfo.Language,
-			"admin_locale":        siteInfo.AdminLocale,
 			"timezone":            siteInfo.Timezone,
 			"home_mode":           siteInfo.HomeMode,
 			"home_page_id":        siteInfo.HomePageID,
@@ -156,7 +164,8 @@ func (h *Handler) render(w http.ResponseWriter, r *http.Request, tplName, active
 		},
 		"base_path":               core.BasePath(r.Context()),
 		"admin_locale":            adminLocale,
-		"supported_admin_locales": SupportedAdminLocales,
+		"supported_admin_locales": localeOptions(supported),
+		"preferred_admin_locale":  preferredLocale,
 		"current_uri":             currentURI,
 		"current_user":            user,
 		"current_user_initial":    initial,
@@ -176,18 +185,18 @@ func (h *Handler) render(w http.ResponseWriter, r *http.Request, tplName, active
 			return core.AppendVersionQuery(u, core.SafeAssetVersion(publicDir, p))
 		},
 		"t": func(key string) string {
-			return translateAdmin(adminLocale, key)
+			return translate.Text(key, nil)
 		},
 		"status_label": func(status string) string {
 			switch status {
 			case "published":
-				return translateAdmin(adminLocale, "list.published")
+				return translate.Text("list.published", nil)
 			case "draft":
-				return translateAdmin(adminLocale, "list.draft")
+				return translate.Text("list.draft", nil)
 			case "scheduled":
-				return translateAdmin(adminLocale, "list.scheduled")
+				return translate.Text("list.scheduled", nil)
 			case "trash":
-				return translateAdmin(adminLocale, "list.trash")
+				return translate.Text("list.trash", nil)
 			default:
 				return status
 			}
@@ -219,6 +228,9 @@ func (h *Handler) render(w http.ResponseWriter, r *http.Request, tplName, active
 		http.Error(w, fmt.Sprintf("admin template execute error: %v", err), http.StatusInternalServerError)
 		return
 	}
+	w.Header().Set("Cache-Control", "private, no-store")
+	w.Header().Add("Vary", "Cookie")
+	w.Header().Add("Vary", "Accept-Language")
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write([]byte(out))

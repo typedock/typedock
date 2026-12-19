@@ -43,7 +43,17 @@ func NewMenuService(database *db.DB, site *SiteService) *MenuService {
 }
 
 func (s *MenuService) List() ([]*Menu, error) {
-	rows, err := s.db.Query(`SELECT id, name, location, locale, created_at, updated_at FROM menus ORDER BY name ASC`)
+	return s.ListInLocale("")
+}
+
+func (s *MenuService) ListInLocale(locale string) ([]*Menu, error) {
+	query := `SELECT id, name, location, locale, created_at, updated_at FROM menus`
+	var args []any
+	if locale != "" {
+		query += ` WHERE locale = ?`
+		args = append(args, locale)
+	}
+	rows, err := s.db.Query(query+` ORDER BY name ASC`, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -78,8 +88,18 @@ func (s *MenuService) GetByID(id string) (*Menu, error) {
 }
 
 func (s *MenuService) GetByLocation(location string) (*Menu, error) {
+	return s.GetByLocationInLocale("", location)
+}
+
+func (s *MenuService) GetByLocationInLocale(locale, location string) (*Menu, error) {
 	var m Menu
-	err := s.db.QueryRow(`SELECT id, name, location, locale, created_at, updated_at FROM menus WHERE location = ? LIMIT 1`, location).
+	query := `SELECT id, name, location, locale, created_at, updated_at FROM menus WHERE location = ?`
+	args := []any{location}
+	if locale != "" {
+		query += ` AND locale = ?`
+		args = append(args, locale)
+	}
+	err := s.db.QueryRow(query+` LIMIT 1`, args...).
 		Scan(&m.ID, &m.Name, &m.Location, &m.Locale, &m.CreatedAt, &m.UpdatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
@@ -96,6 +116,14 @@ func (s *MenuService) GetByLocation(location string) (*Menu, error) {
 }
 
 func (s *MenuService) Create(name, location string) (*Menu, error) {
+	return s.CreateInLocale("", name, location)
+}
+
+func (s *MenuService) CreateInLocale(locale, name, location string) (*Menu, error) {
+	locale, err := resolveContentLocale(s.db, locale)
+	if err != nil {
+		return nil, err
+	}
 	name = strings.TrimSpace(name)
 	location = strings.TrimSpace(location)
 	if name == "" || location == "" {
@@ -103,7 +131,7 @@ func (s *MenuService) Create(name, location string) (*Menu, error) {
 	}
 	id := core.NewID()
 	now := core.NowUTC()
-	_, err := s.db.Exec(`INSERT INTO menus (id, name, location, locale, created_at, updated_at) VALUES (?, ?, ?, 'ja', ?, ?)`, id, name, location, now, now)
+	_, err = s.db.Exec(`INSERT INTO menus (id, name, location, locale, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)`, id, name, location, locale, now, now)
 	if err != nil {
 		return nil, err
 	}

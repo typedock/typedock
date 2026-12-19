@@ -20,7 +20,7 @@
             {% if show_excerpt %}
                 {% if p.excerpt %}<p class="td-c-child-pages-excerpt">{{ p.excerpt }}</p>{% elif p.body_text %}<p class="td-c-child-pages-excerpt">{{ p.body_text|excerpt:120 }}</p>{% endif %}
             {% endif %}
-            <span class="td-c-child-pages-more">Read &rarr;</span>
+            <span class="td-c-child-pages-more">{{ t('article.read') }}</span>
         </a>
         {% endfor %}
     </div>

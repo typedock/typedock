@@ -1,6 +1,7 @@
 package content
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -12,37 +13,38 @@ import (
 
 // Post represents a blog post or static page in TypeDock.
 type Post struct {
-	ID              string
-	Slug            string
-	Title           string
-	Body            string
-	BodyMarkdown    string
-	Excerpt         string
-	PostType        string // "post" | "page"
-	Status          string // "draft" | "published" | "scheduled" | "trash"
-	AuthorID        string
-	AuthorName      string
-	AuthorSlug      string
-	ParentID        string
-	SortOrder       int
-	Template        string
-	Layout          string
-	Locale          string
-	PublishedAt     string
-	ScheduledAt     string
-	CreatedAt       string
-	UpdatedAt       string
-	OGImageID       string
-	OGImageURL      string
-	SEOTitle        string
-	MetaDescription string
-	CanonicalURL    string
-	Robots          string
-	HasReaderGate   bool
-	PublicText      string
-	Version         int
-	Categories      []*Category
-	Tags            []*Tag
+	ID                 string
+	Slug               string
+	Title              string
+	Body               string
+	BodyMarkdown       string
+	Excerpt            string
+	PostType           string // "post" | "page"
+	Status             string // "draft" | "published" | "scheduled" | "trash"
+	AuthorID           string
+	AuthorName         string
+	AuthorSlug         string
+	ParentID           string
+	SortOrder          int
+	Template           string
+	Layout             string
+	Locale             string
+	TranslationGroupID string
+	PublishedAt        string
+	ScheduledAt        string
+	CreatedAt          string
+	UpdatedAt          string
+	OGImageID          string
+	OGImageURL         string
+	SEOTitle           string
+	MetaDescription    string
+	CanonicalURL       string
+	Robots             string
+	HasReaderGate      bool
+	PublicText         string
+	Version            int
+	Categories         []*Category
+	Tags               []*Tag
 }
 
 type PostRevision struct {
@@ -63,46 +65,51 @@ type ArchiveMonth struct {
 }
 
 type PostFilter struct {
-	PostType     string
-	Status       string // "" means all non-trash; "all" means everything including trash
-	AuthorID     string
-	ParentID     string
-	CategoryID   string
-	TagID        string
-	Query        string
-	PublicSearch bool   // When true, search gated posts only against public_text (never protected body)
-	YearMonth    string // YYYY-MM
-	Limit        int
-	Offset       int
+	Slug               string
+	Locale             string
+	TranslationGroupID string
+	PostType           string
+	Status             string // "" means all non-trash; "all" means everything including trash
+	AuthorID           string
+	ParentID           string
+	CategoryID         string
+	TagID              string
+	Query              string
+	PublicSearch       bool   // When true, search gated posts only against public_text (never protected body)
+	YearMonth          string // YYYY-MM
+	Limit              int
+	Offset             int
 }
 
 type PostInput struct {
-	Title           string
-	Slug            string
-	Body            string
-	BodyMarkdown    string
-	Excerpt         string
-	PostType        string
-	Status          string
-	AuthorID        string
-	ParentID        string
-	SortOrder       int
-	Template        string
-	Layout          string
-	Locale          string
-	PublishedAt     string
-	ScheduledAt     string
-	CategoryIDs     []string
-	TagIDs          []string
-	OGImageID       string
-	SEOTitle        string
-	MetaDescription string
-	CanonicalURL    string
-	Robots          string
-	ExternalSource  string
-	ExternalID      string
-	ExternalURL     string
-	SaveRevision    bool
+	StrictSlug         bool // Return a conflict when an explicitly requested slug is in use.
+	Title              string
+	Slug               string
+	Body               string
+	BodyMarkdown       string
+	Excerpt            string
+	PostType           string
+	Status             string
+	AuthorID           string
+	ParentID           string
+	SortOrder          int
+	Template           string
+	Layout             string
+	Locale             string
+	TranslationGroupID string
+	PublishedAt        string
+	ScheduledAt        string
+	CategoryIDs        []string
+	TagIDs             []string
+	OGImageID          string
+	SEOTitle           string
+	MetaDescription    string
+	CanonicalURL       string
+	Robots             string
+	ExternalSource     string
+	ExternalID         string
+	ExternalURL        string
+	SaveRevision       bool
 	// ExpectedVersion enforces atomic optimistic locking in Update when > 0.
 	// If the persisted version differs, Update returns ErrVersionConflict without modifying follow-up tables.
 	ExpectedVersion int
@@ -139,8 +146,9 @@ func (e *PartialPostSaveError) Error() string {
 func (e *PartialPostSaveError) Unwrap() error { return e.Err }
 
 type PostService struct {
-	db       *db.DB
-	OnChange func()
+	db          *db.DB
+	OnChange    func()
+	OnLifecycle func(context.Context, PostLifecycleEvent)
 }
 
 func (s *PostService) notifyChange() {
@@ -158,7 +166,7 @@ const postSelectSQL = `
 	       p.post_type, p.status, p.author_id,
 	       COALESCE(NULLIF(u.display_name, ''), u.name, '') AS author_name,
 	       COALESCE(u.slug, '') AS author_slug,
-	       p.parent_id, p.sort_order, p.template, p.layout, p.locale,
+	       p.parent_id, p.sort_order, p.template, p.layout, p.locale, p.translation_group_id,
 	       p.published_at, p.scheduled_at, p.created_at, p.updated_at,
 	       COALESCE(sm.og_image_id, '') AS og_image_id,
 	       COALESCE(m.path, '') AS og_image_url,
@@ -189,7 +197,7 @@ func scanPost(scanner interface{ Scan(dest ...any) error }) (*Post, error) {
 		&p.ID, &p.Slug, &p.Title, &body, &bodyMD, &excerpt,
 		&p.PostType, &p.Status, &authorID,
 		&authorName, &authorSlug,
-		&parentID, &p.SortOrder, &tpl, &layout, &p.Locale,
+		&parentID, &p.SortOrder, &tpl, &layout, &p.Locale, &p.TranslationGroupID,
 		&publishedAt, &scheduledAt, &p.CreatedAt, &p.UpdatedAt,
 		&ogImageID, &ogImageURL, &seoTitle, &metaDesc, &canonical, &robots,
 		&hasReaderGate, &publicText, &p.Version,
@@ -243,8 +251,17 @@ func (s *PostService) GetByID(id string) (*Post, error) {
 }
 
 func (s *PostService) GetBySlug(slug, postType string, publishedOnly bool) (*Post, error) {
+	return s.GetBySlugInLocale("", slug, postType, publishedOnly)
+}
+
+// GetBySlugInLocale finds a slug in one language. An empty locale preserves the legacy lookup.
+func (s *PostService) GetBySlugInLocale(locale, slug, postType string, publishedOnly bool) (*Post, error) {
 	q := postSelectSQL + ` WHERE p.slug = ? AND p.post_type = ?`
 	args := []any{slug, postType}
+	if locale != "" {
+		q += ` AND p.locale = ?`
+		args = append(args, locale)
+	}
 	if publishedOnly {
 		q += ` AND p.status = 'published'`
 	}
@@ -384,6 +401,18 @@ func buildPostWhere(f PostFilter) (string, []any) {
 	var conds []string
 	var args []any
 
+	if f.Slug != "" {
+		conds = append(conds, `p.slug = ?`)
+		args = append(args, f.Slug)
+	}
+	if f.Locale != "" {
+		conds = append(conds, `p.locale = ?`)
+		args = append(args, f.Locale)
+	}
+	if f.TranslationGroupID != "" {
+		conds = append(conds, `p.translation_group_id = ?`)
+		args = append(args, f.TranslationGroupID)
+	}
 	if f.CategoryID != "" {
 		joins = append(joins, ` INNER JOIN post_categories pc ON pc.post_id = p.id`)
 		conds = append(conds, `pc.category_id = ?`)
@@ -443,6 +472,10 @@ func buildPostWhere(f PostFilter) (string, []any) {
 
 // Create inserts a new post or page, syncs taxonomies and SEO meta, and stores an initial revision.
 func (s *PostService) Create(in PostInput) (*Post, error) {
+	return s.CreateContext(context.Background(), in)
+}
+
+func (s *PostService) CreateContext(ctx context.Context, in PostInput) (*Post, error) {
 	if strings.TrimSpace(in.Title) == "" {
 		return nil, errors.New("title is required")
 	}
@@ -451,29 +484,23 @@ func (s *PostService) Create(in PostInput) (*Post, error) {
 		postType = "post"
 	}
 	status := normalizePostStatus(in.Status)
-	locale := in.Locale
-	if locale == "" {
-		locale = "ja"
+	locale, err := resolveContentLocale(s.db, in.Locale)
+	if err != nil {
+		return nil, err
 	}
-	parentID := strings.TrimSpace(in.ParentID)
-	var slug string
-	if postType == "page" {
-		resolvedSlug, resolvedParent, err := s.resolvePageSlugAndParent("", in.Slug, in.Title, parentID)
+	slug, parentID, err := s.postSlug(nil, in, postType, locale, in.Title)
+	if err != nil {
+		return nil, err
+	}
+	if !in.StrictSlug || strings.TrimSpace(in.Slug) == "" {
+		slug, err = s.ensureUniqueSlug(slug, postType, locale, "")
 		if err != nil {
 			return nil, err
 		}
-		slug = resolvedSlug
-		parentID = resolvedParent
-	} else {
-		parentID = ""
-		slug = strings.TrimSpace(in.Slug)
-		if slug == "" {
-			slug = Slugify(in.Title, postType)
-		} else {
-			slug = Slugify(slug, postType)
-		}
 	}
-	slug = s.ensureUniqueSlug(slug, postType, "")
+	if err := s.validatePostTermLocales(nil, locale, in.CategoryIDs, in.TagIDs); err != nil {
+		return nil, err
+	}
 
 	now := core.NowUTC()
 	publishedAt := in.PublishedAt
@@ -503,33 +530,64 @@ func (s *PostService) Create(in PostInput) (*Post, error) {
 	publicText := PlainTextFromPost(in.Body, in.BodyMarkdown)
 
 	id := core.NewID()
-	_, err = s.db.Exec(`
+	groupID := strings.TrimSpace(in.TranslationGroupID)
+	newGroup := groupID == ""
+	if newGroup {
+		groupID = id
+		if err := s.db.AddTranslationGroup(groupID, postType); err != nil {
+			return nil, err
+		}
+	} else if err := s.validateTranslationGroup(groupID, postType); err != nil {
+		return nil, err
+	}
+	_, err = s.db.ExecContext(ctx, `
 		INSERT INTO posts (
 			id, slug, title, body, body_markdown, excerpt,
 			post_type, status, author_id, parent_id, sort_order, template, layout,
-			locale, published_at, scheduled_at, created_at, updated_at,
+			locale, translation_group_id, published_at, scheduled_at, created_at, updated_at,
 			external_source, external_id, external_url,
 			has_reader_gate, public_text
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`, id, slug, strings.TrimSpace(in.Title), core.NullIfBlank(in.Body), core.NullIfBlank(in.BodyMarkdown), core.NullIfBlank(excerpt),
 		postType, status, core.NullIfBlank(in.AuthorID), core.NullIfBlank(parentID), in.SortOrder, core.NullIfBlank(in.Template), core.NullIfBlank(in.Layout),
-		locale, core.NullIfBlank(publishedAt), core.NullIfBlank(in.ScheduledAt), now, now,
+		locale, groupID, core.NullIfBlank(publishedAt), core.NullIfBlank(in.ScheduledAt), now, now,
 		extSrcVal, extIDVal, core.NullIfBlank(extURL),
 		hasGateInt, core.NullIfBlank(publicText))
 	if err != nil {
+		if newGroup {
+			if cleanupErr := s.db.RemoveUnusedTranslationGroup(groupID); cleanupErr != nil {
+				err = errors.Join(err, cleanupErr)
+			}
+		}
 		if extSrc != "" && extID != "" {
 			if existing, findErr := s.GetByExternalID(extSrc, extID); findErr == nil && existing != nil {
 				return nil, &DuplicateExternalRefError{Existing: existing, Err: err}
 			}
 		}
-		return nil, err
+		return nil, s.postWriteConflict(err, id, groupID, postType, locale, slug)
 	}
 
-	return s.finishPostSave(id, postType, in)
+	p, err := s.finishPostSave(id, postType, in)
+	s.emitPostChange(ctx, &Post{ID: id, PostType: postType, Slug: slug, Locale: locale, TranslationGroupID: groupID}, status, now)
+	return p, err
 }
 
 // Update updates an existing post or page and optionally appends a revision.
 func (s *PostService) Update(id string, in PostInput) (*Post, error) {
+	return s.UpdateContext(context.Background(), id, in)
+}
+
+func (s *PostService) UpdateContext(ctx context.Context, id string, in PostInput) (*Post, error) {
+	for range postWriteAttempts {
+		p, err := s.updatePost(ctx, id, in)
+		if in.ExpectedVersion > 0 || !errors.Is(err, ErrVersionConflict) {
+			return p, err
+		}
+	}
+	return nil, ErrVersionConflict
+}
+
+func (s *PostService) updatePost(ctx context.Context, id string, in PostInput) (*Post, error) {
 	existing, err := s.GetByID(id)
 	if err != nil {
 		return nil, err
@@ -546,36 +604,50 @@ func (s *PostService) Update(id string, in PostInput) (*Post, error) {
 	if in.PostType == "post" || in.PostType == "page" {
 		postType = in.PostType
 	}
-	status := normalizePostStatus(in.Status)
-	parentID := strings.TrimSpace(in.ParentID)
-	var slug string
-	if postType == "page" {
-		rawSlug := strings.TrimSpace(in.Slug)
-		if rawSlug == "" {
-			// Preserve current leaf segment if slug input was blank
-			rawSlug = existing.Slug
-			if parentID != "" {
-				parts := strings.Split(existing.Slug, "/")
-				rawSlug = parts[len(parts)-1]
-			}
-		}
-		resolvedSlug, resolvedParent, err := s.resolvePageSlugAndParent(id, rawSlug, title, parentID)
+	locale := existing.Locale
+	if strings.TrimSpace(in.Locale) != "" {
+		locale, err = resolveContentLocale(s.db, in.Locale)
 		if err != nil {
 			return nil, err
 		}
-		slug = resolvedSlug
-		parentID = resolvedParent
-	} else {
-		parentID = ""
-		slug = strings.TrimSpace(in.Slug)
-		if slug == "" {
-			slug = existing.Slug
-		} else {
-			slug = Slugify(slug, existing.Slug)
+	}
+	groupID := strings.TrimSpace(in.TranslationGroupID)
+	if groupID == "" {
+		groupID = existing.TranslationGroupID
+	}
+	if groupID != existing.TranslationGroupID || postType != existing.PostType {
+		if err := s.validateTranslationGroup(groupID, postType); err != nil {
+			return nil, err
 		}
 	}
-	if slug != existing.Slug {
-		slug = s.ensureUniqueSlug(slug, postType, id)
+	if locale != existing.Locale && existing.PostType == "page" {
+		if err := s.checkHomePageLocale(ctx, existing.ID, locale); err != nil {
+			return nil, err
+		}
+	}
+	if postType == "page" && locale != existing.Locale {
+		var child int
+		err := s.db.QueryRow(`SELECT 1 FROM posts WHERE parent_id = ? LIMIT 1`, id).Scan(&child)
+		if err == nil {
+			return nil, errors.New("cannot change the language of a page with child pages")
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			return nil, err
+		}
+	}
+	status := normalizePostStatus(in.Status)
+	slug, parentID, err := s.postSlug(existing, in, postType, locale, title)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.validatePostTermLocales(existing, locale, in.CategoryIDs, in.TagIDs); err != nil {
+		return nil, err
+	}
+	if !in.StrictSlug && (slug != existing.Slug || locale != existing.Locale || postType != existing.PostType) {
+		slug, err = s.ensureUniqueSlug(slug, postType, locale, id)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	now := core.NowUTC()
@@ -600,40 +672,39 @@ func (s *PostService) Update(id string, in PostInput) (*Post, error) {
 
 	updateArgs := []any{
 		slug, title, core.NullIfBlank(in.Body), core.NullIfBlank(in.BodyMarkdown), core.NullIfBlank(strings.TrimSpace(in.Excerpt)),
-		postType, status, core.NullIfBlank(parentID), in.SortOrder, core.NullIfBlank(in.Template), core.NullIfBlank(in.Layout),
+		postType, status, locale, groupID, core.NullIfBlank(parentID), in.SortOrder, core.NullIfBlank(in.Template), core.NullIfBlank(in.Layout),
 		core.NullIfBlank(publishedAt), core.NullIfBlank(in.ScheduledAt), now,
 		hasGateInt, core.NullIfBlank(publicText), id,
 	}
 	updateSQL := `
 		UPDATE posts SET
 			slug = ?, title = ?, body = ?, body_markdown = ?, excerpt = ?,
-			post_type = ?, status = ?, parent_id = ?, sort_order = ?, template = ?, layout = ?,
+			post_type = ?, status = ?, locale = ?, translation_group_id = ?, parent_id = ?, sort_order = ?, template = ?, layout = ?,
 			published_at = ?, scheduled_at = ?, updated_at = ?,
 			has_reader_gate = ?, public_text = ?, version = COALESCE(version, 1) + 1
 		WHERE id = ?`
-	if in.ExpectedVersion > 0 {
-		updateSQL += ` AND COALESCE(version, 1) = ?`
-		updateArgs = append(updateArgs, in.ExpectedVersion)
+	version := in.ExpectedVersion
+	if version == 0 && s.tracksPostEvents(ctx) {
+		version = existing.Version
 	}
-	res, err := s.db.Exec(updateSQL, updateArgs...)
-	if err != nil {
-		return nil, err
+	if version > 0 && version != existing.Version {
+		return nil, ErrVersionConflict
 	}
-	if in.ExpectedVersion > 0 {
-		affected, affErr := res.RowsAffected()
-		if affErr != nil {
-			return nil, affErr
+	if err := s.execPostWrite(ctx, version, updateSQL, updateArgs...); err != nil {
+		if errors.Is(err, ErrVersionConflict) {
+			return nil, err
 		}
-		if affected == 0 {
-			return nil, ErrVersionConflict
-		}
+		return nil, s.postWriteConflict(err, id, groupID, postType, locale, slug)
 	}
 	if postType == "page" && slug != existing.Slug {
-		s.cascadeChildPageSlugs(id, existing.Slug, slug)
+		s.cascadeChildPageSlugs(ctx, id, existing.Slug, slug)
 	}
 
 	in.Title = title
-	return s.finishPostSave(id, postType, in)
+	p, err := s.finishPostSave(id, postType, in)
+	existing.PostType, existing.Slug, existing.Locale, existing.TranslationGroupID = postType, slug, locale, groupID
+	s.emitPostChange(ctx, existing, status, now)
+	return p, err
 }
 
 // finishPostSave runs independent follow-up writes even if one fails. The post
@@ -674,11 +745,18 @@ func (s *PostService) finishPostSave(id, postType string, in PostInput) (*Post, 
 
 // Autosave updates title, body, and excerpt for the given post and records a revision.
 func (s *PostService) Autosave(id, title, body, excerpt, authorID string) error {
-	var existingBody string
-	if existing, err := s.GetByID(id); err == nil && existing != nil {
-		existingBody = existing.Body
+	return s.AutosaveContext(context.Background(), id, title, body, excerpt, authorID)
+}
+
+func (s *PostService) AutosaveContext(ctx context.Context, id, title, body, excerpt, authorID string) error {
+	existing, err := s.GetByID(id)
+	if err != nil {
+		return err
 	}
-	preparedBody, hasGate, err := PrepareBodyForSave(body, existingBody)
+	if existing == nil {
+		return errors.New("post not found")
+	}
+	preparedBody, hasGate, err := PrepareBodyForSave(body, existing.Body)
 	if err != nil {
 		return err
 	}
@@ -688,37 +766,56 @@ func (s *PostService) Autosave(id, title, body, excerpt, authorID string) error 
 	}
 	publicText := PlainTextFromPost(preparedBody, "")
 	now := core.NowUTC()
-	_, err = s.db.Exec(`UPDATE posts SET title = ?, body = ?, excerpt = ?, updated_at = ?, has_reader_gate = ?, public_text = ?, version = COALESCE(version, 1) + 1 WHERE id = ?`,
+	err = s.execPostWrite(ctx, existing.Version, `UPDATE posts SET title = ?, body = ?, excerpt = ?, updated_at = ?, has_reader_gate = ?, public_text = ?, version = COALESCE(version, 1) + 1 WHERE id = ?`,
 		strings.TrimSpace(title), core.NullIfBlank(preparedBody), core.NullIfBlank(strings.TrimSpace(excerpt)), now, hasGateInt, core.NullIfBlank(publicText), id)
 	if err != nil {
 		return err
 	}
-	return s.createRevision(id, title, preparedBody, "", authorID)
+	revisionErr := s.createRevision(id, title, preparedBody, "", authorID)
+	s.notifyChange()
+	s.emitPostChange(ctx, existing, existing.Status, now)
+	if revisionErr != nil {
+		return &PartialPostSaveError{PostID: id, Err: fmt.Errorf("save revision: %w", revisionErr)}
+	}
+	return nil
 }
 
 func (s *PostService) Trash(id string) error {
-	_, err := s.db.Exec(`UPDATE posts SET status = 'trash', updated_at = ?, version = COALESCE(version, 1) + 1 WHERE id = ?`, core.NowUTC(), id)
-	if err == nil {
-		s.notifyChange()
-	}
-	return err
+	return s.TrashContext(context.Background(), id)
+}
+
+func (s *PostService) TrashContext(ctx context.Context, id string) error {
+	return s.setPostStatus(ctx, id, "trash")
 }
 
 func (s *PostService) Restore(id string) error {
-	_, err := s.db.Exec(`UPDATE posts SET status = 'draft', updated_at = ?, version = COALESCE(version, 1) + 1 WHERE id = ?`, core.NowUTC(), id)
-	if err == nil {
-		s.notifyChange()
-	}
-	return err
+	return s.RestoreContext(context.Background(), id)
+}
+
+func (s *PostService) RestoreContext(ctx context.Context, id string) error {
+	return s.setPostStatus(ctx, id, "draft")
+}
+
+func (s *PostService) setPostStatus(ctx context.Context, id, status string) error {
+	return s.applyPostAction(ctx, id, status, func(now string, version int) error {
+		return s.execPostWrite(ctx, version, `UPDATE posts SET status = ?, updated_at = ?, version = COALESCE(version, 1) + 1 WHERE id = ?`, status, now, id)
+	})
 }
 
 func (s *PostService) Delete(id string) error {
-	_, _ = s.db.Exec(`DELETE FROM seo_meta WHERE target_id = ?`, id)
-	_, err := s.db.Exec(`DELETE FROM posts WHERE id = ?`, id)
-	if err == nil {
-		s.notifyChange()
+	return s.DeleteContext(context.Background(), id)
+}
+
+func (s *PostService) DeleteContext(ctx context.Context, id string) error {
+	if err := s.applyPostAction(ctx, id, "deleted", func(_ string, version int) error {
+		return s.execPostWrite(ctx, version, `DELETE FROM posts WHERE id = ?`, id)
+	}); err != nil {
+		return err
 	}
-	return err
+	if _, err := s.db.Exec(`DELETE FROM seo_meta WHERE target_id = ?`, id); err != nil {
+		return fmt.Errorf("%w: %w", ErrPostDeleteCleanup, err)
+	}
+	return nil
 }
 
 func (s *PostService) ListRevisions(postID string, limit int) ([]*PostRevision, error) {
@@ -775,6 +872,10 @@ func (s *PostService) RestoreRevision(postID, revID, authorID string) (*Post, er
 
 // RestoreRevisionFiltered restores a revision while allowing callers to sanitize the restored body (e.g. RBAC block filtering).
 func (s *PostService) RestoreRevisionFiltered(postID, revID, authorID string, filterBody func(string) string) (*Post, error) {
+	return s.RestoreRevisionContext(context.Background(), postID, revID, authorID, filterBody)
+}
+
+func (s *PostService) RestoreRevisionContext(ctx context.Context, postID, revID, authorID string, filterBody func(string) string) (*Post, error) {
 	existing, err := s.GetByID(postID)
 	if err != nil {
 		return nil, err
@@ -789,9 +890,6 @@ func (s *PostService) RestoreRevisionFiltered(postID, revID, authorID string, fi
 	if rev == nil {
 		return nil, errors.New("revision not found")
 	}
-	// Save a safety snapshot before overwriting
-	_ = s.createRevision(existing.ID, existing.Title, existing.Body, existing.BodyMarkdown, authorID)
-
 	restoredBody := rev.Body
 	if filterBody != nil {
 		restoredBody = filterBody(restoredBody)
@@ -807,13 +905,20 @@ func (s *PostService) RestoreRevisionFiltered(postID, revID, authorID string, fi
 	}
 	publicText := PlainTextFromPost(preparedBody, rev.BodyMarkdown)
 	now := core.NowUTC()
-	_, err = s.db.Exec(`
+	err = s.execPostWrite(ctx, existing.Version, `
 		UPDATE posts SET title = ?, body = ?, body_markdown = ?, updated_at = ?, has_reader_gate = ?, public_text = ?, version = COALESCE(version, 1) + 1 WHERE id = ?
 	`, rev.Title, core.NullIfBlank(preparedBody), core.NullIfBlank(rev.BodyMarkdown), now, hasGateInt, core.NullIfBlank(publicText), postID)
 	if err != nil {
 		return nil, err
 	}
-	return s.GetByID(postID)
+	revisionErr := s.createRevision(existing.ID, existing.Title, existing.Body, existing.BodyMarkdown, authorID)
+	s.notifyChange()
+	s.emitPostChange(ctx, existing, existing.Status, now)
+	p, reloadErr := s.GetByID(postID)
+	if err := errors.Join(revisionErr, reloadErr); err != nil {
+		return p, &PartialPostSaveError{PostID: postID, Err: err}
+	}
+	return p, nil
 }
 
 // RelatedPosts returns published posts sharing categories or tags with postID (fallback: latest).
@@ -823,6 +928,7 @@ func (s *PostService) RelatedPosts(postID string, limit int) ([]*Post, error) {
 	}
 	rows, err := s.db.Query(postSelectSQL+`
 		WHERE p.post_type = 'post' AND p.status = 'published' AND p.id != ?
+		  AND p.locale = (SELECT locale FROM posts WHERE id = ?)
 		  AND (
 		    p.id IN (
 		      SELECT pc2.post_id FROM post_categories pc1
@@ -837,7 +943,7 @@ func (s *PostService) RelatedPosts(postID string, limit int) ([]*Post, error) {
 		  )
 		ORDER BY COALESCE(p.published_at, p.created_at) DESC
 		LIMIT ?
-	`, postID, postID, postID, limit)
+	`, postID, postID, postID, postID, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -856,17 +962,22 @@ func (s *PostService) RelatedPosts(postID string, limit int) ([]*Post, error) {
 
 // ArchiveMonths returns monthly published post counts ordered newest first.
 func (s *PostService) ArchiveMonths(limit int) ([]ArchiveMonth, error) {
+	return s.ArchiveMonthsInLocale("", limit)
+}
+
+func (s *PostService) ArchiveMonthsInLocale(locale string, limit int) ([]ArchiveMonth, error) {
 	if limit <= 0 {
 		limit = 12
 	}
-	rows, err := s.db.Query(`
-		SELECT substr(COALESCE(published_at, created_at), 1, 7) AS ym, COUNT(*) AS cnt
-		FROM posts
-		WHERE post_type = 'post' AND status = 'published'
-		GROUP BY ym
-		ORDER BY ym DESC
-		LIMIT ?
-	`, limit)
+	query := `SELECT substr(COALESCE(published_at, created_at), 1, 7) AS ym, COUNT(*) AS cnt
+		FROM posts WHERE post_type = 'post' AND status = 'published'`
+	var args []any
+	if locale != "" {
+		query += ` AND locale = ?`
+		args = append(args, locale)
+	}
+	args = append(args, limit)
+	rows, err := s.db.Query(query+` GROUP BY ym ORDER BY ym DESC LIMIT ?`, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -891,12 +1002,16 @@ func (s *PostService) ArchiveMonths(limit int) ([]ArchiveMonth, error) {
 
 // PublishDueScheduled transitions due scheduled posts into published status.
 func (s *PostService) PublishDueScheduled() (int64, error) {
+	return s.PublishDueScheduledContext(context.Background())
+}
+
+func (s *PostService) PublishDueScheduledContext(ctx context.Context) (int64, error) {
+	ctx = WithPostEventSource(ctx, PostSourceScheduler)
 	now := core.NowUTC()
-	res, err := s.db.Exec(`
-		UPDATE posts
-		SET status = 'published', published_at = COALESCE(published_at, scheduled_at, ?), updated_at = ?, version = COALESCE(version, 1) + 1
-		WHERE status = 'scheduled' AND scheduled_at IS NOT NULL AND scheduled_at != '' AND REPLACE(scheduled_at, 'T', ' ') <= ?
-	`, now, now, now)
+	if s.tracksPostEvents(ctx) {
+		return s.publishScheduledWithEvents(ctx, now)
+	}
+	res, err := s.db.ExecContext(ctx, publishScheduledSQL, now, now, now)
 	if err != nil {
 		return 0, err
 	}
@@ -1042,21 +1157,21 @@ func (s *PostService) createRevision(postID, title, body, bodyMD, authorID strin
 	return err
 }
 
-func (s *PostService) ensureUniqueSlug(baseSlug, postType, excludeID string) string {
+func (s *PostService) ensureUniqueSlug(baseSlug, postType, locale, excludeID string) (string, error) {
 	candidate := baseSlug
 	for i := 2; i < 100; i++ {
-		var count int
-		if excludeID != "" {
-			_ = s.db.QueryRow(`SELECT COUNT(*) FROM posts WHERE slug = ? AND post_type = ? AND id != ?`, candidate, postType, excludeID).Scan(&count)
-		} else {
-			_ = s.db.QueryRow(`SELECT COUNT(*) FROM posts WHERE slug = ? AND post_type = ?`, candidate, postType).Scan(&count)
+		var exists int
+		err := s.db.QueryRow(`SELECT 1 FROM posts WHERE slug = ? AND post_type = ? AND locale = ? AND id <> ? LIMIT 1`,
+			candidate, postType, locale, excludeID).Scan(&exists)
+		if errors.Is(err, sql.ErrNoRows) {
+			return candidate, nil
 		}
-		if count == 0 {
-			return candidate
+		if err != nil {
+			return "", err
 		}
 		candidate = fmt.Sprintf("%s-%d", baseSlug, i)
 	}
-	return baseSlug + "-" + core.NewID()[:6]
+	return baseSlug + "-" + core.NewID()[:6], nil
 }
 
 func normalizePostStatus(s string) string {
@@ -1068,7 +1183,7 @@ func normalizePostStatus(s string) string {
 	}
 }
 
-func (s *PostService) resolvePageSlugAndParent(selfID, rawSlug, title, parentID string) (string, string, error) {
+func (s *PostService) resolvePageSlugAndParent(selfID, rawSlug, title, parentID, locale string) (string, string, error) {
 	parentID = strings.TrimSpace(parentID)
 	rawSlug = strings.Trim(strings.TrimSpace(rawSlug), "/")
 	titleFallback := Slugify(title, "page")
@@ -1077,6 +1192,9 @@ func (s *PostService) resolvePageSlugAndParent(selfID, rawSlug, title, parentID 
 		full := SlugifyPath(rawSlug, titleFallback)
 		if IsReservedRootSlug(full) {
 			return "", "", fmt.Errorf("page slug %q uses a reserved system path", full)
+		}
+		if err := s.db.CheckPublicLocalePath(full); err != nil {
+			return "", "", err
 		}
 		return full, "", nil
 	}
@@ -1090,6 +1208,9 @@ func (s *PostService) resolvePageSlugAndParent(selfID, rawSlug, title, parentID 
 	}
 	if parent == nil || parent.PostType != "page" {
 		return "", "", errors.New("selected parent page does not exist")
+	}
+	if parent.Locale != locale {
+		return "", "", errors.New("parent page must have the same language")
 	}
 	if selfID != "" {
 		// Prevent parent cycles
@@ -1112,6 +1233,9 @@ func (s *PostService) resolvePageSlugAndParent(selfID, rawSlug, title, parentID 
 	full := strings.Trim(parent.Slug, "/") + "/" + leaf
 	if IsReservedRootSlug(full) {
 		return "", "", fmt.Errorf("page path %q uses a reserved system path", full)
+	}
+	if err := s.db.CheckPublicLocalePath(full); err != nil {
+		return "", "", err
 	}
 	return full, parent.ID, nil
 }
@@ -1168,36 +1292,37 @@ func (s *PostService) DescendantPageIDs(pageID string) map[string]bool {
 	return out
 }
 
-func (s *PostService) cascadeChildPageSlugs(parentID, oldPrefix, newPrefix string) {
+func (s *PostService) cascadeChildPageSlugs(ctx context.Context, parentID, oldPrefix, newPrefix string) {
 	if parentID == "" || oldPrefix == "" || newPrefix == "" || oldPrefix == newPrefix {
 		return
 	}
-	rows, err := s.db.Query(`SELECT id, slug FROM posts WHERE post_type = 'page' AND parent_id = ?`, parentID)
+	rows, err := s.db.Query(`SELECT `+postEventColumns+` FROM posts WHERE post_type = 'page' AND parent_id = ?`, parentID)
 	if err != nil {
 		return
 	}
-	type childRow struct {
-		id   string
-		slug string
-	}
-	var children []childRow
+	var children []Post
 	for rows.Next() {
-		var r childRow
-		if rows.Scan(&r.id, &r.slug) == nil {
-			children = append(children, r)
+		var p Post
+		if err := scanPostEvent(rows, &p); err == nil {
+			children = append(children, p)
 		}
 	}
 	rows.Close()
 
 	now := core.NowUTC()
-	for _, ch := range children {
-		parts := strings.Split(strings.Trim(ch.slug, "/"), "/")
+	for i := range children {
+		child := &children[i]
+		parts := strings.Split(strings.Trim(child.Slug, "/"), "/")
 		leaf := parts[len(parts)-1]
-		nextSlug := s.ensureUniqueSlug(strings.Trim(newPrefix, "/")+"/"+leaf, "page", ch.id)
-		if nextSlug != ch.slug {
-			if _, err := s.db.Exec(`UPDATE posts SET slug = ?, updated_at = ?, version = COALESCE(version, 1) + 1 WHERE id = ?`, nextSlug, now, ch.id); err == nil {
-				s.cascadeChildPageSlugs(ch.id, ch.slug, nextSlug)
-			}
+		nextSlug, err := s.ensureUniqueSlug(strings.Trim(newPrefix, "/")+"/"+leaf, "page", child.Locale, child.ID)
+		if err != nil || nextSlug == child.Slug {
+			continue
 		}
+		if err := s.execPostWrite(ctx, child.Version, `UPDATE posts SET slug = ?, updated_at = ?, version = COALESCE(version, 1) + 1 WHERE id = ? AND parent_id = ?`, nextSlug, now, child.ID, parentID); err != nil {
+			continue
+		}
+		s.cascadeChildPageSlugs(ctx, child.ID, child.Slug, nextSlug)
+		child.Slug = nextSlug
+		s.emitPostChange(ctx, child, child.Status, now)
 	}
 }

@@ -175,6 +175,13 @@
                 <label for="site_description">{{ t('install.site_desc') }}</label>
                 <input type="text" id="site_description" name="site_description" value="{% if site_description %}{{ site_description }}{% else %}{{ t('install.site_desc_default') }}{% endif %}">
             </div>
+            <div class="form-group">
+                <label for="site_language">{{ t('settings.general.site_lang') }}</label>
+                <select id="site_language" name="site_language">
+                    <option value="en" {% if site_language != 'ja' %}selected{% endif %}>English (en)</option>
+                    <option value="ja" {% if site_language == 'ja' %}selected{% endif %}>日本語 (ja)</option>
+                </select>
+            </div>
 
             <h2 style="font-size:.95rem;font-weight:700;margin:1rem 0 .6rem;color:#0f172a">{{ t('install.theme_heading') }}</h2>
             <div class="choice-grid">

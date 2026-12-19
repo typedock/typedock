@@ -1,0 +1,9 @@
+{% if locales %}
+<nav aria-label="{{ t('language.switch') }}">
+    <ul class="language-switcher">
+    {% for link in locales %}
+        <li><a href="{{ link.URL }}" lang="{{ link.Code }}"{% if link.IsCurrent %} aria-current="true"{% endif %}>{{ link.Name }}</a></li>
+    {% endfor %}
+    </ul>
+</nav>
+{% endif %}

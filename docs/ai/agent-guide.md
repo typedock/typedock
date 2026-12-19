@@ -15,6 +15,12 @@ Give this guide (along with `themes/kinari/theme.json` or `plugins/social/plugin
 4. **Preserve base path compatibility**: Always route theme asset URLs and links through the theme context helpers (so sites work identically at domain root `/` and subdirectories like `/blog/`).
 5. **Keep markup accessible and fast**: Prefer semantic HTML and clean CSS over heavy client-side JS bundles.
 
+### Translated theme text
+
+Place flat string dictionaries in `locales/en.json`, `locales/ja.json`, and other lowercase locale files in the theme. Use `{{ t('search.title') }}` in layouts and components. For named placeholders such as `{{query}}` in a dictionary value, use `{{ t('search.results', 'query', query, 'count', total_items) }}` in the template. Use `site.locale` and `site.dir` for the document language and writing direction.
+
+For each key, TypeDock looks for the exact locale and the primary language in the active theme, then in the default theme. It checks the active and default English dictionaries last and displays the key itself if no dictionary contains it.
+
 ### Suggested Starting Point
 - Inspect `themes/default/` for the complete set of layout templates (`base.html`, `archive.html`, `single.html`, `page.html`, `author.html`, `search.html`, `404.html`).
 - Inspect `themes/kinari/` for a full example of `theme.json` settings, CSS variables, and slot-driven header/footer layouts.
@@ -40,7 +46,26 @@ Give this guide (along with `themes/kinari/theme.json` or `plugins/social/plugin
 
 ---
 
+## Publishing translations with REST API v1
+
+Read `GET /api/v1/manifest` for the enabled public languages and default. Create categories and tags with the target `locale` before assigning them to translated content. To create a translation, send `locale` and the source article's `TranslationGroupID` as `translation_group_id` in a `POST` to the same content collection, `/api/v1/posts` or `/api/v1/pages`. A page's `parent_slug` resolves within that language.
+
+Use `?locale=ja&slug=hello` for a language-specific lookup or `?translation_group_id=<id>` to list visible siblings. Omit `locale` on an update to preserve the current language. A conflict returns HTTP 409 with a machine-readable code and field. An existing resource ID is included when the API key can read it. Use `tags` in the media import JSON or repeated `tags` fields in multipart uploads.
+
+### Untranslated public URLs
+
+The default response for missing translations is HTTP 404. Site administrators can choose to show the published original from **Settings → General → Untranslated content**. Fallback applies when the requested path matches the original's public permalink, no published translation is available in the requested language, and the original belongs to the default language. Static homepages use the configured home page. HTML and Markdown apply the original's reader access rules. Feeds, search, and sitemaps continue to list published translations only for their applicable languages.
+
+Themes can use `is_fallback`, `fallback_from`, `fallback_url`, and `fallback_dir` to explain the language change and annotate the original article. The surrounding page uses the requested locale. The fallback response points its canonical link at the original URL.
+
 ## Migrating from WordPress with an AI Agent
 
 - For standard WordPress posts/pages/media, use the built-in `import-wordpress` native module from Admin.
 - For custom post types, theme-specific Gutenberg blocks, or shortcodes, follow the [AI-Assisted WordPress Migration Guide](wordpress-migration.md) to run an idempotent migration through REST API v1 (`GET /api/v1/manifest`, `POST /api/v1/media/import`, `POST /api/v1/categories`, `POST /api/v1/tags`, and `POST /api/v1/pages` / `/posts` with `body_html` and `external_source` / `external_id`).
+
+### Declarative state on multilingual sites
+
+The `typedock/v1` state format manages content, taxonomies, and menus in the
+default public language. `export-state` writes a warning to stderr when
+other public languages or their resources are present. Use a full site
+backup when you need to preserve translations and their relationships.

@@ -1,6 +1,10 @@
 package content
 
-import "strings"
+import (
+	"context"
+	"errors"
+	"strings"
+)
 
 func pageOrderBySQL(order string) string {
 	switch strings.ToLower(strings.TrimSpace(order)) {
@@ -20,6 +24,10 @@ func pageOrderBySQL(order string) string {
 // ListChildPages returns published direct child pages of parentID.
 // When parentID is empty, it returns published top-level pages (parent_id IS NULL OR parent_id = ”).
 func (s *PostService) ListChildPages(parentID, order string) ([]*Post, error) {
+	return s.ListChildPagesInLocale("", parentID, order)
+}
+
+func (s *PostService) ListChildPagesInLocale(locale, parentID, order string) ([]*Post, error) {
 	var (
 		q    string
 		args []any
@@ -30,37 +38,27 @@ func (s *PostService) ListChildPages(parentID, order string) ([]*Post, error) {
 		q = postSelectSQL + ` WHERE p.post_type = 'page' AND p.status = 'published' AND p.parent_id = ?`
 		args = append(args, parentID)
 	}
-	q += pageOrderBySQL(order) + ` LIMIT 200`
-
-	rows, err := s.db.Query(q, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	var pages []*Post
-	for rows.Next() {
-		p, err := scanPost(rows)
-		if err != nil {
-			return nil, err
-		}
-		pages = append(pages, p)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return pages, nil
+	return s.listNavigationPages(q, locale, order, 200, args)
 }
 
-// ListPublishedPages returns published pages ordered by the requested key (for building navigation trees).
-func (s *PostService) ListPublishedPages(order string) ([]*Post, error) {
-	q := postSelectSQL + ` WHERE p.post_type = 'page' AND p.status = 'published'` + pageOrderBySQL(order) + ` LIMIT 1000`
-	rows, err := s.db.Query(q)
+// ListPublishedPages returns published pages for the requested language.
+func (s *PostService) ListPublishedPages(locale, order string) ([]*Post, error) {
+	return s.listNavigationPages(postSelectSQL+` WHERE p.post_type = 'page' AND p.status = 'published'`, locale, order, 1000, nil)
+}
+
+func (s *PostService) listNavigationPages(q, locale, order string, limit int, args []any) (_ []*Post, err error) {
+	if locale == "" {
+		locale, err = s.db.SiteLocale(context.Background())
+		if err != nil {
+			return nil, err
+		}
+	}
+	q += ` AND p.locale = ?` + pageOrderBySQL(order) + ` LIMIT ?`
+	rows, err := s.db.Query(q, append(args, locale, limit)...)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-
+	defer func() { err = errors.Join(err, rows.Close()) }()
 	var pages []*Post
 	for rows.Next() {
 		p, err := scanPost(rows)
@@ -69,8 +67,5 @@ func (s *PostService) ListPublishedPages(order string) ([]*Post, error) {
 		}
 		pages = append(pages, p)
 	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return pages, nil
+	return pages, rows.Err()
 }

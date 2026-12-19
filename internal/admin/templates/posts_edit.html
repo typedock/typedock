@@ -8,6 +8,25 @@
 <form method="post" action="{{ form_action }}" id="post-form" class="editor-form">
     <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
     <input type="hidden" name="post_type" value="{{ post_type }}">
+    {% if editor_languages %}
+    <input type="hidden" name="locale" value="{{ editor_locale }}" data-media-show-all="{{ t('editor.media.show_all') }}">
+    <input type="hidden" name="translation_group_id" value="{{ post.TranslationGroupID }}">
+    <p>
+        {{ t('editor.language') }}
+        {% for language in editor_languages %}
+        {% if language.Current %}<strong>{{ language.Name }}</strong>
+        {% else %}{% if language.URL %}<a href="{{ language.URL }}">{{ language.Name }}</a>{% endif %}
+        {% endif %}
+        {% endfor %}
+    </p>
+    {% if missing_parent_translation %}
+    <p class="alert alert-warning">
+        {{ t('editor.parent_untranslated') }}
+        {% if parent_translation_url %}<a href="{{ parent_translation_url }}">{{ t('editor.translate_parent') }}</a>{% endif %}
+    </p>
+    {% endif %}
+    {% endif %}
+
     <textarea name="body" id="body-field" hidden>{{ post.Body }}</textarea>
 
     <div class="editor-publishbar">

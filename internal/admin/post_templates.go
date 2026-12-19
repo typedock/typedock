@@ -7,21 +7,6 @@ import (
 	"github.com/typedock/typedock/internal/theme"
 )
 
-func init() {
-	if en := adminTranslations["en"]; en != nil {
-		en["editor.template"] = "Template"
-		en["editor.template_default"] = "Default"
-		en["editor.template_inherit_prefix"] = "Inherit from parent"
-		en["editor.template_hint_page"] = "Child pages set to Default automatically inherit this page's template."
-	}
-	if ja := adminTranslations["ja"]; ja != nil {
-		ja["editor.template"] = "テンプレート"
-		ja["editor.template_default"] = "デフォルト"
-		ja["editor.template_inherit_prefix"] = "親ページから継承"
-		ja["editor.template_hint_page"] = "子ページが「デフォルト」の場合、親ページのテンプレートを自動で引き継ぎます。"
-	}
-}
-
 func (h *Handler) buildTemplateSelectorData(p *content.Post, postType string, allPages []*content.Post) ([]map[string]any, string, map[string]string) {
 	var discovered []theme.CustomTemplateOption
 	if h.ThemeLoader != nil {

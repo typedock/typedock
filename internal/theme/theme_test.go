@@ -142,6 +142,19 @@ func TestRenderDefaultAndKinariThemes(t *testing.T) {
 	if strings.Contains(htmlKinari, "<script>alert(1)") {
 		t.Errorf("custom_css </style> breakout was not sanitized:\n%s", htmlKinari)
 	}
+
+	searchHTML, err := engine.RenderLayout("search.html", map[string]any{
+		"query": "<example>", "total_items": 2,
+	}, compRenderer, &component.RenderContext{PageType: "search", Locale: "ja"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(searchHTML, `<html lang="ja" dir="ltr">`) ||
+		!strings.Contains(searchHTML, "「&lt;example&gt;」の検索結果（2件）") ||
+		!strings.Contains(searchHTML, `aria-label="検索"`) {
+		t.Fatal("layout and included components did not render escaped Japanese translations")
+	}
+
 }
 
 func TestEngineMtimeAutoReload(t *testing.T) {

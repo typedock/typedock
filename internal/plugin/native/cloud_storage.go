@@ -461,6 +461,7 @@ func (p *CloudStoragePlugin) loadConfig() S3Config {
 }
 
 func (p *CloudStoragePlugin) handleIndex(w http.ResponseWriter, r *http.Request) {
+	tr := adminLabel(r)
 	cfg := p.loadConfig()
 	base := core.URL(r.Context(), "/admin/plugins/cloud-storage/_frame")
 	csrf := html.EscapeString(auth.CSRFToken(r.Context()))
@@ -478,9 +479,9 @@ func (p *CloudStoragePlugin) handleIndex(w http.ResponseWriter, r *http.Request)
 		checked = " checked"
 	}
 
-	statusNote := "Configure endpoint, bucket, and keys below to automatically offload new media uploads to S3/R2 (falls back to local disk when blank)."
+	statusNote := tr("native.cloud-storage.instructions", "Configure endpoint, bucket, and keys below to automatically offload new media uploads to S3/R2 (falls back to local disk when blank).")
 	if p.isConfigured(cfg) {
-		statusNote = "Active: new media uploads are automatically offloaded to " + html.EscapeString(cfg.Bucket) + "."
+		statusNote = tr("native.cloud-storage.active", "Active bucket:") + " " + html.EscapeString(cfg.Bucket)
 	}
 
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -492,24 +493,44 @@ button{margin-top:14px;background:#0f172a;color:#fff;border:0;padding:9px 16px;b
 .ok{background:#dcfce7;color:#166534;padding:10px 12px;border-radius:6px;margin-bottom:14px;font-size:13px}
 .err{background:#fee2e2;color:#991b1b;padding:10px 12px;border-radius:6px;margin-bottom:14px;font-size:13px}
 .note{font-size:12px;color:#475569;margin:0 0 14px}
-</style></head><body><h2>S3 / Cloudflare R2 Configuration</h2><p class="note">%s</p>%s
+</style></head><body><h2>%s</h2><p class="note">%s</p>%s
 <form method="post" action="%s/save">
 <input type="hidden" name="_csrf_token" value="%s">
-<label>Endpoint URL</label><input type="url" name="endpoint" value="%s" placeholder="https://&lt;account&gt;.r2.cloudflarestorage.com">
-<label>Region</label><input type="text" name="region" value="%s" placeholder="auto or us-east-1">
-<label>Bucket</label><input type="text" name="bucket" value="%s" placeholder="typedock-media">
-<label>Access Key ID</label><input type="text" name="access_key" value="%s">
-<label>Secret Access Key</label><input type="password" name="secret_key" value="%s">
-<label>Public CDN URL (optional)</label><input type="url" name="public_url" value="%s" placeholder="https://cdn.example.com">
-<label style="margin-top:12px"><input type="checkbox" name="path_style" value="1"%s> Use Path-Style URLs (recommended for R2 / MinIO)</label>
-<div><button type="submit">Save Configuration</button></div></form>
+<label>%s</label><input type="url" name="endpoint" value="%s" placeholder="https://&lt;account&gt;.r2.cloudflarestorage.com">
+<label>%s</label><input type="text" name="region" value="%s" placeholder="%s">
+<label>%s</label><input type="text" name="bucket" value="%s" placeholder="typedock-media">
+<label>%s</label><input type="text" name="access_key" value="%s">
+<label>%s</label><input type="password" name="secret_key" value="%s">
+<label>%s</label><input type="url" name="public_url" value="%s" placeholder="https://cdn.example.com">
+<label style="margin-top:12px"><input type="checkbox" name="path_style" value="1"%s> %s</label>
+<div><button type="submit">%s</button></div></form>
 <form method="post" action="%s/test" style="margin-top:12px">
 <input type="hidden" name="_csrf_token" value="%s">
-<button type="submit" style="background:#334155">Test Bucket Connection</button></form></body></html>`,
-		statusNote, banner, html.EscapeString(base), csrf,
-		html.EscapeString(cfg.Endpoint), html.EscapeString(cfg.Region), html.EscapeString(cfg.Bucket),
-		html.EscapeString(cfg.AccessKey), html.EscapeString(cfg.SecretKey), html.EscapeString(cfg.PublicURL),
-		checked, html.EscapeString(base), csrf)
+<button type="submit" style="background:#334155">%s</button></form></body></html>`,
+		tr("native.cloud-storage.title", "S3 / Cloudflare R2 Configuration"),
+		statusNote,
+		banner,
+		html.EscapeString(base),
+		csrf,
+		tr("native.cloud-storage.endpoint", "Endpoint URL"),
+		html.EscapeString(cfg.Endpoint),
+		tr("native.cloud-storage.region", "Region"),
+		html.EscapeString(cfg.Region),
+		tr("native.cloud-storage.region_hint", "auto or us-east-1"),
+		tr("native.cloud-storage.bucket", "Bucket"),
+		html.EscapeString(cfg.Bucket),
+		tr("native.cloud-storage.access_key", "Access Key ID"),
+		html.EscapeString(cfg.AccessKey),
+		tr("native.cloud-storage.secret_key", "Secret Access Key"),
+		html.EscapeString(cfg.SecretKey),
+		tr("native.cloud-storage.public_url", "Public CDN URL (optional)"),
+		html.EscapeString(cfg.PublicURL),
+		checked,
+		tr("native.cloud-storage.path_style", "Use Path-Style URLs (recommended for R2 / MinIO)"),
+		tr("native.cloud-storage.save", "Save Configuration"),
+		html.EscapeString(base),
+		csrf,
+		tr("native.cloud-storage.test", "Test Bucket Connection"))
 }
 
 func (p *CloudStoragePlugin) handleSave(w http.ResponseWriter, r *http.Request) {

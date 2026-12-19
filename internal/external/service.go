@@ -662,6 +662,9 @@ func (s *Service) Create(in SourceInput) (*Source, error) {
 	if err := ValidateMountPath(mountPath, in.PostsArchiveSlug); err != nil {
 		return nil, err
 	}
+	if err := s.db.CheckPublicLocalePath(mountPath); err != nil {
+		return nil, err
+	}
 	if err := s.checkMountPathUnique(mountPath, ""); err != nil {
 		return nil, err
 	}
@@ -759,6 +762,9 @@ func (s *Service) Update(id string, in SourceInput) (*Source, error) {
 		return nil, err
 	}
 	if err := ValidateMountPath(mountPath, in.PostsArchiveSlug); err != nil {
+		return nil, err
+	}
+	if err := s.db.CheckPublicLocalePath(mountPath); err != nil {
 		return nil, err
 	}
 	if err := s.checkMountPathUnique(mountPath, existing.ID); err != nil {

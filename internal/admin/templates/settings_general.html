@@ -35,25 +35,25 @@
             </div>
             <div class="text-xs text-slate-500 mt-1">{{ t('settings.general.favicon_hint') }}</div>
         </div>
-        <div style="display:grid;grid-template-columns:1fr 1fr;gap:1rem">
-            <div class="form-group">
-                <label>{{ t('settings.general.site_lang') }}</label>
-                <select name="site_language">
-                    {% for loc in supported_admin_locales %}
-                    <option value="{{ loc.Code }}" {% if site.locale == loc.Code %}selected{% endif %}>{{ loc.Label }}</option>
-                    {% endfor %}
-                </select>
-            </div>
-            <div class="form-group">
-                <label>{{ t('settings.general.admin_locale') }}</label>
-                <select name="admin_locale">
-                    <option value="auto" {% if site.admin_locale == '' or site.admin_locale == 'auto' %}selected{% endif %}>{{ t('settings.general.admin_locale_auto') }}</option>
-                    {% for loc in supported_admin_locales %}
-                    <option value="{{ loc.Code }}" {% if site.admin_locale == loc.Code %}selected{% endif %}>{{ loc.Label }}</option>
-                    {% endfor %}
-                </select>
-            </div>
+        <div class="form-group">
+            <label for="public-language">{{ t('settings.general.site_lang') }}</label>
+            <select id="public-language" name="site_language" disabled>
+                <option value="en" {% if site.locale == "en" %}selected{% endif %}>English (en)</option>
+                <option value="ja" {% if site.locale == "ja" %}selected{% endif %}>日本語 (ja)</option>
+                {% if site.locale != "en" and site.locale != "ja" %}
+                <option value="{{ site.locale }}" selected>{{ site.locale }}</option>
+                {% endif %}
+            </select>
         </div>
+        {% if multilingual %}
+        <div class="form-group">
+            <label for="missing-translation-mode">{{ t('settings.languages.missing_translation') }}</label>
+            <select id="missing-translation-mode" name="missing_translation_mode">
+                <option value="404" {% if missing_translation_mode != "fallback" %}selected{% endif %}>{{ t('settings.languages.missing_translation_404') }}</option>
+                <option value="fallback" {% if missing_translation_mode == "fallback" %}selected{% endif %}>{{ t('settings.languages.missing_translation_fallback') }}</option>
+            </select>
+        </div>
+        {% endif %}
         <div class="form-group">
             <label>{{ t('settings.general.timezone') }}</label>
             <select name="site_timezone">
@@ -107,6 +107,53 @@
         </div>
         <button type="submit" class="btn btn-primary">{{ t('settings.general.save') }}</button>
     </form>
+    <section class="card mt-4">
+        <h2>{{ t('settings.languages.title') }}</h2>
+        {% for language in public_locales %}
+        {% if language.Code != site.locale %}
+        <form method="post" action="{{ url('/admin/settings/languages') }}">
+            <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
+            <input type="hidden" name="locale" value="{{ language.Code }}">
+            <input type="hidden" name="name" value="{{ language.Name }}">
+            <span>{{ language.Name }} ({{ language.Code }})</span>
+            {% if language.Active %}
+            <button type="submit" class="btn btn-sm" name="action" value="disable">{{ t('settings.languages.disable') }}</button>
+            {% else %}
+            <button type="submit" class="btn btn-sm" name="action" value="enable">{{ t('settings.languages.enable') }}</button>
+            {% endif %}
+        </form>
+        {% endif %}
+        {% endfor %}
+        <form method="post" action="{{ url('/admin/settings/languages') }}">
+            <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
+            <div class="form-group">
+                <label for="public-language-code">{{ t('admin.translations.language') }}</label>
+                <input id="public-language-code" name="locale" required maxlength="10" placeholder="en">
+            </div>
+            <div class="form-group">
+                <label for="public-language-name">{{ t('settings.languages.name') }}</label>
+                <input id="public-language-name" name="name" maxlength="100">
+            </div>
+            <button type="submit" class="btn btn-primary" name="action" value="enable">{{ t('settings.languages.enable') }}</button>
+        </form>
+    </section>
+    <section class="card mt-4">
+        <h2>{{ t('admin.translations.title') }}</h2>
+        <p><a href="{{ url('/admin/settings/translations') }}">{{ t('admin.translations.download') }}</a></p>
+        <form method="post" enctype="multipart/form-data" action="{{ url('/admin/settings/translations') }}">
+            <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
+            <div class="form-group">
+                <label for="translation-code">{{ t('admin.translations.language') }}</label>
+                <input id="translation-code" name="locale" required maxlength="63" placeholder="fr">
+            </div>
+            <div class="form-group">
+                <label for="translation-file">{{ t('admin.translations.file') }}</label>
+                <input id="translation-file" name="dictionary" type="file" accept=".json,application/json" required>
+            </div>
+            <button type="submit" class="btn btn-primary">{{ t('admin.translations.upload') }}</button>
+        </form>
+    </section>
+
 </div>
 {% endblock %}
 {% block scripts %}

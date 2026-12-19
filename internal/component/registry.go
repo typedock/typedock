@@ -13,8 +13,22 @@ import (
 
 const maxJSONLDNodesPerRequest = 64
 
+// LocaleLink describes a public language destination for the current page.
+type LocaleLink struct {
+	Code           string
+	Name           string
+	URL            string
+	IsCurrent      bool
+	HasTranslation bool
+	Indexable      bool
+}
+
 // RenderContext carries page-level context into component providers and slot evaluators.
 type RenderContext struct {
+	Locale            string
+	DefaultLocale     string
+	FallbackFrom      string
+	Locales           []LocaleLink
 	PageType          string // "home" | "archive" | "post" | "page" | "search" | "author" | "category" | "tag"
 	Post              *content.Post
 	Author            *auth.User
@@ -44,8 +58,23 @@ func (rc *RenderContext) AddJSONLD(node map[string]any) {
 	rc.JSONLD = append(rc.JSONLD, node)
 }
 
-// URL builds a base-path-aware URL.
+// URL builds a base-path-aware URL in the current public language.
 func (rc *RenderContext) URL(p string) string {
+	if rc == nil {
+		return rc.baseURL(p)
+	}
+	return rc.URLForLocale(rc.Locale, p)
+}
+
+// URLForLocale builds a URL in the requested public language.
+func (rc *RenderContext) URLForLocale(locale, p string) string {
+	if rc == nil {
+		return rc.baseURL(p)
+	}
+	return rc.baseURL(content.LocalizedPath(p, locale, rc.DefaultLocale))
+}
+
+func (rc *RenderContext) baseURL(p string) string {
 	if p == "" {
 		if rc == nil || rc.BasePath == "" {
 			return "/"
@@ -106,6 +135,9 @@ func (rc *RenderContext) PostPath(p *content.Post) string {
 
 // PostURL returns the base-path-aware canonical URL for a post or page.
 func (rc *RenderContext) PostURL(p *content.Post) string {
+	if p != nil && p.Locale != "" {
+		return rc.URLForLocale(p.Locale, rc.PostPath(p))
+	}
 	return rc.URL(rc.PostPath(p))
 }
 
@@ -268,10 +300,13 @@ func (r *Renderer) Render(compType string, params map[string]any, ctx *RenderCon
 		return def.RenderDirect(ctx, params)
 	}
 	data := map[string]any{
-		"params":     params,
-		"base_path":  ctx.BasePath,
-		"posts_slug": ctx.PostsArchiveSlug,
-		"url":        ctx.URL,
+		"params":         params,
+		"locale":         ctx.Locale,
+		"locales":        ctx.Locales,
+		"base_path":      ctx.BasePath,
+		"posts_slug":     ctx.PostsArchiveSlug,
+		"url":            ctx.URL,
+		"url_for_locale": ctx.URLForLocale,
 	}
 	if def.Provider != nil {
 		provided, err := def.Provider(ctx, params)
@@ -304,6 +339,9 @@ func (r *Renderer) Render(compType string, params map[string]any, ctx *RenderCon
 // RenderSlot renders all matching placements in slotName concatenated together.
 func (r *Renderer) RenderSlot(slotName string, ctx *RenderContext) string {
 	if r.Slots == nil {
+		return ""
+	}
+	if slotName == "translation_fallback" && (ctx == nil || ctx.FallbackFrom == "" || ctx.Post == nil || (ctx.Post.HasReaderGate && !ctx.AllowGated)) {
 		return ""
 	}
 	placements, err := r.Slots.ListBySlot(slotName)

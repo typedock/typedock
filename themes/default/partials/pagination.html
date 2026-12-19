@@ -1,7 +1,7 @@
 {% if pagination and pagination.total_pages > 1 %}
-<nav class="pagination" aria-label="Pagination">
+<nav class="pagination" aria-label="{{ t('nav.pagination') }}">
     {% if pagination.prev_url %}
-        <a href="{{ pagination.prev_url }}" class="pagination-prev" rel="prev">&larr; Previous</a>
+        <a href="{{ pagination.prev_url }}" class="pagination-prev" rel="prev">{{ t('nav.prev') }}</a>
     {% endif %}
     {% for p in pagination.pages %}
         {% if p.current %}
@@ -11,7 +11,7 @@
         {% endif %}
     {% endfor %}
     {% if pagination.next_url %}
-        <a href="{{ pagination.next_url }}" class="pagination-next" rel="next">Next &rarr;</a>
+        <a href="{{ pagination.next_url }}" class="pagination-next" rel="next">{{ t('nav.next') }}</a>
     {% endif %}
 </nav>
 {% endif %}
