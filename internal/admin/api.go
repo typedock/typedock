@@ -15,6 +15,7 @@ import (
 	"github.com/typedock/typedock/internal/cache"
 	"github.com/typedock/typedock/internal/content"
 	"github.com/typedock/typedock/internal/core"
+	"github.com/typedock/typedock/internal/media"
 )
 
 func (h *Handler) handleAPIMediaUpload(w http.ResponseWriter, r *http.Request) {
@@ -37,6 +38,14 @@ func (h *Handler) handleAPIMediaUpload(w http.ResponseWriter, r *http.Request) {
 	}
 	defer file.Close()
 
+	var locale string
+	if value := strings.TrimSpace(r.PostFormValue("locale")); value != "" {
+		locale, err = h.Site.ResolveContentLocale(value)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid media language"})
+			return
+		}
+	}
 	u := auth.CurrentUser(r.Context())
 	userID := ""
 	if u != nil {
@@ -47,7 +56,13 @@ func (h *Handler) handleAPIMediaUpload(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "media": item})
+	response := map[string]any{"ok": true, "media": item}
+	if locale != "" {
+		if err := h.Media.AddTags(r.Context(), item, []string{"lang:" + locale}, media.TagSourceLocale); err != nil {
+			response["warning"] = core.PublicError(h.Config, "Media saved, but its language tag could not be saved or loaded.", err)
+		}
+	}
+	writeJSON(w, http.StatusOK, response)
 }
 
 func (h *Handler) handleAPIMediaList(w http.ResponseWriter, r *http.Request) {
@@ -61,7 +76,12 @@ func (h *Handler) handleAPIMediaList(w http.ResponseWriter, r *http.Request) {
 	if perPage < 1 || perPage > 100 {
 		perPage = 40
 	}
-	items, total, err := h.Media.List(q, mediaType, perPage, (page-1)*perPage, core.BasePath(r.Context()))
+	locale := strings.TrimSpace(r.URL.Query().Get("locale"))
+	if locale != "" && !content.ValidPublicLocale(locale) {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid media language"})
+		return
+	}
+	items, total, err := h.Media.ListForLocale(q, mediaType, locale, perPage, (page-1)*perPage, core.BasePath(r.Context()))
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": core.PublicError(h.Config, "Failed to list media", err)})
 		return

@@ -140,7 +140,10 @@ func (e *Engine) reconcileSite(spec *SiteSpec, dryRun bool, res *Result) {
 
 	checkStr("name", "site.name", info.Name, spec.Name)
 	checkStr("description", "site.description", info.Description, spec.Description)
-	checkStr("language", "site.language", info.Language, spec.Language)
+	if spec.Language != nil && strings.TrimSpace(*spec.Language) != info.Language {
+		res.add(ChangeRecord{Action: ActionError, Resource: "site", Key: "language", Error: "the default public language can only be selected during setup"})
+		return
+	}
 	checkStr("admin_locale", "site.admin_locale", info.AdminLocale, spec.AdminLocale)
 	checkStr("timezone", "site.timezone", info.Timezone, spec.Timezone)
 	if spec.HomeMode != nil {
@@ -292,7 +295,7 @@ func (e *Engine) reconcileSiteHomePage(rawSlug string, dryRun bool, plannedPages
 
 	targetID, ok := plannedPages[slug]
 	if !ok && e.Posts != nil {
-		p, err := e.Posts.GetBySlug(slug, "page", false)
+		p, err := e.Posts.GetBySlugInLocale(e.Site.Info().Language, slug, "page", false)
 		if err != nil {
 			res.add(ChangeRecord{Action: ActionError, Resource: "site.home_page", Key: slug, Error: err.Error()})
 			return
@@ -565,7 +568,7 @@ func (e *Engine) reconcileTaxonomies(spec *TaxonomiesSpec, dryRun bool, plannedC
 	}
 
 	// Pre-populate existing categories & tags into planned maps for downstream post/menu references.
-	existingCats, err := e.Categories.List()
+	existingCats, err := e.Categories.ListInLocale(e.Site.Info().Language)
 	if err != nil {
 		res.add(ChangeRecord{Action: ActionError, Resource: "category", Key: "*", Error: err.Error()})
 		return
@@ -688,7 +691,7 @@ func (e *Engine) reconcileTaxonomies(spec *TaxonomiesSpec, dryRun bool, plannedC
 		}
 	}
 
-	existingTags, err := e.Tags.List()
+	existingTags, err := e.Tags.ListInLocale(e.Site.Info().Language)
 	if err != nil {
 		res.add(ChangeRecord{Action: ActionError, Resource: "tag", Key: "*", Error: err.Error()})
 		return
@@ -783,21 +786,21 @@ func (e *Engine) reconcileContent(
 
 	// Ensure category/tag maps are seeded if taxonomies section wasn't present in this apply.
 	if len(plannedCats) == 0 && e.Categories != nil {
-		if cats, err := e.Categories.List(); err == nil {
+		if cats, err := e.Categories.ListInLocale(e.Site.Info().Language); err == nil {
 			for _, c := range cats {
 				plannedCats[c.Slug] = c.ID
 			}
 		}
 	}
 	if len(plannedTags) == 0 && e.Tags != nil {
-		if tags, err := e.Tags.List(); err == nil {
+		if tags, err := e.Tags.ListInLocale(e.Site.Info().Language); err == nil {
 			for _, t := range tags {
 				plannedTags[t.Slug] = t.ID
 			}
 		}
 	}
 
-	existingList, err := e.Posts.ListAll(content.PostFilter{PostType: postType})
+	existingList, err := e.Posts.ListAll(content.PostFilter{Locale: e.Site.Info().Language, PostType: postType})
 	if err != nil {
 		res.add(ChangeRecord{Action: ActionError, Resource: postType, Key: "*", Error: err.Error()})
 		return

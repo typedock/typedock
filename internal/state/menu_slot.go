@@ -43,7 +43,7 @@ func (e *Engine) reconcileMenus(
 		res.add(ChangeRecord{Action: ActionError, Resource: "menu", Key: "*", Error: "menu service unavailable"})
 		return
 	}
-	existingMenus, err := e.Menus.List()
+	existingMenus, err := e.Menus.ListInLocale(e.Site.Info().Language)
 	if err != nil {
 		res.add(ChangeRecord{Action: ActionError, Resource: "menu", Key: "*", Error: err.Error()})
 		return
@@ -166,7 +166,7 @@ func (e *Engine) buildMenuTargetMaps(
 	catSlugByID = map[string]string{}
 
 	if e.Posts != nil {
-		if pages, err := e.Posts.ListAll(content.PostFilter{PostType: "page"}); err == nil {
+		if pages, err := e.Posts.ListAll(content.PostFilter{Locale: e.Site.Info().Language, PostType: "page"}); err == nil {
 			for _, p := range pages {
 				pageSlugByID[p.ID] = p.Slug
 				if _, ok := plannedPages[p.Slug]; !ok {
@@ -174,7 +174,7 @@ func (e *Engine) buildMenuTargetMaps(
 				}
 			}
 		}
-		if posts, err := e.Posts.ListAll(content.PostFilter{PostType: "post"}); err == nil {
+		if posts, err := e.Posts.ListAll(content.PostFilter{Locale: e.Site.Info().Language, PostType: "post"}); err == nil {
 			for _, p := range posts {
 				postSlugByID[p.ID] = p.Slug
 				if _, ok := plannedPosts[p.Slug]; !ok {
@@ -184,7 +184,7 @@ func (e *Engine) buildMenuTargetMaps(
 		}
 	}
 	if e.Categories != nil {
-		if cats, err := e.Categories.List(); err == nil {
+		if cats, err := e.Categories.ListInLocale(e.Site.Info().Language); err == nil {
 			for _, c := range cats {
 				catSlugByID[c.ID] = c.Slug
 				if _, ok := plannedCats[c.Slug]; !ok {

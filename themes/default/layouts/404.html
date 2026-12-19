@@ -5,6 +5,14 @@
     <div class="error-page">
         <h1>404</h1>
         <p>{{ t('not_found.description') }}</p>
+        {% if available_translations %}
+        <p>{{ t('language.available') }}</p>
+        <ul>
+            {% for link in available_translations %}
+            <li><a href="{{ link.URL }}" lang="{{ link.Code }}">{{ link.Name }}</a></li>
+            {% endfor %}
+        </ul>
+        {% endif %}
         <a href="{{ url('/') }}" class="btn">{{ t('not_found.home') }}</a>
     </div>
 </div>

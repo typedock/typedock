@@ -67,7 +67,7 @@ func registerPageComponents(reg *Registry, deps ProviderDeps) {
 			if parentSlug == "/" {
 				parentID = ""
 			} else if parentSlug != "" {
-				parentPage, err := deps.Posts.GetBySlug(strings.Trim(parentSlug, "/"), "page", true)
+				parentPage, err := deps.Posts.GetBySlugInLocale(ctx.Locale, strings.Trim(parentSlug, "/"), "page", true)
 				if err != nil {
 					return nil, err
 				}

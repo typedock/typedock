@@ -86,6 +86,21 @@ func TestMediaUploadListDelete(t *testing.T) {
 		t.Fatalf("List(site.ico, image) = %d/%d err=%v", len(icoItems), icoTotal, err)
 	}
 
+	if err := svc.AddTags(context.Background(), it, []string{"lang:ja", " screenshot ", "SCREENSHOT"}, TagSourceLocale); err != nil {
+		t.Fatal(err)
+	}
+	if len(it.Tags) != 2 {
+		t.Fatalf("tags after deduplication = %v", it.Tags)
+	}
+	japanese, jaTotal, err := svc.ListForLocale("", "image", "ja", 10, 0, "/blog")
+	if err != nil || jaTotal != 2 || len(japanese) != 2 {
+		t.Fatalf("Japanese picker should include tagged and shared uploads: %d/%d err=%v", len(japanese), jaTotal, err)
+	}
+	english, enTotal, err := svc.ListForLocale("", "image", "en", 10, 0, "/blog")
+	if err != nil || enTotal != 1 || len(english) != 1 || english[0].ID != icoItem.ID {
+		t.Fatalf("English picker should see only the shared upload: %d/%d err=%v", len(english), enTotal, err)
+	}
+
 	if err := svc.Delete(it.ID); err != nil {
 		t.Fatalf("Delete: %v", err)
 	}

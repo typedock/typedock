@@ -7,6 +7,7 @@
         <h2 style="font-size:1rem;font-weight:600;margin-bottom:1rem">{{ t('tag.add') }}</h2>
         <form method="post" action="{{ url('/admin/tags') }}">
             <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
+            {% include "_content_locale.html" %}
             <div class="form-group">
                 <label>{{ t('tag.name') }}</label>
                 <input type="text" name="name" required>
@@ -32,7 +33,7 @@
             <tbody>
             {% for tg in tags %}
                 <tr>
-                    <td><strong>#{{ tg.Name }}</strong></td>
+                    <td><strong>#{{ tg.Name }}{% if content_languages %} ({{ tg.Locale }}){% endif %}</strong></td>
                     <td><code>{{ tg.Slug }}</code></td>
                     <td>{{ tg.PostCount }}</td>
                     <td style="text-align:right;white-space:nowrap">

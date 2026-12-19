@@ -23,6 +23,13 @@ type ProviderDeps struct {
 
 // RegisterCoreComponents registers all core TypeDock providers plus custom_html, link_list, child_pages, and page_tree.
 func RegisterCoreComponents(reg *Registry, deps ProviderDeps) {
+	reg.Register(&Definition{
+		Type:        "language_switcher",
+		Label:       "Language Switcher",
+		Description: "Links to alternate public site languages.",
+		Placeable:   []string{"slot"},
+		Template:    "language-switcher.html",
+	})
 	// 1. latest_posts
 	reg.Register(&Definition{
 		Type:        "latest_posts",
@@ -41,12 +48,13 @@ func RegisterCoreComponents(reg *Registry, deps ProviderDeps) {
 				limit = 5
 			}
 			filter := content.PostFilter{
+				Locale:   ctx.Locale,
 				PostType: "post",
 				Status:   "published",
 				Limit:    limit,
 			}
 			if catSlug := strings.TrimSpace(paramString(params, "category", "")); catSlug != "" && deps.Categories != nil {
-				if cat, cerr := deps.Categories.GetBySlug(catSlug); cerr == nil && cat != nil {
+				if cat, cerr := deps.Categories.GetBySlugInLocale(ctx.Locale, catSlug); cerr == nil && cat != nil {
 					filter.CategoryID = cat.ID
 				} else {
 					return map[string]any{
@@ -109,7 +117,7 @@ func RegisterCoreComponents(reg *Registry, deps ProviderDeps) {
 			{Name: "show_count", Label: "Show post counts", Type: "boolean", Default: true},
 		},
 		Provider: func(ctx *RenderContext, params map[string]any) (map[string]any, error) {
-			cats, err := deps.Categories.List()
+			cats, err := deps.Categories.ListInLocale(ctx.Locale)
 			if err != nil {
 				return nil, err
 			}
@@ -143,7 +151,7 @@ func RegisterCoreComponents(reg *Registry, deps ProviderDeps) {
 			{Name: "limit", Label: "Max tags", Type: "number", Default: 20},
 		},
 		Provider: func(ctx *RenderContext, params map[string]any) (map[string]any, error) {
-			tags, err := deps.Tags.List()
+			tags, err := deps.Tags.ListInLocale(ctx.Locale)
 			if err != nil {
 				return nil, err
 			}
@@ -181,7 +189,7 @@ func RegisterCoreComponents(reg *Registry, deps ProviderDeps) {
 		},
 		Provider: func(ctx *RenderContext, params map[string]any) (map[string]any, error) {
 			limit := paramInt(params, "limit", 12)
-			months, err := deps.Posts.ArchiveMonths(limit)
+			months, err := deps.Posts.ArchiveMonthsInLocale(ctx.Locale, limit)
 			if err != nil {
 				return nil, err
 			}
@@ -268,7 +276,7 @@ func RegisterCoreComponents(reg *Registry, deps ProviderDeps) {
 		},
 		Provider: func(ctx *RenderContext, params map[string]any) (map[string]any, error) {
 			loc := paramString(params, "location", "header")
-			m, err := deps.Menus.GetByLocation(loc)
+			m, err := deps.Menus.GetByLocationInLocale(ctx.Locale, loc)
 			if err != nil {
 				return nil, err
 			}

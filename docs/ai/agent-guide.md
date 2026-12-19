@@ -46,6 +46,12 @@ For each key, TypeDock looks for the exact locale and the primary language in th
 
 ---
 
+## Publishing translations with REST API v1
+
+Read `GET /api/v1/manifest` for the enabled public languages and default. Create categories and tags with the target `locale` before assigning them to translated content. To create a translation, send `locale` and the source article's `TranslationGroupID` as `translation_group_id` in a `POST` to the same content collection, `/api/v1/posts` or `/api/v1/pages`. A page's `parent_slug` resolves within that language.
+
+Use `?locale=ja&slug=hello` for a language-specific lookup or `?translation_group_id=<id>` to list visible siblings. Omit `locale` on an update to preserve the current language. A conflict returns HTTP 409 with a machine-readable code and field. An existing resource ID is included when the API key can read it. Use `tags` in the media import JSON or repeated `tags` fields in multipart uploads.
+
 ## Migrating from WordPress with an AI Agent
 
 - For standard WordPress posts/pages/media, use the built-in `import-wordpress` native module from Admin.

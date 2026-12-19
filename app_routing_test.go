@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/typedock/typedock/internal/content"
 	"github.com/typedock/typedock/internal/core"
 	"github.com/typedock/typedock/internal/db"
 )
@@ -575,5 +576,99 @@ func TestStaticHomePageRedirectAndSitemapE2E(t *testing.T) {
 	}
 	if strings.Contains(editHTML, `href="/sub/home"`) {
 		t.Fatalf("expected admin edit page live link not to point to /sub/home")
+	}
+}
+
+func TestPublicTranslationsE2E(t *testing.T) {
+	cfg := core.DefaultConfig(".")
+	cfg.DataDir = t.TempDir()
+	cfg.DBSQLitePath = filepath.Join(cfg.DataDir, "locale.db")
+	cfg.AppBasePath = "/blog"
+	if err := cfg.EnsureDirs(); err != nil {
+		t.Fatal(err)
+	}
+	database, err := db.Open(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := database.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	if _, err := database.Migrate(); err != nil {
+		t.Fatal(err)
+	}
+	adminID, err := database.SeedInitial(db.SeedOptions{
+		AdminEmail: "admin@example.test", AdminPassword: "publish-test-password", SiteLanguage: "en",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	site := content.NewSiteService(database)
+	categories := content.NewCategoryService(database)
+	collision, err := categories.Create("Japanese", "ja", "", "", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := site.Set("site.post_permalink_mode", "category", "general"); err != nil {
+		t.Fatal(err)
+	}
+	if err := site.SetPublicLocale("ja", "日本語", true); err == nil {
+		t.Fatal("enabled a language that conflicts with a category permalink")
+	}
+	if err := categories.Delete(collision.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := site.SetPublicLocale("ja", "日本語", true); err != nil {
+		t.Fatal(err)
+	}
+	if err := site.Set("site.language", "ja", "general"); err == nil {
+		t.Fatal("changed the configured default after setup")
+	}
+	posts := content.NewPostService(database)
+	original, err := posts.Create(content.PostInput{Title: "English locale fixture", BodyMarkdown: "English body", Slug: "hello", AuthorID: adminID, Status: "published"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := posts.Create(content.PostInput{
+		Title: "Japanese locale fixture", BodyMarkdown: "Japanese body", Slug: "hello", AuthorID: adminID,
+		Status: "published", Locale: "ja", TranslationGroupID: original.TranslationGroupID,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := posts.Create(content.PostInput{Title: "Untranslated locale fixture", Slug: "untranslated", AuthorID: adminID, Status: "published"}); err != nil {
+		t.Fatal(err)
+	}
+
+	handler, _, _, err := buildApp(cfg, database, nil, nil, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		path         string
+		status       int
+		want, absent string
+	}{
+		{"/blog/posts/hello", 200, "English locale fixture", "Japanese locale fixture"},
+		{"/blog/ja/posts/hello", 200, "Japanese locale fixture", "English locale fixture"},
+		{"/blog/ja/posts/hello", 200, `hreflang="en" href="http://example.com/blog/posts/hello"`, ""},
+		{"/blog/ja/search?q=locale", 200, `action="/blog/ja/search"`, "English locale fixture"},
+		{"/blog/ja/posts/hello.md", 200, "Japanese body", "English body"},
+		{"/blog/ja/feed.xml", 200, "/blog/ja/posts/hello", "English locale fixture"},
+		{"/blog/ja/llms.txt", 200, "/blog/ja/posts/hello.md", "English locale fixture"},
+		{"/blog/ja/posts/untranslated", 404, `href="/blog/posts/untranslated"`, "Untranslated locale fixture"},
+		{"/blog/ja/posts/untranslated.md", 404, "", "Untranslated locale fixture"},
+		{"/blog/ja//admin/dashboard", 404, "", "Dashboard"},
+		{"/blog/sitemap-posts.xml", 200, `<xhtml:link rel="alternate" hreflang="ja" href="http://example.com/blog/ja/posts/hello"`, ""},
+	} {
+		t.Run(tc.path+" "+tc.want, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "http://example.com"+tc.path, nil)
+			w := httptest.NewRecorder()
+			handler.ServeHTTP(w, req)
+			if w.Code != tc.status || !strings.Contains(w.Body.String(), tc.want) || (tc.absent != "" && strings.Contains(w.Body.String(), tc.absent)) {
+				t.Fatalf("GET %s returned %d, want %d and body containing %q without %q", tc.path, w.Code, tc.status, tc.want, tc.absent)
+			}
+		})
 	}
 }

@@ -53,7 +53,9 @@ func (d *DB) Migrate() (*MigrationResult, error) {
 		}
 		applied[v] = true
 	}
-	_ = rows.Close()
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		return nil, fmt.Errorf("read applied migrations: %w", err)
+	}
 
 	res := &MigrationResult{}
 	for _, m := range allMigrations() {
@@ -660,6 +662,28 @@ func allMigrations() []Migration {
 			Version: "20240001000033",
 			Name:    "AddUserAdminLocale",
 			Fn:      migrateUserAdminLocale,
+		},
+		{
+			Version: "20240001000034",
+			Name:    "NormalizePublicLocales",
+			Fn:      migratePublicLocales,
+		},
+		{
+			Version: "20240001000035",
+			Name:    "AddMediaTags",
+			SQL: []string{
+				`CREATE TABLE IF NOT EXISTS media_tags (
+					media_id VARCHAR(36) NOT NULL,
+					tag VARCHAR(100) NOT NULL,
+					source VARCHAR(20) NOT NULL DEFAULT 'manual',
+					created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+					PRIMARY KEY (media_id, tag),
+					FOREIGN KEY (media_id) REFERENCES media(id) ON DELETE CASCADE
+				)`,
+			},
+			Fn: func(d *DB) error {
+				return ensureNamedIndex(d, "media_tags", "ix_media_tags_tag", `CREATE INDEX ix_media_tags_tag ON media_tags (tag)`)
+			},
 		},
 	}
 }

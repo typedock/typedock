@@ -143,7 +143,7 @@ func TestApplyIdempotentDryRunPruneAndExportRoundTrip(t *testing.T) {
   "site": {
     "name": "Example Studio",
     "description": "Declarative TypeDock site",
-    "language": "ja",
+    "language": "en",
     "home_mode": "page",
     "home_page_slug": "home",
     "posts_archive_slug": "blog",

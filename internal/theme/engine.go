@@ -356,6 +356,9 @@ func (e *Engine) RenderLayout(layoutName string, data map[string]any, compRender
 		"url": func(p string) string {
 			return rc.URL(p)
 		},
+		"url_for_locale": func(locale, p string) string {
+			return rc.URLForLocale(locale, p)
+		},
 		"asset": func(p string) string {
 			rel := strings.TrimPrefix(p, "/")
 			u := rc.URL("/themes/" + m.Slug + "/assets/" + rel)
@@ -405,10 +408,13 @@ func (e *Engine) RenderLayout(layoutName string, data map[string]any, compRender
 			if cached, ok := menuCache[location]; ok {
 				return cached
 			}
-			menuObj, err := e.Menus.GetByLocation(location)
+			menuObj, err := e.Menus.GetByLocationInLocale(rc.Locale, location)
 			if err != nil || menuObj == nil {
 				if location == "header" {
-					menuObj, _ = e.Menus.GetByLocation("primary")
+					menuObj, err = e.Menus.GetByLocationInLocale(rc.Locale, "primary")
+					if err != nil {
+						return nil
+					}
 				}
 				if menuObj == nil {
 					menuCache[location] = nil

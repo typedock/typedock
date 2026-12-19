@@ -488,6 +488,7 @@ func buildApp(
 	handler = pluginMgr.RedirectMiddleware()(handler)
 	handler = core.GzipMiddleware()(handler)
 	handler = core.SecurityHeadersMiddleware()(handler)
+	handler = frontendHandler.LocaleMiddleware(handler)
 	handler = core.BasePathMiddleware(cfg.AppBasePath)(handler)
 	handler = core.RequestLoggerMiddleware(logger)(handler)
 	handler = core.RecoveryMiddleware(logger)(handler)
@@ -511,6 +512,7 @@ func runCLI(cmd string, args []string, cfg *core.Config, database *db.DB) error 
 		seedEmail := seedFS.String("email", "admin@example.com", "Admin email for -cli seed")
 		seedPass := seedFS.String("password", "", "Admin password for -cli seed")
 		seedDemo := seedFS.Bool("demo", true, "Include demo content for -cli seed")
+		seedLocale := seedFS.String("site-language", "", "Default public language for a new site")
 		if err := seedFS.Parse(args); err != nil {
 			return err
 		}
@@ -524,6 +526,7 @@ func runCLI(cmd string, args []string, cfg *core.Config, database *db.DB) error 
 		}
 		opts := db.SeedOptions{
 			SiteName:        "TypeDock",
+			SiteLanguage:    *seedLocale,
 			SiteDescription: "Fast, declarative CMS powered by Go",
 			WithDemo:        demo,
 		}

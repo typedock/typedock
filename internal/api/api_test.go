@@ -578,3 +578,52 @@ func TestRESTAPIv1ConcurrentExternalIDUpsertNoDuplicates(t *testing.T) {
 		t.Fatalf("expected exactly 1 page in DB after concurrent POSTs, got total=%d err=%v", total, err)
 	}
 }
+
+func TestRESTV1TranslationLocaleAndConflict(t *testing.T) {
+	h, mux, _, _, key := setupAPITestWithHandler(t)
+	if err := h.Site.SetPublicLocale("ja", "日本語", true); err != nil {
+		t.Fatal(err)
+	}
+	request := func(method, path, body string, status int) *httptest.ResponseRecorder {
+		t.Helper()
+		req := httptest.NewRequest(method, path, strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+key)
+		res := httptest.NewRecorder()
+		mux.ServeHTTP(res, req)
+		if res.Code != status {
+			t.Fatalf("%s %s: got %d, want %d: %s", method, path, res.Code, status, res.Body.String())
+		}
+		return res
+	}
+	readPost := func(res *httptest.ResponseRecorder) content.Post {
+		t.Helper()
+		var decoded struct{ Data content.Post }
+		if err := json.Unmarshal(res.Body.Bytes(), &decoded); err != nil {
+			t.Fatal(err)
+		}
+		return decoded.Data
+	}
+	original := readPost(request(http.MethodPost, "/api/v1/posts", `{"title":"Original","slug":"hello"}`, http.StatusCreated))
+	source := `{"title":"Translation","slug":"hello","locale":"ja","translation_group_id":"` + original.TranslationGroupID + `"}`
+	translated := readPost(request(http.MethodPost, "/api/v1/posts", source, http.StatusCreated))
+	if translated.Slug != "hello" || translated.Locale != "ja" || translated.TranslationGroupID != original.TranslationGroupID {
+		t.Fatalf("unexpected translation: slug=%s locale=%s group=%s", translated.Slug, translated.Locale, translated.TranslationGroupID)
+	}
+	patched := readPost(request(http.MethodPatch, "/api/v1/posts/"+translated.ID, `{"title":"Revised translation"}`, http.StatusOK))
+	if patched.Locale != "ja" || patched.TranslationGroupID != original.TranslationGroupID {
+		t.Fatal("update without locale or group changed the translation")
+	}
+	conflict := request(http.MethodPost, "/api/v1/posts", strings.Replace(source, `"hello"`, `"another"`, 1), http.StatusConflict)
+	var response APIError
+	if err := json.Unmarshal(conflict.Body.Bytes(), &response); err != nil {
+		t.Fatal(err)
+	}
+	if response.Code != "content.translation_language_in_use" || response.ExistingID != translated.ID {
+		t.Fatalf("unexpected translation conflict: %+v", response)
+	}
+	request(http.MethodPost, "/api/v1/pages", source, http.StatusConflict)
+	list := request(http.MethodGet, "/api/v1/posts?locale=ja&slug=hello", "", http.StatusOK)
+	if !strings.Contains(list.Body.String(), translated.ID) || strings.Contains(list.Body.String(), original.ID+`","Slug"`) {
+		t.Fatal("locale-scoped slug lookup did not return the Japanese translation")
+	}
+}

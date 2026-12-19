@@ -37,7 +37,7 @@
         </div>
         <div class="form-group">
             <label for="public-language">{{ t('settings.general.site_lang') }}</label>
-            <select id="public-language" name="site_language">
+            <select id="public-language" name="site_language" disabled>
                 <option value="en" {% if site.locale == "en" %}selected{% endif %}>English (en)</option>
                 <option value="ja" {% if site.locale == "ja" %}selected{% endif %}>日本語 (ja)</option>
                 {% if site.locale != "en" and site.locale != "ja" %}
@@ -98,6 +98,36 @@
         </div>
         <button type="submit" class="btn btn-primary">{{ t('settings.general.save') }}</button>
     </form>
+    <section class="card mt-4">
+        <h2>{{ t('settings.languages.title') }}</h2>
+        {% for language in public_locales %}
+        {% if language.Code != site.locale %}
+        <form method="post" action="{{ url('/admin/settings/languages') }}">
+            <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
+            <input type="hidden" name="locale" value="{{ language.Code }}">
+            <input type="hidden" name="name" value="{{ language.Name }}">
+            <span>{{ language.Name }} ({{ language.Code }})</span>
+            {% if language.Active %}
+            <button type="submit" class="btn btn-sm" name="action" value="disable">{{ t('settings.languages.disable') }}</button>
+            {% else %}
+            <button type="submit" class="btn btn-sm" name="action" value="enable">{{ t('settings.languages.enable') }}</button>
+            {% endif %}
+        </form>
+        {% endif %}
+        {% endfor %}
+        <form method="post" action="{{ url('/admin/settings/languages') }}">
+            <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
+            <div class="form-group">
+                <label for="public-language-code">{{ t('admin.translations.language') }}</label>
+                <input id="public-language-code" name="locale" required maxlength="10" placeholder="en">
+            </div>
+            <div class="form-group">
+                <label for="public-language-name">{{ t('settings.languages.name') }}</label>
+                <input id="public-language-name" name="name" maxlength="100">
+            </div>
+            <button type="submit" class="btn btn-primary" name="action" value="enable">{{ t('settings.languages.enable') }}</button>
+        </form>
+    </section>
     <section class="card mt-4">
         <h2>{{ t('admin.translations.title') }}</h2>
         <p><a href="{{ url('/admin/settings/translations') }}">{{ t('admin.translations.download') }}</a></p>

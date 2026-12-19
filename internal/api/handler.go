@@ -186,6 +186,11 @@ func (h *Handler) handleRoot(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) handleManifest(w http.ResponseWriter, r *http.Request, u *auth.User, k *auth.APIKey) {
 	info := h.Site.Info()
+	locales, err := h.Site.PublicLocales()
+	if err != nil {
+		h.writeInternalError(w, http.StatusInternalServerError, "failed to list site languages", err)
+		return
+	}
 	activeTheme := ""
 	pageTemplates := []map[string]string{}
 	postTemplates := []map[string]string{}
@@ -232,6 +237,8 @@ func (h *Handler) handleManifest(w http.ResponseWriter, r *http.Request, u *auth
 			"site_name":           info.Name,
 			"site_description":    info.Description,
 			"language":            info.Language,
+			"default_locale":      info.Language,
+			"locales":             locales,
 			"posts_archive_slug":  info.PostsArchiveSlug,
 			"active_theme":        activeTheme,
 			"components":          compTypes,
@@ -255,30 +262,32 @@ func (h *Handler) handleManifest(w http.ResponseWriter, r *http.Request, u *auth
 }
 
 type contentPayload struct {
-	Title           *string  `json:"title"`
-	Slug            *string  `json:"slug"`
-	Body            *string  `json:"body"`
-	BodyHTML        *string  `json:"body_html"`
-	BodyMarkdown    *string  `json:"body_markdown"`
-	Excerpt         *string  `json:"excerpt"`
-	ParentID        *string  `json:"parent_id"`
-	ParentSlug      *string  `json:"parent_slug"`
-	SortOrder       *int     `json:"sort_order"`
-	Template        *string  `json:"template"`
-	Layout          *string  `json:"layout"`
-	Status          *string  `json:"status"`
-	PublishedAt     *string  `json:"published_at"`
-	ScheduledAt     *string  `json:"scheduled_at"`
-	CategoryIDs     []string `json:"category_ids"`
-	TagIDs          []string `json:"tag_ids"`
-	OGImageID       *string  `json:"og_image_id"`
-	SEOTitle        *string  `json:"seo_title"`
-	MetaDescription *string  `json:"meta_description"`
-	CanonicalURL    *string  `json:"canonical_url"`
-	Robots          *string  `json:"robots"`
-	ExternalSource  *string  `json:"external_source"`
-	ExternalID      *string  `json:"external_id"`
-	ExternalURL     *string  `json:"external_url"`
+	Locale             *string  `json:"locale"`
+	TranslationGroupID *string  `json:"translation_group_id"`
+	Title              *string  `json:"title"`
+	Slug               *string  `json:"slug"`
+	Body               *string  `json:"body"`
+	BodyHTML           *string  `json:"body_html"`
+	BodyMarkdown       *string  `json:"body_markdown"`
+	Excerpt            *string  `json:"excerpt"`
+	ParentID           *string  `json:"parent_id"`
+	ParentSlug         *string  `json:"parent_slug"`
+	SortOrder          *int     `json:"sort_order"`
+	Template           *string  `json:"template"`
+	Layout             *string  `json:"layout"`
+	Status             *string  `json:"status"`
+	PublishedAt        *string  `json:"published_at"`
+	ScheduledAt        *string  `json:"scheduled_at"`
+	CategoryIDs        []string `json:"category_ids"`
+	TagIDs             []string `json:"tag_ids"`
+	OGImageID          *string  `json:"og_image_id"`
+	SEOTitle           *string  `json:"seo_title"`
+	MetaDescription    *string  `json:"meta_description"`
+	CanonicalURL       *string  `json:"canonical_url"`
+	Robots             *string  `json:"robots"`
+	ExternalSource     *string  `json:"external_source"`
+	ExternalID         *string  `json:"external_id"`
+	ExternalURL        *string  `json:"external_url"`
 }
 
 // canEditWithKey enforces both user RBAC and API key scope granularity so service
@@ -311,6 +320,15 @@ func canReadPost(u *auth.User, k *auth.APIKey, postType string, p *content.Post)
 
 func (h *Handler) handleContentList(w http.ResponseWriter, r *http.Request, u *auth.User, k *auth.APIKey, postType string) {
 	q := r.URL.Query()
+	locale := ""
+	if value := strings.TrimSpace(q.Get("locale")); value != "" {
+		var ok bool
+		locale, ok = h.resolveContentLocale(w, value)
+		if !ok {
+			return
+		}
+	}
+	groupID := strings.TrimSpace(q.Get("translation_group_id"))
 	limit, _ := strconv.Atoi(q.Get("limit"))
 	if limit <= 0 || limit > 100 {
 		limit = 20
@@ -330,7 +348,8 @@ func (h *Handler) handleContentList(w http.ResponseWriter, r *http.Request, u *a
 			return
 		}
 		items := []*content.Post{}
-		if p != nil && p.PostType == postType && canReadPost(u, k, postType, p) {
+		if p != nil && p.PostType == postType && (locale == "" || p.Locale == locale) &&
+			(groupID == "" || p.TranslationGroupID == groupID) && canReadPost(u, k, postType, p) {
 			items = append(items, p)
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
@@ -342,13 +361,20 @@ func (h *Handler) handleContentList(w http.ResponseWriter, r *http.Request, u *a
 
 	// Exact lookup by slug
 	if slug := strings.Trim(strings.TrimSpace(q.Get("slug")), "/"); slug != "" {
-		p, err := h.Posts.GetBySlug(slug, postType, false)
+		if locale == "" {
+			var ok bool
+			locale, ok = h.resolveContentLocale(w, "")
+			if !ok {
+				return
+			}
+		}
+		p, err := h.Posts.GetBySlugInLocale(locale, slug, postType, false)
 		if err != nil {
 			h.writeInternalError(w, http.StatusInternalServerError, "failed to load content", err)
 			return
 		}
 		items := []*content.Post{}
-		if p != nil && canReadPost(u, k, postType, p) {
+		if p != nil && (groupID == "" || p.TranslationGroupID == groupID) && canReadPost(u, k, postType, p) {
 			items = append(items, p)
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
@@ -368,12 +394,14 @@ func (h *Handler) handleContentList(w http.ResponseWriter, r *http.Request, u *a
 	}
 
 	items, total, err := h.Posts.List(content.PostFilter{
-		PostType: postType,
-		Status:   status,
-		AuthorID: authorID,
-		Query:    strings.TrimSpace(q.Get("q")),
-		Limit:    limit,
-		Offset:   offset,
+		Locale:             locale,
+		TranslationGroupID: groupID,
+		PostType:           postType,
+		Status:             status,
+		AuthorID:           authorID,
+		Query:              strings.TrimSpace(q.Get("q")),
+		Limit:              limit,
+		Offset:             offset,
 	})
 	if err != nil {
 		h.writeInternalError(w, http.StatusInternalServerError, "failed to list content", err)
@@ -416,7 +444,7 @@ func (h *Handler) handleContentGet(w http.ResponseWriter, r *http.Request, u *au
 	writeJSON(w, http.StatusOK, map[string]any{"data": p})
 }
 
-func (h *Handler) resolvePageParentID(payload *contentPayload, fallback string) (string, int, string) {
+func (h *Handler) resolvePageParentID(payload *contentPayload, fallback, locale string) (string, int, string) {
 	if payload.ParentID != nil {
 		return strings.TrimSpace(*payload.ParentID), 0, ""
 	}
@@ -425,7 +453,7 @@ func (h *Handler) resolvePageParentID(payload *contentPayload, fallback string) 
 		if ps == "" {
 			return "", 0, ""
 		}
-		parent, err := h.Posts.GetBySlug(ps, "page", false)
+		parent, err := h.Posts.GetBySlugInLocale(locale, ps, "page", false)
 		if err != nil {
 			return "", http.StatusInternalServerError, core.PublicError(h.Config, "failed to resolve parent page", err)
 		}
@@ -512,11 +540,15 @@ func (h *Handler) handleContentCreate(w http.ResponseWriter, r *http.Request, u 
 	}
 	body = h.filterBodyForUser(u, k, body)
 
+	locale, ok := h.resolveContentLocale(w, strVal(payload.Locale))
+	if !ok {
+		return
+	}
 	parentID := ""
 	if postType == "page" {
 		var code int
 		var errMsg string
-		parentID, code, errMsg = h.resolvePageParentID(&payload, "")
+		parentID, code, errMsg = h.resolvePageParentID(&payload, "", locale)
 		if code != 0 {
 			writeJSONError(w, code, errMsg)
 			return
@@ -528,7 +560,7 @@ func (h *Handler) handleContentCreate(w http.ResponseWriter, r *http.Request, u 
 	}
 
 	valWarnings, valCode, valErr := h.validateContentInput(
-		postType, "", status, strVal(payload.Slug), parentID,
+		postType, "", status, strVal(payload.Slug), parentID, locale,
 		strVal(payload.PublishedAt), strVal(payload.ScheduledAt),
 		payload.CategoryIDs, payload.TagIDs, isValidateOnly(r),
 	)
@@ -553,31 +585,34 @@ func (h *Handler) handleContentCreate(w http.ResponseWriter, r *http.Request, u 
 	}
 
 	created, err := h.Posts.Create(content.PostInput{
-		PostType:        postType,
-		Title:           title,
-		Slug:            strVal(payload.Slug),
-		Body:            body,
-		BodyMarkdown:    strVal(payload.BodyMarkdown),
-		Excerpt:         strVal(payload.Excerpt),
-		ParentID:        parentID,
-		SortOrder:       sortOrder,
-		Template:        strings.TrimSpace(strVal(payload.Template)),
-		Layout:          strings.TrimSpace(strVal(payload.Layout)),
-		Status:          status,
-		AuthorID:        u.ID,
-		PublishedAt:     strVal(payload.PublishedAt),
-		ScheduledAt:     strVal(payload.ScheduledAt),
-		CategoryIDs:     payload.CategoryIDs,
-		TagIDs:          payload.TagIDs,
-		OGImageID:       strVal(payload.OGImageID),
-		SEOTitle:        strVal(payload.SEOTitle),
-		MetaDescription: strVal(payload.MetaDescription),
-		CanonicalURL:    core.SanitizeLinkURL(strVal(payload.CanonicalURL)),
-		Robots:          strings.TrimSpace(strVal(payload.Robots)),
-		ExternalSource:  extSrc,
-		ExternalID:      extID,
-		ExternalURL:     core.SanitizeLinkURL(strVal(payload.ExternalURL)),
-		SaveRevision:    true,
+		Locale:             locale,
+		TranslationGroupID: strVal(payload.TranslationGroupID),
+		StrictSlug:         payload.Slug != nil || payload.Locale != nil || payload.TranslationGroupID != nil,
+		PostType:           postType,
+		Title:              title,
+		Slug:               strVal(payload.Slug),
+		Body:               body,
+		BodyMarkdown:       strVal(payload.BodyMarkdown),
+		Excerpt:            strVal(payload.Excerpt),
+		ParentID:           parentID,
+		SortOrder:          sortOrder,
+		Template:           strings.TrimSpace(strVal(payload.Template)),
+		Layout:             strings.TrimSpace(strVal(payload.Layout)),
+		Status:             status,
+		AuthorID:           u.ID,
+		PublishedAt:        strVal(payload.PublishedAt),
+		ScheduledAt:        strVal(payload.ScheduledAt),
+		CategoryIDs:        payload.CategoryIDs,
+		TagIDs:             payload.TagIDs,
+		OGImageID:          strVal(payload.OGImageID),
+		SEOTitle:           strVal(payload.SEOTitle),
+		MetaDescription:    strVal(payload.MetaDescription),
+		CanonicalURL:       core.SanitizeLinkURL(strVal(payload.CanonicalURL)),
+		Robots:             strings.TrimSpace(strVal(payload.Robots)),
+		ExternalSource:     extSrc,
+		ExternalID:         extID,
+		ExternalURL:        core.SanitizeLinkURL(strVal(payload.ExternalURL)),
+		SaveRevision:       true,
 	})
 	var dupErr *content.DuplicateExternalRefError
 	if errors.As(err, &dupErr) && dupErr.Existing != nil {
@@ -596,13 +631,16 @@ func (h *Handler) handleContentCreate(w http.ResponseWriter, r *http.Request, u 
 			"version": created.Version,
 		})
 	}
+	if h.writeContentLocaleError(w, u, k, err) {
+		return
+	}
 	h.writePostSaveResponseWithWarnings(w, http.StatusCreated, created, err, false, warnings)
 }
 
 // validateContentInput runs shared side-effect-free validation for both validate_only=1
 // and real create/update writes so dry validation matches actual persistence behavior.
 func (h *Handler) validateContentInput(
-	postType, existingID, status, slug, parentID, publishedAt, scheduledAt string,
+	postType, existingID, status, slug, parentID, locale, publishedAt, scheduledAt string,
 	categoryIDs, tagIDs []string, strictTaxonomies bool,
 ) (warnings []string, errCode int, errMsg string) {
 	switch status {
@@ -620,7 +658,7 @@ func (h *Handler) validateContentInput(
 		if err != nil {
 			return nil, http.StatusInternalServerError, core.PublicError(h.Config, "failed to verify parent page", err)
 		}
-		if parent == nil || parent.PostType != "page" {
+		if parent == nil || parent.PostType != "page" || parent.Locale != locale {
 			return nil, http.StatusUnprocessableEntity, "parent_id not found: " + pid
 		}
 	}
@@ -673,7 +711,7 @@ func (h *Handler) validateContentInput(
 		if postType == "post" {
 			checkSlug = content.Slugify(trimmedSlug, "post")
 		}
-		if clash, err := h.Posts.GetBySlug(checkSlug, postType, false); err == nil && clash != nil && clash.ID != existingID {
+		if clash, err := h.Posts.GetBySlugInLocale(locale, checkSlug, postType, false); err == nil && clash != nil && clash.ID != existingID {
 			warnings = append(warnings, fmt.Sprintf("slug %q already exists and will be suffixed automatically", checkSlug))
 		}
 	}
@@ -740,11 +778,19 @@ func (h *Handler) applyContentUpdate(w http.ResponseWriter, r *http.Request, u *
 	if payload.Excerpt != nil {
 		excerpt = *payload.Excerpt
 	}
+	locale := existing.Locale
+	if strings.TrimSpace(strVal(payload.Locale)) != "" {
+		var ok bool
+		locale, ok = h.resolveContentLocale(w, *payload.Locale)
+		if !ok {
+			return
+		}
+	}
 	parentID := existing.ParentID
 	if postType == "page" {
 		var code int
 		var errMsg string
-		parentID, code, errMsg = h.resolvePageParentID(payload, existing.ParentID)
+		parentID, code, errMsg = h.resolvePageParentID(payload, existing.ParentID, locale)
 		if code != 0 {
 			writeJSONError(w, code, errMsg)
 			return
@@ -807,7 +853,7 @@ func (h *Handler) applyContentUpdate(w http.ResponseWriter, r *http.Request, u *
 	scheduledAt := coalescePtr(payload.ScheduledAt, existing.ScheduledAt)
 
 	valWarnings, valCode, valErr := h.validateContentInput(
-		postType, existing.ID, status, slug, parentID,
+		postType, existing.ID, status, slug, parentID, locale,
 		publishedAt, scheduledAt,
 		catIDs, tagIDs, isValidateOnly(r),
 	)
@@ -832,29 +878,32 @@ func (h *Handler) applyContentUpdate(w http.ResponseWriter, r *http.Request, u *
 	}
 
 	updated, err := h.Posts.Update(existing.ID, content.PostInput{
-		PostType:        postType,
-		Title:           title,
-		Slug:            slug,
-		Body:            body,
-		BodyMarkdown:    bodyMarkdown,
-		Excerpt:         excerpt,
-		ParentID:        parentID,
-		SortOrder:       sortOrder,
-		Template:        template,
-		Layout:          layout,
-		Status:          status,
-		AuthorID:        existing.AuthorID,
-		PublishedAt:     publishedAt,
-		ScheduledAt:     scheduledAt,
-		CategoryIDs:     catIDs,
-		TagIDs:          tagIDs,
-		OGImageID:       coalescePtr(payload.OGImageID, existing.OGImageID),
-		SEOTitle:        coalescePtr(payload.SEOTitle, existing.SEOTitle),
-		MetaDescription: coalescePtr(payload.MetaDescription, existing.MetaDescription),
-		CanonicalURL:    canonicalURL,
-		Robots:          robots,
-		SaveRevision:    true,
-		ExpectedVersion: expectedVersion,
+		Locale:             strVal(payload.Locale),
+		TranslationGroupID: strVal(payload.TranslationGroupID),
+		StrictSlug:         payload.Slug != nil || payload.Locale != nil || payload.TranslationGroupID != nil,
+		PostType:           postType,
+		Title:              title,
+		Slug:               slug,
+		Body:               body,
+		BodyMarkdown:       bodyMarkdown,
+		Excerpt:            excerpt,
+		ParentID:           parentID,
+		SortOrder:          sortOrder,
+		Template:           template,
+		Layout:             layout,
+		Status:             status,
+		AuthorID:           existing.AuthorID,
+		PublishedAt:        publishedAt,
+		ScheduledAt:        scheduledAt,
+		CategoryIDs:        catIDs,
+		TagIDs:             tagIDs,
+		OGImageID:          coalescePtr(payload.OGImageID, existing.OGImageID),
+		SEOTitle:           coalescePtr(payload.SEOTitle, existing.SEOTitle),
+		MetaDescription:    coalescePtr(payload.MetaDescription, existing.MetaDescription),
+		CanonicalURL:       canonicalURL,
+		Robots:             robots,
+		SaveRevision:       true,
+		ExpectedVersion:    expectedVersion,
 	})
 	if errors.Is(err, content.ErrVersionConflict) {
 		latestVer := existing.Version
@@ -884,6 +933,9 @@ func (h *Handler) applyContentUpdate(w http.ResponseWriter, r *http.Request, u *
 			"to_version":   updated.Version,
 			"upserted":     isUpsert,
 		})
+	}
+	if h.writeContentLocaleError(w, u, k, err) {
+		return
 	}
 	h.writePostSaveResponseWithWarnings(w, http.StatusOK, updated, err, isUpsert, valWarnings)
 }
@@ -961,6 +1013,7 @@ func (h *Handler) handleContentDelete(w http.ResponseWriter, r *http.Request, u 
 }
 
 type categoryPayload struct {
+	Locale      string `json:"locale"`
 	Name        string `json:"name"`
 	Slug        string `json:"slug"`
 	Description string `json:"description"`
@@ -968,9 +1021,18 @@ type categoryPayload struct {
 	SortOrder   int    `json:"sort_order"`
 }
 
-func writeTermList[T any](h *Handler, w http.ResponseWriter, r *http.Request, getBySlug func(string) (*T, error), listAll func() ([]*T, error)) {
-	if slug := strings.TrimSpace(r.URL.Query().Get("slug")); slug != "" {
-		item, err := getBySlug(slug)
+func writeTermList[T any](h *Handler, w http.ResponseWriter, r *http.Request, getBySlug func(string, string) (*T, error), listAll func(string) ([]*T, error)) {
+	locale := strings.TrimSpace(r.URL.Query().Get("locale"))
+	slug := strings.TrimSpace(r.URL.Query().Get("slug"))
+	if locale != "" || slug != "" {
+		var ok bool
+		locale, ok = h.resolveContentLocale(w, locale)
+		if !ok {
+			return
+		}
+	}
+	if slug != "" {
+		item, err := getBySlug(locale, slug)
 		if err != nil {
 			h.writeInternalError(w, http.StatusInternalServerError, "failed to load term", err)
 			return
@@ -982,7 +1044,7 @@ func writeTermList[T any](h *Handler, w http.ResponseWriter, r *http.Request, ge
 		writeJSON(w, http.StatusOK, map[string]any{"data": items})
 		return
 	}
-	items, err := listAll()
+	items, err := listAll(locale)
 	if err != nil {
 		h.writeInternalError(w, http.StatusInternalServerError, "failed to list terms", err)
 		return
@@ -1016,7 +1078,7 @@ func (h *Handler) handleCategoryList(w http.ResponseWriter, r *http.Request, u *
 		writeJSON(w, http.StatusOK, map[string]any{"data": []*content.Category{}})
 		return
 	}
-	writeTermList(h, w, r, h.Categories.GetBySlug, h.Categories.List)
+	writeTermList(h, w, r, h.Categories.GetBySlugInLocale, h.Categories.ListInLocale)
 }
 
 func (h *Handler) handleCategoryCreate(w http.ResponseWriter, r *http.Request, u *auth.User, k *auth.APIKey) {
@@ -1039,11 +1101,20 @@ func (h *Handler) handleCategoryCreate(w http.ResponseWriter, r *http.Request, u
 	if slug != "" {
 		lookupSlug = content.Slugify(slug, "category")
 	}
-	if existing, err := h.Categories.GetBySlug(lookupSlug); err == nil && existing != nil {
+	locale, ok := h.resolveContentLocale(w, payload.Locale)
+	if !ok {
+		return
+	}
+	existing, err := h.Categories.GetBySlugInLocale(locale, lookupSlug)
+	if err != nil {
+		h.writeInternalError(w, http.StatusInternalServerError, "failed to load category", err)
+		return
+	}
+	if existing != nil {
 		writeJSON(w, http.StatusOK, map[string]any{"data": existing, "existing": true})
 		return
 	}
-	created, err := h.Categories.Create(name, slug, strings.TrimSpace(payload.Description), strings.TrimSpace(payload.ParentID), payload.SortOrder)
+	created, err := h.Categories.CreateInLocale(locale, name, slug, strings.TrimSpace(payload.Description), strings.TrimSpace(payload.ParentID), payload.SortOrder)
 	if err != nil {
 		h.writeInternalError(w, http.StatusBadRequest, "failed to create category", err)
 		return
@@ -1060,8 +1131,9 @@ func (h *Handler) handleCategoryDelete(w http.ResponseWriter, r *http.Request, u
 }
 
 type tagPayload struct {
-	Name string `json:"name"`
-	Slug string `json:"slug"`
+	Locale string `json:"locale"`
+	Name   string `json:"name"`
+	Slug   string `json:"slug"`
 }
 
 func (h *Handler) handleTagList(w http.ResponseWriter, r *http.Request, u *auth.User, k *auth.APIKey) {
@@ -1069,7 +1141,7 @@ func (h *Handler) handleTagList(w http.ResponseWriter, r *http.Request, u *auth.
 		writeJSON(w, http.StatusOK, map[string]any{"data": []*content.Tag{}})
 		return
 	}
-	writeTermList(h, w, r, h.Tags.GetBySlug, h.Tags.List)
+	writeTermList(h, w, r, h.Tags.GetBySlugInLocale, h.Tags.ListInLocale)
 }
 
 func (h *Handler) handleTagCreate(w http.ResponseWriter, r *http.Request, u *auth.User, k *auth.APIKey) {
@@ -1092,11 +1164,20 @@ func (h *Handler) handleTagCreate(w http.ResponseWriter, r *http.Request, u *aut
 	if slug != "" {
 		lookupSlug = content.Slugify(slug, "tag")
 	}
-	if existing, err := h.Tags.GetBySlug(lookupSlug); err == nil && existing != nil {
+	locale, ok := h.resolveContentLocale(w, payload.Locale)
+	if !ok {
+		return
+	}
+	existing, err := h.Tags.GetBySlugInLocale(locale, lookupSlug)
+	if err != nil {
+		h.writeInternalError(w, http.StatusInternalServerError, "failed to load tag", err)
+		return
+	}
+	if existing != nil {
 		writeJSON(w, http.StatusOK, map[string]any{"data": existing, "existing": true})
 		return
 	}
-	created, err := h.Tags.Create(name, slug)
+	created, err := h.Tags.CreateInLocale(locale, name, slug)
 	if err != nil {
 		h.writeInternalError(w, http.StatusBadRequest, "failed to create tag", err)
 		return
@@ -1166,21 +1247,30 @@ func (h *Handler) handleMediaUpload(w http.ResponseWriter, r *http.Request, u *a
 	}
 	defer f.Close()
 
+	tags, err := media.NormalizeTags(r.MultipartForm.Value["tags"])
+	if err != nil {
+		writeJSONError(w, http.StatusUnprocessableEntity, err.Error())
+		return
+	}
+
 	item, err := h.Media.Upload(hdr.Filename, f, u.ID, core.BasePath(r.Context()))
 	if err != nil {
 		h.writeInternalError(w, http.StatusBadRequest, "media upload failed", err)
 		return
 	}
-	writeJSON(w, http.StatusCreated, map[string]any{"data": item})
+	response := map[string]any{"data": item}
+	h.attachMediaTags(r, response, item, tags)
+	writeJSON(w, http.StatusCreated, response)
 }
 
 type mediaImportPayload struct {
-	SourceURL      string `json:"source_url"`
-	Filename       string `json:"filename"`
-	AltText        string `json:"alt_text"`
-	Caption        string `json:"caption"`
-	ExternalSource string `json:"external_source"`
-	ExternalID     string `json:"external_id"`
+	Tags           []string `json:"tags"`
+	SourceURL      string   `json:"source_url"`
+	Filename       string   `json:"filename"`
+	AltText        string   `json:"alt_text"`
+	Caption        string   `json:"caption"`
+	ExternalSource string   `json:"external_source"`
+	ExternalID     string   `json:"external_id"`
 }
 
 func (h *Handler) handleMediaImport(w http.ResponseWriter, r *http.Request, u *auth.User, k *auth.APIKey) {
@@ -1191,6 +1281,11 @@ func (h *Handler) handleMediaImport(w http.ResponseWriter, r *http.Request, u *a
 	}
 	if strings.TrimSpace(payload.SourceURL) == "" {
 		writeJSONError(w, http.StatusUnprocessableEntity, "source_url is required")
+		return
+	}
+	tags, err := media.NormalizeTags(payload.Tags)
+	if err != nil {
+		writeJSONError(w, http.StatusUnprocessableEntity, err.Error())
 		return
 	}
 	res, err := h.Media.ImportFromURL(r.Context(), media.ImportURLOptions{
@@ -1212,10 +1307,16 @@ func (h *Handler) handleMediaImport(w http.ResponseWriter, r *http.Request, u *a
 	if res.Deduplicated {
 		status = http.StatusOK
 	}
-	writeJSON(w, status, map[string]any{
-		"data":         res.Item,
-		"deduplicated": res.Deduplicated,
-	})
+	response := map[string]any{"data": res.Item, "deduplicated": res.Deduplicated}
+	h.attachMediaTags(r, response, res.Item, tags)
+	writeJSON(w, status, response)
+}
+
+func (h *Handler) attachMediaTags(r *http.Request, response map[string]any, item *media.Item, tags []string) {
+	if err := h.Media.AddTags(r.Context(), item, tags, media.TagSourceManual); err != nil {
+		response["warnings"] = []string{core.PublicError(h.Config, "Media saved, but its tags could not be saved or loaded.", err)}
+		response["saved_id"] = item.ID
+	}
 }
 
 func (h *Handler) handleMediaDelete(w http.ResponseWriter, r *http.Request, u *auth.User, k *auth.APIKey) {

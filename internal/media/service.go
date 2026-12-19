@@ -33,20 +33,21 @@ type RemoteStorageDriver interface {
 }
 
 type Item struct {
-	ID               string `json:"id"`
-	Path             string `json:"path"`
-	URL              string `json:"url"`
-	ThumbnailURL     string `json:"thumbnail_url"`
-	OriginalFilename string `json:"original_filename"`
-	MimeType         string `json:"mime_type"`
-	FileSize         int64  `json:"file_size"`
-	Width            int    `json:"width"`
-	Height           int    `json:"height"`
-	AltText          string `json:"alt_text"`
-	Caption          string `json:"caption"`
-	Folder           string `json:"folder"`
-	UploadedBy       string `json:"uploaded_by"`
-	CreatedAt        string `json:"created_at"`
+	Tags             []string `json:"tags,omitempty"`
+	ID               string   `json:"id"`
+	Path             string   `json:"path"`
+	URL              string   `json:"url"`
+	ThumbnailURL     string   `json:"thumbnail_url"`
+	OriginalFilename string   `json:"original_filename"`
+	MimeType         string   `json:"mime_type"`
+	FileSize         int64    `json:"file_size"`
+	Width            int      `json:"width"`
+	Height           int      `json:"height"`
+	AltText          string   `json:"alt_text"`
+	Caption          string   `json:"caption"`
+	Folder           string   `json:"folder"`
+	UploadedBy       string   `json:"uploaded_by"`
+	CreatedAt        string   `json:"created_at"`
 }
 
 var allowedMimeExt = map[string]string{
@@ -256,6 +257,10 @@ func (s *Service) Upload(origFilename string, r io.Reader, uploadedBy string, ba
 }
 
 func (s *Service) List(query, mediaType string, limit, offset int, basePath string) ([]*Item, int, error) {
+	return s.ListForLocale(query, mediaType, "", limit, offset, basePath)
+}
+
+func (s *Service) ListForLocale(query, mediaType, locale string, limit, offset int, basePath string) ([]*Item, int, error) {
 	if limit <= 0 || limit > 100 {
 		limit = 40
 	}
@@ -265,6 +270,11 @@ func (s *Service) List(query, mediaType string, limit, offset int, basePath stri
 
 	var conds []string
 	var args []any
+	if locale != "" {
+		conds = append(conds, `(EXISTS (SELECT 1 FROM media_tags mt WHERE mt.media_id = media.id AND mt.tag = ?) OR
+			NOT EXISTS (SELECT 1 FROM media_tags mt WHERE mt.media_id = media.id AND mt.tag LIKE 'lang:%'))`)
+		args = append(args, "lang:"+locale)
+	}
 	if mediaType == "image" {
 		conds = append(conds, `mime_type LIKE 'image/%'`)
 	}
@@ -313,7 +323,13 @@ func (s *Service) GetByID(id, basePath string) (*Item, error) {
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
-	return it, err
+	if err != nil {
+		return nil, err
+	}
+	if err := s.loadItemTags(it); err != nil {
+		return nil, err
+	}
+	return it, nil
 }
 
 func (s *Service) Delete(id string) error {

@@ -60,10 +60,11 @@ function csrfTokenFromDom() {
     return meta ? (meta.getAttribute('content') || '') : '';
 }
 
-async function uploadFile(file, { csrf, uploadUrl } = {}) {
+async function uploadFile(file, { csrf, uploadUrl, locale } = {}) {
     const form = new FormData();
     form.append('file', file);
     form.append('_csrf_token', csrf || csrfTokenFromDom());
+    if (locale) form.append('locale', locale);
 
     const res = await fetch(uploadUrl || defaultUploadUrl(), {
         method: 'POST',
@@ -83,12 +84,13 @@ async function uploadFile(file, { csrf, uploadUrl } = {}) {
     return body.media;
 }
 
-async function listMedia({ page = 1, q = '', type = 'image', browseUrl } = {}) {
+async function listMedia({ page = 1, q = '', type = 'image', browseUrl, locale } = {}) {
     const url = new URL(browseUrl || defaultBrowseUrl(), window.location.origin);
     url.searchParams.set('page', String(page));
     url.searchParams.set('per_page', '40');
     url.searchParams.set('type', type);
     if (q) url.searchParams.set('q', q);
+    if (locale) url.searchParams.set('locale', locale);
 
     const res = await fetch(url.toString(), {
         credentials: 'same-origin',
@@ -200,6 +202,21 @@ function openPicker({ accept = 'image', onSelect, uploadUrl, browseUrl } = {}) {
     const confirm  = root.querySelector('.td-picker-confirm');
     const uploadIn = root.querySelector('.td-picker-upload input[type="file"]');
 
+    const localeField = document.querySelector('#post-form input[name="locale"]');
+    const locale = localeField?.value;
+    let showAll = false;
+    if (locale) {
+        const label = document.createElement('label');
+        const toggle = document.createElement('input');
+        toggle.type = 'checkbox';
+        toggle.addEventListener('change', () => {
+            showAll = toggle.checked;
+            load(search.value.trim());
+        });
+        label.append(toggle, ' ' + localeField.dataset.mediaShowAll);
+        search.after(label);
+    }
+    let loadVersion = 0;
     let items = [];
     let selected = null;
     let searchTimer = null;
@@ -253,16 +270,18 @@ function openPicker({ accept = 'image', onSelect, uploadUrl, browseUrl } = {}) {
     }
 
     async function load(query = '') {
+        const version = ++loadVersion;
         status.textContent = 'Loading…';
         try {
-            const data = await listMedia({ q: query, type: accept, browseUrl });
+            const data = await listMedia({ q: query, type: accept, browseUrl, locale: showAll ? '' : locale });
+            if (version !== loadVersion) return;
             items = data.items || [];
             selected = null;
             confirm.disabled = true;
             status.textContent = `${data.total} item${data.total === 1 ? '' : 's'}`;
             renderGrid();
         } catch (err) {
-            status.textContent = err.message;
+            if (version === loadVersion) status.textContent = err.message;
         }
     }
 
@@ -284,7 +303,7 @@ function openPicker({ accept = 'image', onSelect, uploadUrl, browseUrl } = {}) {
         if (!file) return;
         status.textContent = `Uploading ${file.name}…`;
         try {
-            const media = await uploadFile(file, { uploadUrl });
+            const media = await uploadFile(file, { uploadUrl, locale });
             items.unshift(media);
             selected = media;
             renderGrid();

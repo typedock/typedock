@@ -197,6 +197,7 @@ func (h *Handler) Register(mux *http.ServeMux) {
 	}))
 	mux.Handle("GET /admin/settings/general", requirePerm("settings:manage", h.handleSettingsGeneralGet))
 	mux.Handle("POST /admin/settings/general", requirePerm("settings:manage", h.handleSettingsGeneralPost))
+	mux.Handle("POST /admin/settings/languages", requirePerm("settings:manage", h.handlePublicLocalePost))
 	mux.Handle("GET /admin/settings/translations", requirePerm("settings:manage", h.exportTranslations))
 	requireTranslations := requirePerm("settings:manage", h.importTranslations)
 	mux.Handle("POST /admin/settings/translations", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -358,7 +359,7 @@ func (h *Handler) renderPostList(w http.ResponseWriter, r *http.Request, postTyp
 		viewURL := ""
 		isPreview := false
 		if p.Slug != "" {
-			publicPath = content.PostPublicPath(p, siteInfo)
+			publicPath = content.LocalizedPath(content.PostPublicPath(p, siteInfo), p.Locale, siteInfo.Language)
 			if p.Status == "published" {
 				viewURL = core.URL(r.Context(), publicPath)
 			} else if p.Status != "trash" {
@@ -396,22 +397,23 @@ func (h *Handler) renderPostList(w http.ResponseWriter, r *http.Request, postTyp
 	}
 
 	h.render(w, r, "posts_index.html", nav, map[string]any{
-		"heading":       heading,
-		"singular":      singular,
-		"status_filter": statusFilter,
-		"query":         q,
-		"base_list_url": core.URL(r.Context(), listPath),
-		"new_url":       core.URL(r.Context(), newPath),
-		"posts":         rows,
+		"heading":           heading,
+		"singular":          singular,
+		"status_filter":     statusFilter,
+		"query":             q,
+		"base_list_url":     core.URL(r.Context(), listPath),
+		"new_url":           core.URL(r.Context(), newPath),
+		"posts":             rows,
+		"content_languages": h.contentLocaleOptions(),
 	})
 }
 
 func (h *Handler) handlePostNew(w http.ResponseWriter, r *http.Request) {
-	h.renderPostEditor(w, r, &content.Post{PostType: "post", Status: "draft"}, "post")
+	h.handleNewPostInLocale(w, r, "post")
 }
 
 func (h *Handler) handlePageNew(w http.ResponseWriter, r *http.Request) {
-	h.renderPostEditor(w, r, &content.Post{PostType: "page", Status: "draft"}, "page")
+	h.handleNewPostInLocale(w, r, "page")
 }
 
 func (h *Handler) handlePostEdit(w http.ResponseWriter, r *http.Request) {
@@ -423,6 +425,16 @@ func (h *Handler) handlePostEdit(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) renderPostEditor(w http.ResponseWriter, r *http.Request, p *content.Post, postType string) {
+	h.renderPostEditorWithLocale(w, r, p, postType, false, "")
+}
+
+func (h *Handler) renderPostEditorWithLocale(w http.ResponseWriter, r *http.Request, p *content.Post, postType string, missingParent bool, parentTranslationURL string) {
+	siteInfo := h.Site.Info()
+	locale := p.Locale
+	if locale == "" {
+		locale = siteInfo.Language
+	}
+	links := h.editorLanguageLinks(r, p, locale, postType)
 	nav, label := "posts", "Post"
 	if postType == "page" {
 		nav, label = "pages", "Page"
@@ -436,7 +448,11 @@ func (h *Handler) renderPostEditor(w http.ResponseWriter, r *http.Request, p *co
 	for _, c := range p.Categories {
 		selectedCats[c.ID] = true
 	}
-	allCats, _ := h.Categories.List()
+	allCats, err := h.Categories.ListInLocale(locale)
+	if err != nil {
+		http.Error(w, core.PublicError(h.Config, "Failed to load categories", err), http.StatusInternalServerError)
+		return
+	}
 	catRows := make([]map[string]any, 0, len(allCats))
 	for _, c := range allCats {
 		catRows = append(catRows, map[string]any{"ID": c.ID, "Name": c.Name, "Selected": selectedCats[c.ID]})
@@ -446,7 +462,11 @@ func (h *Handler) renderPostEditor(w http.ResponseWriter, r *http.Request, p *co
 	for _, t := range p.Tags {
 		selectedTags[t.ID] = true
 	}
-	allTags, _ := h.Tags.List()
+	allTags, err := h.Tags.ListInLocale(locale)
+	if err != nil {
+		http.Error(w, core.PublicError(h.Config, "Failed to load tags", err), http.StatusInternalServerError)
+		return
+	}
 	tagRows := make([]map[string]any, 0, len(allTags))
 	tagCatalog := make([]map[string]any, 0, len(allTags))
 	for _, t := range allTags {
@@ -457,7 +477,6 @@ func (h *Handler) renderPostEditor(w http.ResponseWriter, r *http.Request, p *co
 	tagsJSONBytes, _ := json.Marshal(tagCatalog)
 	tagsJSONSafe := strings.ReplaceAll(string(tagsJSONBytes), "</", `<\/`)
 
-	siteInfo := h.Site.Info()
 	pubSource := p.PublishedAt
 	if p.Status == "scheduled" && p.ScheduledAt != "" {
 		pubSource = p.ScheduledAt
@@ -466,14 +485,18 @@ func (h *Handler) renderPostEditor(w http.ResponseWriter, r *http.Request, p *co
 
 	var publicPath, publicURL, previewURL string
 	if p.Slug != "" {
-		publicPath = content.PostPublicPath(p, siteInfo)
+		publicPath = content.LocalizedPath(content.PostPublicPath(p, siteInfo), locale, siteInfo.Language)
 		publicURL = core.URL(r.Context(), publicPath)
 		previewURL = publicURL + "?preview=1"
 	}
 
 	var allPages []*content.Post
 	if postType == "page" {
-		allPages, _, _ = h.Posts.List(content.PostFilter{PostType: "page", Limit: 500})
+		allPages, _, err = h.Posts.List(content.PostFilter{PostType: "page", Locale: locale, Limit: 500})
+		if err != nil {
+			http.Error(w, core.PublicError(h.Config, "Failed to load parent pages", err), http.StatusInternalServerError)
+			return
+		}
 	}
 	customTemplates, inheritedTemplateLabel, effectiveTplLabels := h.buildTemplateSelectorData(p, postType, allPages)
 
@@ -547,37 +570,41 @@ func (h *Handler) renderPostEditor(w http.ResponseWriter, r *http.Request, p *co
 	compJSONSafe := safeScriptJSON(compCatalog)
 
 	h.render(w, r, "posts_edit.html", nav, map[string]any{
-		"post":                     p,
-		"post_type":                postType,
-		"post_type_label":          label,
-		"form_action":              formAction,
-		"published_at_input":       pubInput,
-		"public_path":              publicPath,
-		"public_url":               publicURL,
-		"preview_url":              previewURL,
-		"parent_pages":             parentPages,
-		"parent_prefix":            parentPrefix,
-		"slug_input_value":         slugInputValue,
-		"custom_templates":         customTemplates,
-		"inherited_template_label": inheritedTemplateLabel,
-		"route_warnings":           routeWarnings,
-		"permalink_mode":           siteInfo.PostPermalinkMode,
-		"site_timezone":            siteInfo.Timezone,
-		"seo_noindex":              strings.Contains(strings.ToLower(p.Robots), "noindex"),
-		"categories":               catRows,
-		"tags":                     tagRows,
-		"tags_json":                tagsJSONSafe,
-		"can_manage_categories":    auth.Can(u, "categories:manage"),
-		"can_manage_tags":          auth.Can(u, "tags:manage"),
-		"revisions":                revisions,
-		"component_defs_json":      compJSONSafe,
-		"ai_writing_enabled":       h.Plugins != nil && h.Plugins.IsEnabled("simple-ai-writing"),
+		"post":                       p,
+		"editor_locale":              locale,
+		"editor_languages":           links,
+		"missing_parent_translation": missingParent,
+		"parent_translation_url":     parentTranslationURL,
+		"post_type":                  postType,
+		"post_type_label":            label,
+		"form_action":                formAction,
+		"published_at_input":         pubInput,
+		"public_path":                publicPath,
+		"public_url":                 publicURL,
+		"preview_url":                previewURL,
+		"parent_pages":               parentPages,
+		"parent_prefix":              parentPrefix,
+		"slug_input_value":           slugInputValue,
+		"custom_templates":           customTemplates,
+		"inherited_template_label":   inheritedTemplateLabel,
+		"route_warnings":             routeWarnings,
+		"permalink_mode":             siteInfo.PostPermalinkMode,
+		"site_timezone":              siteInfo.Timezone,
+		"seo_noindex":                strings.Contains(strings.ToLower(p.Robots), "noindex"),
+		"categories":                 catRows,
+		"tags":                       tagRows,
+		"tags_json":                  tagsJSONSafe,
+		"can_manage_categories":      auth.Can(u, "categories:manage"),
+		"can_manage_tags":            auth.Can(u, "tags:manage"),
+		"revisions":                  revisions,
+		"component_defs_json":        compJSONSafe,
+		"ai_writing_enabled":         h.Plugins != nil && h.Plugins.IsEnabled("simple-ai-writing"),
 	})
 }
 
 func (h *Handler) handlePostCreate(w http.ResponseWriter, r *http.Request) {
 	u := auth.CurrentUser(r.Context())
-	in, removed := h.parsePostForm(r, u, "")
+	in, removed := h.parsePostForm(r, u, "", "")
 	if in.Status == "trash" && !auth.CanDeleteContent(u, in.PostType, u.ID) {
 		in.Status = "draft"
 	}
@@ -614,7 +641,7 @@ func (h *Handler) handlePostUpdate(w http.ResponseWriter, r *http.Request) {
 	}
 	id := existing.ID
 
-	in, removed := h.parsePostForm(r, u, existing.PostType)
+	in, removed := h.parsePostForm(r, u, existing.PostType, existing.Locale)
 	if in.Status == "trash" && existing.Status != "trash" && !auth.CanDeleteContent(u, existing.PostType, existing.AuthorID) {
 		http.Error(w, "403 Forbidden", http.StatusForbidden)
 		return
@@ -640,7 +667,7 @@ func (h *Handler) handlePostUpdate(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, core.URL(r.Context(), "/admin/posts/"+id+"/edit"), http.StatusFound)
 }
 
-func (h *Handler) parsePostForm(r *http.Request, u *auth.User, forcedPostType string) (content.PostInput, []string) {
+func (h *Handler) parsePostForm(r *http.Request, u *auth.User, forcedPostType, existingLocale string) (content.PostInput, []string) {
 	_ = r.ParseForm()
 	postType := forcedPostType
 	if postType == "" {
@@ -679,8 +706,12 @@ func (h *Handler) parsePostForm(r *http.Request, u *auth.User, forcedPostType st
 		if len(newTags) > 50 {
 			newTags = newTags[:50]
 		}
+		tagLocale := r.PostFormValue("locale")
+		if tagLocale == "" {
+			tagLocale = existingLocale
+		}
 		for _, rawName := range newTags {
-			tag, err := h.Tags.FindOrCreateByName(rawName)
+			tag, err := h.Tags.FindOrCreateByNameInLocale(tagLocale, rawName)
 			if err != nil || tag == nil {
 				continue
 			}
@@ -707,24 +738,26 @@ func (h *Handler) parsePostForm(r *http.Request, u *auth.User, forcedPostType st
 		}
 	}
 	return content.PostInput{
-		Title:           strings.TrimSpace(r.FormValue("title")),
-		Slug:            strings.TrimSpace(r.FormValue("slug")),
-		Body:            filteredBody,
-		Excerpt:         strings.TrimSpace(r.FormValue("excerpt")),
-		PostType:        postType,
-		ParentID:        parentID,
-		SortOrder:       sortOrder,
-		Template:        sanitizeTemplateInput(postType, r.FormValue("template")),
-		Status:          status,
-		PublishedAt:     pubAt,
-		ScheduledAt:     schedAt,
-		CategoryIDs:     catIDs,
-		TagIDs:          tagIDs,
-		OGImageID:       strings.TrimSpace(r.FormValue("og_image_id")),
-		SEOTitle:        strings.TrimSpace(r.FormValue("seo_title")),
-		MetaDescription: strings.TrimSpace(r.FormValue("meta_description")),
-		CanonicalURL:    core.SanitizeLinkURL(r.FormValue("canonical_url")),
-		Robots:          robotsFromForm(r.FormValue("seo_noindex")),
+		Locale:             r.PostFormValue("locale"),
+		TranslationGroupID: r.PostFormValue("translation_group_id"),
+		Title:              strings.TrimSpace(r.FormValue("title")),
+		Slug:               strings.TrimSpace(r.FormValue("slug")),
+		Body:               filteredBody,
+		Excerpt:            strings.TrimSpace(r.FormValue("excerpt")),
+		PostType:           postType,
+		ParentID:           parentID,
+		SortOrder:          sortOrder,
+		Template:           sanitizeTemplateInput(postType, r.FormValue("template")),
+		Status:             status,
+		PublishedAt:        pubAt,
+		ScheduledAt:        schedAt,
+		CategoryIDs:        catIDs,
+		TagIDs:             tagIDs,
+		OGImageID:          strings.TrimSpace(r.FormValue("og_image_id")),
+		SEOTitle:           strings.TrimSpace(r.FormValue("seo_title")),
+		MetaDescription:    strings.TrimSpace(r.FormValue("meta_description")),
+		CanonicalURL:       core.SanitizeLinkURL(r.FormValue("canonical_url")),
+		Robots:             robotsFromForm(r.FormValue("seo_noindex")),
 	}, removed
 }
 
@@ -968,12 +1001,13 @@ func (h *Handler) computeRouteWarnings(p *content.Post, postType string, info co
 
 func (h *Handler) handleCategoriesIndex(w http.ResponseWriter, r *http.Request) {
 	cats, _ := h.Categories.List()
+	languages := h.contentLocaleOptions()
 	siteInfo := h.Site.Info()
 	pages, _, _ := h.Posts.List(content.PostFilter{PostType: "page", Limit: 500})
-	pageBySlug := map[string]*content.Post{}
+	pageBySlug := map[[2]string]*content.Post{}
 	for _, pg := range pages {
 		if pg.Status != "trash" {
-			pageBySlug[pg.Slug] = pg
+			pageBySlug[[2]string{pg.Locale, pg.Slug}] = pg
 		}
 	}
 
@@ -984,9 +1018,10 @@ func (h *Handler) handleCategoriesIndex(w http.ResponseWriter, r *http.Request) 
 
 	rows := make([]map[string]any, 0, len(cats))
 	for _, c := range cats {
-		pubPath := content.CategoryPublicPath(c.Slug, siteInfo)
+		pubPath := content.LocalizedPath(content.CategoryPublicPath(c.Slug, siteInfo), c.Locale, siteInfo.Language)
 		row := map[string]any{
 			"ID":          c.ID,
+			"Locale":      c.Locale,
 			"Name":        c.Name,
 			"Slug":        c.Slug,
 			"Description": c.Description,
@@ -994,7 +1029,7 @@ func (h *Handler) handleCategoriesIndex(w http.ResponseWriter, r *http.Request) 
 			"PublicPath":  pubPath,
 			"PublicURL":   core.URL(r.Context(), pubPath),
 		}
-		if pg, ok := pageBySlug[c.Slug]; ok {
+		if pg, ok := pageBySlug[[2]string{c.Locale, c.Slug}]; ok {
 			row["HubPageID"] = pg.ID
 			row["HubPageTitle"] = pg.Title
 			row["HubPageStatus"] = pg.Status
@@ -1003,14 +1038,15 @@ func (h *Handler) handleCategoriesIndex(w http.ResponseWriter, r *http.Request) 
 	}
 
 	h.render(w, r, "categories_index.html", "categories", map[string]any{
-		"categories":     rows,
-		"edit_category":  editCat,
-		"permalink_mode": siteInfo.PostPermalinkMode,
+		"categories":        rows,
+		"content_languages": languages,
+		"edit_category":     editCat,
+		"permalink_mode":    siteInfo.PostPermalinkMode,
 	})
 }
 
 func (h *Handler) handleCategoryCreate(w http.ResponseWriter, r *http.Request) {
-	if _, err := h.Categories.Create(r.FormValue("name"), r.FormValue("slug"), r.FormValue("description"), "", 0); err != nil {
+	if _, err := h.Categories.CreateInLocale(r.PostFormValue("locale"), r.FormValue("name"), r.FormValue("slug"), r.FormValue("description"), "", 0); err != nil {
 		setFlash(w, r, "error", err.Error())
 	} else {
 		if h.Embeds != nil {
@@ -1023,7 +1059,12 @@ func (h *Handler) handleCategoryCreate(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) handleCategoryUpdate(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	if err := h.Categories.Update(id, r.FormValue("name"), r.FormValue("slug"), r.FormValue("description"), "", 0); err != nil {
+	category, err := h.Categories.GetByID(id)
+	if err != nil || category == nil {
+		http.NotFound(w, r)
+		return
+	}
+	if err := h.Categories.Update(id, r.FormValue("name"), r.FormValue("slug"), r.FormValue("description"), category.ParentID, category.SortOrder); err != nil {
 		setFlash(w, r, "error", err.Error())
 		http.Redirect(w, r, core.URL(r.Context(), "/admin/categories?edit="+id), http.StatusFound)
 		return
@@ -1046,11 +1087,11 @@ func (h *Handler) handleCategoryDelete(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) handleTagsIndex(w http.ResponseWriter, r *http.Request) {
 	tags, _ := h.Tags.List()
-	h.render(w, r, "tags_index.html", "tags", map[string]any{"tags": tags})
+	h.render(w, r, "tags_index.html", "tags", map[string]any{"tags": tags, "content_languages": h.contentLocaleOptions()})
 }
 
 func (h *Handler) handleTagCreate(w http.ResponseWriter, r *http.Request) {
-	if _, err := h.Tags.Create(r.FormValue("name"), r.FormValue("slug")); err != nil {
+	if _, err := h.Tags.CreateInLocale(r.PostFormValue("locale"), r.FormValue("name"), r.FormValue("slug")); err != nil {
 		setFlash(w, r, "error", err.Error())
 	} else {
 		if h.Embeds != nil {
@@ -1084,6 +1125,7 @@ func (h *Handler) handleMenusIndex(w http.ResponseWriter, r *http.Request) {
 		}
 		menuRows = append(menuRows, map[string]any{
 			"ID":        mn.ID,
+			"Locale":    mn.Locale,
 			"Name":      mn.Name,
 			"Location":  mn.Location,
 			"ItemCount": len(flat),
@@ -1091,6 +1133,7 @@ func (h *Handler) handleMenusIndex(w http.ResponseWriter, r *http.Request) {
 	}
 	h.render(w, r, "menus_index.html", "menus", map[string]any{
 		"menus":                menuRows,
+		"content_languages":    h.contentLocaleOptions(),
 		"theme_manifest":       m,
 		"theme_menu_locations": themeLocations,
 	})
@@ -1102,7 +1145,7 @@ func (h *Handler) handleMenuCreate(w http.ResponseWriter, r *http.Request) {
 		r.FormValue("location_select"),
 		r.FormValue("location_custom"),
 	)
-	m, err := h.Menus.Create(r.FormValue("name"), loc)
+	m, err := h.Menus.CreateInLocale(r.PostFormValue("locale"), r.FormValue("name"), loc)
 	if err != nil {
 		msg := err.Error()
 		if isUniqueConstraintError(err) {
@@ -1135,7 +1178,7 @@ func (h *Handler) handleMenuEdit(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	rawPages, _, err := h.Posts.List(content.PostFilter{PostType: "page", Limit: 500})
+	rawPages, _, err := h.Posts.List(content.PostFilter{Locale: m.Locale, PostType: "page", Limit: 500})
 	if err != nil {
 		slog.Warn("admin: failed to list pages for menu editor", "err", err)
 	}
@@ -1158,7 +1201,7 @@ func (h *Handler) handleMenuEdit(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 
-	rawPosts, _, err := h.Posts.List(content.PostFilter{PostType: "post", Limit: 200})
+	rawPosts, _, err := h.Posts.List(content.PostFilter{Locale: m.Locale, PostType: "post", Limit: 200})
 	if err != nil {
 		slog.Warn("admin: failed to list posts for menu editor", "err", err)
 	}
@@ -1176,7 +1219,7 @@ func (h *Handler) handleMenuEdit(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 
-	rawCats, err := h.Categories.List()
+	rawCats, err := h.Categories.ListInLocale(m.Locale)
 	if err != nil {
 		slog.Warn("admin: failed to list categories for menu editor", "err", err)
 	}
@@ -1760,7 +1803,13 @@ func (h *Handler) handleSettingsGeneralGet(w http.ResponseWriter, r *http.Reques
 		core.URL(r.Context(), core.DefaultFaviconPath),
 		core.SafeAssetVersion(publicDir, core.DefaultFaviconPath),
 	)
+	locales, err := h.Site.ConfiguredLocales()
+	if err != nil {
+		http.Error(w, core.PublicError(h.Config, "Failed to load public languages", err), http.StatusInternalServerError)
+		return
+	}
 	h.render(w, r, "settings_general.html", "settings", map[string]any{
+		"public_locales":      locales,
 		"pages":               pages,
 		"timezones":           CommonTimezones,
 		"favicon_media_id":    favMediaID,
@@ -1778,9 +1827,6 @@ func (h *Handler) handleSettingsGeneralPost(w http.ResponseWriter, r *http.Reque
 	opts := []content.Option{
 		{Key: "site.name", Value: strings.TrimSpace(r.FormValue("site_name"))},
 		{Key: "site.description", Value: strings.TrimSpace(r.FormValue("site_description"))},
-	}
-	if language := strings.TrimSpace(r.PostFormValue("site_language")); language == "en" || language == "ja" {
-		opts = append(opts, content.Option{Key: "site.language", Value: language})
 	}
 	if tz := strings.TrimSpace(r.FormValue("site_timezone")); tz != "" {
 		if _, err := time.LoadLocation(tz); err == nil {
@@ -1825,6 +1871,17 @@ func (h *Handler) handleSettingsGeneralPost(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	setFlash(w, r, "success", "General settings saved.")
+	http.Redirect(w, r, core.URL(r.Context(), "/admin/settings/general"), http.StatusFound)
+}
+
+func (h *Handler) handlePublicLocalePost(w http.ResponseWriter, r *http.Request) {
+	active := r.PostFormValue("action") != "disable"
+	translate := h.locales.translator(h.adminLanguage(r))
+	if err := h.Site.SetPublicLocale(r.PostFormValue("locale"), r.PostFormValue("name"), active); err != nil {
+		setFlash(w, r, "error", translate.Text("settings.languages.error", map[string]any{"reason": err.Error()}))
+	} else {
+		setFlash(w, r, "success", translate.Text("settings.languages.saved", nil))
+	}
 	http.Redirect(w, r, core.URL(r.Context(), "/admin/settings/general"), http.StatusFound)
 }
 

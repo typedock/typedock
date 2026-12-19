@@ -581,5 +581,15 @@
   "native.import-wordpress.types": "Skipped custom post types (not imported):",
   "native.import-wordpress.shortcodes": "Unconverted shortcodes detected:",
   "native.import-wordpress.warnings": "Warnings:",
-  "native.import-wordpress.errors": "Errors:"
+  "native.import-wordpress.errors": "Errors:",
+  "settings.languages.title": "Public site languages",
+  "settings.languages.name": "Language display name",
+  "settings.languages.enable": "Enable language",
+  "settings.languages.disable": "Disable language",
+  "settings.languages.error": "Could not save the language. {{reason}}",
+  "settings.languages.saved": "Public language settings saved.",
+  "editor.language": "Content language",
+  "editor.parent_untranslated": "The parent page has no translation in this language. Choose a parent here or create its translation first.",
+  "editor.media.show_all": "Show media in all languages",
+  "editor.translate_parent": "Translate the parent page"
 }

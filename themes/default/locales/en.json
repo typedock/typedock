@@ -7,6 +7,8 @@
   "home.journal": "Journal",
   "home.latest": "Latest stories",
   "home.welcome": "Welcome",
+  "language.available": "This content is available in these languages.",
+  "language.switch": "Languages",
   "nav.breadcrumb": "Breadcrumb",
   "nav.docs": "Documentation navigation",
   "nav.links": "Link list",

@@ -1,0 +1,11 @@
+{% if content_languages %}
+<div class="form-group">
+    <label>{{ t('editor.language') }}
+        <select name="locale">
+        {% for language in content_languages %}
+            <option value="{{ language.Code }}" {% if site.locale == language.Code %}selected{% endif %}>{{ language.Name }}</option>
+        {% endfor %}
+        </select>
+    </label>
+</div>
+{% endif %}

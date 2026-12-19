@@ -581,5 +581,15 @@
   "native.import-wordpress.types": "スキップしたカスタム投稿タイプ：",
   "native.import-wordpress.shortcodes": "変換されなかったショートコード：",
   "native.import-wordpress.warnings": "警告：",
-  "native.import-wordpress.errors": "エラー："
+  "native.import-wordpress.errors": "エラー：",
+  "settings.languages.title": "公開サイトの言語",
+  "settings.languages.name": "言語の表示名",
+  "settings.languages.enable": "言語を有効にする",
+  "settings.languages.disable": "言語を無効にする",
+  "settings.languages.error": "言語を保存できませんでした。{{reason}}",
+  "settings.languages.saved": "公開サイトの言語設定を保存しました。",
+  "editor.language": "記事の言語",
+  "editor.parent_untranslated": "この言語の親ページがありません。親ページを選ぶか、先に親ページの翻訳を作成してください。",
+  "editor.media.show_all": "すべての言語のメディアを表示",
+  "editor.translate_parent": "親ページの翻訳を作成"
 }

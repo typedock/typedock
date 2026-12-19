@@ -158,7 +158,7 @@ func (e *Engine) Export() (*Document, error) {
 	// 4. Taxonomies
 	catSlugByID := map[string]string{}
 	if e.Categories != nil && e.Tags != nil {
-		cats, err := e.Categories.List()
+		cats, err := e.Categories.ListInLocale(e.Site.Info().Language)
 		if err != nil {
 			return nil, err
 		}
@@ -177,7 +177,7 @@ func (e *Engine) Export() (*Document, error) {
 		}
 		catSpecs = sortCategoriesParentFirst(catSpecs)
 
-		tags, err := e.Tags.List()
+		tags, err := e.Tags.ListInLocale(e.Site.Info().Language)
 		if err != nil {
 			return nil, err
 		}
@@ -205,7 +205,7 @@ func (e *Engine) Export() (*Document, error) {
 			return nil, err
 		}
 
-		pages, err := e.Posts.ListAll(content.PostFilter{PostType: "page"})
+		pages, err := e.Posts.ListAll(content.PostFilter{Locale: e.Site.Info().Language, PostType: "page"})
 		if err != nil {
 			return nil, err
 		}
@@ -221,7 +221,7 @@ func (e *Engine) Export() (*Document, error) {
 			doc.Pages = &ContentCollectionSpec{Items: items}
 		}
 
-		posts, err := e.Posts.ListAll(content.PostFilter{PostType: "post"})
+		posts, err := e.Posts.ListAll(content.PostFilter{Locale: e.Site.Info().Language, PostType: "post"})
 		if err != nil {
 			return nil, err
 		}
@@ -239,7 +239,7 @@ func (e *Engine) Export() (*Document, error) {
 
 	// 6. Menus (preserving nested hierarchy and dynamic target types)
 	if e.Menus != nil {
-		menus, err := e.Menus.List()
+		menus, err := e.Menus.ListInLocale(e.Site.Info().Language)
 		if err != nil {
 			return nil, err
 		}
