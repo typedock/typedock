@@ -54,7 +54,7 @@ func (s *SiteService) ConfiguredLocales() ([]PublicLocale, error) {
 	return s.listPublicLocales(false)
 }
 
-func (s *SiteService) listPublicLocales(activeOnly bool) ([]PublicLocale, error) {
+func (s *SiteService) listPublicLocales(activeOnly bool) (_ []PublicLocale, err error) {
 	query := `SELECT code, name, is_active FROM locales`
 	if activeOnly {
 		query += ` WHERE is_active = 1`
@@ -63,7 +63,7 @@ func (s *SiteService) listPublicLocales(activeOnly bool) ([]PublicLocale, error)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { err = errors.Join(err, rows.Close()) }()
 	locales := []PublicLocale{}
 	for rows.Next() {
 		var locale PublicLocale
@@ -196,7 +196,7 @@ func (s *SiteService) validatePublicRouting(opts []Option) error {
 	routingChanged := false
 	for _, option := range opts {
 		switch option.Key {
-		case "site.language", "site.posts_archive_slug", "site.post_permalink_mode":
+		case "site.language", "site.posts_archive_slug", "site.post_permalink_mode", "site.home_page_id":
 			routingChanged = true
 		}
 	}
@@ -210,6 +210,22 @@ func (s *SiteService) validatePublicRouting(opts []Option) error {
 		case "site.language":
 			if value, ok := option.Value.(string); !ok || i18n.Normalize(value) != info.Language {
 				return errors.New("the default public language can only be selected during setup")
+			}
+		case "site.home_page_id":
+			id, ok := option.Value.(string)
+			if !ok {
+				return errors.New("invalid homepage ID")
+			}
+			if id == "" {
+				continue
+			}
+			var valid int
+			err := s.db.QueryRow(`SELECT 1 FROM posts WHERE id = ? AND post_type = 'page' AND status = 'published' AND locale = ?`, id, info.Language).Scan(&valid)
+			if errors.Is(err, sql.ErrNoRows) {
+				return errors.New("the homepage must be a published page in the default language")
+			}
+			if err != nil {
+				return err
 			}
 		case "site.posts_archive_slug":
 			if value, ok := option.Value.(string); ok {

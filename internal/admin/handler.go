@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/url"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -1793,8 +1794,22 @@ func (h *Handler) handleSlotDelete(w http.ResponseWriter, r *http.Request) {
 // --- General Settings ---
 
 func (h *Handler) handleSettingsGeneralGet(w http.ResponseWriter, r *http.Request) {
-	pages, _, _ := h.Posts.List(content.PostFilter{PostType: "page", Status: "published", Limit: 100})
 	siteInfo := h.Site.Info()
+	pages, _, err := h.Posts.List(content.PostFilter{PostType: "page", Status: "published", Locale: siteInfo.Language, Limit: 100})
+	if err != nil {
+		http.Error(w, core.PublicError(h.Config, "Failed to load homepage choices", err), http.StatusInternalServerError)
+		return
+	}
+	if siteInfo.HomePageID != "" && !slices.ContainsFunc(pages, func(p *content.Post) bool { return p.ID == siteInfo.HomePageID }) {
+		page, err := h.Posts.GetByID(siteInfo.HomePageID)
+		if err != nil {
+			http.Error(w, core.PublicError(h.Config, "Failed to load the current homepage", err), http.StatusInternalServerError)
+			return
+		}
+		if page != nil && page.PostType == "page" && page.Status == "published" && page.Locale == siteInfo.Language {
+			pages = append(pages, page)
+		}
+	}
 	favMediaID := strings.TrimSpace(siteInfo.FaviconMediaID)
 	favPreviewURL := strings.TrimSpace(siteInfo.FaviconURL)
 	if favPreviewURL == "" && favMediaID != "" && h.Media != nil {
@@ -1854,10 +1869,17 @@ func (h *Handler) handleSettingsGeneralPost(w http.ResponseWriter, r *http.Reque
 			opts = append(opts, content.Option{Key: "site.timezone", Value: tz})
 		}
 	}
+	homeMode := strings.TrimSpace(r.FormValue("home_mode"))
+	homePageID := strings.TrimSpace(r.FormValue("home_page_id"))
+	if homeMode == "page" && homePageID == "" {
+		setFlash(w, r, "error", "Select a published homepage in the default language.")
+		http.Redirect(w, r, core.URL(r.Context(), "/admin/settings/general"), http.StatusFound)
+		return
+	}
 	permalinkMode := content.NormalizePermalinkMode(r.FormValue("post_permalink_mode"))
 	opts = append(opts,
-		content.Option{Key: "site.home_mode", Value: strings.TrimSpace(r.FormValue("home_mode"))},
-		content.Option{Key: "site.home_page_id", Value: strings.TrimSpace(r.FormValue("home_page_id"))},
+		content.Option{Key: "site.home_mode", Value: homeMode},
+		content.Option{Key: "site.home_page_id", Value: homePageID},
 		content.Option{Key: "site.posts_archive_slug", Value: archiveSlug},
 		content.Option{Key: "site.posts_archive_label", Value: strings.TrimSpace(r.FormValue("posts_archive_label"))},
 		content.Option{Key: "site.post_permalink_mode", Value: permalinkMode},

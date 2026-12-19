@@ -488,29 +488,18 @@ func (s *PostService) CreateContext(ctx context.Context, in PostInput) (*Post, e
 	if err != nil {
 		return nil, err
 	}
-	parentID := strings.TrimSpace(in.ParentID)
-	var slug string
-	if postType == "page" {
-		resolvedSlug, resolvedParent, err := s.resolvePageSlugAndParent("", in.Slug, in.Title, parentID, locale)
-		if err != nil {
-			return nil, err
-		}
-		slug = resolvedSlug
-		parentID = resolvedParent
-	} else {
-		parentID = ""
-		slug = strings.TrimSpace(in.Slug)
-		if slug == "" {
-			slug = Slugify(in.Title, postType)
-		} else {
-			slug = Slugify(slug, postType)
-		}
+	slug, parentID, err := s.postSlug(nil, in, postType, locale, in.Title)
+	if err != nil {
+		return nil, err
 	}
 	if !in.StrictSlug || strings.TrimSpace(in.Slug) == "" {
 		slug, err = s.ensureUniqueSlug(slug, postType, locale, "")
 		if err != nil {
 			return nil, err
 		}
+	}
+	if err := s.validatePostTermLocales(nil, locale, in.CategoryIDs, in.TagIDs); err != nil {
+		return nil, err
 	}
 
 	now := core.NowUTC()
@@ -631,6 +620,11 @@ func (s *PostService) updatePost(ctx context.Context, id string, in PostInput) (
 			return nil, err
 		}
 	}
+	if locale != existing.Locale && existing.PostType == "page" {
+		if err := s.checkHomePageLocale(ctx, existing.ID, locale); err != nil {
+			return nil, err
+		}
+	}
 	if postType == "page" && locale != existing.Locale {
 		var child int
 		err := s.db.QueryRow(`SELECT 1 FROM posts WHERE parent_id = ? LIMIT 1`, id).Scan(&child)
@@ -642,32 +636,12 @@ func (s *PostService) updatePost(ctx context.Context, id string, in PostInput) (
 		}
 	}
 	status := normalizePostStatus(in.Status)
-	parentID := strings.TrimSpace(in.ParentID)
-	var slug string
-	if postType == "page" {
-		rawSlug := strings.TrimSpace(in.Slug)
-		if rawSlug == "" {
-			// Preserve current leaf segment if slug input was blank
-			rawSlug = existing.Slug
-			if parentID != "" {
-				parts := strings.Split(existing.Slug, "/")
-				rawSlug = parts[len(parts)-1]
-			}
-		}
-		resolvedSlug, resolvedParent, err := s.resolvePageSlugAndParent(id, rawSlug, title, parentID, locale)
-		if err != nil {
-			return nil, err
-		}
-		slug = resolvedSlug
-		parentID = resolvedParent
-	} else {
-		parentID = ""
-		slug = strings.TrimSpace(in.Slug)
-		if slug == "" {
-			slug = existing.Slug
-		} else {
-			slug = Slugify(slug, existing.Slug)
-		}
+	slug, parentID, err := s.postSlug(existing, in, postType, locale, title)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.validatePostTermLocales(existing, locale, in.CategoryIDs, in.TagIDs); err != nil {
+		return nil, err
 	}
 	if !in.StrictSlug && (slug != existing.Slug || locale != existing.Locale || postType != existing.PostType) {
 		slug, err = s.ensureUniqueSlug(slug, postType, locale, id)

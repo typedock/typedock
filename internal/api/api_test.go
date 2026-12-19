@@ -621,6 +621,28 @@ func TestRESTV1TranslationLocaleAndConflict(t *testing.T) {
 	if response.Code != "content.translation_language_in_use" || response.ExistingID != translated.ID {
 		t.Fatalf("unexpected translation conflict: %+v", response)
 	}
+	for _, tc := range []struct{ body, code string }{
+		{source, "content.slug_in_use"},
+		{strings.Replace(source, `"hello"`, `"another"`, 1), "content.translation_language_in_use"},
+	} {
+		for _, query := range []string{"", "?validate_only=1"} {
+			got := request(http.MethodPost, "/api/v1/posts"+query, tc.body, http.StatusConflict)
+			if !strings.Contains(got.Body.String(), tc.code) {
+				t.Fatalf("expected %s, got %s", tc.code, got.Body.String())
+			}
+		}
+	}
+	category, err := h.Categories.Create("English", "english", "", "", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request(http.MethodPost, "/api/v1/posts", `{"title":"Wrong Category","locale":"ja","category_ids":["`+category.ID+`"]}`, http.StatusBadRequest)
+	withCategory := readPost(request(http.MethodPost, "/api/v1/posts", `{"title":"Assigned Category","category_ids":["`+category.ID+`"]}`, http.StatusCreated))
+	request(http.MethodPatch, "/api/v1/posts/"+withCategory.ID, `{"locale":"ja"}`, http.StatusBadRequest)
+	cleared := readPost(request(http.MethodPatch, "/api/v1/posts/"+withCategory.ID, `{"locale":"ja","category_ids":[]}`, http.StatusOK))
+	if cleared.Locale != "ja" || len(cleared.Categories) != 0 {
+		t.Fatalf("moving and clearing a category: %+v", cleared)
+	}
 	request(http.MethodPost, "/api/v1/pages", source, http.StatusConflict)
 	list := request(http.MethodGet, "/api/v1/posts?locale=ja&slug=hello", "", http.StatusOK)
 	if !strings.Contains(list.Body.String(), translated.ID) || strings.Contains(list.Body.String(), original.ID+`","Slug"`) {

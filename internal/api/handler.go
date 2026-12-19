@@ -559,8 +559,8 @@ func (h *Handler) handleContentCreate(w http.ResponseWriter, r *http.Request, u 
 		sortOrder = *payload.SortOrder
 	}
 
-	valWarnings, valCode, valErr := h.validateContentInput(
-		postType, "", status, strVal(payload.Slug), parentID, locale,
+	valCode, valErr := h.validateContentInput(
+		postType, "", status, parentID, locale,
 		strVal(payload.PublishedAt), strVal(payload.ScheduledAt),
 		payload.CategoryIDs, payload.TagIDs, isValidateOnly(r),
 	)
@@ -568,9 +568,14 @@ func (h *Handler) handleContentCreate(w http.ResponseWriter, r *http.Request, u 
 		writeJSONError(w, valCode, valErr)
 		return
 	}
-	warnings = append(warnings, valWarnings...)
 
 	if isValidateOnly(r) {
+		if !h.validatePostTranslation(w, u, k, nil, content.PostInput{
+			PostType: postType, Locale: locale, Slug: strVal(payload.Slug), Title: title,
+			ParentID: parentID, TranslationGroupID: strVal(payload.TranslationGroupID), StrictSlug: payload.Slug != nil,
+		}) {
+			return
+		}
 		resp := map[string]any{
 			"valid":     true,
 			"operation": "create",
@@ -640,37 +645,37 @@ func (h *Handler) handleContentCreate(w http.ResponseWriter, r *http.Request, u 
 // validateContentInput runs shared side-effect-free validation for both validate_only=1
 // and real create/update writes so dry validation matches actual persistence behavior.
 func (h *Handler) validateContentInput(
-	postType, existingID, status, slug, parentID, locale, publishedAt, scheduledAt string,
+	postType, existingID, status, parentID, locale, publishedAt, scheduledAt string,
 	categoryIDs, tagIDs []string, strictTaxonomies bool,
-) (warnings []string, errCode int, errMsg string) {
+) (int, string) {
 	switch status {
 	case "", "draft", "published", "scheduled", "trash":
 	default:
-		return nil, http.StatusUnprocessableEntity, "invalid status: " + status
+		return http.StatusUnprocessableEntity, "invalid status: " + status
 	}
 
 	if postType == "page" && strings.TrimSpace(parentID) != "" {
 		pid := strings.TrimSpace(parentID)
 		if existingID != "" && pid == existingID {
-			return nil, http.StatusUnprocessableEntity, "page cannot be its own parent"
+			return http.StatusUnprocessableEntity, "page cannot be its own parent"
 		}
 		parent, err := h.Posts.GetByID(pid)
 		if err != nil {
-			return nil, http.StatusInternalServerError, core.PublicError(h.Config, "failed to verify parent page", err)
+			return http.StatusInternalServerError, core.PublicError(h.Config, "failed to verify parent page", err)
 		}
 		if parent == nil || parent.PostType != "page" || parent.Locale != locale {
-			return nil, http.StatusUnprocessableEntity, "parent_id not found: " + pid
+			return http.StatusUnprocessableEntity, "parent_id not found: " + pid
 		}
 	}
 
 	if raw := strings.TrimSpace(publishedAt); raw != "" {
 		if _, err := core.ParseTime(raw); err != nil {
-			return nil, http.StatusUnprocessableEntity, "invalid published_at timestamp: " + raw
+			return http.StatusUnprocessableEntity, "invalid published_at timestamp: " + raw
 		}
 	}
 	if raw := strings.TrimSpace(scheduledAt); raw != "" {
 		if _, err := core.ParseTime(raw); err != nil {
-			return nil, http.StatusUnprocessableEntity, "invalid scheduled_at timestamp: " + raw
+			return http.StatusUnprocessableEntity, "invalid scheduled_at timestamp: " + raw
 		}
 	}
 
@@ -682,10 +687,13 @@ func (h *Handler) validateContentInput(
 			}
 			c, err := h.Categories.GetByID(cid)
 			if err != nil {
-				return nil, http.StatusInternalServerError, core.PublicError(h.Config, "failed to verify category", err)
+				return http.StatusInternalServerError, core.PublicError(h.Config, "failed to verify category", err)
 			}
 			if c == nil {
-				return nil, http.StatusUnprocessableEntity, "category_id not found: " + cid
+				return http.StatusUnprocessableEntity, "category_id not found: " + cid
+			}
+			if c.Locale != locale {
+				return http.StatusUnprocessableEntity, "category must have the same language as the content"
 			}
 		}
 	}
@@ -698,25 +706,18 @@ func (h *Handler) validateContentInput(
 			}
 			tg, err := h.Tags.GetByID(tid)
 			if err != nil {
-				return nil, http.StatusInternalServerError, core.PublicError(h.Config, "failed to verify tag", err)
+				return http.StatusInternalServerError, core.PublicError(h.Config, "failed to verify tag", err)
 			}
 			if tg == nil {
-				return nil, http.StatusUnprocessableEntity, "tag_id not found: " + tid
+				return http.StatusUnprocessableEntity, "tag_id not found: " + tid
+			}
+			if tg.Locale != locale {
+				return http.StatusUnprocessableEntity, "tag must have the same language as the content"
 			}
 		}
 	}
 
-	if trimmedSlug := strings.Trim(strings.TrimSpace(slug), "/"); trimmedSlug != "" {
-		checkSlug := trimmedSlug
-		if postType == "post" {
-			checkSlug = content.Slugify(trimmedSlug, "post")
-		}
-		if clash, err := h.Posts.GetBySlugInLocale(locale, checkSlug, postType, false); err == nil && clash != nil && clash.ID != existingID {
-			warnings = append(warnings, fmt.Sprintf("slug %q already exists and will be suffixed automatically", checkSlug))
-		}
-	}
-
-	return warnings, 0, ""
+	return 0, ""
 }
 
 func (h *Handler) handleContentUpdate(w http.ResponseWriter, r *http.Request, u *auth.User, k *auth.APIKey, postType string) {
@@ -852,8 +853,8 @@ func (h *Handler) applyContentUpdate(w http.ResponseWriter, r *http.Request, u *
 	publishedAt := coalescePtr(payload.PublishedAt, existing.PublishedAt)
 	scheduledAt := coalescePtr(payload.ScheduledAt, existing.ScheduledAt)
 
-	valWarnings, valCode, valErr := h.validateContentInput(
-		postType, existing.ID, status, slug, parentID, locale,
+	valCode, valErr := h.validateContentInput(
+		postType, existing.ID, status, parentID, locale,
 		publishedAt, scheduledAt,
 		catIDs, tagIDs, isValidateOnly(r),
 	)
@@ -863,15 +864,19 @@ func (h *Handler) applyContentUpdate(w http.ResponseWriter, r *http.Request, u *
 	}
 
 	if isValidateOnly(r) {
+		if !h.validatePostTranslation(w, u, k, existing, content.PostInput{
+			PostType: postType, Locale: locale, Slug: slug, Title: title, ParentID: parentID,
+			TranslationGroupID: strVal(payload.TranslationGroupID),
+			StrictSlug:         payload.Slug != nil || payload.Locale != nil || payload.TranslationGroupID != nil,
+		}) {
+			return
+		}
 		resp := map[string]any{
 			"valid":           true,
 			"operation":       "update",
 			"id":              existing.ID,
 			"current_version": existing.Version,
 			"current_etag":    formatPostETag(existing.Version),
-		}
-		if len(valWarnings) > 0 {
-			resp["warnings"] = valWarnings
 		}
 		writeJSON(w, http.StatusOK, resp)
 		return
@@ -937,7 +942,7 @@ func (h *Handler) applyContentUpdate(w http.ResponseWriter, r *http.Request, u *
 	if h.writeContentLocaleError(w, u, k, err) {
 		return
 	}
-	h.writePostSaveResponseWithWarnings(w, http.StatusOK, updated, err, isUpsert, valWarnings)
+	h.writePostSaveResponseWithWarnings(w, http.StatusOK, updated, err, isUpsert, nil)
 }
 
 func (h *Handler) writePostSaveResponse(w http.ResponseWriter, status int, post *content.Post, err error) {

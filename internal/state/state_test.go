@@ -410,3 +410,55 @@ func TestApplyRejectsPlaintextSecretsAndPathTraversal(t *testing.T) {
 		t.Fatalf("expected error for path traversal, got res=%+v err=%v", res2, err)
 	}
 }
+
+func TestStateLocaleGuardsAndExportWarning(t *testing.T) {
+	engine, dir := newTestEngine(t, nil)
+	original, err := engine.Posts.Create(content.PostInput{Title: "Keep English", Status: "published"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := engine.Site.SetPublicLocale("ja", "日本語", true); err != nil {
+		t.Fatal(err)
+	}
+	translated, err := engine.Posts.Create(content.PostInput{
+		Title: "Keep Japanese", Locale: "ja", ExternalSource: "import", ExternalID: "translated",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	collection := &state.ContentCollectionSpec{Prune: true, Items: []state.ContentItemSpec{
+		{Title: "Unexpected write", ExternalSource: "import", ExternalID: "new"},
+	}}
+	doc := &state.Document{APIVersion: state.APIVersion, Posts: collection}
+	ja := "ja"
+	doc.Site = &state.SiteSpec{Language: &ja}
+	if result, err := engine.Apply(doc, dir, false); err == nil || !result.HasErrors || len(result.Changes) != 1 {
+		t.Fatalf("apply with different default language: %+v, %v", result, err)
+	}
+	if post, err := engine.Posts.GetByExternalID("import", "new"); err != nil || post != nil {
+		t.Fatalf("rejected apply created content: %+v, %v", post, err)
+	}
+
+	doc.Site = nil
+	collection.Items[0].ExternalID = "translated"
+	if result, err := engine.Apply(doc, dir, false); err == nil || !result.HasErrors {
+		t.Fatalf("apply matching a translated record: %+v, %v", result, err)
+	}
+	for _, want := range []*content.Post{original, translated} {
+		post, err := engine.Posts.GetByID(want.ID)
+		if err != nil || post == nil || post.Title != want.Title {
+			t.Fatalf("apply changed existing content: %+v, %v", post, err)
+		}
+	}
+	if err := engine.Site.SetPublicLocale("ja", "日本語", false); err != nil {
+		t.Fatal(err)
+	}
+	var stdout, stderr bytes.Buffer
+	if err := cli.RunExportState(nil, engine, &stdout, &stderr); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(stderr.String(), "only the default public language") ||
+		!json.Valid(stdout.Bytes()) || strings.Contains(stdout.String(), "Keep Japanese") {
+		t.Fatalf("export warning or JSON is incorrect: stderr=%s stdout=%s", &stderr, &stdout)
+	}
+}

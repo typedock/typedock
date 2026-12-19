@@ -278,3 +278,33 @@ func TestInstallZipAndZipSlipProtection(t *testing.T) {
 		t.Fatal("expected Zip-Slip archive to be rejected")
 	}
 }
+
+func TestRedirectMiddlewareMatchesLocalizedPaths(t *testing.T) {
+	mgr, _, _ := setupPluginTestEnv(t)
+	mgr.addRedirectResolver("test", func(path string, r *http.Request) *RedirectMatch {
+		if path != r.URL.Path {
+			t.Errorf("resolver path %q differs from request path %q", path, r.URL.Path)
+		}
+		switch path {
+		case "/old":
+			return &RedirectMatch{Target: "/ja/old", Status: http.StatusMovedPermanently}
+		case "/ja/legacy":
+			return &RedirectMatch{Target: "/ja/new", Status: http.StatusMovedPermanently}
+		}
+		return nil
+	})
+	handler := mgr.RedirectMiddleware()(http.NotFoundHandler())
+	for _, tc := range []struct{ path, locale, location string }{
+		{"/old", "en", "/blog/ja/old"},
+		{"/old", "ja", ""},
+		{"/legacy", "ja", "/blog/ja/new"},
+	} {
+		req := httptest.NewRequest(http.MethodGet, tc.path, nil)
+		req = req.WithContext(i18n.WithLocale(core.WithBasePath(req.Context(), "/blog"), tc.locale))
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if got := rec.Header().Get("Location"); got != tc.location {
+			t.Errorf("%s (%s) redirected to %q, want %q", tc.path, tc.locale, got, tc.location)
+		}
+	}
+}

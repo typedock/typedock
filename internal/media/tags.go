@@ -53,12 +53,12 @@ func (s *Service) AddTags(ctx context.Context, item *Item, input []string, sourc
 	return s.loadItemTags(item)
 }
 
-func (s *Service) loadItemTags(item *Item) error {
+func (s *Service) loadItemTags(item *Item) (err error) {
 	rows, err := s.db.Query(`SELECT tag FROM media_tags WHERE media_id = ? ORDER BY tag LIMIT 256`, item.ID)
 	if err != nil {
 		return err
 	}
-	defer rows.Close()
+	defer func() { err = errors.Join(err, rows.Close()) }()
 	item.Tags = nil
 	for rows.Next() {
 		var tag string

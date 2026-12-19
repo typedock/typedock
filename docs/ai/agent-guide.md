@@ -62,3 +62,10 @@ Themes can use `is_fallback`, `fallback_from`, `fallback_url`, and `fallback_dir
 
 - For standard WordPress posts/pages/media, use the built-in `import-wordpress` native module from Admin.
 - For custom post types, theme-specific Gutenberg blocks, or shortcodes, follow the [AI-Assisted WordPress Migration Guide](wordpress-migration.md) to run an idempotent migration through REST API v1 (`GET /api/v1/manifest`, `POST /api/v1/media/import`, `POST /api/v1/categories`, `POST /api/v1/tags`, and `POST /api/v1/pages` / `/posts` with `body_html` and `external_source` / `external_id`).
+
+### Declarative state on multilingual sites
+
+The `typedock/v1` state format manages content, taxonomies, and menus in the
+default public language. `export-state` writes a warning to stderr when
+other public languages or their resources are present. Use a full site
+backup when you need to preserve translations and their relationships.

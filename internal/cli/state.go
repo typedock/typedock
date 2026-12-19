@@ -84,6 +84,15 @@ func RunExportState(args []string, engine *state.Engine, stdout, stderr io.Write
 		return &ExitError{Code: 1, Err: errors.New("export-state supports JSON output only")}
 	}
 
+	omitsLocales, err := engine.ExportOmitsLocales()
+	if err != nil {
+		return &ExitError{Code: 1, Err: err}
+	}
+	if omitsLocales {
+		if _, err := fmt.Fprintln(stderr, "Warning: typedock/v1 export includes only the default public language. Use a full backup to preserve translations."); err != nil {
+			return &ExitError{Code: 1, Err: err}
+		}
+	}
 	doc, err := engine.Export()
 	if err != nil {
 		return &ExitError{Code: 1, Err: err}

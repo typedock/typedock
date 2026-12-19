@@ -170,12 +170,12 @@ func (s *PostService) publishScheduledWithEvents(ctx context.Context, now string
 	}
 }
 
-func (s *PostService) duePostBatch(ctx context.Context, now, afterID string, limit int) ([]Post, error) {
+func (s *PostService) duePostBatch(ctx context.Context, now, afterID string, limit int) (_ []Post, err error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT `+postEventColumns+` FROM posts WHERE `+scheduledPostDue+` AND id > ? ORDER BY id LIMIT ?`, now, afterID, limit)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { err = errors.Join(err, rows.Close()) }()
 	batch := make([]Post, 0, limit)
 	for rows.Next() {
 		var p Post

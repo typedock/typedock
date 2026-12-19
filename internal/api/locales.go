@@ -46,3 +46,14 @@ func (h *Handler) writeContentLocaleError(w http.ResponseWriter, u *auth.User, k
 	writeJSON(w, http.StatusConflict, response)
 	return true
 }
+
+func (h *Handler) validatePostTranslation(w http.ResponseWriter, u *auth.User, k *auth.APIKey, existing *content.Post, in content.PostInput) bool {
+	err := h.Posts.ValidatePostTranslation(existing, in)
+	if err == nil {
+		return true
+	}
+	if !h.writeContentLocaleError(w, u, k, err) {
+		h.writeInternalError(w, http.StatusBadRequest, "failed to validate content path or translation group", err)
+	}
+	return false
+}
