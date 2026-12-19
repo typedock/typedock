@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -21,6 +22,7 @@ import (
 	"github.com/typedock/typedock/internal/db"
 	"github.com/typedock/typedock/internal/embed"
 	"github.com/typedock/typedock/internal/external"
+	"github.com/typedock/typedock/internal/i18n"
 	"github.com/typedock/typedock/internal/mail"
 	"github.com/typedock/typedock/internal/media"
 	"github.com/typedock/typedock/internal/plugin"
@@ -54,6 +56,7 @@ type Handler struct {
 	Mail           *mail.Service
 	OnConfigReload func() (*auth.Service, error)
 	tpl            *templateEngine
+	locales        *adminCatalog
 	authLimiter    *core.RateLimiter
 }
 
@@ -99,6 +102,10 @@ func NewHandler(h Handler) (*Handler, error) {
 		return nil, err
 	}
 	h.tpl = tpl
+	h.locales = &adminCatalog{}
+	if h.Config != nil && h.Config.DataDir != "" {
+		h.locales.dir = filepath.Join(h.Config.DataDir, "locales", "core")
+	}
 	h.authLimiter = core.NewStrictRateLimiter(20, time.Minute, 10000)
 	return &h, nil
 }
@@ -190,6 +197,12 @@ func (h *Handler) Register(mux *http.ServeMux) {
 	}))
 	mux.Handle("GET /admin/settings/general", requirePerm("settings:manage", h.handleSettingsGeneralGet))
 	mux.Handle("POST /admin/settings/general", requirePerm("settings:manage", h.handleSettingsGeneralPost))
+	mux.Handle("GET /admin/settings/translations", requirePerm("settings:manage", h.exportTranslations))
+	requireTranslations := requirePerm("settings:manage", h.importTranslations)
+	mux.Handle("POST /admin/settings/translations", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r.Body = http.MaxBytesReader(w, r.Body, i18n.MaxDictionaryBytes+8192)
+		requireTranslations.ServeHTTP(w, r)
+	}))
 
 	// Editor & Media APIs
 	mux.Handle("POST /admin/api/media/upload", requirePerm("media:upload", h.handleAPIMediaUpload))
@@ -1093,7 +1106,7 @@ func (h *Handler) handleMenuCreate(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		msg := err.Error()
 		if isUniqueConstraintError(err) {
-			msg = translateAdmin(resolveAdminLocale(r, h.Site.Info()), "menus.location_in_use")
+			msg = h.locales.translator(h.adminLanguage(r)).Text("menus.location_in_use", nil)
 		}
 		setFlash(w, r, "error", msg)
 		http.Redirect(w, r, core.URL(r.Context(), "/admin/menus"), http.StatusFound)
@@ -1257,7 +1270,7 @@ func (h *Handler) handleMenuUpdate(w http.ResponseWriter, r *http.Request) {
 	if err := h.Menus.Update(id, r.FormValue("name"), loc); err != nil {
 		msg := err.Error()
 		if isUniqueConstraintError(err) {
-			msg = translateAdmin(resolveAdminLocale(r, h.Site.Info()), "menus.location_in_use")
+			msg = h.locales.translator(h.adminLanguage(r)).Text("menus.location_in_use", nil)
 		}
 		setFlash(w, r, "error", msg)
 		http.Redirect(w, r, core.URL(r.Context(), "/admin/menus/"+id+"/edit"), http.StatusFound)
@@ -1765,12 +1778,9 @@ func (h *Handler) handleSettingsGeneralPost(w http.ResponseWriter, r *http.Reque
 	opts := []content.Option{
 		{Key: "site.name", Value: strings.TrimSpace(r.FormValue("site_name"))},
 		{Key: "site.description", Value: strings.TrimSpace(r.FormValue("site_description"))},
-		{Key: "site.language", Value: strings.TrimSpace(r.FormValue("site_language"))},
 	}
-	adminLoc := strings.TrimSpace(r.FormValue("admin_locale"))
-	setLocaleCookie := adminLoc == "auto" || isSupportedAdminLocale(adminLoc)
-	if setLocaleCookie {
-		opts = append(opts, content.Option{Key: "site.admin_locale", Value: adminLoc})
+	if language := strings.TrimSpace(r.PostFormValue("site_language")); language == "en" || language == "ja" {
+		opts = append(opts, content.Option{Key: "site.language", Value: language})
 	}
 	if tz := strings.TrimSpace(r.FormValue("site_timezone")); tz != "" {
 		if _, err := time.LoadLocation(tz); err == nil {
@@ -1814,34 +1824,8 @@ func (h *Handler) handleSettingsGeneralPost(w http.ResponseWriter, r *http.Reque
 		http.Redirect(w, r, core.URL(r.Context(), "/admin/settings/general"), http.StatusFound)
 		return
 	}
-	if setLocaleCookie {
-		setAdminLocaleCookie(w, r, adminLoc)
-	}
 	setFlash(w, r, "success", "General settings saved.")
 	http.Redirect(w, r, core.URL(r.Context(), "/admin/settings/general"), http.StatusFound)
-}
-
-// setAdminLocaleCookie syncs the browser cookie with the saved admin locale so it takes effect
-// immediately; "auto" clears the cookie so Accept-Language detection applies.
-func setAdminLocaleCookie(w http.ResponseWriter, r *http.Request, adminLoc string) {
-	cookiePath := core.BasePath(r.Context())
-	if cookiePath == "" {
-		cookiePath = "/"
-	}
-	c := &http.Cookie{
-		Name:     adminLocaleCookieName,
-		Value:    adminLoc,
-		Path:     cookiePath,
-		MaxAge:   86400 * 365,
-		HttpOnly: true,
-		Secure:   core.IsHTTPS(r),
-		SameSite: http.SameSiteLaxMode,
-	}
-	if adminLoc == "auto" {
-		c.Value = ""
-		c.MaxAge = -1
-	}
-	http.SetCookie(w, c)
 }
 
 // --- Flash Cookies ---

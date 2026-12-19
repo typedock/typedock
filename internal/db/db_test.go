@@ -22,9 +22,9 @@ func TestOpenAndMigrate(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Migrate() error: %v", err)
 	}
-	if len(res.Applied) != 31 {
-		// TypeDock migrations skip number 09 (1..8, 10..32 = 31 migrations)
-		t.Fatalf("applied migrations = %d, want 31: %v", len(res.Applied), res.Applied)
+	if len(res.Applied) != 32 {
+		// TypeDock migrations skip number 09 (1..8, 10..33 = 32 migrations)
+		t.Fatalf("applied migrations = %d, want 32: %v", len(res.Applied), res.Applied)
 	}
 
 	// Re-running Migrate must be a no-op

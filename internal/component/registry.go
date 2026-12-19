@@ -15,6 +15,7 @@ const maxJSONLDNodesPerRequest = 64
 
 // RenderContext carries page-level context into component providers and slot evaluators.
 type RenderContext struct {
+	Locale            string
 	PageType          string // "home" | "archive" | "post" | "page" | "search" | "author" | "category" | "tag"
 	Post              *content.Post
 	Author            *auth.User
@@ -269,6 +270,7 @@ func (r *Renderer) Render(compType string, params map[string]any, ctx *RenderCon
 	}
 	data := map[string]any{
 		"params":     params,
+		"locale":     ctx.Locale,
 		"base_path":  ctx.BasePath,
 		"posts_slug": ctx.PostsArchiveSlug,
 		"url":        ctx.URL,

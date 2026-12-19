@@ -53,6 +53,12 @@ Your `plugin.js` runs with a global `ctx` object providing scoped host capabilit
 - **Event Bus (1-to-N multi-subscriber)**: `ctx.on(event, fn)`, `ctx.emit(event, payload)`, `ctx.listListeners(event)` (core & bundled events include `form.submitted`, `reader.unlocked`, and `reader.viewed`)
 - **Background Webhook Queue**: `ctx.queueAvailable()`, `ctx.enqueueWebhook({ url, headers, body })` (enqueues a persistent `webhook:dispatch` job with up to 3 retries)
 
+### Translated plugin text
+
+Place flat string dictionaries in `locales/<locale>.json` within the plugin directory. Use lowercase locale filenames. The translator checks the exact locale, the primary language, then English, and returns the key when the dictionaries have no match.
+
+Public routes and component callbacks receive `req.locale` or `renderCtx.locale` for the public locale. Admin iframe routes receive the signed-in account's effective admin locale as `req.locale`. Use `req.t("greeting", { name: "Ada" })` or `renderCtx.t("greeting", { name: "Ada" })` for a dictionary value like `"Hello {{name}}"`. Code without a request can use `ctx.t(locale, key, vars)`. Escape the translated result with `ctx.escapeHtml` when inserting it into HTML text.
+
 ### Persistent Storage (`ctx.kv`)
 
 Raw SQL access (`ctx.db`) and `plugin.json` SQL `migrations` were removed in v0.4.0. Plugins persist structured data through `ctx.kv`, which strictly isolates keys by plugin slug with built-in quotas:

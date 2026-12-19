@@ -15,6 +15,7 @@ import (
 	"github.com/typedock/typedock/internal/component"
 	"github.com/typedock/typedock/internal/content"
 	"github.com/typedock/typedock/internal/core"
+	"github.com/typedock/typedock/internal/i18n"
 )
 
 func init() {
@@ -179,8 +180,9 @@ type Engine struct {
 	Menus    *content.MenuService
 	Site     *content.SiteService
 
-	mu    sync.RWMutex
-	cache map[string]cachedTemplate
+	mu      sync.RWMutex
+	cache   map[string]cachedTemplate
+	locales i18n.Files
 }
 
 func NewEngine(loader *Loader, settings *SettingsService, menus *content.MenuService, site *content.SiteService) *Engine {
@@ -225,6 +227,42 @@ func (e *Engine) getTemplate(themeSlug, relPath string) (*pongo2.Template, error
 	return tpl, nil
 }
 
+func (e *Engine) translationContext(themeDir, locale string, ctx pongo2.Context) {
+	if locale == "" && e.Site != nil {
+		locale = e.Site.Info().Language
+	}
+	if locale = i18n.Normalize(locale); locale == "" {
+		locale = "en"
+	}
+	primary := i18n.Primary(locale)
+	themeDir = filepath.Join(themeDir, "locales")
+	defaultDir := filepath.Join(e.Loader.ThemesDir, "default", "locales")
+	var translator i18n.Translator
+	for _, dir := range []string{themeDir, defaultDir} {
+		if locale != "en" {
+			translator = append(translator, e.locales.Load(dir, locale))
+		}
+		if primary != locale && primary != "en" {
+			translator = append(translator, e.locales.Load(dir, primary))
+		}
+	}
+	translator = append(translator, e.locales.Load(themeDir, "en"), e.locales.Load(defaultDir, "en"))
+	site, ok := ctx["site"].(map[string]any)
+	if !ok {
+		site = make(map[string]any)
+		ctx["site"] = site
+	}
+	site["locale"] = locale
+	site["dir"] = i18n.Dir(locale)
+	ctx["t"] = func(key string, args ...*pongo2.Value) string {
+		vars := make(map[string]any, len(args)/2)
+		for i := 0; i+1 < len(args); i += 2 {
+			vars[args[i].String()] = args[i+1].Interface()
+		}
+		return translator.Text(key, vars)
+	}
+}
+
 // RenderComponent implements component.TemplateExecutor.
 func (e *Engine) RenderComponent(templateName string, data map[string]any) (string, error) {
 	m, err := e.Loader.Active()
@@ -240,6 +278,8 @@ func (e *Engine) RenderComponent(templateName string, data map[string]any) (stri
 	for k, v := range data {
 		ctx[k] = v
 	}
+	locale, _ := data["locale"].(string)
+	e.translationContext(m.Dir, locale, ctx)
 	return tpl.Execute(ctx)
 }
 
@@ -385,6 +425,7 @@ func (e *Engine) RenderLayout(layoutName string, data map[string]any, compRender
 		ctx[k] = v
 	}
 
+	e.translationContext(m.Dir, rc.Locale, ctx)
 	return tpl.Execute(ctx)
 }
 

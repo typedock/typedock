@@ -1,0 +1,8 @@
+{
+  "archive.empty": "No posts to display.",
+  "footer.credit": "All rights reserved.",
+  "footer.links": "Links",
+  "footer.recent": "Recent",
+  "footer.tags": "Tags",
+  "search.results": "Search: \"{{query}}\" ({{count}})"
+}

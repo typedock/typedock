@@ -16,6 +16,7 @@ import (
 	"github.com/typedock/typedock/internal/content"
 	"github.com/typedock/typedock/internal/core"
 	"github.com/typedock/typedock/internal/db"
+	"github.com/typedock/typedock/internal/i18n"
 )
 
 func setupPluginTestEnv(t *testing.T) (*Manager, *core.Config, *db.DB) {
@@ -128,19 +129,19 @@ function boot(ctx) {
 
 	ctx.registerAdminRoute("GET", "/", function(req) {
 		var note = ctx.kv.get("note:n1");
-		return "<h1>" + ctx.escapeHtml(ctx.getOption("greeting", "")) + ": " + note + "</h1>";
+		return "<h1>" + ctx.escapeHtml(ctx.getOption("greeting", "")) + ": " + note + " / " + req.t("greeting", {name: req.locale}) + "</h1>";
 	});
 
 	ctx.registerRoute("GET", "/ping", function(req) {
 		ctx.cache().set("k", "cached-ok", 60);
 		return {
 			status: 200,
-			json: { ok: true, cached: ctx.cache().get("k"), name: req.query.name || "world" }
+			json: { ok: true, cached: ctx.cache().get("k"), name: req.query.name || "world", greeting: req.t("greeting", {name: req.locale}), explicit: ctx.t("ja", "greeting", {name: "TypeDock"}) }
 		};
 	});
 
 	ctx.registerComponent("hello_badge", "Hello Badge", function(params, renderCtx) {
-		return "<span class=\"badge\">" + ctx.escapeHtml(params.text || "default") + "</span>";
+		return "<span class=\"badge\">" + ctx.escapeHtml(params.text || "default") + " / " + renderCtx.t("greeting", {name: renderCtx.locale}) + "</span>";
 	});
 
 	ctx.addRedirectResolver(function(reqPath, rawQuery) {
@@ -151,6 +152,19 @@ function boot(ctx) {
 	});
 }
 `)
+
+	dir := filepath.Join(cfg.PluginsDir, "hello-js", "locales")
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for locale, dictionary := range map[string]string{
+		"en": `{"greeting":"Hello {{name}}"}`,
+		"ja": `{"greeting":"こんにちは {{name}}"}`,
+	} {
+		if err := os.WriteFile(filepath.Join(dir, locale+".json"), []byte(dictionary), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
 
 	if err := mgr.Enable("hello-js"); err != nil {
 		t.Fatalf("Enable hello-js: %v", err)
@@ -166,15 +180,16 @@ function boot(ctx) {
 	req := httptest.NewRequest(http.MethodGet, "/plugins/hello-js/ping?name=goja", nil)
 	rec := httptest.NewRecorder()
 	mgr.HandlePublicRoute(rec, req)
-	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"cached-ok"`) || !strings.Contains(rec.Body.String(), `"goja"`) {
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"cached-ok"`) || !strings.Contains(rec.Body.String(), `"goja"`) || !strings.Contains(rec.Body.String(), "Hello en") || !strings.Contains(rec.Body.String(), "こんにちは TypeDock") {
 		t.Fatalf("public route failed: %d %s", rec.Code, rec.Body.String())
 	}
 
 	// Admin frame route + custom admin_csp
 	req = httptest.NewRequest(http.MethodGet, "/admin/plugins/hello-js/_frame/", nil)
+	req = req.WithContext(i18n.WithLocale(req.Context(), "ja"))
 	rec = httptest.NewRecorder()
 	mgr.HandleAdminFrame(rec, req)
-	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "Hello from option: stored-note") {
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "Hello from option: stored-note / こんにちは ja") {
 		t.Fatalf("admin frame failed: %d %s", rec.Code, rec.Body.String())
 	}
 	if gotCSP := rec.Header().Get("Content-Security-Policy"); !strings.Contains(gotCSP, "script-src 'none'") {
@@ -183,11 +198,11 @@ function boot(ctx) {
 
 	// Component rendering
 	renderer := component.NewRenderer(mgr.Components, nil, nil)
-	out, err := renderer.Render("hello_badge", map[string]any{"text": "Hi <Go>"}, &component.RenderContext{})
+	out, err := renderer.Render("hello_badge", map[string]any{"text": "Hi <Go>"}, &component.RenderContext{Locale: "ja"})
 	if err != nil {
 		t.Fatalf("render component: %v", err)
 	}
-	if out != `<span class="badge">Hi &lt;Go&gt;</span>` {
+	if out != `<span class="badge">Hi &lt;Go&gt; / こんにちは ja</span>` {
 		t.Fatalf("unexpected component output: %q", out)
 	}
 

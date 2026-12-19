@@ -7,7 +7,7 @@
             {{ component("author_profile") }}
         </header>
         {% if not posts %}
-            <p class="no-posts">No posts to display.</p>
+            <p class="no-posts">{{ t('archive.empty') }}</p>
         {% else %}
             <div class="post-grid">
                 {% for post in posts %}
@@ -17,14 +17,14 @@
                     {% endif %}
                     <h2 class="post-card-title"><a href="{{ post.url }}">{{ post.title }}</a></h2>
                     {% if post.excerpt %}<p class="post-card-excerpt">{{ post.excerpt }}</p>{% elif post.body_text %}<p class="post-card-excerpt">{{ post.body_text|excerpt:140 }}</p>{% endif %}
-                    <a href="{{ post.url }}" class="post-card-more">Read &rarr;</a>
+                    <a href="{{ post.url }}" class="post-card-more">{{ t('article.read') }}</a>
                 </article>
                 {% endfor %}
             </div>
             {% include "../partials/pagination.html" %}
         {% endif %}
     </div>
-    <aside class="sidebar" aria-label="Sidebar">
+    <aside class="sidebar" aria-label="{{ t('nav.sidebar') }}">
         {{ slot("sidebar") }}
     </aside>
 </div>

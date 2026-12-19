@@ -15,6 +15,12 @@ Give this guide (along with `themes/kinari/theme.json` or `plugins/social/plugin
 4. **Preserve base path compatibility**: Always route theme asset URLs and links through the theme context helpers (so sites work identically at domain root `/` and subdirectories like `/blog/`).
 5. **Keep markup accessible and fast**: Prefer semantic HTML and clean CSS over heavy client-side JS bundles.
 
+### Translated theme text
+
+Place flat string dictionaries in `locales/en.json`, `locales/ja.json`, and other lowercase locale files in the theme. Use `{{ t('search.title') }}` in layouts and components. For named placeholders such as `{{query}}` in a dictionary value, use `{{ t('search.results', 'query', query, 'count', total_items) }}` in the template. Use `site.locale` and `site.dir` for the document language and writing direction.
+
+For each key, TypeDock looks for the exact locale and the primary language in the active theme, then in the default theme. It checks the active and default English dictionaries last and displays the key itself if no dictionary contains it.
+
 ### Suggested Starting Point
 - Inspect `themes/default/` for the complete set of layout templates (`base.html`, `archive.html`, `single.html`, `page.html`, `author.html`, `search.html`, `404.html`).
 - Inspect `themes/kinari/` for a full example of `theme.json` settings, CSS variables, and slot-driven header/footer layouts.

@@ -1,11 +1,19 @@
 package admin
 
 import (
+	"bytes"
+	"io"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"strings"
 	"testing"
 
+	"github.com/typedock/typedock/internal/auth"
 	"github.com/typedock/typedock/internal/content"
+	"github.com/typedock/typedock/internal/core"
+	"github.com/typedock/typedock/internal/db"
 )
 
 func TestDetectLocaleFromAcceptLanguage(t *testing.T) {
@@ -24,56 +32,180 @@ func TestDetectLocaleFromAcceptLanguage(t *testing.T) {
 	}
 
 	for _, tc := range cases {
-		if got := detectLocaleFromAcceptLanguage(tc.header); got != tc.want {
+		if got := detectLocaleFromAcceptLanguage(tc.header, (&adminCatalog{}).languages()); got != tc.want {
 			t.Errorf("detectLocaleFromAcceptLanguage(%q) = %q, want %q", tc.header, got, tc.want)
 		}
 	}
 }
 
 func TestResolveAdminLocalePrecedence(t *testing.T) {
-	// 1. Default auto + no Accept-Language => en
+	supported := (&adminCatalog{}).languages()
 	req := httptest.NewRequest(http.MethodGet, "/admin/install", nil)
-	if got := resolveAdminLocale(req, content.SiteInfo{AdminLocale: "auto"}); got != "en" {
-		t.Fatalf("expected en default, got %q", got)
+	req.Header.Set("Accept-Language", "ja-JP,ja;q=0.9")
+	if got := resolveAdminLocale(req, "en", supported); got != "en" {
+		t.Fatalf("expected inherited site default, got %q", got)
 	}
-
-	// 2. Auto + Japanese browser => ja
-	req = httptest.NewRequest(http.MethodGet, "/admin/install", nil)
-	req.Header.Set("Accept-Language", "ja-JP,ja;q=0.9,en;q=0.8")
-	if got := resolveAdminLocale(req, content.SiteInfo{AdminLocale: "auto"}); got != "ja" {
-		t.Fatalf("expected ja from Accept-Language, got %q", got)
+	req.AddCookie(&http.Cookie{Name: "td_admin_locale", Value: "ja"})
+	if got := resolveAdminLocale(req, "en", supported); got != "ja" {
+		t.Fatalf("expected guest cookie preference, got %q", got)
 	}
-
-	// 3. Explicit site.admin_locale overrides Accept-Language
-	if got := resolveAdminLocale(req, content.SiteInfo{AdminLocale: "en"}); got != "en" {
-		t.Fatalf("expected explicit site.admin_locale=en to win, got %q", got)
+	user := &auth.User{AdminLocale: "en"}
+	req = req.WithContext(auth.WithUser(req.Context(), user))
+	if got := resolveAdminLocale(req, "ja", supported); got != "en" {
+		t.Fatalf("expected saved account preference, got %q", got)
 	}
-
-	// 4. Explicit cookie overrides site.admin_locale
-	req.AddCookie(&http.Cookie{Name: adminLocaleCookieName, Value: "ja"})
-	if got := resolveAdminLocale(req, content.SiteInfo{AdminLocale: "en"}); got != "ja" {
-		t.Fatalf("expected cookie=ja to win over site setting, got %q", got)
+	user.AdminLocale = ""
+	if got := resolveAdminLocale(req, "en", supported); got != "en" {
+		t.Fatalf("expected authenticated user to inherit the site default, got %q", got)
 	}
-
-	// 5. Explicit ?lang= query overrides cookie
-	reqQ := httptest.NewRequest(http.MethodGet, "/admin/install?lang=en", nil)
-	reqQ.AddCookie(&http.Cookie{Name: adminLocaleCookieName, Value: "ja"})
-	if got := resolveAdminLocale(reqQ, content.SiteInfo{AdminLocale: "ja"}); got != "en" {
-		t.Fatalf("expected ?lang=en to win, got %q", got)
+	user.AdminLocale = "auto"
+	if got := resolveAdminLocale(req, "en", supported); got != "ja" {
+		t.Fatalf("expected browser language for explicit auto, got %q", got)
+	}
+	req.URL.RawQuery = "lang=en"
+	if got := resolveAdminLocale(req, "ja", supported); got != "en" {
+		t.Fatalf("expected request-only override, got %q", got)
 	}
 }
 
 func TestInstallTranslationsComplete(t *testing.T) {
-	enDict := adminTranslations["en"]
-	for _, opt := range SupportedAdminLocales {
-		dict, ok := adminTranslations[opt.Code]
-		if !ok {
-			t.Fatalf("missing translation dictionary for supported locale %q", opt.Code)
+	for _, code := range []string{"en", "ja"} {
+		dict := bundledAdmin[code]
+		if len(dict) == 0 {
+			t.Fatalf("missing bundled dictionary %q", code)
 		}
-		for key := range enDict {
+		for key := range bundledAdmin["en"] {
 			if _, exists := dict[key]; !exists {
-				t.Errorf("locale %q missing translation key %q", opt.Code, key)
+				t.Errorf("locale %q missing translation key %q", code, key)
 			}
 		}
+	}
+}
+
+func TestImportAndSaveAccountLocale(t *testing.T) {
+	cfg := core.DefaultConfig(t.TempDir())
+	cfg.DBSQLitePath = ":memory:"
+	cfg.SessionSecret = "admin-locale-test-secret"
+
+	database, err := db.Open(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := database.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	if _, err := database.Migrate(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.SeedInitial(db.SeedOptions{SiteLanguage: "en"}); err != nil {
+		t.Fatal(err)
+	}
+
+	svc := auth.NewService(database, cfg.SessionSecret)
+	manager, err := svc.CreateUser("admin@example.test", "Admin", "password123", "admin", "admin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	editor, err := svc.CreateUser("editor@example.test", "Editor", "password123", "editor", "editor")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, err := NewHandler(Handler{
+		Config: cfg, DB: database, Auth: svc,
+		Site: content.NewSiteService(database), Posts: content.NewPostService(database),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mux := http.NewServeMux()
+	h.Register(mux)
+	router := core.BasePathMiddleware("/blog")(mux)
+
+	session := func(userID string) []*http.Cookie {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, "/blog/admin/settings/general", nil)
+		req = req.WithContext(core.WithBasePath(req.Context(), "/blog"))
+		rec := httptest.NewRecorder()
+		if _, err := svc.CreateSession(rec, req, userID); err != nil {
+			t.Fatal(err)
+		}
+		return rec.Result().Cookies()
+	}
+	send := func(req *http.Request, cookies []*http.Cookie) *httptest.ResponseRecorder {
+		t.Helper()
+		for _, cookie := range cookies {
+			req.AddCookie(cookie)
+		}
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		return rec
+	}
+
+	cookies := session(manager.ID)
+	settingsPath := "/blog/admin/settings/general"
+	res := send(httptest.NewRequest(http.MethodGet, settingsPath, nil), cookies)
+	if res.Code != http.StatusOK || !strings.Contains(res.Body.String(), `action="/blog/admin/settings/translations"`) {
+		t.Fatalf("general settings status = %d, missing translation form", res.Code)
+	}
+	cookies = append(cookies, res.Result().Cookies()...)
+	var csrf string
+	for _, cookie := range cookies {
+		if cookie.Name == auth.CSRFCookieName {
+			csrf = cookie.Value
+		}
+	}
+	if csrf == "" {
+		t.Fatal("general settings did not issue a CSRF token")
+	}
+
+	var body bytes.Buffer
+	form := multipart.NewWriter(&body)
+	for key, value := range map[string]string{"_csrf_token": csrf, "locale": "fr"} {
+		if err := form.WriteField(key, value); err != nil {
+			t.Fatal(err)
+		}
+	}
+	part, err := form.CreateFormFile("dictionary", "fr.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.WriteString(part, `{"_meta.label":"Français","nav.dashboard":"Tableau de bord"}`); err != nil {
+		t.Fatal(err)
+	}
+	if err := form.Close(); err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/blog/admin/settings/translations", &body)
+	req.Header.Set("Content-Type", form.FormDataContentType())
+	if res := send(req, cookies); res.Code != http.StatusFound {
+		t.Fatalf("import status = %d: %s", res.Code, res.Body.String())
+	}
+
+	values := url.Values{"_csrf_token": {csrf}, "locale": {"fr"}, "redirect": {settingsPath + "?lang=en"}}
+	req = httptest.NewRequest(http.MethodPost, "/blog/admin/locale", strings.NewReader(values.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	if res := send(req, cookies); res.Code != http.StatusFound || res.Header().Get("Location") != settingsPath {
+		t.Fatalf("language save status = %d, location = %q", res.Code, res.Header().Get("Location"))
+	}
+
+	res = send(httptest.NewRequest(http.MethodGet, settingsPath, nil), session(manager.ID))
+	html := res.Body.String()
+	if res.Code != http.StatusOK || !strings.Contains(html, `<html lang="fr"`) ||
+		!strings.Contains(html, "Tableau de bord") || !strings.Contains(html, `value="fr" selected>Français`) {
+		t.Fatalf("new session did not use the persisted account translation: status = %d", res.Code)
+	}
+	_, publicSelector, found := strings.Cut(html, `name="site_language"`)
+	if !found {
+		t.Fatal("public language selector is missing")
+	}
+	publicSelector, _, _ = strings.Cut(publicSelector, "</select>")
+	if strings.Contains(publicSelector, `value="fr"`) || h.Site.Info().Language != "en" {
+		t.Fatalf("admin translation changed the public language options: %s", publicSelector)
+	}
+	savedEditor, err := svc.GetUserByID(editor.ID)
+	if err != nil || savedEditor.AdminLocale != "" {
+		t.Fatalf("other account locale changed: user=%v, err=%v", savedEditor != nil, err)
 	}
 }

@@ -1,0 +1,8 @@
+{
+  "archive.empty": "表示できる投稿がありません。",
+  "footer.credit": "無断転載を禁じます。",
+  "footer.links": "リンク",
+  "footer.recent": "最近の投稿",
+  "footer.tags": "タグ",
+  "search.results": "「{{query}}」の検索結果（{{count}}件）"
+}

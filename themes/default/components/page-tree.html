@@ -1,5 +1,5 @@
 {% if root or tree_html %}
-<nav class="td-c-page-tree" aria-label="{{ title|default:'Documentation Navigation' }}">
+<nav class="td-c-page-tree" aria-label="{% if title %}{{ title }}{% else %}{{ t('nav.docs') }}{% endif %}">
     {% if title %}<p class="td-c-page-tree-title">{{ title }}</p>{% endif %}
     {% if root %}
     <div class="td-page-tree-root{% if root.active %} is-active{% endif %}">

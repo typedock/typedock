@@ -35,24 +35,15 @@
             </div>
             <div class="text-xs text-slate-500 mt-1">{{ t('settings.general.favicon_hint') }}</div>
         </div>
-        <div style="display:grid;grid-template-columns:1fr 1fr;gap:1rem">
-            <div class="form-group">
-                <label>{{ t('settings.general.site_lang') }}</label>
-                <select name="site_language">
-                    {% for loc in supported_admin_locales %}
-                    <option value="{{ loc.Code }}" {% if site.locale == loc.Code %}selected{% endif %}>{{ loc.Label }}</option>
-                    {% endfor %}
-                </select>
-            </div>
-            <div class="form-group">
-                <label>{{ t('settings.general.admin_locale') }}</label>
-                <select name="admin_locale">
-                    <option value="auto" {% if site.admin_locale == '' or site.admin_locale == 'auto' %}selected{% endif %}>{{ t('settings.general.admin_locale_auto') }}</option>
-                    {% for loc in supported_admin_locales %}
-                    <option value="{{ loc.Code }}" {% if site.admin_locale == loc.Code %}selected{% endif %}>{{ loc.Label }}</option>
-                    {% endfor %}
-                </select>
-            </div>
+        <div class="form-group">
+            <label for="public-language">{{ t('settings.general.site_lang') }}</label>
+            <select id="public-language" name="site_language">
+                <option value="en" {% if site.locale == "en" %}selected{% endif %}>English (en)</option>
+                <option value="ja" {% if site.locale == "ja" %}selected{% endif %}>日本語 (ja)</option>
+                {% if site.locale != "en" and site.locale != "ja" %}
+                <option value="{{ site.locale }}" selected>{{ site.locale }}</option>
+                {% endif %}
+            </select>
         </div>
         <div class="form-group">
             <label>{{ t('settings.general.timezone') }}</label>
@@ -107,6 +98,23 @@
         </div>
         <button type="submit" class="btn btn-primary">{{ t('settings.general.save') }}</button>
     </form>
+    <section class="card mt-4">
+        <h2>{{ t('admin.translations.title') }}</h2>
+        <p><a href="{{ url('/admin/settings/translations') }}">{{ t('admin.translations.download') }}</a></p>
+        <form method="post" enctype="multipart/form-data" action="{{ url('/admin/settings/translations') }}">
+            <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
+            <div class="form-group">
+                <label for="translation-code">{{ t('admin.translations.language') }}</label>
+                <input id="translation-code" name="locale" required maxlength="63" placeholder="fr">
+            </div>
+            <div class="form-group">
+                <label for="translation-file">{{ t('admin.translations.file') }}</label>
+                <input id="translation-file" name="dictionary" type="file" accept=".json,application/json" required>
+            </div>
+            <button type="submit" class="btn btn-primary">{{ t('admin.translations.upload') }}</button>
+        </form>
+    </section>
+
 </div>
 {% endblock %}
 {% block scripts %}

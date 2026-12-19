@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -655,7 +656,29 @@ func allMigrations() []Migration {
 				`ALTER TABLE posts ADD COLUMN version INTEGER NOT NULL DEFAULT 1`,
 			},
 		},
+		{
+			Version: "20240001000033",
+			Name:    "AddUserAdminLocale",
+			Fn:      migrateUserAdminLocale,
+		},
 	}
+}
+
+func migrateUserAdminLocale(d *DB) error {
+	rows, err := d.Query(`SELECT * FROM users WHERE 1 = 0`)
+	if err != nil {
+		return err
+	}
+	columns, colsErr := rows.Columns()
+	closeErr := rows.Close()
+	if err := errors.Join(colsErr, closeErr); err != nil {
+		return err
+	}
+	if slices.Contains(columns, "admin_locale") {
+		return nil
+	}
+	_, err = d.Exec(`ALTER TABLE users ADD COLUMN admin_locale VARCHAR(63) NOT NULL DEFAULT ''`)
+	return err
 }
 
 func migrateLegacyAfterPostSlot(d *DB) error {

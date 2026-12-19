@@ -1,7 +1,7 @@
 {% if links %}
 <div class="widget widget-link-list">
     {% if title %}<h3 class="widget-title">{{ title }}</h3>{% endif %}
-    <nav class="link-list link-list--{{ layout|default:'vertical' }}" aria-label="{{ title|default:'Link list' }}">
+    <nav class="link-list link-list--{{ layout|default:'vertical' }}" aria-label="{% if title %}{{ title }}{% else %}{{ t('nav.links') }}{% endif %}">
         {% for link in links %}
             <a href="{{ link.url }}" class="link-list__item">{{ link.label }}</a>
         {% endfor %}

@@ -8,13 +8,13 @@
         {% if archive_description %}<p class="archive-description">{{ archive_description }}</p>{% endif %}
 
         {% if not posts %}
-            <p class="no-posts">No posts found.</p>
+            <p class="no-posts">{{ t('archive.empty') }}</p>
         {% else %}
             <div class="post-list">
                 {% for post in posts %}
                 <article class="post-card">
                     {% if post.thumbnail %}
-                        <a class="post-card-thumb" href="{{ post.url }}" aria-label="Read {{ post.title }}">
+                        <a class="post-card-thumb" href="{{ post.url }}" aria-label="{{ t('article.read_title', 'title', post.title) }}">
                             <img src="{{ post.thumbnail }}" alt="{{ post.title }}" loading="lazy">
                         </a>
                     {% endif %}

@@ -18,6 +18,7 @@ import (
 	"github.com/typedock/typedock/internal/core"
 	"github.com/typedock/typedock/internal/db"
 	"github.com/typedock/typedock/internal/external"
+	"github.com/typedock/typedock/internal/i18n"
 	"github.com/typedock/typedock/internal/reader"
 	"github.com/typedock/typedock/internal/seo"
 	"github.com/typedock/typedock/internal/theme"
@@ -617,8 +618,13 @@ func (h *Handler) renderLayout(w http.ResponseWriter, r *http.Request, layout st
 
 func (h *Handler) newRenderContext(r *http.Request, pageType string, post *content.Post, author *auth.User) *component.RenderContext {
 	siteInfo := h.Site.Info()
+	locale := i18n.Locale(r.Context())
+	if locale == "" {
+		locale = siteInfo.Language
+	}
 	return &component.RenderContext{
 		PageType:          pageType,
+		Locale:            locale,
 		Post:              post,
 		Author:            author,
 		Origin:            core.RequestOrigin(r),
