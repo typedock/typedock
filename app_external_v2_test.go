@@ -197,8 +197,11 @@ This is version 2 documentation.
 		}
 		b, _ := io.ReadAll(r.Body)
 		r.Body.Close()
+		if !strings.HasSuffix(r.Request.URL.Path, "/edit") {
+			t.Fatalf("expected create to stay on edit screen, got %s", r.Request.URL.Path)
+		}
 		if !strings.Contains(string(b), vals.Get("name")) {
-			t.Fatalf("expected %q in index after create", vals.Get("name"))
+			t.Fatalf("expected %q in edit screen after create", vals.Get("name"))
 		}
 		csrf = extractCSRF(t, string(b))
 	}
@@ -283,6 +286,9 @@ This is version 2 documentation.
 	})
 	if err != nil || resp.StatusCode != 200 {
 		t.Fatalf("POST edit source: err=%v status=%d", err, resp.StatusCode)
+	}
+	if !strings.HasSuffix(resp.Request.URL.Path, "/admin/external-sources/"+docsSrc.ID+"/edit") {
+		t.Fatalf("expected update to stay on edit screen, got %s", resp.Request.URL.Path)
 	}
 	resp.Body.Close()
 	docsAfterEdit, _ := extSvc.GetByID(docsSrc.ID)

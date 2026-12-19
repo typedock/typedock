@@ -274,7 +274,7 @@ func (h *Handler) handleExternalSourceCreate(w http.ResponseWriter, r *http.Requ
 	} else {
 		setFlash(w, r, "success", fmt.Sprintf("External source %q created (component-only, slug: %s).", src.Name, src.Slug))
 	}
-	http.Redirect(w, r, core.URL(r.Context(), "/admin/external-sources"), http.StatusFound)
+	http.Redirect(w, r, core.URL(r.Context(), "/admin/external-sources/"+src.ID+"/edit"), http.StatusFound)
 }
 
 func (h *Handler) handleExternalSourceUpdate(w http.ResponseWriter, r *http.Request) {
@@ -299,7 +299,7 @@ func (h *Handler) handleExternalSourceUpdate(w http.ResponseWriter, r *http.Requ
 	}
 
 	setFlash(w, r, "success", fmt.Sprintf("External source %q updated.", src.Name))
-	http.Redirect(w, r, core.URL(r.Context(), "/admin/external-sources"), http.StatusFound)
+	http.Redirect(w, r, core.URL(r.Context(), "/admin/external-sources/"+src.ID+"/edit"), http.StatusFound)
 }
 
 func (h *Handler) handleExternalSourceTestDraft(w http.ResponseWriter, r *http.Request) {

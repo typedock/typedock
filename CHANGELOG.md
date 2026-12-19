@@ -9,6 +9,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Added
 - **Component Markdown Representations**: Added `RenderMarkdown` support to component definitions and a `markdown` callback in `ctx.registerComponent` / `ctx.registerBlock` metadata so plugin-provided component blocks appear in public Markdown (`.md`) exports. Bundled `advanced-blocks` (`faq_item`, `callout`, `cta_button`, `speech_bubble`) now provide Markdown output (`plugins/advanced-blocks` bumped to `1.2.0`), while reader-gated components remain truncated for unauthorized requests.
 
+### Changed
+- **External Source Save Flow**: Creating or updating an External Source now redirects back to that source's edit screen instead of the list screen, keeping the editor in place after saving.
+
 ## [0.6.0] - 2026-12-17
 
 ### Added
