@@ -8,6 +8,7 @@
         <h2 style="font-size:1rem;font-weight:600;margin-bottom:1rem">{{ t('menus.new_menu') }}</h2>
         <form method="post" action="{{ url('/admin/menus') }}">
             <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
+            {% include "_content_locale.html" %}
             <div class="form-group">
                 <label>{{ t('menus.name') }}</label>
                 <input type="text" name="name" required placeholder="Header Navigation">
@@ -43,7 +44,7 @@
             <tbody>
             {% for m in menus %}
                 <tr>
-                    <td><strong><a href="{{ url('/admin/menus/' + m.ID + '/edit') }}">{{ m.Name }}</a></strong></td>
+                    <td><strong><a href="{{ url('/admin/menus/' + m.ID + '/edit') }}">{{ m.Name }}{% if content_languages %} ({{ m.Locale }}){% endif %}</a></strong></td>
                     <td><code>{{ m.Location }}</code></td>
                     <td>{{ m.ItemCount }}</td>
                     <td style="text-align:right;white-space:nowrap">

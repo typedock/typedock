@@ -9,6 +9,9 @@
           "error": {
             "type": "string"
           },
+          "existing_id": {
+            "type": "string"
+          },
           "field": {
             "type": "string"
           },
@@ -32,6 +35,9 @@
       "CategoryPayload": {
         "properties": {
           "description": {
+            "type": "string"
+          },
+          "locale": {
             "type": "string"
           },
           "name": {
@@ -83,6 +89,10 @@
             "type": "string"
           },
           "layout": {
+            "type": "string"
+          },
+          "locale": {
+            "description": "Enabled public language. Defaults on creation and is preserved when omitted on updates.",
             "type": "string"
           },
           "meta_description": {
@@ -137,6 +147,10 @@
           },
           "title": {
             "type": "string"
+          },
+          "translation_group_id": {
+            "description": "ID of the existing translation group to join.",
+            "type": "string"
           }
         },
         "type": "object"
@@ -161,6 +175,14 @@
           "source_url": {
             "format": "uri",
             "type": "string"
+          },
+          "tags": {
+            "items": {
+              "maxLength": 100,
+              "type": "string"
+            },
+            "maxItems": 32,
+            "type": "array"
           }
         },
         "required": [
@@ -170,6 +192,9 @@
       },
       "TagPayload": {
         "properties": {
+          "locale": {
+            "type": "string"
+          },
           "name": {
             "type": "string"
           },
@@ -714,6 +739,14 @@
                   "file": {
                     "format": "binary",
                     "type": "string"
+                  },
+                  "tags": {
+                    "items": {
+                      "maxLength": 100,
+                      "type": "string"
+                    },
+                    "maxItems": 32,
+                    "type": "array"
                   }
                 },
                 "required": [
@@ -1023,6 +1056,28 @@
       "get": {
         "operationId": "list_pages",
         "parameters": [
+          {
+            "in": "query",
+            "name": "locale",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "translation_group_id",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Exact slug lookup in the requested language or the site default.",
+            "in": "query",
+            "name": "slug",
+            "schema": {
+              "type": "string"
+            }
+          },
           {
             "in": "query",
             "name": "status",
@@ -1698,6 +1753,28 @@
       "get": {
         "operationId": "list_posts",
         "parameters": [
+          {
+            "in": "query",
+            "name": "locale",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "translation_group_id",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Exact slug lookup in the requested language or the site default.",
+            "in": "query",
+            "name": "slug",
+            "schema": {
+              "type": "string"
+            }
+          },
           {
             "in": "query",
             "name": "status",

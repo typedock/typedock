@@ -1,5 +1,5 @@
 {% if headings %}
-<nav class="td-c-toc" aria-label="{{ title|default:'Table of Contents' }}">
+<nav class="td-c-toc" aria-label="{% if title %}{{ title }}{% else %}{{ t('nav.toc') }}{% endif %}">
     {% if title %}<p class="td-c-toc-title">{{ title }}</p>{% endif %}
     <ol class="td-c-toc-list">
         {% for h in headings %}

@@ -1,4 +1,4 @@
 <div class="site-footer-inner container">
     {{ slot("footer_widgets") }}
-    <p class="copyright">&copy; {{ current_year|default:"2026" }} {{ site.name }}. Powered by TypeDock.</p>
+    <p class="copyright">&copy; {{ current_year|default:"2026" }} {{ site.name }}. {{ t('footer.credit') }}</p>
 </div>

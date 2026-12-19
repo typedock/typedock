@@ -13,6 +13,7 @@ import (
 	"github.com/typedock/typedock/internal/content"
 	"github.com/typedock/typedock/internal/core"
 	"github.com/typedock/typedock/internal/external"
+	"github.com/typedock/typedock/internal/i18n"
 )
 
 // Breadcrumb represents a single navigation breadcrumb item for HTML & JSON-LD.
@@ -22,7 +23,13 @@ type Breadcrumb struct {
 }
 
 // Meta holds computed SEO / OGP / Twitter Card / JSON-LD metadata for a page.
+type Alternate struct {
+	Locale string
+	URL    string
+}
+
 type Meta struct {
+	Alternates    []Alternate
 	PageType      string
 	Title         string
 	Description   string
@@ -103,21 +110,30 @@ func (s *Service) AbsoluteURL(r *http.Request, relPath string) string {
 	return origin + relPath
 }
 
+// AbsoluteLocalizedURL builds the canonical public URL in a specific language.
+func (s *Service) AbsoluteLocalizedURL(r *http.Request, path, locale, defaultLocale string) string {
+	return s.AbsoluteURL(r, content.LocalizedPath(path, locale, defaultLocale))
+}
+
 // BuildMeta constructs SEO metadata for a rendered public page.
 func (s *Service) BuildMeta(r *http.Request, pageType string, post *content.Post, titleOverride, descOverride string, crumbs []Breadcrumb) *Meta {
 	info := s.Site.Info()
+	locale := i18n.Locale(r.Context())
+	if locale == "" {
+		locale = info.Language
+	}
 	m := &Meta{
 		PageType:      pageType,
 		Title:         info.Name,
 		Description:   info.Description,
-		Canonical:     s.AbsoluteURL(r, r.URL.Path),
+		Canonical:     s.AbsoluteLocalizedURL(r, r.URL.EscapedPath(), locale, info.Language),
 		Robots:        s.Site.GetString("seo.default_robots", "index, follow"),
 		OGType:        "website",
 		OGImage:       s.Site.GetString("seo.default_og_image", ""),
 		SiteName:      info.Name,
-		Locale:        info.Language,
+		Locale:        locale,
 		TwitterHandle: s.Site.GetString("seo.twitter_handle", ""),
-		FeedURL:       s.AbsoluteURL(r, "/feed"),
+		FeedURL:       s.AbsoluteLocalizedURL(r, "/feed", locale, info.Language),
 		Breadcrumbs:   crumbs,
 	}
 
@@ -191,6 +207,9 @@ func (s *Service) RenderHeadHTML(m *Meta) string {
 
 	if m.Canonical != "" {
 		fmt.Fprintf(&b, "<link rel=\"canonical\" href=\"%s\">\n", html.EscapeString(m.Canonical))
+	}
+	for _, alternate := range m.Alternates {
+		fmt.Fprintf(&b, "<link rel=\"alternate\" hreflang=\"%s\" href=\"%s\">\n", html.EscapeString(alternate.Locale), html.EscapeString(alternate.URL))
 	}
 	writeMeta("name", "robots", m.Robots)
 	writeMeta("property", "og:site_name", m.SiteName)
@@ -357,14 +376,22 @@ type xmlSitemapEntry struct {
 type xmlURLSet struct {
 	XMLName xml.Name      `xml:"urlset"`
 	Xmlns   string        `xml:"xmlns,attr"`
+	XHTML   string        `xml:"xmlns:xhtml,attr,omitempty"`
 	URLs    []xmlURLEntry `xml:"url"`
 }
 
 type xmlURLEntry struct {
-	Loc        string `xml:"loc"`
-	LastMod    string `xml:"lastmod,omitempty"`
-	ChangeFreq string `xml:"changefreq,omitempty"`
-	Priority   string `xml:"priority,omitempty"`
+	Loc        string         `xml:"loc"`
+	LastMod    string         `xml:"lastmod,omitempty"`
+	ChangeFreq string         `xml:"changefreq,omitempty"`
+	Priority   string         `xml:"priority,omitempty"`
+	Alternates []xmlAlternate `xml:"xhtml:link,omitempty"`
+}
+
+type xmlAlternate struct {
+	Rel      string `xml:"rel,attr"`
+	Language string `xml:"hreflang,attr"`
+	Href     string `xml:"href,attr"`
 }
 
 const sitemapNS = "http://www.sitemaps.org/schemas/sitemap/0.9"
@@ -472,108 +499,120 @@ func (s *Service) RenderSourcesSitemap(r *http.Request) ([]byte, error) {
 }
 
 func (s *Service) RenderPostsSitemap(r *http.Request) ([]byte, error) {
-	info := s.Site.Info()
-	posts, _, err := s.Posts.List(content.PostFilter{PostType: "post", Status: "published", Limit: 5000})
-	if err != nil {
-		return nil, err
-	}
-	set := xmlURLSet{Xmlns: sitemapNS}
-	for _, p := range posts {
-		if strings.Contains(strings.ToLower(p.Robots), "noindex") {
-			continue
-		}
-		set.URLs = append(set.URLs, xmlURLEntry{
-			Loc:        s.AbsoluteURL(r, content.PostPublicPath(p, info)),
-			LastMod:    toISO8601(p.UpdatedAt, p.PublishedAt),
-			ChangeFreq: "weekly",
-			Priority:   "0.8",
-		})
-	}
-	return marshalXML(set)
+	return s.renderContentSitemap(r, "post", 5000)
 }
 
 func (s *Service) RenderPagesSitemap(r *http.Request) ([]byte, error) {
-	var info content.SiteInfo
-	if s.Site != nil {
-		info = s.Site.Info()
-	}
-	pages, _, err := s.Posts.List(content.PostFilter{PostType: "page", Status: "published", Limit: 1000})
+	return s.renderContentSitemap(r, "page", 1000)
+}
+
+func (s *Service) renderContentSitemap(r *http.Request, kind string, limit int) ([]byte, error) {
+	info := s.Site.Info()
+	locales, err := s.Site.PublicLocales()
 	if err != nil {
 		return nil, err
 	}
-	homeLastMod := time.Now().UTC().Format(time.RFC3339)
-	homeNoindex := false
-	pageEntries := make([]xmlURLEntry, 0, len(pages))
-	for _, p := range pages {
-		isNoindex := strings.Contains(strings.ToLower(p.Robots), "noindex")
-		if info.HomeMode == "page" && info.HomePageID != "" && p.ID == info.HomePageID {
-			if isNoindex {
-				homeNoindex = true
-			} else if lm := toISO8601(p.UpdatedAt, p.PublishedAt); lm != "" {
-				homeLastMod = lm
+	pages := kind == "page"
+	var homeGroup string
+	if pages && info.HomeMode == "page" && info.HomePageID != "" {
+		home, err := s.Posts.GetByID(info.HomePageID)
+		if err != nil {
+			return nil, err
+		}
+		if home != nil {
+			homeGroup = home.TranslationGroupID
+		}
+	}
+	entries := make(map[string][]xmlAlternate)
+	set := xmlURLSet{Xmlns: sitemapNS}
+	var groups []string
+	add := func(group, locale, path, lastmod, frequency, priority string) {
+		addr := s.AbsoluteLocalizedURL(r, path, locale, info.Language)
+		set.URLs = append(set.URLs, xmlURLEntry{Loc: addr, LastMod: lastmod, ChangeFreq: frequency, Priority: priority})
+		groups = append(groups, group)
+		if group == "" {
+			return
+		}
+		entries[group] = append(entries[group], xmlAlternate{"alternate", locale, addr})
+		if locale == info.Language {
+			entries[group] = append(entries[group], xmlAlternate{"alternate", "x-default", addr})
+		}
+	}
+	for _, locale := range locales {
+		posts, _, err := s.Posts.List(content.PostFilter{Locale: locale.Code, PostType: kind, Status: "published", Limit: limit})
+		if err != nil {
+			return nil, err
+		}
+		if pages && homeGroup == "" {
+			add("", locale.Code, "/", time.Now().UTC().Format(time.RFC3339), "daily", "1.0")
+		}
+		for _, post := range posts {
+			if strings.Contains(strings.ToLower(post.Robots), "noindex") {
+				continue
 			}
-			continue
+			path := content.PostPublicPath(post, info)
+			frequency, priority := "weekly", "0.8"
+			if pages {
+				frequency, priority = "monthly", "0.7"
+				if homeGroup != "" && post.TranslationGroupID == homeGroup {
+					path, frequency, priority = "/", "daily", "1.0"
+				}
+			}
+			add(post.TranslationGroupID, post.Locale, path, toISO8601(post.UpdatedAt, post.PublishedAt), frequency, priority)
 		}
-		if isNoindex {
-			continue
+	}
+	if len(locales) > 1 {
+		for i, group := range groups {
+			if group != "" {
+				set.URLs[i].Alternates = entries[group]
+			}
 		}
-		pageEntries = append(pageEntries, xmlURLEntry{
-			Loc:        s.AbsoluteURL(r, "/"+content.EncodeSlugPath(p.Slug)),
-			LastMod:    toISO8601(p.UpdatedAt, p.PublishedAt),
-			ChangeFreq: "monthly",
-			Priority:   "0.7",
-		})
-	}
-	urls := make([]xmlURLEntry, 0, len(pageEntries)+1)
-	if !homeNoindex {
-		urls = append(urls, xmlURLEntry{
-			Loc:        s.AbsoluteURL(r, "/"),
-			LastMod:    homeLastMod,
-			ChangeFreq: "daily",
-			Priority:   "1.0",
-		})
-	}
-	urls = append(urls, pageEntries...)
-	set := xmlURLSet{
-		Xmlns: sitemapNS,
-		URLs:  urls,
+		set.XHTML = "http://www.w3.org/1999/xhtml"
 	}
 	return marshalXML(set)
 }
 
 func (s *Service) RenderTaxonomiesSitemap(r *http.Request) ([]byte, error) {
 	info := s.Site.Info()
-	set := xmlURLSet{Xmlns: sitemapNS}
-	if s.Categories != nil {
-		// Avoid duplicating URLs in category mode when a published static Hub Page overrides /{cat}
-		pageSlugs := map[string]bool{}
-		if info.PostPermalinkMode == content.PermalinkModeCategory && s.Posts != nil {
-			if pages, _, err := s.Posts.List(content.PostFilter{PostType: "page", Status: "published", Limit: 1000}); err == nil {
-				for _, pg := range pages {
-					pageSlugs[pg.Slug] = true
-				}
-			}
-		}
-		if cats, err := s.Categories.List(); err == nil {
-			for _, c := range cats {
-				if info.PostPermalinkMode == content.PermalinkModeCategory && pageSlugs[c.Slug] {
-					continue
-				}
-				set.URLs = append(set.URLs, xmlURLEntry{
-					Loc:        s.AbsoluteURL(r, content.CategoryPublicPath(c.Slug, info)),
-					ChangeFreq: "weekly",
-					Priority:   "0.5",
-				})
-			}
-		}
+	locales, err := s.Site.PublicLocales()
+	if err != nil {
+		return nil, err
 	}
-	if s.Tags != nil {
-		if tags, err := s.Tags.List(); err == nil {
-			for _, tg := range tags {
+	set := xmlURLSet{Xmlns: sitemapNS}
+	for _, locale := range locales {
+		if s.Categories != nil {
+			pageSlugs := map[string]bool{}
+			if info.PostPermalinkMode == content.PermalinkModeCategory && s.Posts != nil {
+				pages, _, err := s.Posts.List(content.PostFilter{Locale: locale.Code, PostType: "page", Status: "published", Limit: 1000})
+				if err != nil {
+					return nil, err
+				}
+				for _, page := range pages {
+					pageSlugs[page.Slug] = true
+				}
+			}
+			categories, err := s.Categories.ListInLocale(locale.Code)
+			if err != nil {
+				return nil, err
+			}
+			for _, category := range categories {
+				if !pageSlugs[category.Slug] {
+					set.URLs = append(set.URLs, xmlURLEntry{
+						Loc:        s.AbsoluteLocalizedURL(r, content.CategoryPublicPath(category.Slug, info), locale.Code, info.Language),
+						ChangeFreq: "weekly", Priority: "0.5",
+					})
+				}
+			}
+		}
+		if s.Tags != nil {
+			tags, err := s.Tags.ListInLocale(locale.Code)
+			if err != nil {
+				return nil, err
+			}
+			for _, tag := range tags {
 				set.URLs = append(set.URLs, xmlURLEntry{
-					Loc:        s.AbsoluteURL(r, "/tag/"+content.EncodeSlugPath(tg.Slug)),
-					ChangeFreq: "weekly",
-					Priority:   "0.4",
+					Loc:        s.AbsoluteLocalizedURL(r, "/tag/"+content.EncodeSlugPath(tag.Slug), locale.Code, info.Language),
+					ChangeFreq: "weekly", Priority: "0.4",
 				})
 			}
 		}
@@ -623,14 +662,18 @@ type xmlCDATA struct {
 
 func (s *Service) RenderRSS(r *http.Request) ([]byte, error) {
 	info := s.Site.Info()
-	posts, _, err := s.Posts.List(content.PostFilter{PostType: "post", Status: "published", Limit: 30})
+	locale := i18n.Locale(r.Context())
+	if locale == "" {
+		locale = info.Language
+	}
+	posts, _, err := s.Posts.List(content.PostFilter{Locale: locale, PostType: "post", Status: "published", Limit: 30})
 	if err != nil {
 		return nil, err
 	}
 	renderer := content.NewTiptapRenderer(nil)
 	items := make([]xmlRSSItem, 0, len(posts))
 	for _, p := range posts {
-		link := s.AbsoluteURL(r, content.PostPublicPath(p, info))
+		link := s.AbsoluteLocalizedURL(r, content.PostPublicPath(p, info), locale, info.Language)
 		pubTime := time.Now().UTC()
 		if t, err := core.ParseTime(p.PublishedAt); err == nil {
 			pubTime = t
@@ -662,12 +705,12 @@ func (s *Service) RenderRSS(r *http.Request) ([]byte, error) {
 		XmlnsAtom:    "http://www.w3.org/2005/Atom",
 		Channel: xmlRSSChannel{
 			Title:         info.Name,
-			Link:          s.AbsoluteURL(r, "/"),
+			Link:          s.AbsoluteLocalizedURL(r, "/", locale, info.Language),
 			Description:   info.Description,
-			Language:      info.Language,
+			Language:      locale,
 			LastBuildDate: time.Now().UTC().Format(time.RFC1123Z),
 			AtomLink: xmlAtomLink{
-				Href: s.AbsoluteURL(r, "/feed"),
+				Href: s.AbsoluteLocalizedURL(r, "/feed", locale, info.Language),
 				Rel:  "self",
 				Type: "application/rss+xml",
 			},

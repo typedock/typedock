@@ -70,7 +70,7 @@
                     <div style="{% if p.IndentPx > 0 %}padding-left:{{ p.IndentPx }}px;{% endif %}">
                         <div style="display:flex;align-items:baseline;gap:.35rem">
                             {% if p.Depth > 0 %}<span aria-hidden="true" style="color:#94a3b8;font-size:.82rem;flex-shrink:0">└</span>{% endif %}
-                            <a href="{{ url('/admin/posts/' + p.ID + '/edit') }}"><strong>{{ p.Title }}</strong></a>
+                            <a href="{{ url('/admin/posts/' + p.ID + '/edit') }}"><strong>{{ p.Title }}{% if content_languages %} ({{ p.Locale }}){% endif %}</strong></a>
                         </div>
                         <div style="font-size:.76rem;color:#64748b;margin-top:2px;{% if p.Depth > 0 %}padding-left:1.1rem;{% endif %}">
                             {% if p.ParentTitle %}<span style="color:#94a3b8">{{ p.ParentTitle }} / </span>{% endif %}<code style="font-size:.74rem;color:#64748b;background:transparent;padding:0">{{ p.PublicPath|default:p.Slug }}</code>

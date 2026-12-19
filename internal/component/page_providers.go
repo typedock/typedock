@@ -62,12 +62,19 @@ func registerPageComponents(reg *Registry, deps ProviderDeps) {
 				return empty, nil
 			}
 
+			locale := ""
+			if ctx != nil {
+				locale = ctx.Locale
+			}
+			if locale == "" && deps.Site != nil {
+				locale = deps.Site.Info().Language
+			}
 			parentSlug := strings.TrimSpace(paramString(params, "parent_slug", ""))
 			var parentID string
 			if parentSlug == "/" {
 				parentID = ""
 			} else if parentSlug != "" {
-				parentPage, err := deps.Posts.GetBySlug(strings.Trim(parentSlug, "/"), "page", true)
+				parentPage, err := deps.Posts.GetBySlugInLocale(locale, strings.Trim(parentSlug, "/"), "page", true)
 				if err != nil {
 					return nil, err
 				}
@@ -81,7 +88,7 @@ func registerPageComponents(reg *Registry, deps ProviderDeps) {
 				return empty, nil
 			}
 
-			children, err := deps.Posts.ListChildPages(parentID, order)
+			children, err := deps.Posts.ListChildPagesInLocale(locale, parentID, order)
 			if err != nil {
 				return nil, err
 			}
@@ -169,7 +176,11 @@ func registerPageComponents(reg *Registry, deps ProviderDeps) {
 				return empty, nil
 			}
 
-			allPages, err := deps.Posts.ListPublishedPages(order)
+			locale := ""
+			if ctx != nil {
+				locale = ctx.Locale
+			}
+			allPages, err := deps.Posts.ListPublishedPages(locale, order)
 			if err != nil {
 				return nil, err
 			}

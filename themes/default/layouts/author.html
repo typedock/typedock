@@ -7,7 +7,7 @@
             {{ component("author_profile") }}
         </header>
         {% if not posts %}
-            <p class="no-posts">No posts found.</p>
+            <p class="no-posts">{{ t('archive.empty') }}</p>
         {% else %}
             <div class="post-list">
                 {% for post in posts %}

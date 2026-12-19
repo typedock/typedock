@@ -318,13 +318,18 @@ func TestAdminUIReviewImprovementsE2E(t *testing.T) {
 		t.Fatalf("backdate oldPost: %v", err)
 	}
 	for i := 0; i < 205; i++ {
+		id := fmt.Sprintf("bulk-post-%03d", i)
+		if err := database.AddTranslationGroup(id, "post"); err != nil {
+			t.Fatalf("register bulk post group %d: %v", i, err)
+		}
 		if _, err := database.Exec(`
-			INSERT INTO posts (id, post_type, title, slug, status, body, author_id, created_at, updated_at)
-			VALUES (?, 'post', ?, ?, 'published', '', ?, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')
-		`, fmt.Sprintf("bulk-post-%03d", i), fmt.Sprintf("Newer Post %03d", i), fmt.Sprintf("newer-post-%03d", i), adminID); err != nil {
+			INSERT INTO posts (id, post_type, title, slug, status, body, author_id, translation_group_id, created_at, updated_at)
+			VALUES (?, 'post', ?, ?, 'published', '', ?, ?, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')
+		`, id, fmt.Sprintf("Newer Post %03d", i), fmt.Sprintf("newer-post-%03d", i), adminID, id); err != nil {
 			t.Fatalf("insert bulk post %d: %v", i, err)
 		}
 	}
+
 	if err := menuSvc.ReplaceItems(footerMenu.ID, []*content.MenuItem{
 		{ID: "legacy-link-1", Label: "Legacy Link", TargetType: "post", TargetID: oldPost.ID},
 	}); err != nil {

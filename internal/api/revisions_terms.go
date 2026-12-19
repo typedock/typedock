@@ -2,6 +2,7 @@ package api
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strconv"
 	"strings"
@@ -238,10 +239,11 @@ func (h *Handler) handleContentRevisionRestore(w http.ResponseWriter, r *http.Re
 		return
 	}
 
-	restored, err := h.Posts.RestoreRevisionFiltered(id, revID, u.ID, func(rawBody string) string {
+	restored, err := h.Posts.RestoreRevisionContext(content.WithPostEventSource(r.Context(), content.PostSourceAPI), id, revID, u.ID, func(rawBody string) string {
 		return h.filterBodyForUser(u, k, rawBody)
 	})
-	if err != nil {
+	var partial *content.PartialPostSaveError
+	if err != nil && !errors.As(err, &partial) {
 		h.writeInternalError(w, http.StatusBadRequest, "failed to restore revision", err)
 		return
 	}
@@ -249,8 +251,10 @@ func (h *Handler) handleContentRevisionRestore(w http.ResponseWriter, r *http.Re
 		w.Header().Set("ETag", formatPostETag(restored.Version))
 		h.recordAudit(u, k, postType, id, "restore_revision", map[string]any{"revision_id": revID, "version": restored.Version})
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"data":                 restored,
-		"restored_revision_id": revID,
-	})
+	result := map[string]any{"data": restored, "restored_revision_id": revID}
+	if partial != nil {
+		result["saved_id"] = partial.PostID
+		result["warnings"] = []string{core.PublicError(h.Config, "revision restored with a partial save or reload warning", partial)}
+	}
+	writeJSON(w, http.StatusOK, result)
 }

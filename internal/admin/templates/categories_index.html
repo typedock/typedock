@@ -29,6 +29,7 @@
         <h2 style="font-size:1rem;font-weight:600;margin-bottom:1rem">{{ t('cat.add') }}</h2>
         <form method="post" action="{{ url('/admin/categories') }}">
             <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
+            {% include "_content_locale.html" %}
             <div class="form-group">
                 <label>{{ t('cat.name') }}</label>
                 <input type="text" name="name" required>
@@ -60,7 +61,7 @@
             {% for c in categories %}
                 <tr{% if edit_category and edit_category.ID == c.ID %} style="background:#f0f9ff"{% endif %}>
                     <td>
-                        <strong>{{ c.Name }}</strong>
+                        <strong>{{ c.Name }}{% if content_languages %} ({{ c.Locale }}){% endif %}</strong>
                         {% if c.HubPageID %}
                         <span class="badge" style="background:#e0f2fe;color:#0369a1;margin-left:6px" title="/{{ c.Slug }}">
                             {{ t('cat.hub_page') }}: <a href="{{ url('/admin/posts/' + c.HubPageID + '/edit') }}" style="color:inherit;text-decoration:underline">{{ c.HubPageTitle }}</a>

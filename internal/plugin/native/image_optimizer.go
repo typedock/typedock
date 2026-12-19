@@ -259,6 +259,7 @@ func resizeBilinear(src image.Image, dstW, dstH int) *image.NRGBA {
 }
 
 func (p *ImageOptimizerPlugin) handleIndex(w http.ResponseWriter, r *http.Request) {
+	tr := adminLabel(r)
 	maxW, qual := p.settings()
 	base := core.URL(r.Context(), "/admin/plugins/image-optimizer/_frame")
 	csrf := html.EscapeString(auth.CSRFToken(r.Context()))
@@ -281,17 +282,30 @@ button{margin-top:14px;background:#0f172a;color:#fff;border:0;padding:9px 16px;b
 .err{background:#fee2e2;color:#991b1b;padding:10px 12px;border-radius:6px;margin-bottom:14px;font-size:13px}
 .sec{border-top:1px solid #e2e8f0;margin-top:24px;padding-top:18px}
 .note{font-size:12px;color:#475569;margin:0 0 14px}
-</style></head><body><h2>Image Optimizer Settings</h2><p class="note">Active: newly uploaded JPEG/PNG images are automatically resized and compressed on upload.</p>%s
+</style></head><body><h2>%s</h2><p class="note">%s</p>%s
 <form method="post" action="%s/save">
 <input type="hidden" name="_csrf_token" value="%s">
-<label>Max Image Width (px)</label><input type="number" name="max_width" value="%d" min="200" max="8000">
-<label>JPEG Quality (30-100)</label><input type="number" name="jpeg_quality" value="%d" min="30" max="100">
-<div><button type="submit">Save Settings</button></div></form>
-<div class="sec"><h2>Batch Optimize Media Library</h2>
+<label>%s</label><input type="number" name="max_width" value="%d" min="200" max="8000">
+<label>%s</label><input type="number" name="jpeg_quality" value="%d" min="30" max="100">
+<div><button type="submit">%s</button></div></form>
+<div class="sec"><h2>%s</h2>
 <form method="post" action="%s/optimize-all">
 <input type="hidden" name="_csrf_token" value="%s">
-<button type="submit">Optimize All Uploaded Images</button></form></div></body></html>`,
-		banner, html.EscapeString(base), csrf, maxW, qual, html.EscapeString(base), csrf)
+<button type="submit">%s</button></form></div></body></html>`,
+		tr("native.image-optimizer.title", "Image Optimizer Settings"),
+		tr("native.image-optimizer.active", "Active: newly uploaded JPEG/PNG images are automatically resized and compressed on upload."),
+		banner,
+		html.EscapeString(base),
+		csrf,
+		tr("native.image-optimizer.width", "Max Image Width (px)"),
+		maxW,
+		tr("native.image-optimizer.quality", "JPEG Quality (30-100)"),
+		qual,
+		tr("native.image-optimizer.save", "Save Settings"),
+		tr("native.image-optimizer.batch", "Batch Optimize Media Library"),
+		html.EscapeString(base),
+		csrf,
+		tr("native.image-optimizer.optimize", "Optimize All Uploaded Images"))
 }
 
 func (p *ImageOptimizerPlugin) handleSave(w http.ResponseWriter, r *http.Request) {

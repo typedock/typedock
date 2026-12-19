@@ -68,7 +68,15 @@ func (r *Renderer) Render(e *Embed, opts RenderOptions) (*RenderResult, error) {
 		}
 	}
 
-	cacheKey := fmt.Sprintf("v1|%s|%s|%s|%s|%s", e.Slug, e.UpdatedAt, origin, basePath, activeThemeSlug)
+	siteInfo := content.SiteInfo{
+		Name:             "TypeDock",
+		PostsArchiveSlug: "posts",
+	}
+	if r.Site != nil {
+		siteInfo = r.Site.Info()
+	}
+
+	cacheKey := fmt.Sprintf("v2|%s|%s|%s|%s|%s|%s", e.Slug, e.UpdatedAt, origin, basePath, activeThemeSlug, siteInfo.Language)
 	if !opts.BypassCache && r.Cache != nil && e.CacheTTLSeconds > 0 {
 		if ent, state := r.Cache.Get(CacheNamespace, cacheKey); state == cache.LookupFresh && ent != nil && len(ent.Body) > 0 {
 			return &RenderResult{
@@ -84,14 +92,6 @@ func (r *Renderer) Render(e *Embed, opts RenderOptions) (*RenderResult, error) {
 	manifest, err := r.Loader.Load(e.Template)
 	if err != nil {
 		return nil, fmt.Errorf("load embed template %q: %w", e.Template, err)
-	}
-
-	siteInfo := content.SiteInfo{
-		Name:             "TypeDock",
-		PostsArchiveSlug: "posts",
-	}
-	if r.Site != nil {
-		siteInfo = r.Site.Info()
 	}
 
 	items, err := r.loadItems(e, siteInfo, origin, basePath)
@@ -144,6 +144,7 @@ func (r *Renderer) loadItems(e *Embed, siteInfo content.SiteInfo, origin, basePa
 	}
 
 	filter := content.PostFilter{
+		Locale: siteInfo.Language,
 		Status: "published",
 		Limit:  limit,
 	}
@@ -157,14 +158,14 @@ func (r *Renderer) loadItems(e *Embed, siteInfo content.SiteInfo, origin, basePa
 	default:
 		filter.PostType = "post"
 		if e.SourceConfig.CategorySlug != "" && r.Categories != nil {
-			cat, err := r.Categories.GetBySlug(e.SourceConfig.CategorySlug)
+			cat, err := r.Categories.GetBySlugInLocale(siteInfo.Language, e.SourceConfig.CategorySlug)
 			if err != nil || cat == nil {
 				return []map[string]any{}, nil
 			}
 			filter.CategoryID = cat.ID
 		}
 		if e.SourceConfig.TagSlug != "" && r.Tags != nil {
-			tag, err := r.Tags.GetBySlug(e.SourceConfig.TagSlug)
+			tag, err := r.Tags.GetBySlugInLocale(siteInfo.Language, e.SourceConfig.TagSlug)
 			if err != nil || tag == nil {
 				return []map[string]any{}, nil
 			}

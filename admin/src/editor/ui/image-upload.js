@@ -12,6 +12,8 @@ export async function uploadImage(file) {
   const formData = new FormData()
   formData.append('file', file)
   formData.append('_csrf_token', csrfToken())
+  const locale = document.querySelector('#post-form input[name="locale"]')?.value
+  if (locale) formData.append('locale', locale)
 
   const resp = await fetch(adminUrl('/admin/api/media/upload'), {
     method: 'POST',

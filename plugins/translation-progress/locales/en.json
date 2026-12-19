@@ -1,0 +1,13 @@
+{
+  "heading": "Translation Progress",
+  "coverage": "Shows changes received since activation. Large translation groups may span several pages.",
+  "empty": "No tracked content on this page.",
+  "locale": "Language",
+  "slug": "Slug",
+  "status": "Status",
+  "status.draft": "Draft",
+  "status.published": "Published",
+  "status.scheduled": "Scheduled",
+  "first": "First page",
+  "next": "Next page"
+}

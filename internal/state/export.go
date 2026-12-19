@@ -2,6 +2,7 @@ package state
 
 import (
 	"database/sql"
+	"errors"
 	"sort"
 	"strings"
 
@@ -59,7 +60,7 @@ func (e *Engine) saveRedactedKeys(keys map[string]bool) error {
 	return e.Site.Set(redactedKeysOption, sorted, "internal")
 }
 
-// Export serializes the current TypeDock database state into a round-trippable `typedock/v1` Document.
+// Export serializes the default-language site state into a `typedock/v1` Document.
 // Secrets and credentials are omitted or masked so exported files can be safely version-controlled.
 func (e *Engine) Export() (*Document, error) {
 	doc := &Document{
@@ -158,7 +159,7 @@ func (e *Engine) Export() (*Document, error) {
 	// 4. Taxonomies
 	catSlugByID := map[string]string{}
 	if e.Categories != nil && e.Tags != nil {
-		cats, err := e.Categories.List()
+		cats, err := e.Categories.ListInLocale(e.Site.Info().Language)
 		if err != nil {
 			return nil, err
 		}
@@ -177,7 +178,7 @@ func (e *Engine) Export() (*Document, error) {
 		}
 		catSpecs = sortCategoriesParentFirst(catSpecs)
 
-		tags, err := e.Tags.List()
+		tags, err := e.Tags.ListInLocale(e.Site.Info().Language)
 		if err != nil {
 			return nil, err
 		}
@@ -205,7 +206,7 @@ func (e *Engine) Export() (*Document, error) {
 			return nil, err
 		}
 
-		pages, err := e.Posts.ListAll(content.PostFilter{PostType: "page"})
+		pages, err := e.Posts.ListAll(content.PostFilter{Locale: e.Site.Info().Language, PostType: "page"})
 		if err != nil {
 			return nil, err
 		}
@@ -221,7 +222,7 @@ func (e *Engine) Export() (*Document, error) {
 			doc.Pages = &ContentCollectionSpec{Items: items}
 		}
 
-		posts, err := e.Posts.ListAll(content.PostFilter{PostType: "post"})
+		posts, err := e.Posts.ListAll(content.PostFilter{Locale: e.Site.Info().Language, PostType: "post"})
 		if err != nil {
 			return nil, err
 		}
@@ -239,7 +240,7 @@ func (e *Engine) Export() (*Document, error) {
 
 	// 6. Menus (preserving nested hierarchy and dynamic target types)
 	if e.Menus != nil {
-		menus, err := e.Menus.List()
+		menus, err := e.Menus.ListInLocale(e.Site.Info().Language)
 		if err != nil {
 			return nil, err
 		}
@@ -461,4 +462,30 @@ func exportContentItem(p *content.Post, ref externalRef, pageSlugByID map[string
 		item.Robots = strPtr(p.Robots)
 	}
 	return item
+}
+
+// ExportOmitsLocales reports whether export excludes language configuration or translated resources.
+func (e *Engine) ExportOmitsLocales() (bool, error) {
+	if e.Site == nil {
+		return false, nil
+	}
+	locales, err := e.Site.PublicLocales()
+	if err != nil || len(locales) > 1 {
+		return len(locales) > 1, err
+	}
+	if e.DB == nil {
+		return false, nil
+	}
+	locale := e.Site.Info().Language
+	for _, table := range []string{"posts", "categories", "tags", "menus"} {
+		var found int
+		err := e.DB.QueryRow(`SELECT 1 FROM `+table+` WHERE locale <> ? LIMIT 1`, locale).Scan(&found)
+		if err == nil {
+			return true, nil
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			return false, err
+		}
+	}
+	return false, nil
 }

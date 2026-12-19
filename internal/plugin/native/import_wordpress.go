@@ -690,6 +690,7 @@ func normalizeWPDate(s string) string {
 }
 
 func (p *WordPressImportPlugin) handleIndex(w http.ResponseWriter, r *http.Request) {
+	tr := adminLabel(r)
 	base := core.URL(r.Context(), "/admin/plugins/import-wordpress/_frame")
 	csrf := html.EscapeString(auth.CSRFToken(r.Context()))
 	msg := html.EscapeString(r.URL.Query().Get("msg"))
@@ -705,7 +706,7 @@ func (p *WordPressImportPlugin) handleIndex(w http.ResponseWriter, r *http.Reque
 	reportHTML := ""
 	if rep, srcName := p.latestReport(); rep != nil {
 		var sb strings.Builder
-		sb.WriteString(`<div class="card"><h3>Latest Import Report`)
+		sb.WriteString(`<div class="card"><h3>` + tr("native.import-wordpress.report", "Latest Import Report"))
 		if srcName != "" {
 			sb.WriteString(` <span class="muted">(` + html.EscapeString(srcName) + `)</span>`)
 		}
@@ -719,7 +720,7 @@ func (p *WordPressImportPlugin) handleIndex(w http.ResponseWriter, r *http.Reque
 				types = append(types, k)
 			}
 			sort.Strings(types)
-			sb.WriteString(`<div class="warn"><strong>Skipped custom post types (not imported):</strong> `)
+			sb.WriteString(`<div class="warn"><strong>` + tr("native.import-wordpress.types", "Skipped custom post types (not imported):") + `</strong> `)
 			parts := make([]string, 0, len(types))
 			for _, k := range types {
 				parts = append(parts, fmt.Sprintf("<code>%s</code> (%d)", html.EscapeString(k), rep.SkippedTypes[k]))
@@ -728,14 +729,14 @@ func (p *WordPressImportPlugin) handleIndex(w http.ResponseWriter, r *http.Reque
 			sb.WriteString(`</div>`)
 		}
 		if len(rep.ShortcodeWarnings) > 0 {
-			sb.WriteString(`<div class="warn"><strong>Unconverted shortcodes detected:</strong><ul>`)
+			sb.WriteString(`<div class="warn"><strong>` + tr("native.import-wordpress.shortcodes", "Unconverted shortcodes detected:") + `</strong><ul>`)
 			for _, w := range rep.ShortcodeWarnings {
 				sb.WriteString(`<li>` + html.EscapeString(w) + `</li>`)
 			}
 			sb.WriteString(`</ul></div>`)
 		}
 		if len(rep.Warnings) > 0 {
-			sb.WriteString(`<div class="warn"><strong>Warnings:</strong><ul>`)
+			sb.WriteString(`<div class="warn"><strong>` + tr("native.import-wordpress.warnings", "Warnings:") + `</strong><ul>`)
 			limit := len(rep.Warnings)
 			if limit > 20 {
 				limit = 20
@@ -749,7 +750,7 @@ func (p *WordPressImportPlugin) handleIndex(w http.ResponseWriter, r *http.Reque
 			sb.WriteString(`</ul></div>`)
 		}
 		if len(rep.Errors) > 0 {
-			sb.WriteString(`<div class="err"><strong>Errors:</strong><ul>`)
+			sb.WriteString(`<div class="err"><strong>` + tr("native.import-wordpress.errors", "Errors:") + `</strong><ul>`)
 			for _, e := range rep.Errors {
 				sb.WriteString(`<li>` + html.EscapeString(e) + `</li>`)
 			}
@@ -772,14 +773,21 @@ button{margin-top:14px;background:#0f172a;color:#fff;border:0;padding:9px 16px;b
 .card{margin-top:20px;border:1px solid #e2e8f0;border-radius:8px;padding:14px 16px;background:#f8fafc}
 .stats{margin:0;font-size:13px;color:#0f172a}.muted{color:#64748b;font-weight:400}
 ul{margin:6px 0 0 18px;padding:0}code{background:#e2e8f0;padding:1px 5px;border-radius:4px;font-size:12px}
-</style></head><body><h2>WordPress WXR Importer</h2>%s
-<p>Upload a WordPress export file (<code>.xml</code>). Posts, hierarchical pages (including parent/child paths and multilingual slugs), categories, tags, and referenced images will be imported and converted to Tiptap 3 JSON. Previously imported items are skipped automatically.</p>
+</style></head><body><h2>%s</h2>%s
+<p>%s</p>
 <form method="post" action="%s/import" enctype="multipart/form-data">
 <input type="hidden" name="_csrf_token" value="%s">
 <div><input type="file" name="wxr_file" accept=".xml,text/xml,application/xml" required></div>
-<label class="chk"><input type="checkbox" name="download_media" value="1" checked> Download &amp; import referenced images into Media Library (rewrites URLs)</label>
-<button type="submit">Import WXR XML</button></form>%s</body></html>`,
-		banner, html.EscapeString(base), csrf, reportHTML)
+<label class="chk"><input type="checkbox" name="download_media" value="1" checked> %s</label>
+<button type="submit">%s</button></form>%s</body></html>`,
+		tr("native.import-wordpress.title", "WordPress WXR Importer"),
+		banner,
+		tr("native.import-wordpress.instructions", "Upload a WordPress export file (.xml). Posts, hierarchical pages (including parent/child paths and multilingual slugs), categories, tags, and referenced images will be imported and converted to Tiptap 3 JSON. Previously imported items are skipped automatically."),
+		html.EscapeString(base),
+		csrf,
+		tr("native.import-wordpress.download_media", "Download & import referenced images into Media Library (rewrites URLs)"),
+		tr("native.import-wordpress.submit", "Import WXR XML"),
+		reportHTML)
 }
 
 func (p *WordPressImportPlugin) handleImport(w http.ResponseWriter, r *http.Request) {

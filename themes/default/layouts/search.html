@@ -1,22 +1,22 @@
 {% extends "base.html" %}
-{% block title %}Search{% if query %}: {{ query }}{% endif %} - {{ site.name }}{% endblock %}
+{% block title %}{{ t('search.title') }}{% if query %}: {{ query }}{% endif %} - {{ site.name }}{% endblock %}
 {% block content %}
 <div class="container">
     <div class="content-area">
         {% include "../partials/breadcrumb.html" %}
         <h1 class="search-title">
-            {% if query %}Search results for "{{ query }}" ({{ total_items }}){% else %}Search{% endif %}
+            {% if query %}{{ t('search.results', 'query', query, 'count', total_items) }}{% else %}{{ t('search.title') }}{% endif %}
         </h1>
         <form class="search-form" action="{{ url('/search') }}" method="get">
-            <input type="search" name="q" value="{{ query }}" placeholder="Enter keywords...">
+            <input type="search" name="q" value="{{ query }}" placeholder="{{ t('search.placeholder') }}">
             {% if search_type and search_type != "all" %}<input type="hidden" name="type" value="{{ search_type }}">{% endif %}
-            <button type="submit">Search</button>
+            <button type="submit">{{ t('search.title') }}</button>
         </form>
         {% if query %}
-        <nav class="search-type-tabs" aria-label="Filter search results">
-            <a href="{{ url('/search?q=' + query_escaped) }}" class="search-type-tab{% if not search_type or search_type == 'all' %} is-active{% endif %}">All</a>
-            <a href="{{ url('/search?q=' + query_escaped + '&type=post') }}" class="search-type-tab{% if search_type == 'post' %} is-active{% endif %}">Posts</a>
-            <a href="{{ url('/search?q=' + query_escaped + '&type=page') }}" class="search-type-tab{% if search_type == 'page' %} is-active{% endif %}">Pages</a>
+        <nav class="search-type-tabs" aria-label="{{ t('search.filters') }}">
+            <a href="{{ url('/search?q=' + query_escaped) }}" class="search-type-tab{% if not search_type or search_type == 'all' %} is-active{% endif %}">{{ t('search.all') }}</a>
+            <a href="{{ url('/search?q=' + query_escaped + '&type=post') }}" class="search-type-tab{% if search_type == 'post' %} is-active{% endif %}">{{ t('search.posts') }}</a>
+            <a href="{{ url('/search?q=' + query_escaped + '&type=page') }}" class="search-type-tab{% if search_type == 'page' %} is-active{% endif %}">{{ t('search.pages') }}</a>
         </nav>
         {% endif %}
         {% if posts %}
@@ -24,7 +24,7 @@
                 {% for post in posts %}
                 <article class="search-result">
                     <h2>
-                        {% if post.post_type == "page" %}<span class="search-result-badge">Page</span>{% endif %}
+                        {% if post.post_type == "page" %}<span class="search-result-badge">{{ t('search.page') }}</span>{% endif %}
                         <a href="{{ post.url }}">{{ post.title }}</a>
                     </h2>
                     {% if post.excerpt %}<p>{{ post.excerpt }}</p>{% elif post.body_text %}<p>{{ post.body_text|excerpt:160 }}</p>{% endif %}
@@ -33,7 +33,7 @@
             </div>
             {% include "../partials/pagination.html" %}
         {% elif query %}
-            <p class="no-results">No results matching "{{ query }}" were found.</p>
+            <p class="no-results">{{ t('search.no_results', 'query', query) }}</p>
         {% endif %}
     </div>
 </div>

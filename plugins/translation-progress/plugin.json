@@ -1,0 +1,8 @@
+{
+  "slug": "translation-progress",
+  "name": "Translation Progress",
+  "version": "1.0.0",
+  "description": "Shows the last observed publication status for each language in a translation group.",
+  "author": "TypeDock",
+  "entry": "plugin.js"
+}

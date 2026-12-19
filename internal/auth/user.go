@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"context"
 	"database/sql"
 	"strings"
 )
@@ -23,6 +24,7 @@ type User struct {
 	WebsiteURL       string
 	SocialLinks      string
 	Role             string
+	AdminLocale      string
 	Kind             string // "human" | "service"
 	AvatarPath       string
 	TwoFactorEnabled bool
@@ -69,7 +71,7 @@ func scanUser(scanner interface{ Scan(dest ...any) error }) (*User, error) {
 		&displayName, &slug, &bio, &avatarMediaID,
 		&websiteURL, &socialLinks, &u.Role, &kind, &avatarPath,
 		&twoFA, &u.LoginAttempts, &lockedUntil, &lastLoginAt,
-		&u.CreatedAt, &u.UpdatedAt,
+		&u.CreatedAt, &u.UpdatedAt, &u.AdminLocale,
 	)
 	if err != nil {
 		return nil, err
@@ -96,5 +98,11 @@ const userSelectColumns = `
 	display_name, slug, bio, avatar_media_id,
 	website_url, social_links, role, kind, avatar_path,
 	two_factor_enabled, login_attempts, locked_until, last_login_at,
-	created_at, updated_at
+	created_at, updated_at, admin_locale
 `
+
+// SetAdminLocale stores a display-language preference for this account.
+func (s *Service) SetAdminLocale(ctx context.Context, userID, locale string) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE users SET admin_locale = ? WHERE id = ?`, locale, userID)
+	return err
+}

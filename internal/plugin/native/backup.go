@@ -202,6 +202,7 @@ func addFileToZip(zw *zip.Writer, srcPath, zipName string) error {
 }
 
 func (p *BackupPlugin) handleIndex(w http.ResponseWriter, r *http.Request) {
+	tr := adminLabel(r)
 	list, _ := p.ListBackups()
 	base := core.URL(r.Context(), "/admin/plugins/backup/_frame")
 	csrf := html.EscapeString(auth.CSRFToken(r.Context()))
@@ -212,19 +213,19 @@ func (p *BackupPlugin) handleIndex(w http.ResponseWriter, r *http.Request) {
 	for _, b := range list {
 		rows.WriteString(fmt.Sprintf(
 			`<tr><td><code>%s</code></td><td>%.1f KB</td><td>%s</td><td>%s</td><td>`+
-				`<a class="btn" href="%s/download?id=%s">Download</a> `+
+				`<a class="btn" href="%s/download?id=%s">%s</a> `+
 				`<form method="post" action="%s/delete" style="display:inline;margin:0">`+
 				`<input type="hidden" name="_csrf_token" value="%s">`+
 				`<input type="hidden" name="id" value="%s">`+
-				`<button type="submit" class="del">Delete</button></form></td></tr>`,
+				`<button type="submit" class="del">%s</button></form></td></tr>`,
 			html.EscapeString(b.Filename), float64(b.SizeBytes)/1024.0,
 			html.EscapeString(b.Note), html.EscapeString(b.CreatedAt),
-			html.EscapeString(base), html.EscapeString(b.ID),
-			html.EscapeString(base), csrf, html.EscapeString(b.ID),
+			html.EscapeString(base), html.EscapeString(b.ID), tr("native.backup.download", "Download"),
+			html.EscapeString(base), csrf, html.EscapeString(b.ID), tr("native.backup.delete", "Delete"),
 		))
 	}
 	if len(list) == 0 {
-		rows.WriteString(`<tr><td colspan="5" style="color:#64748b">No backups yet.</td></tr>`)
+		rows.WriteString(`<tr><td colspan="5" style="color:#64748b">` + tr("native.backup.empty", "No backups yet.") + `</td></tr>`)
 	}
 
 	banner := ""
@@ -243,13 +244,25 @@ button.del{background:#ef4444;padding:5px 10px;font-size:12px}
 table{width:100%%;border-collapse:collapse;font-size:13px;margin-top:20px}th,td{padding:9px 10px;border-bottom:1px solid #e2e8f0;text-align:left}
 .ok{background:#dcfce7;color:#166534;padding:9px 12px;border-radius:6px;margin-bottom:14px;font-size:13px}
 .err{background:#fee2e2;color:#991b1b;padding:9px 12px;border-radius:6px;margin-bottom:14px;font-size:13px}
-</style></head><body><h2>Site Backups</h2>%s
+</style></head><body><h2>%s</h2>%s
 <form method="post" action="%s/create" style="display:flex;gap:8px;align-items:center">
 <input type="hidden" name="_csrf_token" value="%s">
-<input type="text" name="note" placeholder="Optional note (e.g. before upgrade)">
-<button type="submit">Create Full Backup (.zip)</button></form>
-<table><thead><tr><th>Archive</th><th>Size</th><th>Note</th><th>Created</th><th>Actions</th></tr></thead><tbody>%s</tbody></table>
-</body></html>`, banner, html.EscapeString(base), csrf, rows.String())
+<input type="text" name="note" placeholder="%s">
+<button type="submit">%s</button></form>
+<table><thead><tr><th>%s</th><th>%s</th><th>%s</th><th>%s</th><th>%s</th></tr></thead><tbody>%s</tbody></table>
+</body></html>`,
+		tr("native.backup.title", "Site Backups"),
+		banner,
+		html.EscapeString(base),
+		csrf,
+		tr("native.backup.note_hint", "Optional note (e.g. before upgrade)"),
+		tr("native.backup.create", "Create Full Backup (.zip)"),
+		tr("native.backup.archive", "Archive"),
+		tr("native.backup.size", "Size"),
+		tr("native.backup.note", "Note"),
+		tr("native.backup.created", "Created"),
+		tr("native.backup.actions", "Actions"),
+		rows.String())
 }
 
 func (p *BackupPlugin) handleCreate(w http.ResponseWriter, r *http.Request) {

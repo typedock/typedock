@@ -5,7 +5,7 @@
         {% for post in posts %}
         <article class="related-post-card">
             {% if post.thumbnail %}
-                <a class="related-post-thumb" href="{{ post.url }}" aria-label="Read {{ post.title }}">
+                <a class="related-post-thumb" href="{{ post.url }}" aria-label="{{ t('article.read_title', 'title', post.title) }}">
                     <img src="{{ post.thumbnail }}" alt="{{ post.title }}" loading="lazy">
                 </a>
             {% endif %}

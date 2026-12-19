@@ -74,6 +74,13 @@ func (e *Engine) Apply(doc *Document, baseDir string, dryRun bool) (*Result, err
 		Changes:    []ChangeRecord{},
 	}
 
+	if doc.Site != nil && doc.Site.Language != nil && e.Site != nil &&
+		strings.TrimSpace(*doc.Site.Language) != e.Site.Info().Language {
+		message := "the default public language can only be selected during setup"
+		res.add(ChangeRecord{Action: ActionError, Resource: "site", Key: "language", Error: message})
+		return res, errors.New(message)
+	}
+
 	// Track planned slug -> ID maps so dry-run validates cross-resource references
 	// (e.g., pages -> home_page_slug, pages/posts/categories -> menus, taxonomies -> posts) even on an empty DB.
 	plannedCats := map[string]string{}
@@ -140,7 +147,6 @@ func (e *Engine) reconcileSite(spec *SiteSpec, dryRun bool, res *Result) {
 
 	checkStr("name", "site.name", info.Name, spec.Name)
 	checkStr("description", "site.description", info.Description, spec.Description)
-	checkStr("language", "site.language", info.Language, spec.Language)
 	checkStr("admin_locale", "site.admin_locale", info.AdminLocale, spec.AdminLocale)
 	checkStr("timezone", "site.timezone", info.Timezone, spec.Timezone)
 	if spec.HomeMode != nil {
@@ -292,7 +298,7 @@ func (e *Engine) reconcileSiteHomePage(rawSlug string, dryRun bool, plannedPages
 
 	targetID, ok := plannedPages[slug]
 	if !ok && e.Posts != nil {
-		p, err := e.Posts.GetBySlug(slug, "page", false)
+		p, err := e.Posts.GetBySlugInLocale(e.Site.Info().Language, slug, "page", false)
 		if err != nil {
 			res.add(ChangeRecord{Action: ActionError, Resource: "site.home_page", Key: slug, Error: err.Error()})
 			return
@@ -565,7 +571,7 @@ func (e *Engine) reconcileTaxonomies(spec *TaxonomiesSpec, dryRun bool, plannedC
 	}
 
 	// Pre-populate existing categories & tags into planned maps for downstream post/menu references.
-	existingCats, err := e.Categories.List()
+	existingCats, err := e.Categories.ListInLocale(e.Site.Info().Language)
 	if err != nil {
 		res.add(ChangeRecord{Action: ActionError, Resource: "category", Key: "*", Error: err.Error()})
 		return
@@ -688,7 +694,7 @@ func (e *Engine) reconcileTaxonomies(spec *TaxonomiesSpec, dryRun bool, plannedC
 		}
 	}
 
-	existingTags, err := e.Tags.List()
+	existingTags, err := e.Tags.ListInLocale(e.Site.Info().Language)
 	if err != nil {
 		res.add(ChangeRecord{Action: ActionError, Resource: "tag", Key: "*", Error: err.Error()})
 		return
@@ -781,23 +787,25 @@ func (e *Engine) reconcileContent(
 		return
 	}
 
+	locale := e.Site.Info().Language
+
 	// Ensure category/tag maps are seeded if taxonomies section wasn't present in this apply.
 	if len(plannedCats) == 0 && e.Categories != nil {
-		if cats, err := e.Categories.List(); err == nil {
+		if cats, err := e.Categories.ListInLocale(locale); err == nil {
 			for _, c := range cats {
 				plannedCats[c.Slug] = c.ID
 			}
 		}
 	}
 	if len(plannedTags) == 0 && e.Tags != nil {
-		if tags, err := e.Tags.List(); err == nil {
+		if tags, err := e.Tags.ListInLocale(locale); err == nil {
 			for _, t := range tags {
 				plannedTags[t.Slug] = t.ID
 			}
 		}
 	}
 
-	existingList, err := e.Posts.ListAll(content.PostFilter{PostType: postType})
+	existingList, err := e.Posts.ListAll(content.PostFilter{Locale: locale, PostType: postType})
 	if err != nil {
 		res.add(ChangeRecord{Action: ActionError, Resource: postType, Key: "*", Error: err.Error()})
 		return
@@ -948,6 +956,11 @@ func (e *Engine) reconcileContent(
 		existing, err := e.Posts.GetByExternalID(extSource, extID)
 		if err != nil {
 			res.add(ChangeRecord{Action: ActionError, Resource: postType, Key: extID, Error: err.Error()})
+			collectionErrors = true
+			continue
+		}
+		if existing != nil && existing.Locale != locale {
+			res.add(ChangeRecord{Action: ActionError, Resource: postType, Key: extID, Error: fmt.Sprintf("external_id %q belongs to another language", extID)})
 			collectionErrors = true
 			continue
 		}

@@ -28,6 +28,10 @@ type SiteService struct {
 	cacheGen   uint64
 	cacheValid bool
 	loadedAt   time.Time
+
+	publicLocales    []PublicLocale
+	publicLocalesGen uint64
+	publicLocalesAt  time.Time
 }
 
 func NewSiteService(database *db.DB) *SiteService {
@@ -42,6 +46,7 @@ func (s *SiteService) InvalidateCache() {
 	s.mu.Lock()
 	s.cacheValid = false
 	s.rawCache = nil
+	s.publicLocales = nil
 	s.mu.Unlock()
 }
 
@@ -246,6 +251,9 @@ func (s *SiteService) SetContext(ctx context.Context, key string, value any, gro
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if err := s.validatePublicRouting([]Option{{Key: key, Value: value}}); err != nil {
+		return err
+	}
 	raw, err := json.Marshal(value)
 	if err != nil {
 		return err
@@ -269,6 +277,9 @@ type Option struct {
 func (s *SiteService) SetMany(group string, opts []Option) (err error) {
 	if len(opts) == 0 {
 		return nil
+	}
+	if err := s.validatePublicRouting(opts); err != nil {
+		return err
 	}
 	tx, err := s.db.Begin()
 	if err != nil {

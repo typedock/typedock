@@ -22,6 +22,7 @@ import (
 	"github.com/typedock/typedock/internal/core"
 	"github.com/typedock/typedock/internal/db"
 	"github.com/typedock/typedock/internal/external"
+	"github.com/typedock/typedock/internal/i18n"
 	"github.com/typedock/typedock/internal/mail"
 	"github.com/typedock/typedock/internal/media"
 	"github.com/typedock/typedock/internal/queue"
@@ -639,14 +640,18 @@ func (m *Manager) callCapabilityContext(ctx context.Context, callerSlug, capabil
 		return nil, err
 	}
 	ctx = withActivePlugin(ctx, callerSlug)
+	capability = strings.TrimSpace(capability)
 	m.mu.RLock()
-	entry, ok := m.capabilities[strings.TrimSpace(capability)]
+	entry, ok := m.capabilities[capability]
 	m.mu.RUnlock()
 	if !ok || entry.fn == nil {
 		return nil, fmt.Errorf("capability %q is not registered", capability)
 	}
 	if entry.pluginSlug != "" && isPluginActiveInContext(ctx, entry.pluginSlug) {
 		return nil, fmt.Errorf("plugin %q cannot be re-entrantly invoked for capability %q", entry.pluginSlug, capability)
+	}
+	if capability == translatorCapability {
+		return callTranslator(ctx, entry.fn, payload)
 	}
 	if payload == nil {
 		payload = map[string]any{}
@@ -770,8 +775,20 @@ func (m *Manager) RedirectMiddleware() func(http.Handler) http.Handler {
 				copy(resolvers, m.redirects)
 				m.mu.RUnlock()
 
+				publicRequest := r
+				if locale := i18n.Locale(r.Context()); locale != "" && m.Site != nil {
+					defaultLocale := m.Site.Info().Language
+					if locale != defaultLocale {
+						publicRequest = r.Clone(r.Context())
+						publicRequest.URL.Path = content.LocalizedPath(r.URL.Path, locale, defaultLocale)
+						if r.URL.RawPath != "" {
+							publicRequest.URL.RawPath = content.LocalizedPath(r.URL.RawPath, locale, defaultLocale)
+						}
+					}
+				}
+
 				for _, res := range resolvers {
-					if match := res.fn(r.URL.Path, r); match != nil && match.Target != "" {
+					if match := res.fn(publicRequest.URL.Path, publicRequest); match != nil && match.Target != "" {
 						target := match.Target
 						if strings.HasPrefix(target, "/") {
 							target = core.URL(r.Context(), target)

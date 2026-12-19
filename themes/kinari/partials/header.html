@@ -6,11 +6,11 @@
         {% endif %}
     </div>
 
-    <button type="button" class="menu-toggle" aria-expanded="false" aria-controls="primary-navigation" aria-label="Toggle navigation">
+    <button type="button" class="menu-toggle" aria-expanded="false" aria-controls="primary-navigation" aria-label="{{ t('nav.toggle') }}">
         <span class="menu-toggle-bars" aria-hidden="true"></span>
     </button>
 
-    <nav id="primary-navigation" class="site-nav" aria-label="Primary">
+    <nav id="primary-navigation" class="site-nav" aria-label="{{ t('nav.primary') }}">
         <ul class="menu-list">
             {% for item in menu("header") %}
                 <li class="menu-item {% if item.children %}has-children{% endif %}">
@@ -29,5 +29,6 @@
 
     <div class="site-header-actions">
         {{ slot("header_right") }}
+        {{ component("language_switcher") }}
     </div>
 </div>

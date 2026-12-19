@@ -108,6 +108,20 @@
                     <a href="{% if current_user.Role == 'admin' %}{{ url('/admin/users') }}#two-factor{% else %}{{ url('/admin/settings/security') }}{% endif %}" style="font-size:11px;color:#93c5fd;text-decoration:underline">{{ t('users.2fa_setup') }}</a>
                     {% endif %}
                 </div>
+                <details style="margin-top:8px">
+                    <summary>{{ t('settings.general.admin_locale') }}</summary>
+                    <form method="post" action="{{ url('/admin/locale') }}">
+                        <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
+                        <input type="hidden" name="redirect" value="{{ current_uri }}">
+                        <select name="locale" aria-label="{{ t('settings.general.admin_locale') }}">
+                            <option value="auto" {% if preferred_admin_locale == '' or preferred_admin_locale == 'auto' %}selected{% endif %}>{{ t('settings.general.admin_locale_auto') }}</option>
+                            {% for locale in supported_admin_locales %}
+                            <option value="{{ locale.Code }}" {% if preferred_admin_locale == locale.Code %}selected{% endif %}>{{ locale.Label }}</option>
+                            {% endfor %}
+                        </select>
+                        <button type="submit" class="btn btn-sm">{{ t('users.save') }}</button>
+                    </form>
+                </details>
                 <form method="post" action="{{ url('/admin/logout') }}" style="display:block;margin-top:4px">
                     <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
                     <button type="submit" class="logout-link" style="background:none;border:none;padding:0;cursor:pointer">{{ t('nav.logout') }}</button>
