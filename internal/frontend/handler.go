@@ -469,7 +469,15 @@ func (h *Handler) renderPostMarkdown(w http.ResponseWriter, r *http.Request, pos
 	}
 	w.Header().Set("Content-Type", "text/markdown; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
-	if _, err := w.Write([]byte(content.RenderPostMarkdownWithOptions(post, allowGated))); err != nil {
+	var renderComponent content.ComponentMarkdownFunc
+	if h.Components != nil {
+		rc := h.newRenderContext(r, post.PostType, post, nil)
+		rc.AllowGated = allowGated
+		renderComponent = func(compType string, params map[string]any) (string, error) {
+			return h.Components.RenderMarkdown(compType, params, rc)
+		}
+	}
+	if _, err := w.Write([]byte(content.RenderPostMarkdownWithOptions(post, allowGated, renderComponent))); err != nil {
 		slog.Debug("write post markdown failed", "err", err)
 	}
 }

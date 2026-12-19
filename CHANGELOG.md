@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+- **Component Markdown Representations**: Added `RenderMarkdown` support to component definitions and a `markdown` callback in `ctx.registerComponent` / `ctx.registerBlock` metadata so plugin-provided component blocks appear in public Markdown (`.md`) exports. Bundled `advanced-blocks` (`faq_item`, `callout`, `cta_button`, `speech_bubble`) now provide Markdown output (`plugins/advanced-blocks` bumped to `1.2.0`), while reader-gated components remain truncated for unauthorized requests.
+
 ## [0.6.0] - 2026-12-17
 
 ### Added

@@ -6,6 +6,10 @@ import (
 	"strings"
 )
 
+// ComponentMarkdownFunc renders a componentBlock as public Markdown.
+// Returning an empty string omits the block from the Markdown output.
+type ComponentMarkdownFunc func(componentType string, params map[string]any) (string, error)
+
 // RenderPostMarkdown generates a clean public Markdown representation (stopping at reader_gate)
 // with YAML frontmatter for TypeDock's /{postsSlug}/{slug}.md endpoint.
 func RenderPostMarkdown(post *Post) string {
@@ -13,8 +17,9 @@ func RenderPostMarkdown(post *Post) string {
 }
 
 // RenderPostMarkdownWithOptions generates Markdown with YAML frontmatter; when allowGated is false,
-// content after reader_gate is omitted.
-func RenderPostMarkdownWithOptions(post *Post, allowGated bool) string {
+// content after reader_gate is omitted. An optional component renderer converts custom
+// componentBlock nodes (such as plugin blocks) to Markdown.
+func RenderPostMarkdownWithOptions(post *Post, allowGated bool, renderComponent ...ComponentMarkdownFunc) string {
 	var b strings.Builder
 	b.WriteString("---\n")
 	b.WriteString("title: " + yamlQuote(post.Title) + "\n")
@@ -47,7 +52,7 @@ func RenderPostMarkdownWithOptions(post *Post, allowGated bool) string {
 	b.WriteString("---\n\n")
 	b.WriteString("# " + post.Title + "\n\n")
 
-	bodyMD := TiptapToMarkdownWithOptions(post.Body, allowGated)
+	bodyMD := TiptapToMarkdownWithOptions(post.Body, allowGated, renderComponent...)
 	if bodyMD == "" && post.BodyMarkdown != "" && (allowGated || !HasReaderGate(post.Body)) {
 		bodyMD = post.BodyMarkdown
 	}
@@ -62,8 +67,9 @@ func TiptapToMarkdown(raw string) string {
 }
 
 // TiptapToMarkdownWithOptions converts a Tiptap JSON document into Markdown.
-// When allowGated is false, output stops at the first reader_gate block.
-func TiptapToMarkdownWithOptions(raw string, allowGated bool) string {
+// When allowGated is false, output stops at the first reader_gate block. An optional
+// component renderer converts custom componentBlock nodes to Markdown.
+func TiptapToMarkdownWithOptions(raw string, allowGated bool, renderComponent ...ComponentMarkdownFunc) string {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
 		return ""
@@ -75,10 +81,14 @@ func TiptapToMarkdownWithOptions(raw string, allowGated bool) string {
 	if strVal(doc["type"]) != "doc" {
 		return ""
 	}
-	return strings.TrimSpace(renderMDNodes(sliceVal(doc["content"]), "", allowGated))
+	var compFn ComponentMarkdownFunc
+	if len(renderComponent) > 0 {
+		compFn = renderComponent[0]
+	}
+	return strings.TrimSpace(renderMDNodes(sliceVal(doc["content"]), "", allowGated, compFn))
 }
 
-func renderMDNodes(nodes []any, indent string, allowGated bool) string {
+func renderMDNodes(nodes []any, indent string, allowGated bool, renderComponent ComponentMarkdownFunc) string {
 	var blocks []string
 	for _, n := range nodes {
 		m, ok := n.(map[string]any)
@@ -91,14 +101,14 @@ func renderMDNodes(nodes []any, indent string, allowGated bool) string {
 			}
 			continue
 		}
-		if s := renderMDNode(m, indent, allowGated); s != "" {
+		if s := renderMDNode(m, indent, allowGated, renderComponent); s != "" {
 			blocks = append(blocks, s)
 		}
 	}
 	return strings.Join(blocks, "\n\n")
 }
 
-func renderMDNode(node map[string]any, indent string, allowGated bool) string {
+func renderMDNode(node map[string]any, indent string, allowGated bool, renderComponent ComponentMarkdownFunc) string {
 	switch strVal(node["type"]) {
 	case "heading":
 		level := intVal(mapVal(node["attrs"])["level"], 2)
@@ -112,7 +122,7 @@ func renderMDNode(node map[string]any, indent string, allowGated bool) string {
 		var lines []string
 		for _, item := range sliceVal(node["content"]) {
 			if im, ok := item.(map[string]any); ok {
-				lines = append(lines, indent+"- "+strings.TrimSpace(renderMDNodes(sliceVal(im["content"]), indent+"  ", allowGated)))
+				lines = append(lines, indent+"- "+strings.TrimSpace(renderMDNodes(sliceVal(im["content"]), indent+"  ", allowGated, renderComponent)))
 			}
 		}
 		return strings.Join(lines, "\n")
@@ -120,12 +130,12 @@ func renderMDNode(node map[string]any, indent string, allowGated bool) string {
 		var lines []string
 		for i, item := range sliceVal(node["content"]) {
 			if im, ok := item.(map[string]any); ok {
-				lines = append(lines, fmt.Sprintf("%s%d. %s", indent, i+1, strings.TrimSpace(renderMDNodes(sliceVal(im["content"]), indent+"   ", allowGated))))
+				lines = append(lines, fmt.Sprintf("%s%d. %s", indent, i+1, strings.TrimSpace(renderMDNodes(sliceVal(im["content"]), indent+"   ", allowGated, renderComponent))))
 			}
 		}
 		return strings.Join(lines, "\n")
 	case "blockquote":
-		inner := renderMDNodes(sliceVal(node["content"]), "", allowGated)
+		inner := renderMDNodes(sliceVal(node["content"]), "", allowGated, renderComponent)
 		var lines []string
 		for _, line := range strings.Split(inner, "\n") {
 			lines = append(lines, "> "+line)
@@ -159,13 +169,27 @@ func renderMDNode(node map[string]any, indent string, allowGated bool) string {
 		}
 		return fmt.Sprintf("<%s>", u)
 	case "table":
-		return renderMDTable(node, allowGated)
+		return renderMDTable(node, allowGated, renderComponent)
+	case "componentBlock":
+		if renderComponent == nil {
+			return ""
+		}
+		attrs := mapVal(node["attrs"])
+		compType := strings.TrimSpace(strVal(attrs["component"]))
+		if compType == "" {
+			return ""
+		}
+		out, err := renderComponent(compType, mapVal(attrs["params"]))
+		if err != nil {
+			return ""
+		}
+		return strings.TrimSpace(out)
 	default:
-		return renderMDNodes(sliceVal(node["content"]), indent, allowGated)
+		return renderMDNodes(sliceVal(node["content"]), indent, allowGated, renderComponent)
 	}
 }
 
-func renderMDTable(node map[string]any, allowGated bool) string {
+func renderMDTable(node map[string]any, allowGated bool, renderComponent ComponentMarkdownFunc) string {
 	rows := sliceVal(node["content"])
 	if len(rows) == 0 {
 		return ""
@@ -180,7 +204,7 @@ func renderMDTable(node map[string]any, allowGated bool) string {
 		var cells []string
 		for _, c := range sliceVal(rm["content"]) {
 			if cm, ok := c.(map[string]any); ok {
-				txt := strings.TrimSpace(renderMDNodes(sliceVal(cm["content"]), "", allowGated))
+				txt := strings.TrimSpace(renderMDNodes(sliceVal(cm["content"]), "", allowGated, renderComponent))
 				txt = strings.ReplaceAll(txt, "\n\n", "<br>")
 				txt = strings.ReplaceAll(txt, "  \n", "<br>")
 				txt = strings.ReplaceAll(txt, "\n", " ")

@@ -367,6 +367,48 @@ func TestKnowledgeBaseDocsTemplatesFAQAndPageSearchE2E(t *testing.T) {
 		t.Errorf("expected /search?q=Guide&type=post to return only posts")
 	}
 
+	// 9b. Public Markdown export includes advanced-blocks component content (e.g. FAQ items)
+	faqPostBody, _ := json.Marshal(map[string]any{
+		"type": "doc",
+		"content": []any{
+			map[string]any{"type": "paragraph", "content": []any{map[string]any{"type": "text", "text": "Intro paragraph."}}},
+			map[string]any{
+				"type": "componentBlock",
+				"attrs": map[string]any{
+					"component": "faq_item",
+					"params": map[string]any{
+						"question": "Does Markdown include FAQ?",
+						"answer":   "Yes, with **bold** and [links](/sub/docs).",
+					},
+				},
+			},
+		},
+	})
+	if _, err := postSvc.Create(content.PostInput{
+		PostType: "post",
+		Status:   "published",
+		Title:    "FAQ Markdown Post",
+		Slug:     "faq-markdown",
+		Body:     string(faqPostBody),
+	}); err != nil {
+		t.Fatalf("create FAQ markdown post: %v", err)
+	}
+	resp, err = client.Get(base + "/posts/faq-markdown.md")
+	if err != nil || resp.StatusCode != 200 {
+		t.Fatalf("GET /sub/posts/faq-markdown.md: %v %d", err, resp.StatusCode)
+	}
+	faqMDBytes, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	faqMD := string(faqMDBytes)
+	for _, want := range []string{
+		"### Does Markdown include FAQ?",
+		"Yes, with **bold** and [links](/sub/docs).",
+	} {
+		if !strings.Contains(faqMD, want) {
+			t.Errorf("GET /sub/posts/faq-markdown.md missing %q:\n%s", want, faqMD)
+		}
+	}
+
 	// 10. Switch to kinari theme and verify page-docs.html renders cleanly
 	siteSvc := content.NewSiteService(database)
 	if err := siteSvc.Set("theme.active", "kinari", "theme"); err != nil {

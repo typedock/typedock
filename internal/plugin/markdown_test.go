@@ -150,4 +150,71 @@ func TestAdvancedBlocksFAQItem(t *testing.T) {
 	if pageRC.JSONLD[0]["@type"] != "FAQPage" || pageRC.JSONLD[1]["@type"] != "FAQPage" {
 		t.Fatalf("expected FAQPage @type in JSON-LD entries, got %#v", pageRC.JSONLD)
 	}
+
+	// Markdown representation of advanced blocks included in public Markdown export
+	mdRenderer := func(compType string, params map[string]any) (string, error) {
+		return renderer.RenderMarkdown(compType, params, archiveRC)
+	}
+	doc := `{"type":"doc","content":[
+		{"type":"paragraph","content":[{"type":"text","text":"Intro"}]},
+		{"type":"componentBlock","attrs":{"component":"faq_item","params":{"question":"Does TypeDock need CGO?","answer":"No, it builds with **CGO_ENABLED=0**."}}},
+		{"type":"componentBlock","attrs":{"component":"callout","params":{"title":"Note","body":"Read this."}}},
+		{"type":"componentBlock","attrs":{"component":"cta_button","params":{"label":"Docs","href":"https://example.com/docs"}}},
+		{"type":"componentBlock","attrs":{"component":"speech_bubble","params":{"speaker":"Support","text":"Hello!"}}}
+	]}`
+	md := content.TiptapToMarkdownWithOptions(doc, false, mdRenderer)
+	for _, want := range []string{
+		"### Does TypeDock need CGO?",
+		"No, it builds with **CGO_ENABLED=0**.",
+		"> **Note**",
+		"> Read this.",
+		"[Docs](https://example.com/docs)",
+		"> **Support:** Hello!",
+	} {
+		if !strings.Contains(md, want) {
+			t.Errorf("component Markdown missing %q in:\n%s", want, md)
+		}
+	}
+}
+
+func TestCustomComponentMetaMarkdownCallback(t *testing.T) {
+	mgr, cfg, _ := setupPluginTestEnv(t)
+	writeJSPlugin(t, cfg.PluginsDir, "markdown-block", `{
+		"slug": "markdown-block",
+		"name": "Markdown Block",
+		"version": "1.0.0",
+		"entry": "plugin.js"
+	}`, `
+function boot(ctx) {
+	ctx.registerBlock("md_blurb", "Markdown Blurb", function(params) {
+		return "<div>" + ctx.escapeHtml(params.text || "") + "</div>";
+	}, {
+		icon: "M",
+		markdown: function(params, renderCtx) {
+			return "## " + (params.title || renderCtx.post.title);
+		}
+	});
+}
+`)
+	if err := mgr.Enable("markdown-block"); err != nil {
+		t.Fatalf("Enable(markdown-block): %v", err)
+	}
+
+	renderer := component.NewRenderer(mgr.Components, nil, nil)
+	rc := &component.RenderContext{
+		Locale: "en",
+		Post:   &content.Post{ID: "p1", Title: "Post Title", Slug: "post", PostType: "post"},
+	}
+	got, err := renderer.RenderMarkdown("md_blurb", map[string]any{"title": "From Params"}, rc)
+	if err != nil || got != "## From Params" {
+		t.Fatalf("RenderMarkdown = %q, err=%v", got, err)
+	}
+	got, err = renderer.RenderMarkdown("md_blurb", map[string]any{}, rc)
+	if err != nil || got != "## Post Title" {
+		t.Fatalf("RenderMarkdown fallback = %q, err=%v", got, err)
+	}
+	missing, err := renderer.RenderMarkdown("unknown_component", nil, rc)
+	if err != nil || missing != "" {
+		t.Fatalf("unknown RenderMarkdown = %q, err=%v", missing, err)
+	}
 }

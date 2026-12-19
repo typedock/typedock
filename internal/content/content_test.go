@@ -72,6 +72,16 @@ func TestTiptapRendererAndMarkdown(t *testing.T) {
 	if !strings.Contains(md, "## こんにちは Go") || !strings.Contains(md, "```go") {
 		t.Errorf("TiptapToMarkdown unexpected:\n%s", md)
 	}
+
+	mdWithComponents := TiptapToMarkdownWithOptions(doc, false, func(compType string, params map[string]any) (string, error) {
+		if compType == "latest_posts" {
+			return "Latest: " + compType, nil
+		}
+		return "", nil
+	})
+	if !strings.Contains(mdWithComponents, "Latest: latest_posts") {
+		t.Errorf("TiptapToMarkdown component callback unexpected:\n%s", mdWithComponents)
+	}
 }
 
 func TestTiptapRendererTableAndMarkdown(t *testing.T) {

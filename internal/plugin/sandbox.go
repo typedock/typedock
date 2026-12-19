@@ -486,6 +486,52 @@ func (rt *JSRuntime) translator(locale string) i18n.Translator {
 	return rt.locales.Translator(dir, locale)
 }
 
+func (rt *JSRuntime) componentRenderContextArg(rc *component.RenderContext) map[string]any {
+	if rc == nil {
+		rc = &component.RenderContext{}
+	}
+	locale := rt.publicLocale(rc.Locale)
+	translate := rt.translator(locale)
+	ctxArg := map[string]any{
+		"locale": locale,
+		"t": func(key string, vars ...map[string]any) string {
+			return translate.Text(key, translationVars(vars))
+		},
+		"isFallback":   rc.FallbackFrom != "",
+		"fallbackFrom": rc.FallbackFrom,
+		"pageType":     rc.PageType,
+		"origin":       rc.Origin,
+		"basePath":     rc.BasePath,
+		"currentPath":  rc.CurrentPath,
+		"currentUrl":   rc.AbsoluteURL(rc.CurrentPath),
+		"query":        rc.Query,
+		"addJsonLd": func(node map[string]any) {
+			if len(node) == 0 {
+				return
+			}
+			raw, err := json.Marshal(node)
+			if err != nil || len(raw) > maxPluginJSONLDBytes {
+				return
+			}
+			var clean map[string]any
+			if json.Unmarshal(raw, &clean) == nil {
+				rc.AddJSONLD(clean)
+			}
+		},
+	}
+	if rc.Post != nil {
+		postPath := rc.PostPath(rc.Post)
+		ctxArg["post"] = map[string]any{
+			"id":      rc.Post.ID,
+			"title":   rc.Post.Title,
+			"slug":    rc.Post.Slug,
+			"excerpt": rc.Post.Excerpt,
+			"url":     rc.AbsoluteURL(postPath),
+		}
+	}
+	return ctxArg
+}
+
 func (rt *JSRuntime) buildContextObject() *goja.Object {
 	obj := rt.vm.NewObject()
 	slug := rt.manifest.Slug
@@ -916,49 +962,11 @@ func (rt *JSRuntime) buildContextObject() *goja.Object {
 			RenderDirect: func(rc *component.RenderContext, params map[string]any) (string, error) {
 				var htmlOut string
 				ctx := context.Background()
-				if rc.Request != nil {
+				if rc != nil && rc.Request != nil {
 					ctx = rc.Request.Context()
 				}
 				err := rt.withBudgetsContext(ctx, rt.timeout, rt.maxWall, func() error {
-					locale := rt.publicLocale(rc.Locale)
-					translate := rt.translator(locale)
-					ctxArg := map[string]any{
-						"locale": locale,
-						"t": func(key string, vars ...map[string]any) string {
-							return translate.Text(key, translationVars(vars))
-						},
-						"isFallback":   rc.FallbackFrom != "",
-						"fallbackFrom": rc.FallbackFrom,
-						"pageType":     rc.PageType,
-						"origin":       rc.Origin,
-						"basePath":     rc.BasePath,
-						"currentPath":  rc.CurrentPath,
-						"currentUrl":   rc.AbsoluteURL(rc.CurrentPath),
-						"query":        rc.Query,
-						"addJsonLd": func(node map[string]any) {
-							if rc == nil || len(node) == 0 {
-								return
-							}
-							raw, err := json.Marshal(node)
-							if err != nil || len(raw) > maxPluginJSONLDBytes {
-								return
-							}
-							var clean map[string]any
-							if json.Unmarshal(raw, &clean) == nil {
-								rc.AddJSONLD(clean)
-							}
-						},
-					}
-					if rc.Post != nil {
-						postPath := rc.PostPath(rc.Post)
-						ctxArg["post"] = map[string]any{
-							"id":      rc.Post.ID,
-							"title":   rc.Post.Title,
-							"slug":    rc.Post.Slug,
-							"excerpt": rc.Post.Excerpt,
-							"url":     rc.AbsoluteURL(postPath),
-						}
-					}
+					ctxArg := rt.componentRenderContextArg(rc)
 					val, callErr := fn(goja.Undefined(), rt.vm.ToValue(params), rt.vm.ToValue(ctxArg))
 					if callErr != nil {
 						return callErr
@@ -972,6 +980,39 @@ func (rt *JSRuntime) buildContextObject() *goja.Object {
 			},
 		}
 		if len(call.Arguments) >= 4 && !goja.IsUndefined(call.Arguments[3]) && !goja.IsNull(call.Arguments[3]) {
+			if metaObj := call.Arguments[3].ToObject(rt.vm); metaObj != nil {
+				markdownVal := metaObj.Get("markdown")
+				if markdownVal == nil {
+					markdownVal = metaObj.Get("renderMarkdown")
+				}
+				if markdownVal != nil && !goja.IsUndefined(markdownVal) && !goja.IsNull(markdownVal) {
+					if mdFn, ok := goja.AssertFunction(markdownVal); ok {
+						def.RenderMarkdown = func(rc *component.RenderContext, params map[string]any) (string, error) {
+							var mdOut string
+							ctx := context.Background()
+							if rc != nil && rc.Request != nil {
+								ctx = rc.Request.Context()
+							}
+							err := rt.withBudgetsContext(ctx, rt.timeout, rt.maxWall, func() error {
+								ctxArg := rt.componentRenderContextArg(rc)
+								val, callErr := mdFn(goja.Undefined(), rt.vm.ToValue(params), rt.vm.ToValue(ctxArg))
+								if callErr != nil {
+									return callErr
+								}
+								if val != nil && !goja.IsUndefined(val) && !goja.IsNull(val) {
+									mdOut = val.String()
+								}
+								return nil
+							})
+							return mdOut, err
+						}
+					} else if mdText, ok := markdownVal.Export().(string); ok && strings.TrimSpace(mdText) != "" {
+						def.RenderMarkdown = func(_ *component.RenderContext, _ map[string]any) (string, error) {
+							return mdText, nil
+						}
+					}
+				}
+			}
 			if meta, ok := call.Arguments[3].Export().(map[string]any); ok {
 				applyPluginComponentMeta(def, meta)
 			}

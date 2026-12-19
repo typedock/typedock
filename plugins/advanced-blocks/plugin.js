@@ -59,6 +59,43 @@ function boot(ctx) {
       '<a class="td-cta-btn" href="' + href + '"' + targetAttr + ' style="' + style + '">' + label + '</a></div>';
   }
 
+  function markdownQuote(text, prefix) {
+    return String(text || "").replace(/\r\n?/g, "\n").split("\n").map(function (line) {
+      return prefix + line;
+    }).join("\n");
+  }
+
+  function markdownSpeechBubble(params) {
+    var speaker = String((params && params.speaker) || "Author").replace(/\s+/g, " ").trim() || "Author";
+    var text = String((params && params.text) || "").replace(/\r\n?/g, "\n").trim();
+    if (!text) return "";
+    return "> **" + speaker + ":** " + text.replace(/\n/g, "\n> ");
+  }
+
+  function markdownCallout(params) {
+    var title = String((params && params.title) || "Note").replace(/\s+/g, " ").trim();
+    var body = String((params && (params.body || params.text)) || "").replace(/\r\n?/g, "\n").trim();
+    if (!title && !body) return "";
+    var lines = [];
+    if (title) lines.push("> **" + title + "**");
+    if (title && body) lines.push(">");
+    if (body) lines.push(markdownQuote(body, "> "));
+    return lines.join("\n");
+  }
+
+  function markdownCTAButton(params) {
+    var label = String((params && params.label) || "Learn more").replace(/\s+/g, " ").trim() || "Learn more";
+    var href = safeUrl((params && params.href) || (params && params.url) || "#");
+    return "[" + label.replace(/\]/g, "\\]") + "](" + href + ")";
+  }
+
+  function markdownFAQItem(params) {
+    var question = String((params && params.question) || "").replace(/\s+/g, " ").trim() || "Frequently asked question?";
+    var answer = String((params && params.answer) || "").replace(/\r\n?/g, "\n").trim();
+    var heading = "### " + question;
+    return answer ? heading + "\n\n" + answer : heading;
+  }
+
   function renderFAQItem(params, renderCtx) {
     var rawQuestion = String((params && params.question) || "").trim();
     var question = esc(rawQuestion || "Frequently asked question?");
@@ -94,6 +131,7 @@ function boot(ctx) {
     icon: "💬",
     description: "Dialogue bubble with speaker name and optional avatar.",
     placeable: ["block", "slot"],
+    markdown: markdownSpeechBubble,
     params: [
       { name: "speaker", label: "Speaker", type: "text", default: "Author" },
       { name: "text", label: "Message", type: "text", default: "Hello! Write dialogue text here." },
@@ -115,6 +153,7 @@ function boot(ctx) {
     icon: "💡",
     description: "Highlighted info, tip, warning, or danger callout box.",
     placeable: ["block", "slot"],
+    markdown: markdownCallout,
     params: [
       {
         name: "variant",
@@ -137,6 +176,7 @@ function boot(ctx) {
     icon: "🔘",
     description: "Styled call-to-action button link.",
     placeable: ["block", "slot"],
+    markdown: markdownCTAButton,
     params: [
       { name: "label", label: "Button Label", type: "text", default: "Learn more" },
       { name: "href", label: "Link URL", type: "text", default: "https://example.com", hint: "Supports https://, http://, /path, or #anchor" },
@@ -179,6 +219,7 @@ function boot(ctx) {
     icon: "❓",
     description: "Collapsible FAQ item using standard HTML details/summary with Markdown answers and optional FAQPage JSON-LD.",
     placeable: ["block", "slot"],
+    markdown: markdownFAQItem,
     params: [
       { name: "question", label: "Question", type: "text", default: "Frequently asked question?" },
       {
@@ -225,7 +266,7 @@ function boot(ctx) {
       '<div class="guide"><strong>How to use in Posts &amp; Pages:</strong><br>' +
       '1. Open any Post or Page editor and type <code>/</code> on an empty line.<br>' +
       '2. Under <strong>Components</strong>, select <strong>💬 Speech Bubble</strong>, <strong>💡 Callout Box</strong>, <strong>🔘 CTA Button</strong>, or <strong>❓ FAQ Accordion</strong>.<br>' +
-      '3. Click the <strong>⚙</strong> button on the inserted block to customize its text, Markdown, style, and links.</div>' +
+      '3. Click the <strong>⚙</strong> button on the inserted block to customize its text, Markdown, style, and links. All blocks also appear in the public <code>.md</code> export.</div>' +
       '<h3>Live Previews</h3>' +
       '<div class="card"><strong>💬 Speech Bubble</strong> (<code>speech_bubble</code>)' + previewSpeech +
       '<div class="meta">Params: <code>speaker</code>, <code>text</code>, <code>side</code>, <code>avatar</code></div></div>' +

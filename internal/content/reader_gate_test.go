@@ -51,6 +51,21 @@ func TestReaderGateFailSafeDefaults(t *testing.T) {
 		t.Fatalf("expected protected text when allowGated=true: %q", allMD)
 	}
 
+	// Component markdown renderers must not be invoked for blocks after an unauthorized reader_gate.
+	called := map[string]bool{}
+	componentDoc := `{"type":"doc","content":[
+		{"type":"paragraph","content":[{"type":"text","text":"Public"}]},
+		{"type":"componentBlock","attrs":{"component":"reader_gate","params":{}}},
+		{"type":"componentBlock","attrs":{"component":"secret_block","params":{}}}
+	]}`
+	md := TiptapToMarkdownWithOptions(componentDoc, false, func(compType string, _ map[string]any) (string, error) {
+		called[compType] = true
+		return "SECRET_COMPONENT_MD", nil
+	})
+	if strings.Contains(md, "SECRET_COMPONENT_MD") || called["secret_block"] {
+		t.Fatalf("protected component leaked into Markdown: %q", md)
+	}
+
 	// TiptapRenderer default (AllowGated=false) renders gate CTA and drops protected body
 	rBlocked := NewTiptapRenderer(func(compType string, params map[string]any) (string, error) {
 		if compType == ReaderGateComponentType {

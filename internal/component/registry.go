@@ -185,6 +185,7 @@ type Definition struct {
 	Provider           Provider
 	RenderDirect       func(ctx *RenderContext, params map[string]any) (string, error) // optional override for JS plugins
 	FallbackRender     func(ctx *RenderContext, data map[string]any) (string, error)   // optional built-in HTML renderer used when Template is absent or Exec is nil
+	RenderMarkdown     func(ctx *RenderContext, params map[string]any) (string, error) // optional public Markdown representation for componentBlock export
 }
 
 // EditorSchema returns the metadata object expected by window.typedockComponentDefs[type] in editor.bundle.js.
@@ -334,6 +335,25 @@ func (r *Renderer) Render(compType string, params map[string]any, ctx *RenderCon
 		return "", fmt.Errorf("template executor not configured")
 	}
 	return r.Exec.RenderComponent(def.Template, data)
+}
+
+// RenderMarkdown renders a component as public Markdown using its registered Markdown renderer.
+// Unknown components or components without a Markdown representation return an empty string.
+func (r *Renderer) RenderMarkdown(compType string, params map[string]any, ctx *RenderContext) (string, error) {
+	if r == nil || r.Registry == nil {
+		return "", nil
+	}
+	def := r.Registry.Get(compType)
+	if def == nil || def.RenderMarkdown == nil {
+		return "", nil
+	}
+	if ctx == nil {
+		ctx = &RenderContext{PostsArchiveSlug: "posts"}
+	}
+	if params == nil {
+		params = map[string]any{}
+	}
+	return def.RenderMarkdown(ctx, params)
 }
 
 // RenderSlot renders all matching placements in slotName concatenated together.
