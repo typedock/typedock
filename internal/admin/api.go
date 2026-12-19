@@ -2,6 +2,7 @@ package admin
 
 import (
 	"encoding/json"
+	"errors"
 	"html"
 	"io"
 	"net/http"
@@ -123,8 +124,13 @@ func (h *Handler) handleAPIAutosave(w http.ResponseWriter, r *http.Request) {
 	if payload.Title == "" {
 		payload.Title = post.Title
 	}
-	if err := h.Posts.Autosave(id, payload.Title, filteredBody, payload.Excerpt, u.ID); err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": core.PublicError(h.Config, "Autosave failed", err)})
+	if err := h.Posts.AutosaveContext(content.WithPostEventSource(r.Context(), content.PostSourceAdmin), id, payload.Title, filteredBody, payload.Excerpt, u.ID); err != nil {
+		message := "Autosave failed"
+		var partial *content.PartialPostSaveError
+		if errors.As(err, &partial) {
+			message = "Content autosaved, but revision could not be saved"
+		}
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": core.PublicError(h.Config, message, err)})
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "saved_at": core.NowUTC()})

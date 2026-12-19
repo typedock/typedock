@@ -611,7 +611,7 @@ func (h *Handler) handlePostCreate(w http.ResponseWriter, r *http.Request) {
 	in.AuthorID = u.ID
 	in.SaveRevision = true
 
-	p, err := h.Posts.Create(in)
+	p, err := h.Posts.CreateContext(content.WithPostEventSource(r.Context(), content.PostSourceAdmin), in)
 	if err != nil {
 		setFlash(w, r, "error", err.Error())
 		var partial *content.PartialPostSaveError
@@ -654,7 +654,7 @@ func (h *Handler) handlePostUpdate(w http.ResponseWriter, r *http.Request) {
 	in.AuthorID = u.ID
 	in.SaveRevision = true
 
-	if _, err := h.Posts.Update(id, in); err != nil {
+	if _, err := h.Posts.UpdateContext(content.WithPostEventSource(r.Context(), content.PostSourceAdmin), id, in); err != nil {
 		setFlash(w, r, "error", err.Error())
 		http.Redirect(w, r, core.URL(r.Context(), "/admin/posts/"+id+"/edit"), http.StatusFound)
 		return
@@ -783,7 +783,7 @@ func (h *Handler) handlePostRevisionRestore(w http.ResponseWriter, r *http.Reque
 		removed = rem
 		return filtered
 	}
-	if _, err := h.Posts.RestoreRevisionFiltered(id, revID, u.ID, filterFn); err != nil {
+	if _, err := h.Posts.RestoreRevisionContext(content.WithPostEventSource(r.Context(), content.PostSourceAdmin), id, revID, u.ID, filterFn); err != nil {
 		setFlash(w, r, "error", err.Error())
 	} else {
 		msg := "Revision restored (previous version saved to history)."
@@ -801,8 +801,11 @@ func (h *Handler) handlePostTrash(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := p.ID
-	_ = h.Posts.Trash(id)
-	setFlash(w, r, "success", "Moved to trash.")
+	if err := h.Posts.TrashContext(content.WithPostEventSource(r.Context(), content.PostSourceAdmin), id); err != nil {
+		setFlash(w, r, "error", core.PublicError(h.Config, "Failed to move to trash", err))
+	} else {
+		setFlash(w, r, "success", "Moved to trash.")
+	}
 	http.Redirect(w, r, core.URL(r.Context(), listPathForType(p.PostType)), http.StatusFound)
 }
 
@@ -812,8 +815,11 @@ func (h *Handler) handlePostRestore(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := p.ID
-	_ = h.Posts.Restore(id)
-	setFlash(w, r, "success", "Restored to draft.")
+	if err := h.Posts.RestoreContext(content.WithPostEventSource(r.Context(), content.PostSourceAdmin), id); err != nil {
+		setFlash(w, r, "error", core.PublicError(h.Config, "Failed to restore content", err))
+	} else {
+		setFlash(w, r, "success", "Restored to draft.")
+	}
 	http.Redirect(w, r, core.URL(r.Context(), listPathForType(p.PostType)), http.StatusFound)
 }
 
@@ -823,8 +829,15 @@ func (h *Handler) handlePostDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := p.ID
-	_ = h.Posts.Delete(id)
-	setFlash(w, r, "success", "Permanently deleted.")
+	if err := h.Posts.DeleteContext(content.WithPostEventSource(r.Context(), content.PostSourceAdmin), id); err != nil {
+		message := "Failed to delete content"
+		if errors.Is(err, content.ErrPostDeleteCleanup) {
+			message = "Content deleted, but SEO cleanup failed"
+		}
+		setFlash(w, r, "error", core.PublicError(h.Config, message, err))
+	} else {
+		setFlash(w, r, "success", "Permanently deleted.")
+	}
 	http.Redirect(w, r, core.URL(r.Context(), listPathForType(p.PostType)+"?status=trash"), http.StatusFound)
 }
 

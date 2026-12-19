@@ -13,6 +13,11 @@
         }
     },
     "slots": {
+        "translation_fallback": {
+            "label": "Translation Fallback",
+            "context": ["all"],
+            "defaults": []
+        },
         "sidebar": {
             "label": "Sidebar",
             "context": ["post", "page", "archive"],

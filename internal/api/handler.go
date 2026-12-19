@@ -584,7 +584,7 @@ func (h *Handler) handleContentCreate(w http.ResponseWriter, r *http.Request, u 
 		return
 	}
 
-	created, err := h.Posts.Create(content.PostInput{
+	created, err := h.Posts.CreateContext(content.WithPostEventSource(r.Context(), content.PostSourceAPI), content.PostInput{
 		Locale:             locale,
 		TranslationGroupID: strVal(payload.TranslationGroupID),
 		StrictSlug:         payload.Slug != nil || payload.Locale != nil || payload.TranslationGroupID != nil,
@@ -877,7 +877,7 @@ func (h *Handler) applyContentUpdate(w http.ResponseWriter, r *http.Request, u *
 		return
 	}
 
-	updated, err := h.Posts.Update(existing.ID, content.PostInput{
+	updated, err := h.Posts.UpdateContext(content.WithPostEventSource(r.Context(), content.PostSourceAPI), existing.ID, content.PostInput{
 		Locale:             strVal(payload.Locale),
 		TranslationGroupID: strVal(payload.TranslationGroupID),
 		StrictSlug:         payload.Slug != nil || payload.Locale != nil || payload.TranslationGroupID != nil,
@@ -993,12 +993,16 @@ func (h *Handler) handleContentDelete(w http.ResponseWriter, r *http.Request, u 
 	}
 
 	if r.URL.Query().Get("force") == "1" {
-		err = h.Posts.Delete(id)
+		err = h.Posts.DeleteContext(content.WithPostEventSource(r.Context(), content.PostSourceAPI), id)
 	} else {
-		err = h.Posts.Trash(id)
+		err = h.Posts.TrashContext(content.WithPostEventSource(r.Context(), content.PostSourceAPI), id)
 	}
 	if err != nil {
-		h.writeInternalError(w, http.StatusInternalServerError, "failed to delete "+postType, err)
+		message := "failed to delete " + postType
+		if errors.Is(err, content.ErrPostDeleteCleanup) {
+			message = "content deleted, but SEO cleanup failed"
+		}
+		h.writeInternalError(w, http.StatusInternalServerError, message, err)
 		return
 	}
 	action := "trash"

@@ -368,6 +368,7 @@ func buildApp(
 
 	mailSvc := mail.NewService(siteSvc, cfg.AppKey)
 	pluginMgr := plugin.NewManager(cfg, database, siteSvc, postSvc, catSvc, tagSvc, mediaSvc, compRegistry, logger)
+	postSvc.OnLifecycle = pluginMgr.HandlePostLifecycle
 	pluginMgr.BindMailProvider(mailSvc)
 	pluginMgr.BindExternalService(extSvc)
 	pluginMgr.BindQueue(queueSvc)
@@ -604,6 +605,7 @@ func runCLI(cmd string, args []string, cfg *core.Config, database *db.DB) error 
 		q.ExternalRefresh = extSvc.RefreshDueSources
 
 		pluginMgr := plugin.NewManager(cfg, database, siteSvc, postSvc, catSvc, tagSvc, mediaSvc, component.NewRegistry(), slog.Default())
+		postSvc.OnLifecycle = pluginMgr.HandlePostLifecycle
 		pluginMgr.BindExternalService(extSvc)
 		pluginMgr.BindQueue(q)
 		native.RegisterAll(pluginMgr)

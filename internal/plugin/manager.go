@@ -639,14 +639,18 @@ func (m *Manager) callCapabilityContext(ctx context.Context, callerSlug, capabil
 		return nil, err
 	}
 	ctx = withActivePlugin(ctx, callerSlug)
+	capability = strings.TrimSpace(capability)
 	m.mu.RLock()
-	entry, ok := m.capabilities[strings.TrimSpace(capability)]
+	entry, ok := m.capabilities[capability]
 	m.mu.RUnlock()
 	if !ok || entry.fn == nil {
 		return nil, fmt.Errorf("capability %q is not registered", capability)
 	}
 	if entry.pluginSlug != "" && isPluginActiveInContext(ctx, entry.pluginSlug) {
 		return nil, fmt.Errorf("plugin %q cannot be re-entrantly invoked for capability %q", entry.pluginSlug, capability)
+	}
+	if capability == translatorCapability {
+		return callTranslator(ctx, entry.fn, payload)
 	}
 	if payload == nil {
 		payload = map[string]any{}

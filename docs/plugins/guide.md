@@ -115,6 +115,45 @@ For complete plugin contracts and recipes, see:
 - [Mail Provider Plugin Specification](mail-provider.md)
 - Bundled reference plugins under `plugins/` (such as `plugins/form/` and `plugins/redirect/`)
 
+### Content lifecycle events
+
+Subscribe with `ctx.on("post.saved", handler)`, `ctx.on("post.published", handler)`, or `ctx.on("post.deleted", handler)`. These host events cover posts and pages written through the admin, REST API, and scheduled publish worker. Plugins can subscribe to these names through `ctx.on`. The host reserves them for dispatch after a successful content write.
+
+| Event | When it fires |
+| --- | --- |
+| `post.saved` | After the content row is created or updated, including autosave, revision restore, trash, and restore to draft. Independent writes such as revisions or taxonomy may still report a partial failure. |
+| `post.published` | After `post.saved` when content is first published or transitions back to published status. Editing published content emits only `post.saved`. Scheduling emits `post.saved`; the worker emits both events when it publishes the content. |
+| `post.deleted` | After permanent deletion. The event sets `status` to `deleted` and carries the metadata of the removed record. |
+
+Each event includes `id`, `post_type`, `slug`, `locale`, `translation_group_id`, `status`, `previous_status`, `updated_at` (UTC), `version`, and `source` (`admin`, `api`, or `scheduler`). On creation, `previous_status` is empty. Deletion receives the next version number. Saving and publishing the same version share a version number. Payloads carry metadata only.
+
+Delivery is best effort. Listeners can receive duplicates or out-of-order events and should use the event name, ID, and version for deduplication. Use a single state-tracking listener for saved and deleted events when both published and unpublished versions matter. Listener failures do not roll back saved content.
+
+The bundled **Translation Progress** plugin uses these events to show language and publication status by translation group in the admin. It starts tracking on activation, reads from its plugin KV store, and follows the same storage quotas as other plugins. The dashboard is an event-driven view and has no backfill of previously saved content.
+
+### Translator capability
+
+Declare `"provides": ["translator"]` in the provider manifest, then register the callback with `ctx.registerCapability("translator", translate)`. The host enables at most one provider for this capability. Consumers call it explicitly:
+
+```js
+if (ctx.hasCapability("translator")) {
+  var translated = ctx.callCapability("translator", {
+    from: "en",
+    to: "ja",
+    title: "Welcome",
+    body_markdown: "## Getting started",
+    excerpt: ""
+  });
+  // translated has title, body_markdown, and excerpt.
+}
+```
+
+`from` and `to` are normalized language tags. All three text fields are required strings in both directions and can be empty. The combined text limit is 256 KiB per request or response. Invalid fields, a missing provider, and provider failures surface as exceptions to the caller. The provider and any nested calls use the caller's remaining request budget. A capability call returns text for the caller to use. Saving or publishing translated content requires a separate operation.
+
+### Translation fallback slot
+
+The Default and Kinari themes expose the `translation_fallback` slot inside the notice shown on public HTML fallback pages. Place a plugin component in that slot to offer a translation widget or show a cached translation. Component callbacks can read `renderCtx.isFallback`, `renderCtx.fallbackFrom` (the source locale, empty on ordinary pages), and `renderCtx.locale` (the requested locale). On a reader-gated article, the slot renders after the reader unlocks the article and the response keeps its private cache policy.
+
 ## Installing a Plugin
 
 Drop the plugin directory into `plugins/<slug>/` (or mount it at `/app/plugins/<slug>` in Docker), then enable it under **Admin → Plugins**.

@@ -927,12 +927,14 @@ func (rt *JSRuntime) buildContextObject() *goja.Object {
 						"t": func(key string, vars ...map[string]any) string {
 							return translate.Text(key, translationVars(vars))
 						},
-						"pageType":    rc.PageType,
-						"origin":      rc.Origin,
-						"basePath":    rc.BasePath,
-						"currentPath": rc.CurrentPath,
-						"currentUrl":  rc.AbsoluteURL(rc.CurrentPath),
-						"query":       rc.Query,
+						"isFallback":   rc.FallbackFrom != "",
+						"fallbackFrom": rc.FallbackFrom,
+						"pageType":     rc.PageType,
+						"origin":       rc.Origin,
+						"basePath":     rc.BasePath,
+						"currentPath":  rc.CurrentPath,
+						"currentUrl":   rc.AbsoluteURL(rc.CurrentPath),
+						"query":        rc.Query,
 						"addJsonLd": func(node map[string]any) {
 							if rc == nil || len(node) == 0 {
 								return
@@ -1183,6 +1185,10 @@ func (rt *JSRuntime) buildContextObject() *goja.Object {
 		rt.manager.registerEventListenerContext(slug, event, rt.wrapPayloadCallable(fn))
 	})
 	setCtxProp("emit", func(event string, payload ...map[string]any) []map[string]any {
+		event = strings.TrimSpace(event)
+		if hostPostEvent(event) {
+			panic(rt.vm.NewTypeError("content lifecycle events are emitted by TypeDock"))
+		}
 		var p map[string]any
 		if len(payload) > 0 {
 			p = payload[0]

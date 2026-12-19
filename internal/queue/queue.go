@@ -110,7 +110,7 @@ func (q *Queue) RegisterDefaults(posts *content.PostService, authSvc *auth.Servi
 
 	if posts != nil {
 		q.Register("scheduled:publish", func(ctx context.Context, payload []byte) error {
-			_, err := posts.PublishDueScheduled()
+			_, err := posts.PublishDueScheduledContext(ctx)
 			return err
 		})
 	}
@@ -357,12 +357,12 @@ func (q *Queue) Tick(ctx context.Context, maxJobs int) (TickResult, error) {
 	var res TickResult
 
 	if q.posts != nil {
-		if n, err := q.posts.PublishDueScheduled(); err == nil {
-			res.PublishedScheduled = n
-			if n > 0 {
-				q.logger.Info("published scheduled posts", "count", n)
-			}
-		} else {
+		n, err := q.posts.PublishDueScheduledContext(ctx)
+		res.PublishedScheduled = n
+		if n > 0 {
+			q.logger.Info("published scheduled posts", "count", n)
+		}
+		if err != nil {
 			q.logger.Warn("scheduled publish check failed", "err", err)
 		}
 	}

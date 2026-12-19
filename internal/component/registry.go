@@ -341,6 +341,9 @@ func (r *Renderer) RenderSlot(slotName string, ctx *RenderContext) string {
 	if r.Slots == nil {
 		return ""
 	}
+	if slotName == "translation_fallback" && (ctx == nil || ctx.FallbackFrom == "" || ctx.Post == nil || (ctx.Post.HasReaderGate && !ctx.AllowGated)) {
+		return ""
+	}
 	placements, err := r.Slots.ListBySlot(slotName)
 	if err != nil || len(placements) == 0 {
 		return ""

@@ -3,5 +3,6 @@
     <p>{{ t('language.fallback_notice', 'locale', fallback_from) }}
         <a href="{{ fallback_url }}">{{ t('language.fallback_original') }}</a>
     </p>
+    {{ slot("translation_fallback") }}
 </aside>
 {% endif %}
