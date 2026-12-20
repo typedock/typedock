@@ -6,14 +6,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-20
+
 ### Added
+- **Multilingual Public Content & Admin Localization** (#35, `internal/content/site_locales.go`, `internal/content/translation.go`, `internal/db/locales.go`, `internal/i18n/`, `internal/frontend/locales.go`, `internal/admin/content_locales.go`, `themes/`, `plugins/translation-progress/`): Added localized public content and translation groups, per-site public languages, shared theme/plugin translation dictionaries, per-account admin language, opt-in fallback for untranslated content, localized SEO/canonical links, and plugin translation extension points.
 - **Component Markdown Representations**: Added `RenderMarkdown` support to component definitions and a `markdown` callback in `ctx.registerComponent` / `ctx.registerBlock` metadata so plugin-provided component blocks appear in public Markdown (`.md`) exports. Bundled `advanced-blocks` (`faq_item`, `callout`, `cta_button`, `speech_bubble`) now provide Markdown output (`plugins/advanced-blocks` bumped to `1.2.0`), while reader-gated components remain truncated for unauthorized requests.
 
 ### Changed
 - **External Source Save Flow**: Creating or updating an External Source now redirects back to that source's edit screen instead of the list screen, keeping the editor in place after saving.
 - **Federated & Faceted Search**: Extended public `/search` with category/tag/parent page filters, `sort`, bounded pagination, `q`-empty facet filtering, minimum query validation, KWIC `search_snippet` values, DB search semaphore, and cached/singleflighted results. Added `external_sources.searchable`, cache-only collection External Source search, query-mode rate limiting, cached collection source snippets on `scope=all`, `scope=source:<slug>`, and the same-origin-protected `GET /api/public/search` JSON API. Added the `provides: ["search"]` plugin capability contract (`search` / `upsert` / `delete`), incremental index sync with reader-gate-safe `public_text`, `typedock -cli search export` NDJSON/JSON export, updated default/kinari search templates, and plugin/theme documentation.
+- **Dependency Updates** (#37): Updated GitHub Actions (`actions/checkout` v7, `actions/setup-go` v7, `actions/setup-node` v7, `goreleaser-action` v7, artifact actions), `undici`, `prosemirror-view`, `source-map-js`, `vite`, and `vitest` / `@vitest/mocker`.
 
 ### Fixed
+- **Locale Consistency** (#35, `internal/content/`, `internal/frontend/`, `internal/admin/`, `internal/seo/`): Fixed cross-language routing, menu/page-tree locale handling, translation-group consistency, and localized frontend/admin fallbacks.
 - **Search Hardening**: Kept query-mode Sources opt-in during migration, replaced filesystem search-result caching with a bounded in-memory cache, added provider locale/group/URL consistency, explicit public API `locale` selection, locale-safe External Source links, `MaxPage` pagination caps, normalized `public_text` search (including legacy Markdown), External Source sorting, active-locale/namespaced export filtering, and taxonomy/permalink search-cache invalidation.
 
 ## [0.6.0] - 2026-12-17
