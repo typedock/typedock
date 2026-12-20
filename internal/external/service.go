@@ -545,12 +545,12 @@ func (s *Service) GetByMountPath(mountPath string) (*Source, error) {
 }
 
 // ListSearchable returns active mounted sources explicitly enabled for site search.
-func (s *Service) ListSearchable() ([]*Source, error) {
+func (s *Service) ListSearchable() (_ []*Source, err error) {
 	rows, err := s.db.Query(selectSourceColumns + ` WHERE es.status = 'active' AND COALESCE(es.mount_path, '') <> '' AND es.searchable = 1 ORDER BY es.name ASC, es.slug ASC`)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { err = errors.Join(err, rows.Close()) }()
 	var out []*Source
 	for rows.Next() {
 		src, err := scanSource(rows)

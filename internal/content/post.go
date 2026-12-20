@@ -533,7 +533,7 @@ func buildPostWhere(f PostFilter) (string, []any) {
 // PublishedPageSubtreeIDs returns the published page IDs in the subtree rooted at
 // parentSlug (including the parent page itself). It returns nil when the parent
 // page does not exist in the requested locale.
-func (s *PostService) PublishedPageSubtreeIDs(locale, parentSlug string) ([]string, error) {
+func (s *PostService) PublishedPageSubtreeIDs(locale, parentSlug string) (_ []string, err error) {
 	root, err := s.GetBySlugInLocale(locale, strings.Trim(parentSlug, "/"), "page", true)
 	if err != nil || root == nil {
 		return nil, err
@@ -549,7 +549,7 @@ func (s *PostService) PublishedPageSubtreeIDs(locale, parentSlug string) ([]stri
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { err = errors.Join(err, rows.Close()) }()
 	children := map[string][]string{}
 	for rows.Next() {
 		var id, parentID string
