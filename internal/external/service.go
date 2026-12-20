@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"html"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"sort"
@@ -48,6 +49,7 @@ type Source struct {
 	Provider               string            `json:"provider"`
 	Status                 string            `json:"status"`
 	MountPath              string            `json:"mount_path"`
+	Searchable             bool              `json:"searchable"`
 	IncludeInSitemap       bool              `json:"include_in_sitemap"`
 	RefreshIntervalMinutes int               `json:"refresh_interval_minutes"`
 	LastRefreshedAt        string            `json:"last_refreshed_at,omitempty"`
@@ -125,6 +127,7 @@ type SourceInput struct {
 	Provider                string
 	Status                  string
 	MountPath               string
+	Searchable              *bool // nil on Create: true for mounted collection sources, false otherwise
 	IncludeInSitemap        *bool // nil on Create: true for mounted collection sources, false otherwise
 	RefreshIntervalMinutes  int
 	RevalidateSecret        string
@@ -455,7 +458,7 @@ func cloneStringMap(in map[string]string) map[string]string {
 
 const selectSourceColumns = `
 	SELECT es.id, es.slug, es.name, COALESCE(es.description, ''), es.provider, es.status,
-	       COALESCE(es.mount_path, ''), es.include_in_sitemap, es.refresh_interval_minutes,
+	       COALESCE(es.mount_path, ''), es.searchable, es.include_in_sitemap, es.refresh_interval_minutes,
 	       COALESCE(es.last_refreshed_at, ''), COALESCE(es.revalidate_secret, ''),
 	       COALESCE(es.config, '{}'), COALESCE(es.field_mapping, '{}'), COALESCE(es.detail_template, ''),
 	       es.cache_ttl_seconds, es.created_at, es.updated_at,
@@ -469,12 +472,13 @@ func scanSource(scanner interface{ Scan(dest ...any) error }) (*Source, error) {
 		src              Source
 		cfgRaw           string
 		mapRaw           string
+		searchableIn     int
 		includeSitemapIn int
 		hasCredInt       int
 	)
 	if err := scanner.Scan(
 		&src.ID, &src.Slug, &src.Name, &src.Description, &src.Provider, &src.Status,
-		&src.MountPath, &includeSitemapIn, &src.RefreshIntervalMinutes,
+		&src.MountPath, &searchableIn, &includeSitemapIn, &src.RefreshIntervalMinutes,
 		&src.LastRefreshedAt, &src.RevalidateSecret,
 		&cfgRaw, &mapRaw, &src.DetailTemplate,
 		&src.CacheTTLSeconds, &src.CreatedAt, &src.UpdatedAt, &hasCredInt,
@@ -485,6 +489,7 @@ func scanSource(scanner interface{ Scan(dest ...any) error }) (*Source, error) {
 	src.FieldMapping = map[string]string{}
 	_ = json.Unmarshal([]byte(cfgRaw), &src.Config)
 	_ = json.Unmarshal([]byte(mapRaw), &src.FieldMapping)
+	src.Searchable = searchableIn != 0
 	src.IncludeInSitemap = includeSitemapIn != 0
 	src.HasCredentials = hasCredInt != 0
 	return &src, nil
@@ -537,6 +542,24 @@ func (s *Service) GetByMountPath(mountPath string) (*Source, error) {
 		return nil, nil
 	}
 	return src, err
+}
+
+// ListSearchable returns active mounted sources explicitly enabled for site search.
+func (s *Service) ListSearchable() ([]*Source, error) {
+	rows, err := s.db.Query(selectSourceColumns + ` WHERE es.status = 'active' AND COALESCE(es.mount_path, '') <> '' AND es.searchable = 1 ORDER BY es.name ASC, es.slug ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []*Source
+	for rows.Next() {
+		src, err := scanSource(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, src)
+	}
+	return out, rows.Err()
 }
 
 // ListMounted returns all active sources with a non-empty mount_path, sorted by longest prefix first.
@@ -686,6 +709,10 @@ func (s *Service) Create(in SourceInput) (*Source, error) {
 	if in.IncludeInSitemap != nil {
 		includeSitemap = *in.IncludeInSitemap
 	}
+	searchable := mountPath != "" && s.ProviderMode(provider) != ModeQuery
+	if in.Searchable != nil {
+		searchable = *in.Searchable && mountPath != ""
+	}
 
 	cfg := in.Config
 	if cfg == nil {
@@ -703,13 +730,13 @@ func (s *Service) Create(in SourceInput) (*Source, error) {
 	_, err = s.db.Exec(`
 		INSERT INTO external_sources (
 			id, slug, name, description, provider, status,
-			mount_path, include_in_sitemap, refresh_interval_minutes, revalidate_secret,
+			mount_path, searchable, include_in_sitemap, refresh_interval_minutes, revalidate_secret,
 			config, field_mapping, detail_template, cache_ttl_seconds, expose_pages,
 			created_at, updated_at
 		)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`, id, slug, name, strings.TrimSpace(in.Description), provider, status,
-		mountPath, boolToInt(includeSitemap), refreshInterval, strings.TrimSpace(in.RevalidateSecret),
+		mountPath, boolToInt(searchable), boolToInt(includeSitemap), refreshInterval, strings.TrimSpace(in.RevalidateSecret),
 		string(cfgJSON), string(mapJSON), strings.TrimSpace(in.DetailTemplate), ttl, boolToInt(mountPath != ""),
 		now, now)
 	if err != nil {
@@ -791,6 +818,15 @@ func (s *Service) Update(id string, in SourceInput) (*Source, error) {
 	if in.IncludeInSitemap != nil {
 		includeSitemap = *in.IncludeInSitemap
 	}
+	searchable := existing.Searchable
+	if in.Searchable != nil {
+		searchable = *in.Searchable
+	} else if !existing.IsMounted() && mountPath != "" && s.ProviderMode(provider) != ModeQuery {
+		searchable = true
+	}
+	if mountPath == "" {
+		searchable = false
+	}
 
 	revalSecret := strings.TrimSpace(in.RevalidateSecret)
 	if in.ClearRevalidateSecret {
@@ -814,12 +850,12 @@ func (s *Service) Update(id string, in SourceInput) (*Source, error) {
 	_, err = s.db.Exec(`
 		UPDATE external_sources
 		SET slug = ?, name = ?, description = ?, provider = ?, status = ?,
-		    mount_path = ?, include_in_sitemap = ?, refresh_interval_minutes = ?, revalidate_secret = ?,
+		    mount_path = ?, searchable = ?, include_in_sitemap = ?, refresh_interval_minutes = ?, revalidate_secret = ?,
 		    config = ?, field_mapping = ?, detail_template = ?, cache_ttl_seconds = ?, expose_pages = ?,
 		    updated_at = ?
 		WHERE id = ?
 	`, slug, name, strings.TrimSpace(in.Description), provider, status,
-		mountPath, boolToInt(includeSitemap), refreshInterval, revalSecret,
+		mountPath, boolToInt(searchable), boolToInt(includeSitemap), refreshInterval, revalSecret,
 		string(cfgJSON), string(mapJSON), strings.TrimSpace(in.DetailTemplate), ttl, boolToInt(mountPath != ""),
 		now, existing.ID)
 	if err != nil {
@@ -1007,6 +1043,12 @@ func (s *Service) currentGeneration(ns string) string {
 	return ""
 }
 
+// CacheGeneration exposes the cache invalidation generation for a source slug so
+// search result caches can key off source updates.
+func (s *Service) CacheGeneration(slug string) string {
+	return s.currentGeneration(sourceCacheNamespace(strings.TrimSpace(slug)))
+}
+
 func (s *Service) parsedTTL(src *Source, servedStale bool) time.Duration {
 	ttl := time.Duration(src.CacheTTLSeconds) * time.Second
 	if ttl <= 0 {
@@ -1115,7 +1157,8 @@ func (s *Service) fetchCollectionForSource(ctx context.Context, src *Source, for
 			res.Groups = BuildGroupSummaries(res.Items)
 		}
 
-		if l1TTL := s.parsedTTL(src, servedStale); l1TTL > 0 {
+		l1TTL := s.parsedTTL(src, servedStale)
+		if l1TTL > 0 {
 			s.mu.Lock()
 			s.cache[cacheKey] = parsedCacheEntry{
 				namespace:  ns,
@@ -1126,12 +1169,86 @@ func (s *Service) fetchCollectionForSource(ctx context.Context, src *Source, for
 			}
 			s.mu.Unlock()
 		}
+		s.storeParsedCollection(ns, bp, src, res, l1TTL)
 		return res, nil
 	})
 	if err != nil {
 		return src, nil, err
 	}
 	return src, val.(*ListResult), nil
+}
+
+func parsedCollectionCacheKey(basePath, slug string) string {
+	return fmt.Sprintf("parsed-collection:%s:%s", basePath, slug)
+}
+
+func (s *Service) storeParsedCollection(ns, basePath string, src *Source, res *ListResult, ttl time.Duration) {
+	f := s.fetcher()
+	if f == nil || f.Store == nil || res == nil {
+		return
+	}
+	if ttl <= 0 {
+		ttl = time.Duration(src.CacheTTLSeconds) * time.Second
+	}
+	if ttl <= 0 {
+		ttl = time.Duration(defaultCacheTTLSecs) * time.Second
+	}
+	body, err := json.Marshal(res)
+	if err != nil {
+		return
+	}
+	now := time.Now()
+	ent := &cache.Entry{
+		Body:        body,
+		ContentType: "application/json",
+		FetchedAt:   now,
+		ExpiresAt:   now.Add(ttl),
+		StaleUntil:  now.Add(30 * 24 * time.Hour),
+	}
+	if err := f.Store.Set(ns, parsedCollectionCacheKey(basePath, src.Slug), ent); err != nil {
+		slog.Debug("store parsed external source collection cache failed", "slug", src.Slug, "err", err)
+	}
+}
+
+// FetchCollectionCachedContext reads a collection strictly from L1/L2 cache without
+// triggering any outbound HTTP request. Stale cached data is still returned; cold=true
+// means no cached collection exists at all.
+func (s *Service) FetchCollectionCachedContext(ctx context.Context, slug string) (*Source, *ListResult, bool, error) {
+	src, err := s.GetBySlug(slug)
+	if err != nil || src == nil || src.Status != "active" {
+		return src, nil, false, err
+	}
+	bp := s.effectiveBasePath(ctx)
+	ns := sourceCacheNamespace(src.Slug)
+	gen := s.currentGeneration(ns)
+	cacheKey := fmt.Sprintf("collection:%s:%s", bp, src.Slug)
+
+	s.mu.RLock()
+	if ent, ok := s.cache[cacheKey]; ok && ent.generation == gen && ent.basePath == bp && ent.list != nil {
+		res := ent.list
+		s.mu.RUnlock()
+		return src, res, false, nil
+	}
+	s.mu.RUnlock()
+
+	if f := s.fetcher(); f != nil && f.Store != nil {
+		if ent, state := f.Store.Get(ns, parsedCollectionCacheKey(bp, src.Slug)); state != cache.LookupMiss && len(ent.Body) > 0 {
+			var res ListResult
+			if err := json.Unmarshal(ent.Body, &res); err == nil {
+				normalized := normalizeListResult(&res)
+				if len(normalized.Groups) == 0 {
+					normalized.Groups = BuildGroupSummaries(normalized.Items)
+				}
+				return src, normalized, false, nil
+			}
+		}
+	}
+	return src, nil, true, nil
+}
+
+// FilterAndPaginateCollection applies in-memory search/filter/pagination to a collection.
+func FilterAndPaginateCollection(col *ListResult, q QueryParams) *ListResult {
+	return filterAndPaginateCollection(col, q)
 }
 
 func sortCollectionItems(items []Item) {
@@ -1348,7 +1465,7 @@ func filterAndPaginateCollection(col *ListResult, q QueryParams) *ListResult {
 			}
 		}
 		if searchFilter != "" {
-			haystack := strings.ToLower(it.Title + " " + it.Excerpt + " " + it.Author + " " + strings.Join(it.Tags, " "))
+			haystack := strings.ToLower(it.Title + " " + it.Excerpt + " " + it.Author + " " + it.Group + " " + it.GroupLabel + " " + strings.Join(it.Tags, " "))
 			if !strings.Contains(haystack, searchFilter) {
 				continue
 			}

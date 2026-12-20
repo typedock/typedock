@@ -113,6 +113,7 @@ For simple webhook endpoints (Google Apps Script, Slack, Zapier, n8n), you can a
 For complete plugin contracts and recipes, see:
 - [Reader Gate & Paywall Guide](reader-gate.md) (passcodes, lead-magnet forms, external JWT/JWKS, and CAPI events)
 - [Mail Provider Plugin Specification](mail-provider.md)
+- [Search Provider Plugin Guide](search-provider.md) (`provides: ["search"]`, incremental sync, and CLI export)
 - Bundled reference plugins under `plugins/` (such as `plugins/form/` and `plugins/redirect/`)
 
 ### Content lifecycle events

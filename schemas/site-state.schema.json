@@ -192,6 +192,7 @@
               "provider": { "type": "string", "minLength": 1 },
               "status": { "type": "string", "enum": ["active", "inactive", "disabled"] },
               "mount_path": { "type": "string" },
+              "searchable": { "type": "boolean" },
               "include_in_sitemap": { "type": "boolean" },
               "refresh_interval_minutes": { "type": "integer", "minimum": 0 },
               "cache_ttl_seconds": { "type": "integer", "minimum": 0 },

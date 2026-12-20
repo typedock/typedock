@@ -104,6 +104,21 @@ For listing cards (`archive.html`, `home.html`, `search.html`, `author.html`, `r
 
 Other built-in Pongo2 filters: `short_date` (`YYYY-MM-DD`) and `slug_path` (segment-preserving URL encoding).
 
+## Search Template Contract
+
+`search.html` receives the existing `query`, `posts`, `total_items`, `search_type`, and `pagination` variables plus:
+
+- `scope`: `all`, `post`, `page`, or `source:<slug>`
+- `selected_category`, `selected_tag`, `selected_parent`, `sort`
+- `categories`, `tags`: filter options (`name`, `slug`)
+- `posts[].search_snippet`: plain-text KWIC snippet around the query match
+- `searchable_sources`: mounted searchable External Sources (`slug`, `name`, `mount_path`, `mode`, `search_url`, `api_url`)
+- `source_results`: SSR-ready cached collection-source groups (`source`, `items`, `has_more`, `total`, `more_url`)
+- `active_source`, `source_items`: selected source scope data
+- `search_provider`: active provider slug (`core` or plugin slug)
+
+Themes can also call `GET /api/public/search` (same-origin by default, `X-Robots-Tag: noindex, nofollow`) for live search UI or Bento-style layouts.
+
 ## Installing a Theme
 
 Place your theme folder directly inside `themes/<slug>/` (or mount it at `/app/themes/<slug>` in Docker), then activate it under **Admin → Appearance → Themes**.

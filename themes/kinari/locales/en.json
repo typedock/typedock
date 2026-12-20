@@ -4,5 +4,16 @@
   "footer.links": "Links",
   "footer.recent": "Recent",
   "footer.tags": "Tags",
-  "search.results": "Search: \"{{query}}\" ({{count}})"
+  "search.all_categories": "All categories",
+  "search.all_tags": "All tags",
+  "search.category": "Category",
+  "search.more_source": "More from this source →",
+  "search.parent": "Parent page",
+  "search.parent_placeholder": "Parent page slug",
+  "search.results": "Search: \"{{query}}\" ({{count}})",
+  "search.sort": "Sort",
+  "search.sort_newest": "Newest first",
+  "search.sort_oldest": "Oldest first",
+  "search.sources": "From External Sources",
+  "search.tag": "Tag"
 }

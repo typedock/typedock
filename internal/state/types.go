@@ -172,6 +172,7 @@ type ExternalSourceSpec struct {
 	Provider               string            `json:"provider"`
 	Status                 string            `json:"status,omitempty"`
 	MountPath              string            `json:"mount_path,omitempty"`
+	Searchable             *bool             `json:"searchable,omitempty"`
 	IncludeInSitemap       *bool             `json:"include_in_sitemap,omitempty"`
 	RefreshIntervalMinutes *int              `json:"refresh_interval_minutes,omitempty"`
 	CacheTTLSeconds        *int              `json:"cache_ttl_seconds,omitempty"`

@@ -79,6 +79,15 @@
                 <p class="text-xs text-slate-500 mt-1">Applies when Mount Path is set. In <code>query</code> mode, only providers implementing <code>fetchSitemap</code> emit item URLs.</p>
             </div>
 
+            <div class="form-group mb-4">
+                <input type="hidden" name="searchable_present" value="1">
+                <label style="display:flex;align-items:center;gap:8px;cursor:pointer">
+                    <input id="searchable" name="searchable" type="checkbox" value="1" {% if source and source.Searchable %}checked{% endif %}>
+                    <span class="text-sm font-medium">Include this mounted source in site-wide search</span>
+                </label>
+                <p class="text-xs text-slate-500 mt-1">Collection sources use cache-only search with no external HTTP requests. Query sources perform on-demand API searches with caching and a per-source rate limit, so enable them only when the upstream quota allows it. Component-only sources (no Mount Path) are never searchable.</p>
+            </div>
+
             <hr style="border:0;border-top:1px solid #e2e8f0;margin:20px 0">
             <h3 class="text-sm font-semibold mb-3">Provider Settings</h3>
 
@@ -176,11 +185,17 @@
   var credContainer = document.getElementById('schema-credential-fields');
   var mappingWrap = document.getElementById('field-mapping-wrapper');
   var sitemapEl = document.getElementById('include_in_sitemap');
+  var searchableEl = document.getElementById('searchable');
+  var mountEl = document.getElementById('mount_path');
   var testBtn = document.getElementById('test-source-btn');
   var testResultEl = document.getElementById('test-source-result');
   var userTouchedSitemap = isEdit;
+  var userTouchedSearchable = isEdit;
   if (sitemapEl) {
     sitemapEl.addEventListener('change', function() { userTouchedSitemap = true; });
+  }
+  if (searchableEl) {
+    searchableEl.addEventListener('change', function() { userTouchedSearchable = true; });
   }
 
   function el(tag, attrs, text) {
@@ -269,6 +284,9 @@
     if (!userTouchedSitemap && sitemapEl) {
       sitemapEl.checked = (info.mode !== 'query');
     }
+    if (!userTouchedSearchable && searchableEl) {
+      searchableEl.checked = !!(mountEl && mountEl.value.trim() && info.mode !== 'query');
+    }
 
     mappingWrap.style.display = info.supports_field_mapping ? 'block' : 'none';
 
@@ -290,6 +308,13 @@
   if (provEl) {
     provEl.addEventListener('change', syncProvider);
     syncProvider();
+  }
+  if (mountEl && searchableEl) {
+    mountEl.addEventListener('input', function() {
+      if (userTouchedSearchable) return;
+      var info = byKey[provEl ? provEl.value : ''];
+      searchableEl.checked = !!(mountEl.value.trim() && (!info || info.mode !== 'query'));
+    });
   }
 
   function showTestResult(kind, text) {

@@ -6,7 +6,6 @@ import (
 	"log/slog"
 	"math"
 	"net/http"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -20,6 +19,7 @@ import (
 	"github.com/typedock/typedock/internal/external"
 	"github.com/typedock/typedock/internal/i18n"
 	"github.com/typedock/typedock/internal/reader"
+	"github.com/typedock/typedock/internal/search"
 	"github.com/typedock/typedock/internal/seo"
 	"github.com/typedock/typedock/internal/theme"
 )
@@ -38,6 +38,7 @@ type Handler struct {
 	SEO        *seo.Service
 	External   *external.Service
 	Reader     *reader.Service
+	Search     *search.Service
 }
 
 // Register mounts static asset routes and public site routes on mux.
@@ -52,6 +53,7 @@ func (h *Handler) Register(mux *http.ServeMux) {
 
 	// Dedicated public routes
 	mux.HandleFunc("GET /search", h.handleSearch)
+	mux.HandleFunc("GET /api/public/search", h.handlePublicSearchAPI)
 	mux.HandleFunc("GET /category/{slug}", h.handleCategory)
 	mux.HandleFunc("GET /tag/{slug}", h.handleTag)
 	mux.HandleFunc("GET /author/{slug}", h.handleAuthor)
@@ -588,57 +590,6 @@ func (h *Handler) handleAuthor(w http.ResponseWriter, r *http.Request) {
 		},
 		"posts":      h.buildPostViews(posts, rc),
 		"pagination": buildPaginationQuery(pageNum, perPage, total, rc.URL("/author/"+content.EncodeSlugPath(author.Slug))),
-	}, rc, http.StatusOK)
-}
-
-func (h *Handler) handleSearch(w http.ResponseWriter, r *http.Request) {
-	q := strings.TrimSpace(r.URL.Query().Get("q"))
-	rawType := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("type")))
-	searchType := "all"
-	filterPostType := ""
-	switch rawType {
-	case "post", "page":
-		searchType = rawType
-		filterPostType = rawType
-	}
-
-	pageNum := parsePageQuery(r)
-	siteInfo := h.Site.Info()
-	perPage := siteInfo.PostsPerPage
-
-	var posts []*content.Post
-	var total int
-	if q != "" {
-		posts, total, _ = h.Posts.List(content.PostFilter{
-			Locale:       i18n.Locale(r.Context()),
-			PostType:     filterPostType,
-			Status:       "published",
-			Query:        q,
-			PublicSearch: true,
-			Limit:        perPage,
-			Offset:       (pageNum - 1) * perPage,
-		})
-	}
-	rc := h.newRenderContext(r, "search", nil, nil)
-	rc.Query = q
-
-	searchBase := "/search?q=" + url.QueryEscape(q)
-	if searchType != "all" {
-		searchBase += "&type=" + searchType
-	}
-
-	h.renderLayout(w, r, "search.html", map[string]any{
-		"body_class":    "search",
-		"query":         q,
-		"query_escaped": url.QueryEscape(q),
-		"search_type":   searchType,
-		"total_items":   total,
-		"posts":         h.buildPostViews(posts, rc),
-		"breadcrumbs": []map[string]any{
-			{"label": "Home", "url": rc.URL("/")},
-			{"label": "Search", "url": ""},
-		},
-		"pagination": buildPaginationQuery(pageNum, perPage, total, rc.URL(searchBase)),
 	}, rc, http.StatusOK)
 }
 

@@ -137,6 +137,8 @@ type Manager struct {
 	pluginReaderResolvers []string
 	capabilities          map[string]registeredCapability
 	eventListeners        map[string][]registeredEventListener
+	searchSyncMu          sync.Mutex
+	searchSyncState       map[string]searchSyncEntry
 
 	// Optional test hooks for deterministic sandbox HTTP/SSRF testing.
 	httpClientFactory func(timeout time.Duration) *http.Client
@@ -630,6 +632,11 @@ func (m *Manager) unregisterPluginSourceProviders(pluginSlug string) {
 // CallCapability invokes the registered handler for the named capability.
 func (m *Manager) CallCapability(capability string, payload map[string]any) (any, error) {
 	return m.callCapabilityContext(context.Background(), "", capability, payload)
+}
+
+// CallCapabilityContext invokes a capability with a caller context (e.g. search request).
+func (m *Manager) CallCapabilityContext(ctx context.Context, capability string, payload map[string]any) (any, error) {
+	return m.callCapabilityContext(ctx, "", capability, payload)
 }
 
 func (m *Manager) callCapabilityContext(ctx context.Context, callerSlug, capability string, payload map[string]any) (any, error) {
