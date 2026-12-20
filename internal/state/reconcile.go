@@ -1430,6 +1430,7 @@ func (e *Engine) reconcileExternalSources(spec *ExternalSourcesSpec, dryRun bool
 				Provider:               strings.TrimSpace(item.Provider),
 				Status:                 status,
 				MountPath:              normMount,
+				Searchable:             item.Searchable,
 				IncludeInSitemap:       item.IncludeInSitemap,
 				RefreshIntervalMinutes: refreshMins,
 				RevalidateSecret:       resolvedReval,
@@ -1479,6 +1480,9 @@ func (e *Engine) reconcileExternalSources(spec *ExternalSourcesSpec, dryRun bool
 		}
 		if existing.MountPath != normMount {
 			diff["mount_path"] = map[string]any{"from": existing.MountPath, "to": normMount}
+		}
+		if item.Searchable != nil && existing.Searchable != *item.Searchable {
+			diff["searchable"] = map[string]any{"from": existing.Searchable, "to": *item.Searchable}
 		}
 		if item.IncludeInSitemap != nil && existing.IncludeInSitemap != *item.IncludeInSitemap {
 			diff["include_in_sitemap"] = map[string]any{"from": existing.IncludeInSitemap, "to": *item.IncludeInSitemap}
@@ -1536,6 +1540,7 @@ func (e *Engine) reconcileExternalSources(spec *ExternalSourcesSpec, dryRun bool
 			Provider:                strings.TrimSpace(item.Provider),
 			Status:                  status,
 			MountPath:               normMount,
+			Searchable:              item.Searchable,
 			IncludeInSitemap:        item.IncludeInSitemap,
 			RefreshIntervalMinutes:  existing.RefreshIntervalMinutes,
 			Config:                  resolvedCfg,

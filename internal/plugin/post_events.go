@@ -20,6 +20,7 @@ func (m *Manager) HandlePostLifecycle(ctx context.Context, event content.PostLif
 		"version":              event.Version,
 		"source":               string(event.Source),
 	})
+	m.syncSearchIndex(ctx, event)
 }
 
 func hostPostEvent(name string) bool {

@@ -54,6 +54,7 @@
                             <a href="{{ url(src.MountPath) }}" target="_blank" rel="noopener"><code>{{ src.MountPath }}</code></a>
                             <div class="text-xs text-slate-500 mt-1">
                                 slug: <code>{{ src.Slug }}</code>
+                                {% if src.Searchable %} · <span style="color:#1d4ed8">searchable</span>{% endif %}
                                 {% if src.IncludeInSitemap %} · <span style="color:#0f766e">sitemap</span>{% endif %}
                             </div>
                         {% else %}

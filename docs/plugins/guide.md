@@ -44,7 +44,7 @@ Your `plugin.js` runs with a global `ctx` object providing scoped host capabilit
 - **Isolated KV Store & Caching**: `ctx.kv` (`get`, `set`, `delete`/`del`, `list` — plugin-scoped persistent key-value store backed by `plugin_kv`; 5s per-operation timeout bounded by the remaining 15s wall-clock ceiling), `ctx.cache`, `ctx.log`
 - **Outbound HTTP**: `ctx.http()` (`get`, `post`, `request({ method, url, body, headers, timeoutMs })` — SSRF-guarded client with `TypeDock-Plugin/<slug>` User-Agent; CPU timeout pauses during DNS validation and HTTP I/O, while each request is capped at 10s default / 15s max and bounded by the remaining 15s total wall-clock ceiling)
 - **Routing & Admin UI**: `ctx.registerRoute(method, subPath, fn)`, `ctx.registerAdminRoute(method, subPath, fn)`, `ctx.registerAdminMenu(label, subPath)` (sensitive response headers such as `Set-Cookie`, `Access-Control-*`, and `Content-Security-Policy` are stripped automatically)
-- **Components & Blocks**: `ctx.registerComponent(...)` / `ctx.registerBlock(...)` (cannot override built-in core component types)
+- **Components & Blocks**: `ctx.registerComponent(...)` / `ctx.registerBlock(...)` (cannot override built-in core component types). Pass `markdown: function(params, renderCtx) { return "..." }` in the optional metadata object to include the block in public `/{postsSlug}/{slug}.md` output; the callback uses the same timeout sandbox and receives the same `renderCtx` fields as the HTML renderer.
 - **Slots**: `ctx.listThemeSlots()`, `ctx.listSlotPlacements(compType)`, `ctx.addToSlot(...)`, `ctx.removeFromSlot(id)`
 - **Redirects**: `ctx.addRedirectResolver(fn)`
 - **Reader Gate & Crypto**: `ctx.registerReaderResolver(fn)`, `ctx.reader.grant(scopes, ttlSeconds, meta)`, `ctx.crypto.verifyJWT(token, opts)` — bounded by manifest `reader_scopes` (see [Reader Gate & Paywall Guide](reader-gate.md))
@@ -113,6 +113,7 @@ For simple webhook endpoints (Google Apps Script, Slack, Zapier, n8n), you can a
 For complete plugin contracts and recipes, see:
 - [Reader Gate & Paywall Guide](reader-gate.md) (passcodes, lead-magnet forms, external JWT/JWKS, and CAPI events)
 - [Mail Provider Plugin Specification](mail-provider.md)
+- [Search Provider Plugin Guide](search-provider.md) (`provides: ["search"]`, incremental sync, and CLI export)
 - Bundled reference plugins under `plugins/` (such as `plugins/form/` and `plugins/redirect/`)
 
 ### Content lifecycle events

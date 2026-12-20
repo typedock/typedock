@@ -305,6 +305,7 @@ func (e *Engine) Export() (*Document, error) {
 					Provider:               s.Provider,
 					Status:                 s.Status,
 					MountPath:              s.MountPath,
+					Searchable:             boolPtr(s.Searchable),
 					IncludeInSitemap:       boolPtr(s.IncludeInSitemap),
 					RefreshIntervalMinutes: intPtr(s.RefreshIntervalMinutes),
 					CacheTTLSeconds:        intPtr(s.CacheTTLSeconds),

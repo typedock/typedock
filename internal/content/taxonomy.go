@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync/atomic"
 
 	"github.com/typedock/typedock/internal/core"
 	"github.com/typedock/typedock/internal/db"
@@ -32,11 +33,32 @@ type Tag struct {
 }
 
 type CategoryService struct {
-	db *db.DB
+	db         *db.DB
+	generation atomic.Uint64
 }
 
 func NewCategoryService(database *db.DB) *CategoryService {
 	return &CategoryService{db: database}
+}
+
+func (s *CategoryService) notifyChange() {
+	if s != nil {
+		s.generation.Add(1)
+		if s.db != nil {
+			s.db.BumpTaxonomyGen()
+		}
+	}
+}
+
+// Generation returns a monotonic counter bumped on category mutations.
+func (s *CategoryService) Generation() uint64 {
+	if s == nil {
+		return 0
+	}
+	if s.db != nil {
+		return s.db.TaxonomyGen()
+	}
+	return s.generation.Load()
 }
 
 func (s *CategoryService) List() ([]*Category, error) {
@@ -164,6 +186,7 @@ func (s *CategoryService) CreateInLocale(locale, name, slug, description, parent
 	if err != nil {
 		return nil, err
 	}
+	s.notifyChange()
 	return s.GetByID(id)
 }
 
@@ -191,6 +214,9 @@ func (s *CategoryService) Update(id, name, slug, description, parentID string, s
 		UPDATE categories SET name = ?, slug = ?, description = ?, parent_id = ?, sort_order = ?
 		WHERE id = ?
 	`, name, slug, core.NullIfBlank(description), parent, sortOrder, id)
+	if err == nil {
+		s.notifyChange()
+	}
 	return err
 }
 
@@ -203,15 +229,39 @@ func (s *CategoryService) checkPublicSlug(slug string) error {
 
 func (s *CategoryService) Delete(id string) error {
 	_, err := s.db.Exec(`DELETE FROM categories WHERE id = ?`, id)
+	if err == nil {
+		s.notifyChange()
+	}
 	return err
 }
 
 type TagService struct {
-	db *db.DB
+	db         *db.DB
+	generation atomic.Uint64
 }
 
 func NewTagService(database *db.DB) *TagService {
 	return &TagService{db: database}
+}
+
+func (s *TagService) notifyChange() {
+	if s != nil {
+		s.generation.Add(1)
+		if s.db != nil {
+			s.db.BumpTaxonomyGen()
+		}
+	}
+}
+
+// Generation returns a monotonic counter bumped on tag mutations.
+func (s *TagService) Generation() uint64 {
+	if s == nil {
+		return 0
+	}
+	if s.db != nil {
+		return s.db.TaxonomyGen()
+	}
+	return s.generation.Load()
 }
 
 func (s *TagService) List() ([]*Tag, error) {
@@ -308,6 +358,7 @@ func (s *TagService) CreateInLocale(locale, name, slug string) (*Tag, error) {
 	if err != nil {
 		return nil, err
 	}
+	s.notifyChange()
 	return s.GetByID(id)
 }
 
@@ -372,10 +423,16 @@ func (s *TagService) Update(id, name, slug string) error {
 		slug = Slugify(slug, "tag")
 	}
 	_, err := s.db.Exec(`UPDATE tags SET name = ?, slug = ? WHERE id = ?`, name, slug, id)
+	if err == nil {
+		s.notifyChange()
+	}
 	return err
 }
 
 func (s *TagService) Delete(id string) error {
 	_, err := s.db.Exec(`DELETE FROM tags WHERE id = ?`, id)
+	if err == nil {
+		s.notifyChange()
+	}
 	return err
 }

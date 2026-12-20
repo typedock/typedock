@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync/atomic"
 
 	"github.com/typedock/typedock/internal/core"
 	"github.com/typedock/typedock/internal/db"
@@ -75,8 +76,11 @@ type PostFilter struct {
 	CategoryID         string
 	TagID              string
 	Query              string
-	PublicSearch       bool   // When true, search gated posts only against public_text (never protected body)
-	YearMonth          string // YYYY-MM
+	PublicSearch       bool     // When true, search gated posts only against public_text (never protected body)
+	YearMonth          string   // YYYY-MM
+	PageIDs            []string // Restrict results to these post/page IDs (used for page subtree filters)
+	Sort               string   // "newest" (default order) or "oldest"; explicit sort switches pages to date ordering too
+	OrderByID          bool     // Deterministic p.id ASC ordering (used by search export)
 	Limit              int
 	Offset             int
 }
@@ -149,12 +153,31 @@ type PostService struct {
 	db          *db.DB
 	OnChange    func()
 	OnLifecycle func(context.Context, PostLifecycleEvent)
+	generation  atomic.Uint64
 }
 
 func (s *PostService) notifyChange() {
-	if s != nil && s.OnChange != nil {
-		s.OnChange()
+	if s != nil {
+		s.generation.Add(1)
+		if s.db != nil {
+			s.db.BumpContentGen()
+		}
+		if s.OnChange != nil {
+			s.OnChange()
+		}
 	}
+}
+
+// Generation returns a monotonic in-process counter bumped on content changes.
+// Search result caches include it in cache keys for automatic invalidation.
+func (s *PostService) Generation() uint64 {
+	if s == nil {
+		return 0
+	}
+	if s.db != nil {
+		return s.db.ContentGen()
+	}
+	return s.generation.Load()
 }
 
 func NewPostService(database *db.DB) *PostService {
@@ -329,6 +352,22 @@ func (s *PostService) SetExternalRef(id, externalSource, externalID, externalURL
 	return nil
 }
 
+func postOrderBy(f PostFilter) string {
+	if f.OrderByID {
+		return ` ORDER BY p.id ASC`
+	}
+	if strings.EqualFold(strings.TrimSpace(f.Sort), "oldest") {
+		return ` ORDER BY COALESCE(p.published_at, p.created_at) ASC, p.created_at ASC, p.id ASC`
+	}
+	if strings.EqualFold(strings.TrimSpace(f.Sort), "newest") {
+		return ` ORDER BY COALESCE(p.published_at, p.created_at) DESC, p.created_at DESC, p.id ASC`
+	}
+	if f.PostType == "page" {
+		return ` ORDER BY p.sort_order ASC, p.title ASC, p.created_at DESC, p.id ASC`
+	}
+	return ` ORDER BY COALESCE(p.published_at, p.created_at) DESC, p.created_at DESC, p.id ASC`
+}
+
 func (s *PostService) List(f PostFilter) ([]*Post, int, error) {
 	where, args := buildPostWhere(f)
 
@@ -337,11 +376,21 @@ func (s *PostService) List(f PostFilter) ([]*Post, int, error) {
 	if err := s.db.QueryRow(countSQL, args...).Scan(&total); err != nil {
 		return nil, 0, err
 	}
-
-	orderBy := ` ORDER BY COALESCE(p.published_at, p.created_at) DESC, p.created_at DESC, p.id ASC`
-	if f.PostType == "page" {
-		orderBy = ` ORDER BY p.sort_order ASC, p.title ASC, p.created_at DESC, p.id ASC`
+	posts, err := s.queryPosts(f, where, args)
+	if err != nil {
+		return nil, 0, err
 	}
+	return posts, total, nil
+}
+
+// ListLimit returns matching posts without running a COUNT(*) query.
+// It is intended for LIMIT N+1 has_more checks on the public search API.
+func (s *PostService) ListLimit(f PostFilter) ([]*Post, error) {
+	where, args := buildPostWhere(f)
+	return s.queryPosts(f, where, args)
+}
+
+func (s *PostService) queryPosts(f PostFilter, where string, args []any) ([]*Post, error) {
 	limit := f.Limit
 	if limit <= 0 {
 		limit = 20
@@ -350,11 +399,10 @@ func (s *PostService) List(f PostFilter) ([]*Post, int, error) {
 	if offset < 0 {
 		offset = 0
 	}
-
-	query := postSelectSQL + where + orderBy + fmt.Sprintf(" LIMIT %d OFFSET %d", limit, offset)
+	query := postSelectSQL + where + postOrderBy(f) + fmt.Sprintf(" LIMIT %d OFFSET %d", limit, offset)
 	rows, err := s.db.Query(query, args...)
 	if err != nil {
-		return nil, 0, err
+		return nil, err
 	}
 	defer rows.Close()
 
@@ -362,15 +410,15 @@ func (s *PostService) List(f PostFilter) ([]*Post, int, error) {
 	for rows.Next() {
 		p, err := scanPost(rows)
 		if err != nil {
-			return nil, 0, err
+			return nil, err
 		}
 		posts = append(posts, p)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, 0, err
+		return nil, err
 	}
 	_ = s.hydrateTaxonomies(posts)
-	return posts, total, nil
+	return posts, nil
 }
 
 // ListAll paginates deterministically through all posts matching f without a fixed row cap.
@@ -381,6 +429,7 @@ func (s *PostService) ListAll(f PostFilter) ([]*Post, error) {
 	}
 	f.Limit = pageSize
 	f.Offset = 0
+	f.OrderByID = true
 	var all []*Post
 	for {
 		batch, total, err := s.List(f)
@@ -448,13 +497,24 @@ func buildPostWhere(f PostFilter) (string, []any) {
 		conds = append(conds, `substr(COALESCE(p.published_at, p.created_at), 1, 7) = ?`)
 		args = append(args, f.YearMonth)
 	}
+	if len(f.PageIDs) > 0 {
+		placeholders := make([]string, len(f.PageIDs))
+		for i, id := range f.PageIDs {
+			placeholders[i] = "?"
+			args = append(args, id)
+		}
+		conds = append(conds, `p.id IN (`+strings.Join(placeholders, ",")+`)`)
+	}
 	if q := strings.TrimSpace(f.Query); q != "" {
-		like := "%" + q + "%"
+		like := "%" + strings.ToLower(q) + "%"
 		if f.PublicSearch {
-			conds = append(conds, `(p.title LIKE ? OR p.excerpt LIKE ? OR p.slug LIKE ? OR (COALESCE(p.has_reader_gate, 0) = 0 AND p.body LIKE ?) OR (COALESCE(p.has_reader_gate, 0) = 1 AND COALESCE(p.public_text, '') LIKE ?))`)
-			args = append(args, like, like, like, like, like)
+			conds = append(conds, `(LOWER(COALESCE(p.title, '')) LIKE ? OR LOWER(COALESCE(p.excerpt, '')) LIKE ? OR LOWER(COALESCE(p.slug, '')) LIKE ? OR `+
+				`LOWER(COALESCE(p.public_text, '')) LIKE ? OR `+
+				`(COALESCE(p.has_reader_gate, 0) = 0 AND COALESCE(p.public_text, '') = '' AND LOWER(COALESCE(p.body_markdown, '')) LIKE ?) OR `+
+				`(COALESCE(p.has_reader_gate, 0) = 0 AND COALESCE(p.public_text, '') = '' AND COALESCE(p.body_markdown, '') = '' AND LOWER(COALESCE(p.body, '')) LIKE ? AND LOWER(COALESCE(p.body, '')) NOT LIKE '%"type":"doc"%' AND LOWER(COALESCE(p.body, '')) NOT LIKE '%"type": "doc"%'))`)
+			args = append(args, like, like, like, like, like, like)
 		} else {
-			conds = append(conds, `(p.title LIKE ? OR p.excerpt LIKE ? OR p.body LIKE ? OR p.slug LIKE ?)`)
+			conds = append(conds, `(LOWER(COALESCE(p.title, '')) LIKE ? OR LOWER(COALESCE(p.excerpt, '')) LIKE ? OR LOWER(COALESCE(p.body, '')) LIKE ? OR LOWER(COALESCE(p.slug, '')) LIKE ?)`)
 			args = append(args, like, like, like, like)
 		}
 	}
@@ -468,6 +528,50 @@ func buildPostWhere(f PostFilter) (string, []any) {
 		b.WriteString(strings.Join(conds, " AND "))
 	}
 	return b.String(), args
+}
+
+// PublishedPageSubtreeIDs returns the published page IDs in the subtree rooted at
+// parentSlug (including the parent page itself). It returns nil when the parent
+// page does not exist in the requested locale.
+func (s *PostService) PublishedPageSubtreeIDs(locale, parentSlug string) (_ []string, err error) {
+	root, err := s.GetBySlugInLocale(locale, strings.Trim(parentSlug, "/"), "page", true)
+	if err != nil || root == nil {
+		return nil, err
+	}
+	query := `SELECT id, COALESCE(parent_id, '') FROM posts WHERE post_type = 'page' AND status = 'published'`
+	var args []any
+	if locale != "" {
+		query += ` AND locale = ?`
+		args = append(args, locale)
+	}
+	query += ` ORDER BY id ASC`
+	rows, err := s.db.Query(query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { err = errors.Join(err, rows.Close()) }()
+	children := map[string][]string{}
+	for rows.Next() {
+		var id, parentID string
+		if err := rows.Scan(&id, &parentID); err != nil {
+			return nil, err
+		}
+		children[parentID] = append(children[parentID], id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	out := []string{root.ID}
+	seen := map[string]bool{root.ID: true}
+	for i := 0; i < len(out); i++ {
+		for _, childID := range children[out[i]] {
+			if !seen[childID] {
+				seen[childID] = true
+				out = append(out, childID)
+			}
+		}
+	}
+	return out, nil
 }
 
 // Create inserts a new post or page, syncs taxonomies and SEO meta, and stores an initial revision.

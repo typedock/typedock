@@ -211,6 +211,12 @@ func (h *Handler) parseExternalSourceForm(r *http.Request, isEdit bool) (externa
 		v := rawSM == "1" || rawSM == "true" || rawSM == "on" || rawSM == "yes"
 		includeSitemap = &v
 	}
+	var searchable *bool
+	if r.Form.Has("searchable_present") || r.Form.Has("searchable") {
+		rawSearchable := strings.ToLower(strings.TrimSpace(r.FormValue("searchable")))
+		v := rawSearchable == "1" || rawSearchable == "true" || rawSearchable == "on" || rawSearchable == "yes"
+		searchable = &v
+	}
 
 	status := strings.TrimSpace(r.FormValue("status"))
 	if status != "disabled" {
@@ -232,6 +238,7 @@ func (h *Handler) parseExternalSourceForm(r *http.Request, isEdit bool) (externa
 		Provider:                provider,
 		Status:                  status,
 		MountPath:               strings.TrimSpace(r.FormValue("mount_path")),
+		Searchable:              searchable,
 		IncludeInSitemap:        includeSitemap,
 		RefreshIntervalMinutes:  refreshInterval,
 		RevalidateSecret:        strings.TrimSpace(r.FormValue("revalidate_secret")),
@@ -274,7 +281,7 @@ func (h *Handler) handleExternalSourceCreate(w http.ResponseWriter, r *http.Requ
 	} else {
 		setFlash(w, r, "success", fmt.Sprintf("External source %q created (component-only, slug: %s).", src.Name, src.Slug))
 	}
-	http.Redirect(w, r, core.URL(r.Context(), "/admin/external-sources"), http.StatusFound)
+	http.Redirect(w, r, core.URL(r.Context(), "/admin/external-sources/"+src.ID+"/edit"), http.StatusFound)
 }
 
 func (h *Handler) handleExternalSourceUpdate(w http.ResponseWriter, r *http.Request) {
@@ -299,7 +306,7 @@ func (h *Handler) handleExternalSourceUpdate(w http.ResponseWriter, r *http.Requ
 	}
 
 	setFlash(w, r, "success", fmt.Sprintf("External source %q updated.", src.Name))
-	http.Redirect(w, r, core.URL(r.Context(), "/admin/external-sources"), http.StatusFound)
+	http.Redirect(w, r, core.URL(r.Context(), "/admin/external-sources/"+src.ID+"/edit"), http.StatusFound)
 }
 
 func (h *Handler) handleExternalSourceTestDraft(w http.ResponseWriter, r *http.Request) {

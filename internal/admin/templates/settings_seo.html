@@ -58,6 +58,14 @@
                 <textarea id="llms_txt" name="llms_txt" rows="6" class="form-input" placeholder="# Site Name&#10;&#10;&gt; Short site summary">{{ seo_llms_txt }}</textarea>
             </div>
 
+            <div class="form-group mb-4">
+                <input type="hidden" name="search_public_api_allow_cross_origin_present" value="1">
+                <label class="flex items-center gap-2 text-sm">
+                    <input type="checkbox" name="search_public_api_allow_cross_origin" value="1" {% if search_public_api_cross_origin %}checked{% endif %}>
+                    <span>Allow cross-origin requests to <code>/api/public/search</code> (same-origin requests are allowed by default)</span>
+                </label>
+            </div>
+
             <button type="submit" class="btn btn-primary">Save SEO Settings</button>
         </form>
     </div>

@@ -37,6 +37,7 @@ import (
 	"github.com/typedock/typedock/internal/plugin/native"
 	"github.com/typedock/typedock/internal/queue"
 	"github.com/typedock/typedock/internal/reader"
+	"github.com/typedock/typedock/internal/search"
 	"github.com/typedock/typedock/internal/seo"
 	"github.com/typedock/typedock/internal/theme"
 	"github.com/typedock/typedock/internal/update"
@@ -177,7 +178,7 @@ func main() {
 		forceCGI  = fs.Bool("cgi", false, "Force CGI mode")
 		rootDir   = fs.String("root", "", "Application root directory (defaults to executable or working dir)")
 		dataDir   = fs.String("data", "", "Override storage/data directory")
-		_         = fs.String("cli", "", "Run CLI command: migrate, seed, apikey, apply, export-state, doctor, check, theme, plugin, queue-work, check-update, update, rollback, version")
+		_         = fs.String("cli", "", "Run CLI command: migrate, seed, apikey, apply, export-state, search, doctor, check, theme, plugin, queue-work, check-update, update, rollback, version")
 	)
 	if err := fs.Parse(globalArgs); err != nil {
 		os.Exit(1)
@@ -355,8 +356,12 @@ func buildApp(
 		ThemeLoader:   themeLoader,
 		ThemeSettings: themeSettings,
 	}
+	var searchSvc *search.Service
 	postSvc.OnChange = func() {
 		embedSvc.ClearCache()
+		if searchSvc != nil {
+			searchSvc.Invalidate()
+		}
 	}
 	extSvc.RegisterComponent(compRegistry)
 	compRenderer := component.NewRenderer(compRegistry, slotSvc, themeEngine)
@@ -424,6 +429,7 @@ func buildApp(
 	seoSvc := seo.NewService(cfg, siteSvc, postSvc, catSvc, tagSvc)
 	seoSvc.External = extSvc
 
+	searchSvc = search.NewService(postSvc, catSvc, tagSvc, siteSvc, extSvc, pluginMgr, cacheStore)
 	frontendHandler := &frontend.Handler{
 		Config:     cfg,
 		DB:         database,
@@ -437,6 +443,7 @@ func buildApp(
 		SEO:        seoSvc,
 		External:   extSvc,
 		Reader:     readerSvc,
+		Search:     searchSvc,
 	}
 
 	mux := http.NewServeMux()
@@ -573,6 +580,11 @@ func runCLI(cmd string, args []string, cfg *core.Config, database *db.DB) error 
 			return err
 		}
 		return cli.RunExportState(args, buildStateEngine(cfg, database), os.Stdout, os.Stderr)
+	case "search":
+		if _, err := database.Migrate(); err != nil {
+			return err
+		}
+		return cli.RunSearch(args, cfg, database, os.Stdout, os.Stderr)
 	case "doctor":
 		authSvc := auth.NewService(database, cfg.SessionSecret)
 		return cli.RunDoctor(args, cfg, database, authSvc, os.Stdout, os.Stderr)
@@ -664,7 +676,7 @@ func runCLI(cmd string, args []string, cfg *core.Config, database *db.DB) error 
 		fmt.Println("Rolled back binary and admin assets from previous backup")
 		return nil
 	default:
-		return fmt.Errorf("unknown cli command: %q (supported: migrate, seed, apikey, apply, export-state, doctor, check, theme, plugin, queue-work, check-update, update, rollback, version)", cmd)
+		return fmt.Errorf("unknown cli command: %q (supported: migrate, seed, apikey, apply, export-state, search, doctor, check, theme, plugin, queue-work, check-update, update, rollback, version)", cmd)
 	}
 }
 

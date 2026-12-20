@@ -4,5 +4,16 @@
   "footer.links": "リンク",
   "footer.recent": "最近の投稿",
   "footer.tags": "タグ",
-  "search.results": "「{{query}}」の検索結果（{{count}}件）"
+  "search.all_categories": "すべてのカテゴリー",
+  "search.all_tags": "すべてのタグ",
+  "search.category": "カテゴリー",
+  "search.more_source": "このソースの結果をすべて見る →",
+  "search.parent": "親ページ",
+  "search.parent_placeholder": "親ページのスラッグ",
+  "search.results": "「{{query}}」の検索結果（{{count}}件）",
+  "search.sort": "並び順",
+  "search.sort_newest": "新しい順",
+  "search.sort_oldest": "古い順",
+  "search.sources": "External Source の結果",
+  "search.tag": "タグ"
 }

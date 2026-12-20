@@ -226,8 +226,13 @@ func TestSEOExternalSourcesAndQueueE2E(t *testing.T) {
 		"credential_token":  {"secret-api-token-xyz"},
 		"cache_ttl_seconds": {"300"},
 	})
+	if err != nil || resp.StatusCode != 200 || !strings.HasSuffix(resp.Request.URL.Path, "/edit") {
+		t.Fatalf("POST /admin/external-sources: err=%v status=%d path=%s", err, resp.StatusCode, resp.Request.URL.Path)
+	}
+	resp.Body.Close()
+	resp, err = client.Get(base + "/admin/external-sources")
 	if err != nil || resp.StatusCode != 200 {
-		t.Fatalf("POST /admin/external-sources: %v %d", err, resp.StatusCode)
+		t.Fatalf("GET /admin/external-sources: %v %d", err, resp.StatusCode)
 	}
 	extListHTML, _ := io.ReadAll(resp.Body)
 	resp.Body.Close()
@@ -244,8 +249,13 @@ func TestSEOExternalSourcesAndQueueE2E(t *testing.T) {
 		"endpoint_url":      {"https://www.youtube.com/feeds/videos.xml?channel_id=UC123"},
 		"cache_ttl_seconds": {"600"},
 	})
+	if err != nil || resp.StatusCode != 200 || !strings.HasSuffix(resp.Request.URL.Path, "/edit") {
+		t.Fatalf("POST /admin/external-sources (rss): err=%v status=%d path=%s", err, resp.StatusCode, resp.Request.URL.Path)
+	}
+	resp.Body.Close()
+	resp, err = client.Get(base + "/admin/external-sources")
 	if err != nil || resp.StatusCode != 200 {
-		t.Fatalf("POST /admin/external-sources (rss): %v %d", err, resp.StatusCode)
+		t.Fatalf("GET /admin/external-sources (rss): %v %d", err, resp.StatusCode)
 	}
 	rssListHTML, _ := io.ReadAll(resp.Body)
 	resp.Body.Close()

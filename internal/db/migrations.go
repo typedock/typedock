@@ -685,6 +685,16 @@ func allMigrations() []Migration {
 				return ensureNamedIndex(d, "media_tags", "ix_media_tags_tag", `CREATE INDEX ix_media_tags_tag ON media_tags (tag)`)
 			},
 		},
+		{
+			Version: "20240001000036",
+			Name:    "AddExternalSourceSearchable",
+			SQL: []string{
+				`ALTER TABLE external_sources ADD COLUMN searchable INTEGER NOT NULL DEFAULT 0`,
+				// Only migrate providers known to be cache-only collection providers.
+				// Plugin/query providers stay opt-in (conservative default 0).
+				`UPDATE external_sources SET searchable = 1 WHERE COALESCE(mount_path, '') <> '' AND provider IN ('rss', 'generic_json', 'github_docs')`,
+			},
+		},
 	}
 }
 
