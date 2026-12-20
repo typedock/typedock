@@ -91,7 +91,7 @@ function boot(ctx) {
 		t.Fatalf("expected one document, got %#v", calls[0])
 	}
 	doc, _ := docs[0].(map[string]any)
-	if doc["id"] != post.ID || doc["title"] != "Indexed Post" {
+	if doc["id"] != post.ID || doc["title"] != "Indexed Post" || doc["locale"] != "en" {
 		t.Fatalf("unexpected document metadata: %#v", doc)
 	}
 	publicText, _ := doc["public_text"].(string)

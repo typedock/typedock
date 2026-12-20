@@ -26,8 +26,6 @@ const (
 	MaxLimit      = 20
 
 	SearchCapability = "search"
-
-	CacheNamespace = "search-results"
 )
 
 // Params is the normalized search request shared by HTML SSR and the public JSON API.
@@ -184,6 +182,7 @@ type Item struct {
 	Excerpt     string `json:"_excerpt,omitempty"`
 	BodyText    string `json:"_body_text,omitempty"`
 	ExternalURL string `json:"_external_url,omitempty"`
+	ResolvedURL bool   `json:"_resolved_url,omitempty"`
 }
 
 // SourceGroup groups cached collection-source matches for SSR scope=all rendering.
@@ -256,11 +255,16 @@ func PostDocument(p *content.Post, info content.SiteInfo, basePath, parentSlug s
 			tags = append(tags, t.Slug)
 		}
 	}
+	locale := strings.TrimSpace(p.Locale)
+	if locale == "" {
+		locale = strings.TrimSpace(info.Language)
+	}
 	return Document{
 		ID:          p.ID,
 		Type:        p.PostType,
 		Slug:        p.Slug,
 		URL:         path,
+		Locale:      locale,
 		Title:       p.Title,
 		Excerpt:     p.Excerpt,
 		PublicText:  publicText,
@@ -278,6 +282,7 @@ type Document struct {
 	Type        string   `json:"type"`
 	Slug        string   `json:"slug"`
 	URL         string   `json:"url"`
+	Locale      string   `json:"locale"`
 	Title       string   `json:"title"`
 	Excerpt     string   `json:"excerpt"`
 	PublicText  string   `json:"public_text"`

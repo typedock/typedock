@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/typedock/typedock/internal/component"
+	"github.com/typedock/typedock/internal/content"
 	"github.com/typedock/typedock/internal/core"
 	"github.com/typedock/typedock/internal/external"
 	"github.com/typedock/typedock/internal/i18n"
@@ -206,8 +207,22 @@ func (h *Handler) handleSearch(w http.ResponseWriter, r *http.Request) {
 			{"label": "Home", "url": rc.URL("/")},
 			{"label": "Search", "url": ""},
 		},
-		"pagination": buildPaginationQuery(params.Page, params.Limit, total, baseURL),
+		"pagination": buildSearchPagination(params.Page, params.Limit, total, baseURL),
 	}, rc, http.StatusOK)
+}
+
+func buildSearchPagination(current, perPage, total int, baseURL string) map[string]any {
+	if perPage <= 0 {
+		perPage = 1
+	}
+	if current > search.MaxPage {
+		current = search.MaxPage
+	}
+	maxItems := search.MaxPage * perPage
+	if total > maxItems {
+		total = maxItems
+	}
+	return buildPaginationQuery(current, perPage, total, baseURL)
 }
 
 func searchMoreURL(params search.Params, sourceSlug string, rc *component.RenderContext) string {
@@ -229,14 +244,21 @@ func (h *Handler) searchSourceView(src *external.Source, params search.Params, r
 	vals.Del("parent")
 	encoded := search.EncodeQuery(vals)
 	searchURL := rc.URL("/search?" + encoded)
-	apiURL := rc.URL("/api/public/search?" + encoded)
+	apiVals := params.QueryValues()
+	apiVals.Set("scope", search.ScopeSource+src.Slug)
+	apiVals.Del("category")
+	apiVals.Del("parent")
+	if params.Locale != "" {
+		apiVals.Set("locale", params.Locale)
+	}
+	apiURL := basePathURL(rc, "/api/public/search?"+search.EncodeQuery(apiVals))
 	return map[string]any{
 		"slug":       src.Slug,
 		"name":       src.Name,
 		"provider":   src.Provider,
 		"mode":       mode,
 		"mount_path": src.MountPath,
-		"url":        rc.URL(src.MountPath),
+		"url":        basePathURL(rc, src.MountPath),
 		"search_url": searchURL,
 		"api_url":    apiURL,
 	}
@@ -259,7 +281,7 @@ func searchItemView(item search.Item, rc *component.RenderContext) map[string]an
 		"type":           item.Type,
 		"source_slug":    item.SourceSlug,
 		"source_name":    item.SourceName,
-		"url":            localizeSearchURL(rc, item.URL),
+		"url":            searchItemURL(item, rc),
 		"excerpt":        excerpt,
 		"body_text":      bodyText,
 		"search_snippet": item.Snippet,
@@ -286,6 +308,76 @@ func localizeSearchURL(rc *component.RenderContext, raw string) string {
 	return rc.URL(raw)
 }
 
+func basePathURL(rc *component.RenderContext, raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	if strings.HasPrefix(raw, "http://") || strings.HasPrefix(raw, "https://") {
+		return core.SanitizeSafeURL(raw, false)
+	}
+	if strings.HasPrefix(raw, "//") {
+		return ""
+	}
+	if !strings.HasPrefix(raw, "/") {
+		raw = "/" + raw
+	}
+	bp := ""
+	if rc != nil {
+		bp = strings.TrimRight(strings.TrimSpace(rc.BasePath), "/")
+	}
+	if bp == "" || raw == bp || strings.HasPrefix(raw, bp+"/") || strings.HasPrefix(raw, bp+"?") {
+		return raw
+	}
+	return bp + raw
+}
+
+func searchItemURL(item search.Item, rc *component.RenderContext) string {
+	if item.ResolvedURL {
+		raw := strings.TrimSpace(item.URL)
+		if raw == "" || strings.HasPrefix(raw, "//") {
+			return ""
+		}
+		return core.SanitizeSafeURL(raw, false)
+	}
+	if item.Type == "source" {
+		return basePathURL(rc, item.URL)
+	}
+	return localizeSearchURL(rc, item.URL)
+}
+
+func (h *Handler) resolvePublicSearchLocale(r *http.Request) (string, bool) {
+	def := h.Site.Info().Language
+	raw := strings.TrimSpace(r.URL.Query().Get("locale"))
+	if raw == "" {
+		if loc := i18n.Locale(r.Context()); loc != "" {
+			return loc, true
+		}
+		return def, true
+	}
+	code := i18n.Normalize(raw)
+	if code == "" {
+		return "", false
+	}
+	if code == def {
+		return def, true
+	}
+	locales, err := h.Site.PublicLocales()
+	if err != nil {
+		return "", false
+	}
+	for _, loc := range locales {
+		if loc.Code == code && loc.Active {
+			return code, true
+		}
+	}
+	return "", false
+}
+
+func (h *Handler) publicURLForLocale(r *http.Request, path, locale string) string {
+	return core.URL(r.Context(), content.LocalizedPath(path, locale, h.Site.Info().Language))
+}
+
 func (h *Handler) handlePublicSearchAPI(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.Header().Set("X-Robots-Tag", "noindex, nofollow")
@@ -299,9 +391,14 @@ func (h *Handler) handlePublicSearchAPI(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	locale := i18n.Locale(r.Context())
-	if locale == "" {
-		locale = h.Site.Info().Language
+	locale, ok := h.resolvePublicSearchLocale(r)
+	if !ok {
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(http.StatusBadRequest)
+		if encErr := json.NewEncoder(w).Encode(map[string]any{"error": "invalid_locale"}); encErr != nil {
+			slog.Debug("write public search invalid locale response failed", "err", encErr)
+		}
+		return
 	}
 	params := parseSearchParams(r, locale, search.DefaultLimit, true)
 	params.NoCount = true
@@ -325,6 +422,8 @@ func (h *Handler) handlePublicSearchAPI(w http.ResponseWriter, r *http.Request) 
 	}
 
 	rc := h.newRenderContext(r, "search", nil, nil)
+	rc.Locale = locale
+	rc.Query = params.Query
 	items := make([]map[string]any, 0, len(res.Items))
 	for _, item := range res.Items {
 		categories := item.Categories
@@ -341,7 +440,7 @@ func (h *Handler) handlePublicSearchAPI(w http.ResponseWriter, r *http.Request) 
 			"source_slug": item.SourceSlug,
 			"source_name": item.SourceName,
 			"title":       item.Title,
-			"url":         localizeSearchURL(rc, item.URL),
+			"url":         searchItemURL(item, rc),
 			"snippet":     item.Snippet,
 			"date":        item.Date,
 			"group":       item.Group,
@@ -355,7 +454,7 @@ func (h *Handler) handlePublicSearchAPI(w http.ResponseWriter, r *http.Request) 
 		"page":     res.Page,
 		"limit":    res.Limit,
 		"has_more": res.HasMore,
-		"more_url": h.publicURL(r, params.MoreURL(0)),
+		"more_url": h.publicURLForLocale(r, params.MoreURL(0), locale),
 		"meta":     res.Meta,
 		"items":    items,
 	}

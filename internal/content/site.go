@@ -41,6 +41,15 @@ func NewSiteService(database *db.DB) *SiteService {
 	}
 }
 
+// Generation exposes the site-options mutation generation for caches that derive
+// URLs or locale behavior from site settings.
+func (s *SiteService) Generation() uint64 {
+	if s == nil || s.db == nil {
+		return 0
+	}
+	return s.db.SiteOptionsGen()
+}
+
 // InvalidateCache clears the in-process site_options cache so the next read queries the database.
 func (s *SiteService) InvalidateCache() {
 	s.mu.Lock()

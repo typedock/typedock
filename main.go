@@ -356,10 +356,11 @@ func buildApp(
 		ThemeLoader:   themeLoader,
 		ThemeSettings: themeSettings,
 	}
+	var searchSvc *search.Service
 	postSvc.OnChange = func() {
 		embedSvc.ClearCache()
-		if err := cacheStore.Clear(search.CacheNamespace); err != nil && logger != nil {
-			logger.Debug("clear search result cache failed", "err", err)
+		if searchSvc != nil {
+			searchSvc.Invalidate()
 		}
 	}
 	extSvc.RegisterComponent(compRegistry)
@@ -428,7 +429,7 @@ func buildApp(
 	seoSvc := seo.NewService(cfg, siteSvc, postSvc, catSvc, tagSvc)
 	seoSvc.External = extSvc
 
-	searchSvc := search.NewService(postSvc, catSvc, tagSvc, siteSvc, extSvc, pluginMgr, cacheStore)
+	searchSvc = search.NewService(postSvc, catSvc, tagSvc, siteSvc, extSvc, pluginMgr, cacheStore)
 	frontendHandler := &frontend.Handler{
 		Config:     cfg,
 		DB:         database,

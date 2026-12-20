@@ -83,6 +83,15 @@ func TestFederatedSearchSSRAndPublicAPI(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	if err := siteSvc.SetPublicLocale("ja", "Japanese", true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := postSvc.Create(content.PostInput{
+		PostType: "post", Status: "published", Title: "Japanese Search Target", Slug: "jp-target", Locale: "ja",
+		Body: `{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"onlyjpkeyword の本文"}]}]}`,
+	}); err != nil {
+		t.Fatal(err)
+	}
 
 	var upstreamHits atomic.Int32
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -241,6 +250,46 @@ func TestFederatedSearchSSRAndPublicAPI(t *testing.T) {
 	}
 	if upstreamHits.Load() != warmHits {
 		t.Fatalf("source API search triggered external HTTP: before=%d after=%d", warmHits, upstreamHits.Load())
+	}
+
+	// Explicit locale parameter selects non-default language and localizes API result URLs.
+	jaReq, _ := http.NewRequest(http.MethodGet, base+"/api/public/search?q=onlyjpkeyword&locale=ja", nil)
+	jaReq.Header.Set("Sec-Fetch-Site", "same-origin")
+	resp, err = http.DefaultClient.Do(jaReq)
+	if err != nil || resp.StatusCode != 200 {
+		t.Fatalf("locale=ja API search: %v %d", err, resp.StatusCode)
+	}
+	var jaResp struct {
+		Items []map[string]any `json:"items"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&jaResp); err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if len(jaResp.Items) != 1 || jaResp.Items[0]["url"] != "/sub/ja/posts/jp-target" {
+		t.Fatalf("unexpected Japanese API result: %+v", jaResp.Items)
+	}
+	badLocaleReq, _ := http.NewRequest(http.MethodGet, base+"/api/public/search?q=x&locale=zz", nil)
+	badLocaleReq.Header.Set("Sec-Fetch-Site", "same-origin")
+	resp, err = http.DefaultClient.Do(badLocaleReq)
+	if err != nil || resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid locale, got %v %d", err, resp.StatusCode)
+	}
+	resp.Body.Close()
+
+	// Japanese SSR source scope keeps External Source links base-path aware without a /ja prefix.
+	resp, err = http.Get(base + "/ja/search?scope=source:docs-ext&q=deployment")
+	if err != nil || resp.StatusCode != 200 {
+		t.Fatalf("GET /ja source search: %v %d", err, resp.StatusCode)
+	}
+	jaSourceHTMLBytes, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	jaSourceHTML := string(jaSourceHTMLBytes)
+	if !strings.Contains(jaSourceHTML, `href="/sub/docs-ext/getting-started/deployment"`) {
+		t.Fatalf("expected mounted source link without /ja prefix:\n%s", jaSourceHTML)
+	}
+	if strings.Contains(jaSourceHTML, `/sub/ja/docs-ext`) {
+		t.Fatalf("localized source link leaked /ja prefix:\n%s", jaSourceHTML)
 	}
 
 	// Allow cross-origin via site option.

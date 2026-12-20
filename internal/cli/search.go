@@ -60,6 +60,7 @@ func RunSearch(args []string, cfg *core.Config, database *db.DB, stdout, stderr 
 	if cfg != nil {
 		basePath = cfg.AppBasePath
 	}
+	activeLocales := activeSearchLocales(siteSvc, info)
 
 	pageMap := map[string]string{}
 	pages, err := postSvc.ListAll(content.PostFilter{PostType: "page", Status: "published", OrderByID: true})
@@ -81,18 +82,22 @@ func RunSearch(args []string, cfg *core.Config, database *db.DB, stdout, stderr 
 			return &ExitError{Code: 1, Err: fmt.Errorf("load %ss: %w", typ, err)}
 		}
 		for _, p := range items {
-			if !since.IsZero() {
-				updated, perr := time.Parse(time.RFC3339, p.UpdatedAt)
-				if perr == nil && updated.Before(since) {
-					continue
-				}
+			locale := strings.ToLower(strings.TrimSpace(p.Locale))
+			if locale == "" {
+				locale = strings.ToLower(info.Language)
+			}
+			if !activeLocales[locale] {
+				continue
+			}
+			if !meetsSearchUpdatedSince(p.UpdatedAt, since) {
+				continue
 			}
 			docs = append(docs, search.PostDocument(p, info, basePath, pageMap[p.ParentID]))
 		}
 	}
 
 	if *includeSources {
-		sourceDocs, err := exportSourceDocuments(cfg, database, basePath)
+		sourceDocs, err := exportSourceDocuments(cfg, database, basePath, info, since)
 		if err != nil {
 			return &ExitError{Code: 1, Err: err}
 		}
@@ -116,7 +121,34 @@ func RunSearch(args []string, cfg *core.Config, database *db.DB, stdout, stderr 
 	return nil
 }
 
-func exportSourceDocuments(cfg *core.Config, database *db.DB, basePath string) ([]search.Document, error) {
+func activeSearchLocales(siteSvc *content.SiteService, info content.SiteInfo) map[string]bool {
+	out := map[string]bool{strings.ToLower(strings.TrimSpace(info.Language)): true}
+	if locales, err := siteSvc.PublicLocales(); err == nil {
+		for _, loc := range locales {
+			if loc.Active || strings.EqualFold(loc.Code, info.Language) {
+				out[strings.ToLower(strings.TrimSpace(loc.Code))] = true
+			}
+		}
+	}
+	return out
+}
+
+func meetsSearchUpdatedSince(timestamp string, since time.Time) bool {
+	if since.IsZero() {
+		return true
+	}
+	raw := strings.TrimSpace(timestamp)
+	if raw == "" {
+		return false
+	}
+	ts, err := time.Parse(time.RFC3339, raw)
+	if err != nil {
+		return false
+	}
+	return !ts.Before(since)
+}
+
+func exportSourceDocuments(cfg *core.Config, database *db.DB, basePath string, info content.SiteInfo, since time.Time) ([]search.Document, error) {
 	dataDir := ""
 	appKey := ""
 	if cfg != nil {
@@ -143,6 +175,9 @@ func exportSourceDocuments(cfg *core.Config, database *db.DB, basePath string) (
 		}
 		for i := range col.Items {
 			it := col.Items[i]
+			if !meetsSearchUpdatedSince(firstNonEmptyString(it.UpdatedAt, it.PublishedAt), since) {
+				continue
+			}
 			urlPath := src.ItemPublicPath(it)
 			if bp := core.NormalizeBasePath(basePath); bp != "" && strings.HasPrefix(urlPath, "/") {
 				urlPath = bp + urlPath
@@ -157,13 +192,15 @@ func exportSourceDocuments(cfg *core.Config, database *db.DB, basePath string) (
 			}
 			id := strings.TrimSpace(it.ID)
 			if id == "" {
-				id = src.Slug + ":" + it.EffectivePath()
+				id = it.EffectivePath()
 			}
+			id = "source:" + src.Slug + ":" + id
 			out = append(out, search.Document{
 				ID:          id,
 				Type:        "source",
 				Slug:        it.Slug,
 				URL:         urlPath,
+				Locale:      info.Language,
 				Title:       it.Title,
 				Excerpt:     it.Excerpt,
 				PublicText:  publicText,
@@ -176,4 +213,13 @@ func exportSourceDocuments(cfg *core.Config, database *db.DB, basePath string) (
 		}
 	}
 	return out, nil
+}
+
+func firstNonEmptyString(values ...string) string {
+	for _, v := range values {
+		if strings.TrimSpace(v) != "" {
+			return v
+		}
+	}
+	return ""
 }

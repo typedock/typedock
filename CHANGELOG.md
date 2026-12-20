@@ -13,6 +13,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **External Source Save Flow**: Creating or updating an External Source now redirects back to that source's edit screen instead of the list screen, keeping the editor in place after saving.
 - **Federated & Faceted Search**: Extended public `/search` with category/tag/parent page filters, `sort`, bounded pagination, `q`-empty facet filtering, minimum query validation, KWIC `search_snippet` values, DB search semaphore, and cached/singleflighted results. Added `external_sources.searchable`, cache-only collection External Source search, query-mode rate limiting, cached collection source snippets on `scope=all`, `scope=source:<slug>`, and the same-origin-protected `GET /api/public/search` JSON API. Added the `provides: ["search"]` plugin capability contract (`search` / `upsert` / `delete`), incremental index sync with reader-gate-safe `public_text`, `typedock -cli search export` NDJSON/JSON export, updated default/kinari search templates, and plugin/theme documentation.
 
+### Fixed
+- **Search Hardening**: Kept query-mode Sources opt-in during migration, replaced filesystem search-result caching with a bounded in-memory cache, added provider locale/group/URL consistency, explicit public API `locale` selection, locale-safe External Source links, `MaxPage` pagination caps, normalized `public_text` search (including legacy Markdown), External Source sorting, active-locale/namespaced export filtering, and taxonomy/permalink search-cache invalidation.
+
 ## [0.6.0] - 2026-12-17
 
 ### Added

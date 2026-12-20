@@ -159,6 +159,9 @@ type PostService struct {
 func (s *PostService) notifyChange() {
 	if s != nil {
 		s.generation.Add(1)
+		if s.db != nil {
+			s.db.BumpContentGen()
+		}
 		if s.OnChange != nil {
 			s.OnChange()
 		}
@@ -170,6 +173,9 @@ func (s *PostService) notifyChange() {
 func (s *PostService) Generation() uint64 {
 	if s == nil {
 		return 0
+	}
+	if s.db != nil {
+		return s.db.ContentGen()
 	}
 	return s.generation.Load()
 }
@@ -502,8 +508,11 @@ func buildPostWhere(f PostFilter) (string, []any) {
 	if q := strings.TrimSpace(f.Query); q != "" {
 		like := "%" + strings.ToLower(q) + "%"
 		if f.PublicSearch {
-			conds = append(conds, `(LOWER(COALESCE(p.title, '')) LIKE ? OR LOWER(COALESCE(p.excerpt, '')) LIKE ? OR LOWER(COALESCE(p.slug, '')) LIKE ? OR (COALESCE(p.has_reader_gate, 0) = 0 AND LOWER(COALESCE(p.body, '')) LIKE ?) OR (COALESCE(p.has_reader_gate, 0) = 1 AND LOWER(COALESCE(p.public_text, '')) LIKE ?))`)
-			args = append(args, like, like, like, like, like)
+			conds = append(conds, `(LOWER(COALESCE(p.title, '')) LIKE ? OR LOWER(COALESCE(p.excerpt, '')) LIKE ? OR LOWER(COALESCE(p.slug, '')) LIKE ? OR `+
+				`LOWER(COALESCE(p.public_text, '')) LIKE ? OR `+
+				`(COALESCE(p.has_reader_gate, 0) = 0 AND COALESCE(p.public_text, '') = '' AND LOWER(COALESCE(p.body_markdown, '')) LIKE ?) OR `+
+				`(COALESCE(p.has_reader_gate, 0) = 0 AND COALESCE(p.public_text, '') = '' AND COALESCE(p.body_markdown, '') = '' AND LOWER(COALESCE(p.body, '')) LIKE ? AND LOWER(COALESCE(p.body, '')) NOT LIKE '%"type":"doc"%' AND LOWER(COALESCE(p.body, '')) NOT LIKE '%"type": "doc"%'))`)
+			args = append(args, like, like, like, like, like, like)
 		} else {
 			conds = append(conds, `(LOWER(COALESCE(p.title, '')) LIKE ? OR LOWER(COALESCE(p.excerpt, '')) LIKE ? OR LOWER(COALESCE(p.body, '')) LIKE ? OR LOWER(COALESCE(p.slug, '')) LIKE ?)`)
 			args = append(args, like, like, like, like)

@@ -114,6 +114,7 @@ func documentToMap(doc search.Document) map[string]any {
 		"type":         doc.Type,
 		"slug":         doc.Slug,
 		"url":          doc.URL,
+		"locale":       doc.Locale,
 		"title":        doc.Title,
 		"excerpt":      doc.Excerpt,
 		"public_text":  doc.PublicText,

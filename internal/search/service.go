@@ -18,7 +18,11 @@ import (
 	"golang.org/x/sync/singleflight"
 )
 
-const dbSemaphoreWait = time.Second
+const (
+	dbSemaphoreWait         = time.Second
+	defaultSearchCacheItems = 256
+	defaultSearchCacheBytes = 8 << 20
+)
 
 // ErrBusy is returned when the process-local DB search semaphore wait times out.
 var ErrBusy = errors.New("search busy")
@@ -31,9 +35,9 @@ type Service struct {
 	Site       *content.SiteService
 	External   *external.Service
 	Plugins    CapabilityCaller
-	Store      *cache.Store
 
-	sf singleflight.Group
+	sf    singleflight.Group
+	cache *resultCache
 
 	mu      sync.Mutex
 	breaker map[string][]time.Time
@@ -41,11 +45,10 @@ type Service struct {
 	sem dbSemaphore
 }
 
-// NewService creates a search service.
-func NewService(posts *content.PostService, cats *content.CategoryService, tags *content.TagService, site *content.SiteService, ext *external.Service, plugins CapabilityCaller, store *cache.Store) *Service {
-	if store == nil {
-		store = cache.NewStore("")
-	}
+// NewService creates a search service with a bounded in-memory result cache.
+// The store parameter is accepted for constructor compatibility and is not used
+// to persist search result payloads.
+func NewService(posts *content.PostService, cats *content.CategoryService, tags *content.TagService, site *content.SiteService, ext *external.Service, plugins CapabilityCaller, _ *cache.Store) *Service {
 	return &Service{
 		Posts:      posts,
 		Categories: cats,
@@ -53,8 +56,15 @@ func NewService(posts *content.PostService, cats *content.CategoryService, tags 
 		Site:       site,
 		External:   ext,
 		Plugins:    plugins,
-		Store:      store,
+		cache:      newResultCache(defaultSearchCacheItems, defaultSearchCacheBytes),
 		breaker:    make(map[string][]time.Time),
+	}
+}
+
+// Invalidate clears cached search responses in this process.
+func (s *Service) Invalidate() {
+	if s != nil && s.cache != nil {
+		s.cache.clear()
 	}
 }
 
@@ -114,6 +124,9 @@ func (s *Service) Search(ctx context.Context, params Params) (*Result, error) {
 		if runErr != nil {
 			return nil, runErr
 		}
+		if params.Page >= MaxPage {
+			res.HasMore = false
+		}
 		if !res.Meta.CacheCold && !res.Meta.RateLimited {
 			s.writeCache(key, res, s.ttlFor(params))
 		}
@@ -145,9 +158,11 @@ func (s *Service) callProviderSearch(ctx context.Context, p Params, providerName
 		"action":   "search",
 		"query":    p.Query,
 		"scope":    p.Scope,
+		"locale":   p.Locale,
 		"category": p.Category,
 		"tag":      p.Tag,
 		"parent":   p.Parent,
+		"group":    p.Group,
 		"sort":     p.Sort,
 		"limit":    p.Limit,
 		"page":     p.Page,
@@ -204,17 +219,18 @@ func convertProviderItems(raw any) []Item {
 			continue
 		}
 		item := Item{
-			ID:         stringValue(m["id"]),
-			Type:       stringValue(m["type"]),
-			SourceSlug: stringValue(m["source_slug"]),
-			SourceName: stringValue(m["source_name"]),
-			Title:      stringValue(m["title"]),
-			URL:        sanitizeItemURL(stringValue(m["url"])),
-			Snippet:    stringValue(m["snippet"]),
-			Date:       firstNonEmpty(stringValue(m["date"]), shortDate(stringValue(m["published_at"]))),
-			Group:      stringValue(m["group"]),
-			Categories: stringSlice(m["categories"]),
-			Tags:       stringSlice(m["tags"]),
+			ID:          stringValue(m["id"]),
+			Type:        stringValue(m["type"]),
+			SourceSlug:  stringValue(m["source_slug"]),
+			SourceName:  stringValue(m["source_name"]),
+			Title:       stringValue(m["title"]),
+			URL:         sanitizeItemURL(stringValue(m["url"])),
+			Snippet:     stringValue(m["snippet"]),
+			Date:        firstNonEmpty(stringValue(m["date"]), shortDate(stringValue(m["published_at"]))),
+			Group:       stringValue(m["group"]),
+			Categories:  stringSlice(m["categories"]),
+			Tags:        stringSlice(m["tags"]),
+			ResolvedURL: true,
 		}
 		if item.Type == "" {
 			item.Type = "post"
@@ -442,6 +458,7 @@ func (s *Service) searchSource(ctx context.Context, p Params, slug string) (*Res
 			Search:  p.Query,
 			Group:   p.Group,
 			Tag:     p.Tag,
+			Sort:    p.Sort,
 		}
 		filtered := external.FilterAndPaginateCollection(col, q)
 		if filtered == nil {
@@ -466,6 +483,7 @@ func (s *Service) searchSource(ctx context.Context, p Params, slug string) (*Res
 		Search:  p.Query,
 		Group:   p.Group,
 		Tag:     p.Tag,
+		Sort:    p.Sort,
 	}
 	_, list, err := s.External.FetchQueryContext(ctx, src.Slug, q)
 	if err != nil {
@@ -573,6 +591,7 @@ func (s *Service) SearchSourceGroups(ctx context.Context, params Params, perSour
 			Search:  p.Query,
 			Group:   p.Group,
 			Tag:     p.Tag,
+			Sort:    p.Sort,
 		}
 		filtered := external.FilterAndPaginateCollection(col, q)
 		if filtered == nil || len(filtered.Items) == 0 {
@@ -677,6 +696,15 @@ func (s *Service) cacheKey(p Params, provider string) string {
 	if s.Posts != nil {
 		fmt.Fprintf(&b, "|pgen=%d", s.Posts.Generation())
 	}
+	if s.Categories != nil {
+		fmt.Fprintf(&b, "|cgen=%d", s.Categories.Generation())
+	}
+	if s.Tags != nil {
+		fmt.Fprintf(&b, "|tgen=%d", s.Tags.Generation())
+	}
+	if s.Site != nil {
+		fmt.Fprintf(&b, "|sogen=%d", s.Site.Generation())
+	}
 	if slug := p.SourceSlug(); slug != "" && s.External != nil {
 		b.WriteString("|sgen=" + s.External.CacheGeneration(slug))
 	}
@@ -695,15 +723,15 @@ type cachedResult struct {
 }
 
 func (s *Service) readCache(key string, markCached bool) *Result {
-	if s.Store == nil {
+	if s.cache == nil {
 		return nil
 	}
-	ent, state := s.Store.Get(CacheNamespace, key)
-	if state != cache.LookupFresh || ent == nil || len(ent.Body) == 0 {
+	body := s.cache.get(key)
+	if len(body) == 0 {
 		return nil
 	}
 	var cached cachedResult
-	if err := json.Unmarshal(ent.Body, &cached); err != nil {
+	if err := json.Unmarshal(body, &cached); err != nil {
 		return nil
 	}
 	res := &Result{
@@ -726,8 +754,16 @@ func (s *Service) readCache(key string, markCached bool) *Result {
 }
 
 func (s *Service) writeCache(key string, res *Result, ttl time.Duration) {
-	if s.Store == nil || res == nil || ttl <= 0 {
+	if s.cache == nil || res == nil || ttl <= 0 {
 		return
+	}
+	items := make([]Item, len(res.Items))
+	copy(items, res.Items)
+	for i := range items {
+		if items[i].Snippet != "" {
+			items[i].Excerpt = ""
+			items[i].BodyText = ""
+		}
 	}
 	stored := cachedResult{
 		Query:   res.Query,
@@ -736,7 +772,7 @@ func (s *Service) writeCache(key string, res *Result, ttl time.Duration) {
 		Limit:   res.Limit,
 		Total:   res.Total,
 		HasMore: res.HasMore,
-		Items:   res.Items,
+		Items:   items,
 		Meta:    res.Meta,
 	}
 	stored.Meta.Cached = false
@@ -744,15 +780,99 @@ func (s *Service) writeCache(key string, res *Result, ttl time.Duration) {
 	if err != nil {
 		return
 	}
-	now := time.Now()
-	if err := s.Store.Set(CacheNamespace, key, &cache.Entry{
-		Body:        body,
-		ContentType: "application/json",
-		FetchedAt:   now,
-		ExpiresAt:   now.Add(ttl),
-	}); err != nil {
-		slog.Debug("store search result cache failed", "err", err)
+	s.cache.set(key, body, ttl)
+}
+
+type searchCacheEntry struct {
+	body      []byte
+	expiresAt time.Time
+}
+
+type resultCache struct {
+	mu         sync.Mutex
+	entries    map[string]searchCacheEntry
+	order      []string
+	maxEntries int
+	maxBytes   int
+	totalBytes int
+}
+
+func newResultCache(maxEntries, maxBytes int) *resultCache {
+	return &resultCache{
+		entries:    make(map[string]searchCacheEntry),
+		maxEntries: maxEntries,
+		maxBytes:   maxBytes,
 	}
+}
+
+func (c *resultCache) get(key string) []byte {
+	if c == nil {
+		return nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	ent, ok := c.entries[key]
+	if !ok {
+		return nil
+	}
+	if time.Now().After(ent.expiresAt) {
+		c.deleteLocked(key)
+		return nil
+	}
+	return ent.body
+}
+
+func (c *resultCache) set(key string, body []byte, ttl time.Duration) {
+	if c == nil || len(body) == 0 || ttl <= 0 {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.maxBytes > 0 && len(body) > c.maxBytes {
+		return
+	}
+	if _, exists := c.entries[key]; exists {
+		c.deleteLocked(key)
+	}
+	now := time.Now()
+	for len(c.order) > 0 && time.Now().After(c.entries[c.order[0]].expiresAt) {
+		c.deleteLocked(c.order[0])
+	}
+	for len(c.entries) >= c.maxEntries || (c.maxBytes > 0 && c.totalBytes+len(body) > c.maxBytes) {
+		if len(c.order) == 0 {
+			break
+		}
+		c.deleteLocked(c.order[0])
+	}
+	c.entries[key] = searchCacheEntry{body: body, expiresAt: now.Add(ttl)}
+	c.order = append(c.order, key)
+	c.totalBytes += len(body)
+}
+
+func (c *resultCache) deleteLocked(key string) {
+	ent, ok := c.entries[key]
+	if !ok {
+		return
+	}
+	delete(c.entries, key)
+	c.totalBytes -= len(ent.body)
+	for i, k := range c.order {
+		if k == key {
+			c.order = append(c.order[:i], c.order[i+1:]...)
+			break
+		}
+	}
+}
+
+func (c *resultCache) clear() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.entries = make(map[string]searchCacheEntry)
+	c.order = nil
+	c.totalBytes = 0
+	c.mu.Unlock()
 }
 
 func cloneResult(res *Result, cached bool) *Result {

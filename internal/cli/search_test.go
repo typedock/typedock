@@ -64,6 +64,19 @@ func TestSearchExportCLI(t *testing.T) {
 	if _, err := database.Exec(`UPDATE posts SET updated_at = ? WHERE id = ?`, "2020-01-01T00:00:00Z", published.ID); err != nil {
 		t.Fatal(err)
 	}
+	siteSvc := content.NewSiteService(database)
+	if err := siteSvc.SetPublicLocale("ja", "Japanese", true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := postSvc.Create(content.PostInput{
+		PostType: "post", Status: "published", Title: "Japanese Disabled Locale Post", Slug: "jp-disabled", Locale: "ja",
+		Body: `{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"excluded locale body"}]}]}`,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := siteSvc.SetPublicLocale("ja", "Japanese", false); err != nil {
+		t.Fatal(err)
+	}
 
 	var out, errOut bytes.Buffer
 	if err := RunSearch([]string{"export", "--type=post"}, cfg, database, &out, &errOut); err != nil {
@@ -81,6 +94,9 @@ func TestSearchExportCLI(t *testing.T) {
 		}
 		if doc.Type != "post" {
 			t.Fatalf("expected post doc, got %+v", doc)
+		}
+		if doc.Title == "Japanese Disabled Locale Post" {
+			t.Fatalf("inactive public locale leaked into search export: %+v", doc)
 		}
 		if doc.ID == published.ID {
 			foundPublished = true

@@ -38,6 +38,40 @@ type DB struct {
 	sqlDB          *sql.DB
 	Driver         string
 	siteOptionsGen atomic.Uint64
+	contentGen     atomic.Uint64
+	taxonomyGen    atomic.Uint64
+}
+
+// ContentGen returns the shared in-process content mutation generation.
+func (d *DB) ContentGen() uint64 {
+	if d == nil {
+		return 0
+	}
+	return d.contentGen.Load()
+}
+
+// BumpContentGen increments the shared content mutation generation.
+func (d *DB) BumpContentGen() {
+	if d == nil {
+		return
+	}
+	d.contentGen.Add(1)
+}
+
+// TaxonomyGen returns the shared in-process taxonomy mutation generation.
+func (d *DB) TaxonomyGen() uint64 {
+	if d == nil {
+		return 0
+	}
+	return d.taxonomyGen.Load()
+}
+
+// BumpTaxonomyGen increments the shared taxonomy mutation generation.
+func (d *DB) BumpTaxonomyGen() {
+	if d == nil {
+		return
+	}
+	d.taxonomyGen.Add(1)
 }
 
 // SiteOptionsGen returns a monotonic counter bumped whenever site_options is mutated

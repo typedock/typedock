@@ -26,7 +26,7 @@ Register one handler with `ctx.registerCapability("search", fn)` supporting thre
 function boot(ctx) {
   ctx.registerCapability("search", function (payload) {
     if (payload.action === "search") {
-      // payload: { action, query, scope, category, tag, parent, sort, limit, page }
+      // payload: { action, query, scope, locale, category, tag, parent, group, sort, limit, page }
       // Return { handled: false } to fall back to core search for this scope.
       return { handled: true, items: [], has_more: false };
     }
@@ -68,6 +68,10 @@ When `handled: true`, return items using the same item shape as `GET /api/public
 }
 ```
 
+`url` must be the final public site-relative URL, including any configured base path
+and locale prefix (the same URL stored in the indexed `SearchDocument`). TypeDock
+does not prepend base-path or locale prefixes to provider item URLs again.
+
 TypeDock applies input normalization, same-origin protection, result caching, and singleflight coalescing before invoking the capability.
 
 ### `upsert` / `delete` (incremental index sync)
@@ -82,6 +86,7 @@ Publishing or updating a published post/page calls `upsert` with one document. U
   "type": "post",
   "slug": "hello",
   "url": "/posts/hello",
+  "locale": "en",
   "title": "Hello",
   "excerpt": "Short summary",
   "public_text": "Only text visible before reader_gate",
@@ -107,3 +112,11 @@ typedock -cli search export --include-sources
 ```
 
 Default output is NDJSON (`SearchDocument` per line). `--include-sources` includes only cached collection-mode External Source items and never makes outbound HTTP requests.
+
+Incremental sync only runs on post/page lifecycle changes. URL-affecting changes
+such as category/tag renames, permalink mode/archive slug changes, locale
+enable/disable, or base-path changes are not automatically re-pushed for every
+document; after those changes, re-run `typedock -cli search export`, resync the
+external index, or clear and rebuild it. Core search caches invalidate
+automatically, but the external engine's stored URLs and facets are owned by the
+provider plugin.

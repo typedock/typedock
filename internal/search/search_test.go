@@ -117,6 +117,18 @@ func TestNativeSearchFiltersSnippetsAndPagination(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := env.posts.Create(content.PostInput{
+		PostType: "post", Status: "published", Title: "Markdown Only", Slug: "markdown-only",
+		BodyMarkdown: "OnlyInMarkdown body text.",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := env.posts.Create(content.PostInput{
+		PostType: "post", Status: "published", Title: "Visible JSON Post", Slug: "visible-json",
+		Body: `{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"Visible wording only."}]}]}`,
+	}); err != nil {
+		t.Fatal(err)
+	}
 
 	res, err := env.search.Search(context.Background(), Params{Query: "FastCGI", Scope: ScopeAll, Sort: SortNewest, Page: 1, Limit: 10, Locale: "en"})
 	if err != nil {
@@ -186,6 +198,16 @@ func TestNativeSearchFiltersSnippetsAndPagination(t *testing.T) {
 		t.Fatalf("gated secret matched public search: %+v err=%v", secret.Items, err)
 	}
 
+	// Markdown-only public_text and Tiptap JSON body handling.
+	mdOnly, err := env.search.Search(context.Background(), Params{Query: "OnlyInMarkdown", Scope: ScopeAll, Page: 1, Limit: 10, Locale: "en"})
+	if err != nil || len(mdOnly.Items) != 1 {
+		t.Fatalf("markdown-only public_text missing from search: items=%+v err=%v", mdOnly.Items, err)
+	}
+	jsonMeta, err := env.search.Search(context.Background(), Params{Query: "paragraph", Scope: ScopeAll, Page: 1, Limit: 10, Locale: "en"})
+	if err != nil || len(jsonMeta.Items) != 0 {
+		t.Fatalf("Tiptap JSON node metadata matched public search: items=%+v err=%v", jsonMeta.Items, err)
+	}
+
 	// NoCount / LIMIT N+1 pagination.
 	page1, err := env.search.Search(context.Background(), Params{Query: "fastcgi", Scope: ScopeAll, Page: 1, Limit: 1, Locale: "en", NoCount: true})
 	if err != nil || len(page1.Items) != 1 || !page1.HasMore {
@@ -197,6 +219,7 @@ type fakeCapability struct {
 	mu      sync.Mutex
 	calls   []map[string]any
 	handled bool
+	hasMore bool
 	fail    bool
 	items   []any
 }
@@ -219,7 +242,7 @@ func (f *fakeCapability) CallCapabilityContext(_ context.Context, name string, p
 	if items == nil {
 		items = []any{}
 	}
-	return map[string]any{"handled": true, "items": items, "has_more": false}, nil
+	return map[string]any{"handled": true, "items": items, "has_more": f.hasMore}, nil
 }
 
 func TestSearchProviderDelegationFallbackAndCache(t *testing.T) {
@@ -239,17 +262,17 @@ func TestSearchProviderDelegationFallbackAndCache(t *testing.T) {
 	}
 	env.search.Plugins = fake
 
-	res, err := env.search.Search(context.Background(), Params{Query: "Delegated", Scope: ScopeAll, Page: 1, Limit: 5, Locale: "en"})
+	res, err := env.search.Search(context.Background(), Params{Query: "Delegated", Scope: ScopeAll, Group: "guides", Page: 1, Limit: 5, Locale: "en"})
 	if err != nil || len(res.Items) != 1 || res.Meta.Provider != "meili" || res.Meta.Cached {
 		t.Fatalf("provider search result unexpected: %+v err=%v", res, err)
 	}
-	if res.Items[0].Title != "Provider Result" || len(res.Items[0].Tags) != 1 {
+	if res.Items[0].Title != "Provider Result" || len(res.Items[0].Tags) != 1 || !res.Items[0].ResolvedURL {
 		t.Fatalf("provider item conversion failed: %+v", res.Items[0])
 	}
-	if fake.calls[0]["query"] != "delegated" || fake.calls[0]["action"] != "search" {
+	if fake.calls[0]["query"] != "delegated" || fake.calls[0]["action"] != "search" || fake.calls[0]["locale"] != "en" || fake.calls[0]["group"] != "guides" {
 		t.Fatalf("unexpected provider payload: %#v", fake.calls[0])
 	}
-	again, err := env.search.Search(context.Background(), Params{Query: "delegated", Scope: ScopeAll, Page: 1, Limit: 5, Locale: "en"})
+	again, err := env.search.Search(context.Background(), Params{Query: "delegated", Scope: ScopeAll, Group: "guides", Page: 1, Limit: 5, Locale: "en"})
 	if err != nil || !again.Meta.Cached || len(fake.calls) != 1 {
 		t.Fatalf("expected cached provider response without second call: calls=%d meta=%+v err=%v", len(fake.calls), again.Meta, err)
 	}
@@ -267,14 +290,27 @@ func TestSearchProviderDelegationFallbackAndCache(t *testing.T) {
 	if err != nil || res.Meta.Provider != "core" || len(res.Items) != 1 {
 		t.Fatalf("provider error fallback failed: %+v err=%v", res, err)
 	}
+
+	// MaxPage caps has_more even when the provider advertises another page.
+	capFake := &fakeCapability{
+		handled: true, hasMore: true,
+		items: []any{map[string]any{"id": "cap", "type": "post", "title": "Cap", "url": "/sub/ja/cap"}},
+	}
+	env.search.Plugins = capFake
+	env.search.Invalidate()
+	pageCap, err := env.search.Search(context.Background(), Params{Query: "cap", Scope: ScopePost, Page: MaxPage, Limit: 1, Locale: "ja"})
+	if err != nil || pageCap.HasMore || !pageCap.Items[0].ResolvedURL {
+		t.Fatalf("expected has_more=false at MaxPage and resolved provider URL, got items=%+v meta=%+v err=%v", pageCap.Items, pageCap.Meta, err)
+	}
 }
 
 type fakeSourceProvider struct {
-	key   string
-	mode  string
-	mu    sync.Mutex
-	lists int
-	items []external.Item
+	key       string
+	mode      string
+	mu        sync.Mutex
+	lists     int
+	lastQuery external.QueryParams
+	items     []external.Item
 }
 
 func (p *fakeSourceProvider) Info() external.ProviderInfo {
@@ -284,6 +320,7 @@ func (p *fakeSourceProvider) FetchList(_ *external.ProviderContext, q external.Q
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.lists++
+	p.lastQuery = q
 	items := p.items
 	if q.Search != "" {
 		filtered := make([]external.Item, 0)
@@ -310,7 +347,8 @@ func TestExternalCollectionCacheOnlyAndQueryRateLimit(t *testing.T) {
 	colProv := &fakeSourceProvider{
 		key: "fake_collection", mode: external.ModeCollection,
 		items: []external.Item{
-			{ID: "1", Path: "getting-started", Title: "Getting Started Guide", Excerpt: "Guide excerpt", BodyHTML: "<p>Guide body</p>", Tags: []string{"guide"}},
+			{ID: "1", Path: "getting-started", Title: "Getting Started Guide", Excerpt: "Guide excerpt", BodyHTML: "<p>Guide body</p>", PublishedAt: "2020-01-01", Tags: []string{"guide"}},
+			{ID: "2", Path: "newer-guide", Title: "Newer Guide", Excerpt: "Newer guide excerpt", BodyHTML: "<p>New guide body</p>", PublishedAt: "2026-01-01", Tags: []string{"guide"}},
 		},
 	}
 	if err := env.ext.RegisterPluginProvider("test", colProv); err != nil {
@@ -339,14 +377,21 @@ func TestExternalCollectionCacheOnlyAndQueryRateLimit(t *testing.T) {
 	}
 
 	warm, err := env.search.Search(context.Background(), Params{Query: "guide", Scope: "source:docs", Page: 1, Limit: 5, Locale: "en"})
-	if err != nil || warm.Meta.CacheCold || len(warm.Items) != 1 {
+	if err != nil || warm.Meta.CacheCold || len(warm.Items) != 2 {
 		t.Fatalf("expected cached collection search hit, got %+v items=%+v err=%v", warm.Meta, warm.Items, err)
 	}
 	if colProv.calls() != 1 {
 		t.Fatalf("search must not trigger external HTTP, calls=%d", colProv.calls())
 	}
-	if !strings.Contains(warm.Items[0].Snippet, "Guide") {
+	if warm.Items[0].Title != "Newer Guide" {
+		t.Fatalf("expected newest default sort, got %+v", warm.Items)
+	}
+	if !strings.Contains(warm.Items[0].Snippet, "Newer") {
 		t.Fatalf("expected snippet from cached item, got %q", warm.Items[0].Snippet)
+	}
+	oldest, err := env.search.Search(context.Background(), Params{Query: "guide", Scope: "source:docs", Sort: SortOldest, Page: 1, Limit: 5, Locale: "en"})
+	if err != nil || len(oldest.Items) != 2 || oldest.Items[0].Title != "Getting Started Guide" {
+		t.Fatalf("expected oldest sort in collection search, got %+v err=%v", oldest.Items, err)
 	}
 
 	// Query mode defaults OFF and is not called from scope=all.
@@ -383,11 +428,14 @@ func TestExternalCollectionCacheOnlyAndQueryRateLimit(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	r1, err := env.search.Search(context.Background(), Params{Query: "item", Scope: "source:shop", Page: 1, Limit: 5, Locale: "en"})
+	r1, err := env.search.Search(context.Background(), Params{Query: "item", Scope: "source:shop", Sort: SortOldest, Page: 1, Limit: 5, Locale: "en"})
 	if err != nil || len(r1.Items) != 1 || queryProv.calls() != 1 {
 		t.Fatalf("query source search failed: %+v calls=%d err=%v", r1, queryProv.calls(), err)
 	}
-	r1again, err := env.search.Search(context.Background(), Params{Query: "item", Scope: "source:shop", Page: 1, Limit: 5, Locale: "en"})
+	if queryProv.lastQuery.Sort != SortOldest {
+		t.Fatalf("expected sort forwarded to query provider, got %+v", queryProv.lastQuery)
+	}
+	r1again, err := env.search.Search(context.Background(), Params{Query: "item", Scope: "source:shop", Sort: SortOldest, Page: 1, Limit: 5, Locale: "en"})
 	if err != nil || !r1again.Meta.Cached || queryProv.calls() != 1 {
 		t.Fatalf("query source result should be cached: %+v calls=%d", r1again.Meta, queryProv.calls())
 	}
@@ -397,6 +445,38 @@ func TestExternalCollectionCacheOnlyAndQueryRateLimit(t *testing.T) {
 	r3, err := env.search.Search(context.Background(), Params{Query: "third", Scope: "source:shop", Page: 1, Limit: 5, Locale: "en"})
 	if err != nil || !r3.Meta.RateLimited || queryProv.calls() != 2 {
 		t.Fatalf("expected circuit breaker rate limit after 2 calls, got meta=%+v calls=%d err=%v", r3.Meta, queryProv.calls(), err)
+	}
+}
+
+func TestTaxonomyAndPermalinkChangesInvalidateSearchCache(t *testing.T) {
+	env := newSearchTestEnv(t)
+	if err := env.site.Set("site.post_permalink_mode", content.PermalinkModeCategory, "site"); err != nil {
+		t.Fatal(err)
+	}
+	cat, err := env.cats.CreateInLocale("en", "Tech", "tech", "", "", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := env.posts.Create(content.PostInput{
+		PostType: "post", Status: "published", Title: "Hello", Slug: "hello", CategoryIDs: []string{cat.ID},
+		Body: `{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"body"}]}]}`,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	first, err := env.search.Search(context.Background(), Params{Scope: ScopeAll, Category: "tech", Page: 1, Limit: 10, Locale: "en"})
+	if err != nil || len(first.Items) != 1 || first.Items[0].URL != "/tech/hello" {
+		t.Fatalf("first category search unexpected: %+v err=%v", first, err)
+	}
+	if err := env.cats.Update(cat.ID, "News", "news", "", "", 0); err != nil {
+		t.Fatal(err)
+	}
+	oldSlug, err := env.search.Search(context.Background(), Params{Scope: ScopeAll, Category: "tech", Page: 1, Limit: 10, Locale: "en"})
+	if err != nil || len(oldSlug.Items) != 0 {
+		t.Fatalf("renamed category should invalidate stale search cache, got %+v err=%v", oldSlug, err)
+	}
+	newSlug, err := env.search.Search(context.Background(), Params{Scope: ScopeAll, Category: "news", Page: 1, Limit: 10, Locale: "en"})
+	if err != nil || len(newSlug.Items) != 1 || newSlug.Items[0].URL != "/news/hello" {
+		t.Fatalf("new category slug/permalink not reflected: %+v err=%v", newSlug, err)
 	}
 }
 
