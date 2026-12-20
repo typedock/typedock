@@ -486,6 +486,28 @@ func (rt *JSRuntime) translator(locale string) i18n.Translator {
 	return rt.locales.Translator(dir, locale)
 }
 
+func (rt *JSRuntime) componentCallback(fn goja.Callable) func(rc *component.RenderContext, params map[string]any) (string, error) {
+	return func(rc *component.RenderContext, params map[string]any) (string, error) {
+		var out string
+		ctx := context.Background()
+		if rc != nil && rc.Request != nil {
+			ctx = rc.Request.Context()
+		}
+		err := rt.withBudgetsContext(ctx, rt.timeout, rt.maxWall, func() error {
+			ctxArg := rt.componentRenderContextArg(rc)
+			val, callErr := fn(goja.Undefined(), rt.vm.ToValue(params), rt.vm.ToValue(ctxArg))
+			if callErr != nil {
+				return callErr
+			}
+			if val != nil && !goja.IsUndefined(val) && !goja.IsNull(val) {
+				out = val.String()
+			}
+			return nil
+		})
+		return out, err
+	}
+}
+
 func (rt *JSRuntime) componentRenderContextArg(rc *component.RenderContext) map[string]any {
 	if rc == nil {
 		rc = &component.RenderContext{}
@@ -956,28 +978,10 @@ func (rt *JSRuntime) buildContextObject() *goja.Object {
 			panic(rt.vm.NewTypeError("registerComponent 3rd argument must be a render function"))
 		}
 		def := &component.Definition{
-			Type:        compType,
-			Label:       label,
-			Description: "Provided by plugin " + rt.manifest.Name,
-			RenderDirect: func(rc *component.RenderContext, params map[string]any) (string, error) {
-				var htmlOut string
-				ctx := context.Background()
-				if rc != nil && rc.Request != nil {
-					ctx = rc.Request.Context()
-				}
-				err := rt.withBudgetsContext(ctx, rt.timeout, rt.maxWall, func() error {
-					ctxArg := rt.componentRenderContextArg(rc)
-					val, callErr := fn(goja.Undefined(), rt.vm.ToValue(params), rt.vm.ToValue(ctxArg))
-					if callErr != nil {
-						return callErr
-					}
-					if val != nil && !goja.IsUndefined(val) && !goja.IsNull(val) {
-						htmlOut = val.String()
-					}
-					return nil
-				})
-				return htmlOut, err
-			},
+			Type:         compType,
+			Label:        label,
+			Description:  "Provided by plugin " + rt.manifest.Name,
+			RenderDirect: rt.componentCallback(fn),
 		}
 		if len(call.Arguments) >= 4 && !goja.IsUndefined(call.Arguments[3]) && !goja.IsNull(call.Arguments[3]) {
 			if metaObj := call.Arguments[3].ToObject(rt.vm); metaObj != nil {
@@ -987,25 +991,7 @@ func (rt *JSRuntime) buildContextObject() *goja.Object {
 				}
 				if markdownVal != nil && !goja.IsUndefined(markdownVal) && !goja.IsNull(markdownVal) {
 					if mdFn, ok := goja.AssertFunction(markdownVal); ok {
-						def.RenderMarkdown = func(rc *component.RenderContext, params map[string]any) (string, error) {
-							var mdOut string
-							ctx := context.Background()
-							if rc != nil && rc.Request != nil {
-								ctx = rc.Request.Context()
-							}
-							err := rt.withBudgetsContext(ctx, rt.timeout, rt.maxWall, func() error {
-								ctxArg := rt.componentRenderContextArg(rc)
-								val, callErr := mdFn(goja.Undefined(), rt.vm.ToValue(params), rt.vm.ToValue(ctxArg))
-								if callErr != nil {
-									return callErr
-								}
-								if val != nil && !goja.IsUndefined(val) && !goja.IsNull(val) {
-									mdOut = val.String()
-								}
-								return nil
-							})
-							return mdOut, err
-						}
+						def.RenderMarkdown = rt.componentCallback(mdFn)
 					} else if mdText, ok := markdownVal.Export().(string); ok && strings.TrimSpace(mdText) != "" {
 						def.RenderMarkdown = func(_ *component.RenderContext, _ map[string]any) (string, error) {
 							return mdText, nil
