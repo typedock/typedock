@@ -3,6 +3,7 @@ package native
 import (
 	"archive/zip"
 	"bytes"
+	"context"
 	"encoding/binary"
 	"hash/crc32"
 	"image"
@@ -11,11 +12,16 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
+	"time"
+
+	"github.com/typedock/typedock/internal/backup"
 
 	"github.com/typedock/typedock/internal/component"
 	"github.com/typedock/typedock/internal/content"
@@ -92,6 +98,9 @@ func TestBackupPluginCreateVerifyDelete(t *testing.T) {
 	if rec.SizeBytes <= 0 {
 		t.Fatalf("expected non-empty backup zip, got %d bytes", rec.SizeBytes)
 	}
+	if len(rec.Kind) > 20 {
+		t.Fatalf("backups.kind %q exceeds VARCHAR(20) schema limit (%d chars)", rec.Kind, len(rec.Kind))
+	}
 
 	// Inspect ZIP contents
 	zr, err := zip.OpenReader(filepath.Join(cfg.BackupsDir(), rec.Filename))
@@ -104,10 +113,13 @@ func TestBackupPluginCreateVerifyDelete(t *testing.T) {
 	}
 	_ = zr.Close()
 
-	for _, want := range []string{"cms.db", "site_options.json", "uploads/2026/hello.txt"} {
+	for _, want := range []string{"manifest.json", "db/posts.jsonl", "db/site_options.jsonl", "uploads/2026/hello.txt"} {
 		if !entries[want] {
 			t.Errorf("expected %q in backup zip, got entries: %#v", want, entries)
 		}
+	}
+	if entries["secrets.json"] {
+		t.Errorf("default backup must not include secrets.json")
 	}
 
 	list, err := bp.ListBackups()
@@ -647,7 +659,7 @@ func TestS3ClientSecurityGuards(t *testing.T) {
 		Endpoint: "https://s3.example.com",
 		Bucket:   "evil.com#",
 	})
-	if _, err := badBucket.objectURL("test.jpg"); err == nil {
+	if _, err := badBucket.ObjectURL("test.jpg"); err == nil {
 		t.Fatal("expected bucket with # to be rejected")
 	}
 
@@ -688,5 +700,267 @@ func TestS3ClientSecurityGuards(t *testing.T) {
 	}
 	if leakHit {
 		t.Fatal("S3Client followed redirect and leaked SigV4 request to secondary server!")
+	}
+}
+
+func TestCloudStoragePrefixAndCDNDecoupling(t *testing.T) {
+	var mu sync.Mutex
+	putPaths := []string{}
+	deletedPaths := []string{}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch r.Method {
+		case http.MethodPut:
+			putPaths = append(putPaths, r.URL.Path)
+			w.WriteHeader(http.StatusOK)
+		case http.MethodDelete:
+			deletedPaths = append(deletedPaths, r.URL.Path)
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			w.WriteHeader(http.StatusOK)
+		}
+	}))
+	defer srv.Close()
+
+	mgr, _, _, _, med := setupNativeTestEnv(t)
+	cs := NewCloudStoragePlugin()
+	cs.TestHTTPClient = srv.Client()
+	mgr.RegisterNative(cs)
+	if err := mgr.Enable("cloud-storage"); err != nil {
+		t.Fatalf("Enable cloud-storage: %v", err)
+	}
+
+	_ = mgr.Site.Set("plugin.cloud-storage.endpoint", srv.URL, "plugin:cloud-storage")
+	_ = mgr.Site.Set("plugin.cloud-storage.region", "auto", "plugin:cloud-storage")
+	_ = mgr.Site.Set("plugin.cloud-storage.bucket", "shared-bucket", "plugin:cloud-storage")
+	_ = mgr.Site.Set("plugin.cloud-storage.prefix", "/site-a/", "plugin:cloud-storage")
+	_ = mgr.Site.Set("plugin.cloud-storage.access_key", "AKIA_PREFIX", "plugin:cloud-storage")
+	_ = mgr.Site.Set("plugin.cloud-storage.secret_key", "SECRET_PREFIX", "plugin:cloud-storage")
+	_ = mgr.Site.Set("plugin.cloud-storage.public_url", "https://cdn.example.com", "plugin:cloud-storage")
+	_ = mgr.Site.Set("plugin.cloud-storage.path_style", "1", "plugin:cloud-storage")
+
+	// Pattern A: CDN uses Origin Path = /site-a, so PublicURL has no prefix while S3 key has site-a/uploads/...
+	item, err := med.Upload("doc.txt", strings.NewReader("prefix test"), "", "")
+	if err != nil {
+		t.Fatalf("Upload with prefix: %v", err)
+	}
+	if !strings.HasPrefix(item.URL, "https://cdn.example.com/uploads/") {
+		t.Fatalf("expected CDN URL without auto-prefix, got %q", item.URL)
+	}
+	mu.Lock()
+	gotPut := append([]string(nil), putPaths...)
+	mu.Unlock()
+	if len(gotPut) != 1 || !strings.HasPrefix(gotPut[0], "/shared-bucket/site-a/uploads/") {
+		t.Fatalf("expected S3 PUT under /shared-bucket/site-a/uploads/..., got %v", gotPut)
+	}
+	if err := med.Delete(item.ID); err != nil {
+		t.Fatalf("Delete with prefix: %v", err)
+	}
+	mu.Lock()
+	gotDel := append([]string(nil), deletedPaths...)
+	mu.Unlock()
+	if len(gotDel) != 1 || gotDel[0] != gotPut[0] {
+		t.Fatalf("expected S3 DELETE %q, got %v", gotPut[0], gotDel)
+	}
+
+	// Pattern B: CDN does NOT use Origin Path, user includes /site-a manually in PublicURL
+	_ = mgr.Site.Set("plugin.cloud-storage.public_url", "https://cdn.example.com/site-a", "plugin:cloud-storage")
+	item2, err := med.Upload("doc2.txt", strings.NewReader("prefix test 2"), "", "")
+	if err != nil {
+		t.Fatalf("Upload pattern B: %v", err)
+	}
+	if !strings.HasPrefix(item2.URL, "https://cdn.example.com/site-a/uploads/") {
+		t.Fatalf("expected manual-prefix CDN URL, got %q", item2.URL)
+	}
+	if err := med.Delete(item2.ID); err != nil {
+		t.Fatalf("Delete pattern B: %v", err)
+	}
+	mu.Lock()
+	lastPut := putPaths[len(putPaths)-1]
+	lastDel := deletedPaths[len(deletedPaths)-1]
+	mu.Unlock()
+	if lastPut != lastDel {
+		t.Fatalf("pattern B delete key mismatch: put=%q del=%q", lastPut, lastDel)
+	}
+}
+
+func TestBackupPluginScheduledS3ReuseAndDownloadSecrets(t *testing.T) {
+	var mu sync.Mutex
+	s3Objs := map[string][]byte{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		key := strings.TrimPrefix(r.URL.Path, "/shared-bkt/")
+		switch {
+		case r.Method == http.MethodPut:
+			b, _ := io.ReadAll(r.Body)
+			s3Objs[key] = b
+			w.WriteHeader(http.StatusOK)
+		case r.Method == http.MethodGet && r.URL.Query().Get("list-type") == "2":
+			pfx := r.URL.Query().Get("prefix")
+			var buf bytes.Buffer
+			buf.WriteString(`<ListBucketResult><IsTruncated>false</IsTruncated>`)
+			for k, v := range s3Objs {
+				if strings.HasPrefix(k, pfx) {
+					buf.WriteString(`<Contents><Key>` + k + `</Key><Size>`)
+					buf.WriteString(strings.Repeat("1", 1))
+					buf.WriteString(`</Size><LastModified>2026-12-22T04:00:00Z</LastModified><ETag>"e"</ETag></Contents>`)
+					_ = v
+				}
+			}
+			buf.WriteString(`</ListBucketResult>`)
+			_, _ = w.Write(buf.Bytes())
+		case r.Method == http.MethodDelete:
+			delete(s3Objs, key)
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			w.WriteHeader(http.StatusOK)
+		}
+	}))
+	defer srv.Close()
+
+	mgr, cfg, _, _, _ := setupNativeTestEnv(t)
+	bp := NewBackupPlugin()
+	bp.TestHTTPClient = srv.Client()
+	mgr.RegisterNative(bp)
+	if err := mgr.Enable("backup"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Configure cloud-storage S3 settings and tell backup plugin to reuse them.
+	_ = mgr.Site.Set("plugin.cloud-storage.endpoint", srv.URL, "plugin:cloud-storage")
+	_ = mgr.Site.Set("plugin.cloud-storage.bucket", "shared-bkt", "plugin:cloud-storage")
+	_ = mgr.Site.Set("plugin.cloud-storage.access_key", "AKIA_SHARED", "plugin:cloud-storage")
+	_ = mgr.Site.Set("plugin.cloud-storage.secret_key", "SECRET_SHARED", "plugin:cloud-storage")
+	_ = mgr.Site.Set("plugin.cloud-storage.path_style", "1", "plugin:cloud-storage")
+
+	_ = mgr.Site.Set("plugin.backup.s3_mode", backup.S3ModeReuseCloudStorage, "plugin:backup")
+	_ = mgr.Site.Set("plugin.backup.schedule", "daily", "plugin:backup")
+	_ = mgr.Site.Set("plugin.backup.schedule_hour_utc", 3, "plugin:backup")
+	_ = mgr.Site.Set("plugin.backup.local_retention", 0, "plugin:backup")
+	_ = mgr.Site.Set("plugin.backup.remote_retention", 5, "plugin:backup")
+
+	now := time.Date(2026, 12, 22, 4, 0, 0, 0, time.UTC)
+	ran, err := bp.RunScheduledIfDue(context.Background(), now)
+	if err != nil || !ran {
+		t.Fatalf("RunScheduledIfDue failed: ran=%v err=%v", ran, err)
+	}
+
+	// Verify date-random prefix was generated and persisted.
+	gotPrefix := mgr.Site.GetString("plugin.backup.s3_prefix", "")
+	if !regexp.MustCompile(`^backups/20261222-[0-9a-f]{12}$`).MatchString(gotPrefix) {
+		t.Fatalf("unexpected auto-generated backup prefix: %q", gotPrefix)
+	}
+
+	// Verify uploaded object exists in S3 and contains NO secrets.json.
+	mu.Lock()
+	var uploadedKey string
+	var uploadedBytes []byte
+	for k, v := range s3Objs {
+		uploadedKey = k
+		uploadedBytes = v
+	}
+	mu.Unlock()
+	if !strings.HasPrefix(uploadedKey, gotPrefix+"/") {
+		t.Fatalf("expected S3 object under %q, got %q", gotPrefix, uploadedKey)
+	}
+	zr, err := zip.NewReader(bytes.NewReader(uploadedBytes), int64(len(uploadedBytes)))
+	if err != nil {
+		t.Fatalf("open uploaded S3 zip: %v", err)
+	}
+	for _, f := range zr.File {
+		if f.Name == backup.SecretsFilename {
+			t.Fatal("scheduled S3 backup must never contain secrets.json")
+		}
+	}
+
+	// Verify local_retention=0 cleaned up local backup file after S3 upload.
+	localList, err := bp.ListBackups()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(localList) != 0 {
+		t.Fatalf("expected local_retention=0 to remove local backup record, got %d", len(localList))
+	}
+
+	// Verify direct ZIP download handler allows include_secrets=1 and leaves no local file behind.
+	form := url.Values{
+		"action":          {"download"},
+		"components":      {"content", "settings"},
+		"include_secrets": {"1"},
+	}
+	req := httptest.NewRequest(http.MethodPost, "/admin/plugins/backup/_frame/create", strings.NewReader(form.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	rec := httptest.NewRecorder()
+	bp.handleCreate(rec, req)
+	if rec.Code != http.StatusOK || rec.Header().Get("Content-Type") != "application/zip" {
+		t.Fatalf("expected direct zip download 200, got %d ct=%q", rec.Code, rec.Header().Get("Content-Type"))
+	}
+	dlZip, err := zip.NewReader(bytes.NewReader(rec.Body.Bytes()), int64(rec.Body.Len()))
+	if err != nil {
+		t.Fatalf("open downloaded zip: %v", err)
+	}
+	foundSecrets := false
+	for _, f := range dlZip.File {
+		if f.Name == backup.SecretsFilename {
+			foundSecrets = true
+		}
+	}
+	if !foundSecrets {
+		t.Fatal("expected secrets.json in direct ZIP download when include_secrets=1")
+	}
+	// Confirm no zip files were persisted in BackupsDir from direct download.
+	entries, _ := os.ReadDir(cfg.BackupsDir())
+	for _, e := range entries {
+		if strings.HasSuffix(e.Name(), ".zip") {
+			t.Fatalf("direct secret download must not leave %q in BackupsDir", e.Name())
+		}
+	}
+}
+
+func TestScheduledBackupNeverDeletesLocalWhenS3Disabled(t *testing.T) {
+	mgr, cfg, _, _, _ := setupNativeTestEnv(t)
+	bp := NewBackupPlugin()
+	mgr.RegisterNative(bp)
+	if err := mgr.Enable("backup"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Force local_retention=0 with s3_mode=off in DB -> RunScheduledIfDue must keep at least 1 local backup.
+	_ = mgr.Site.Set("plugin.backup.s3_mode", backup.S3ModeOff, "plugin:backup")
+	_ = mgr.Site.Set("plugin.backup.schedule", "daily", "plugin:backup")
+	_ = mgr.Site.Set("plugin.backup.schedule_hour_utc", 3, "plugin:backup")
+	_ = mgr.Site.Set("plugin.backup.local_retention", 0, "plugin:backup")
+
+	now := time.Date(2026, 12, 22, 4, 0, 0, 0, time.UTC)
+	ran, err := bp.RunScheduledIfDue(context.Background(), now)
+	if err != nil || !ran {
+		t.Fatalf("RunScheduledIfDue failed: ran=%v err=%v", ran, err)
+	}
+	list, err := bp.ListBackups()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(list) != 1 {
+		t.Fatalf("expected local backup preserved when S3 disabled & local_retention=0, got %d", len(list))
+	}
+	if _, err := os.Stat(filepath.Join(cfg.BackupsDir(), list[0].Filename)); err != nil {
+		t.Fatalf("expected local backup file to exist on disk: %v", err)
+	}
+
+	// Saving local_retention=0 with s3_mode=off via settings form must be rejected.
+	form := url.Values{
+		"s3_mode":         {backup.S3ModeOff},
+		"schedule":        {"daily"},
+		"local_retention": {"0"},
+	}
+	req := httptest.NewRequest(http.MethodPost, "/admin/plugins/backup/_frame/settings", strings.NewReader(form.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	rec := httptest.NewRecorder()
+	bp.handleSaveSettings(rec, req)
+	if !strings.Contains(rec.Header().Get("Location"), "err=") {
+		t.Fatalf("expected settings save error when S3 disabled & local_retention=0, got Location=%q", rec.Header().Get("Location"))
 	}
 }

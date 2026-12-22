@@ -597,6 +597,11 @@ func runCLI(cmd string, args []string, cfg *core.Config, database *db.DB) error 
 		return cli.RunTheme(args, cfg, os.Stdout, os.Stderr)
 	case "plugin":
 		return cli.RunPlugin(args, cfg, os.Stdout, os.Stderr)
+	case "backup":
+		if _, err := database.Migrate(); err != nil {
+			return err
+		}
+		return cli.RunBackup(args, cfg, database, os.Stdout, os.Stderr)
 	case "queue-work":
 		if _, err := database.Migrate(); err != nil {
 			return err
@@ -616,8 +621,10 @@ func runCLI(cmd string, args []string, cfg *core.Config, database *db.DB) error 
 		q.RegisterDefaults(postSvc, authSvc)
 		q.ExternalRefresh = extSvc.RefreshDueSources
 
+		mailSvc := mail.NewService(siteSvc, cfg.AppKey)
 		pluginMgr := plugin.NewManager(cfg, database, siteSvc, postSvc, catSvc, tagSvc, mediaSvc, component.NewRegistry(), slog.Default())
 		postSvc.OnLifecycle = pluginMgr.HandlePostLifecycle
+		pluginMgr.BindMailProvider(mailSvc)
 		pluginMgr.BindExternalService(extSvc)
 		pluginMgr.BindQueue(q)
 		native.RegisterAll(pluginMgr)

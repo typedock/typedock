@@ -6,10 +6,14 @@ import (
 	"strconv"
 	"testing"
 
+	"github.com/typedock/typedock/internal/backup"
+	"github.com/typedock/typedock/internal/component"
 	"github.com/typedock/typedock/internal/content"
 	"github.com/typedock/typedock/internal/core"
 	"github.com/typedock/typedock/internal/db"
+	"github.com/typedock/typedock/internal/media"
 	"github.com/typedock/typedock/internal/plugin"
+	"github.com/typedock/typedock/internal/plugin/native"
 )
 
 // openRealDB opens the MySQL/PostgreSQL server named by TYPEDOCK_TEST_DB_DRIVER
@@ -161,5 +165,45 @@ func TestRealDBPluginKVPrefixAndCursor(t *testing.T) {
 		if len(got) != 1 || got[0].Key != tc.want {
 			t.Fatalf("kv.List(%q) = %+v, want single key %q", tc.prefix, got, tc.want)
 		}
+	}
+}
+
+// TestRealDBBackupPluginCreateAndVerify validates portable backup creation and backups table
+// insertion (including VARCHAR(20) kind column enforcement) against live MySQL/PostgreSQL in CI.
+func TestRealDBBackupPluginCreateAndVerify(t *testing.T) {
+	database := openRealDB(t)
+	tmp := t.TempDir()
+	cfg, err := core.LoadConfig(tmp, tmp)
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	if err := cfg.EnsureDirs(); err != nil {
+		t.Fatalf("EnsureDirs: %v", err)
+	}
+	site := content.NewSiteService(database)
+	posts := content.NewPostService(database)
+	cats := content.NewCategoryService(database)
+	tags := content.NewTagService(database)
+	med := media.NewService(database, cfg.UploadsDir(), cfg.UploadMaxBytes)
+	mgr := plugin.NewManager(cfg, database, site, posts, cats, tags, med, component.NewRegistry(), nil)
+	bp := native.NewBackupPlugin()
+	mgr.RegisterNative(bp)
+	if err := mgr.Enable("backup"); err != nil {
+		t.Fatalf("Enable backup: %v", err)
+	}
+
+	rec, err := bp.CreateBackup("realdb-" + database.Driver)
+	if err != nil {
+		t.Fatalf("CreateBackup on %s: %v", database.Driver, err)
+	}
+	if len(rec.Kind) > 20 {
+		t.Fatalf("backups.kind %q exceeds VARCHAR(20)", rec.Kind)
+	}
+	zipPath := cfg.BackupsDir() + "/" + rec.Filename
+	if _, err := backup.VerifyArchive(zipPath); err != nil {
+		t.Fatalf("VerifyArchive on %s: %v", database.Driver, err)
+	}
+	if err := bp.DeleteBackup(rec.ID); err != nil {
+		t.Fatalf("DeleteBackup on %s: %v", database.Driver, err)
 	}
 }

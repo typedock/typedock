@@ -127,6 +127,8 @@ func (h *Handler) Register(mux *http.ServeMux) {
 	mux.Handle("GET /admin/install", wrap(http.HandlerFunc(h.handleInstallGet)))
 	mux.Handle("POST /admin/install", wrap(http.HandlerFunc(h.handleInstallPost)))
 	mux.Handle("POST /admin/install/test-db", wrap(http.HandlerFunc(h.handleInstallTestDB)))
+	mux.Handle("POST /admin/install/backup-upload", wrap(http.HandlerFunc(h.handleInstallBackupUpload)))
+	mux.Handle("POST /admin/install/backup-inspect", wrap(http.HandlerFunc(h.handleInstallBackupInspect)))
 	mux.Handle("GET /admin/login", wrap(http.HandlerFunc(h.handleLoginGet)))
 	mux.Handle("POST /admin/login", wrap(http.HandlerFunc(h.handleLoginPost)))
 	mux.Handle("POST /admin/logout", wrap(http.HandlerFunc(h.handleLogout)))

@@ -2,16 +2,21 @@ package admin
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
 
 	"github.com/typedock/typedock/internal/auth"
+	"github.com/typedock/typedock/internal/backup"
 	"github.com/typedock/typedock/internal/component"
 	"github.com/typedock/typedock/internal/content"
 	"github.com/typedock/typedock/internal/core"
@@ -19,7 +24,15 @@ import (
 	"github.com/typedock/typedock/internal/theme"
 )
 
-var installSubmitMu sync.Mutex
+var (
+	installSubmitMu   sync.Mutex
+	installUploadIDRe = regexp.MustCompile(`^[a-fA-F0-9-]{8,64}$`)
+)
+
+const (
+	installBackupChunkMaxBytes int64 = 4 << 20    // 4 MiB per chunk
+	installBackupTotalMaxBytes int64 = 1024 << 20 // 1 GiB max total upload
+)
 
 type envCheck struct {
 	Label  string
@@ -122,11 +135,33 @@ func (h *Handler) buildInstallViewData(r *http.Request, overrides map[string]any
 		"admin_name":         "Admin",
 		"admin_email":        "",
 		"with_demo":          true,
+		"install_mode":       "new",
+		"server_backups":     h.listInstallServerBackups(),
 	}
 	for k, v := range overrides {
 		data[k] = v
 	}
 	return data
+}
+
+func (h *Handler) listInstallServerBackups() []string {
+	if h.Config == nil {
+		return nil
+	}
+	entries, err := os.ReadDir(h.Config.BackupsDir())
+	if err != nil {
+		return nil
+	}
+	var out []string
+	for _, e := range entries {
+		name := e.Name()
+		if e.IsDir() || strings.HasPrefix(name, ".") || strings.HasPrefix(name, "install-") || !strings.HasSuffix(strings.ToLower(name), ".zip") {
+			continue
+		}
+		out = append(out, name)
+	}
+	sort.Sort(sort.Reverse(sort.StringSlice(out)))
+	return out
 }
 
 func boolStatus(ok bool) string {
@@ -147,7 +182,11 @@ func (h *Handler) handleInstallGet(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, core.URL(r.Context(), "/admin/login"), http.StatusFound)
 		return
 	}
-	h.render(w, r, "install.html", "", h.buildInstallViewData(r, nil))
+	var overrides map[string]any
+	if strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("install_mode")), "restore") {
+		overrides = map[string]any{"install_mode": "restore"}
+	}
+	h.render(w, r, "install.html", "", h.buildInstallViewData(r, overrides))
 }
 
 // buildTargetConfigFromInstallForm constructs a cloned *core.Config from installer inputs
@@ -306,6 +345,11 @@ func (h *Handler) handleInstallPost(w http.ResponseWriter, r *http.Request) {
 	}
 	if installed {
 		http.Redirect(w, r, core.URL(r.Context(), "/admin/login"), http.StatusFound)
+		return
+	}
+
+	if strings.EqualFold(strings.TrimSpace(r.FormValue("install_mode")), "restore") {
+		h.handleInstallRestorePost(w, r)
 		return
 	}
 
@@ -470,4 +514,432 @@ func (h *Handler) handleInstallPost(w http.ResponseWriter, r *http.Request) {
 	}
 	setFlash(w, r, "success", fmt.Sprintf("TypeDock installed! (DB: %s, Storage: %s)", newCfg.DBDriver, newCfg.DataDir))
 	http.Redirect(w, r, core.URL(r.Context(), "/admin/dashboard"), http.StatusFound)
+}
+
+func (h *Handler) handleInstallBackupUpload(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	installed, dbErr := h.checkAlreadyInstalled()
+	if dbErr != nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ok": false, "error": "database temporarily unavailable"})
+		return
+	}
+	if installed {
+		writeJSON(w, http.StatusForbidden, map[string]any{"ok": false, "error": "already installed"})
+		return
+	}
+
+	r.Body = http.MaxBytesReader(w, r.Body, installBackupChunkMaxBytes+1<<20)
+	if err := r.ParseMultipartForm(installBackupChunkMaxBytes); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid upload chunk"})
+		return
+	}
+
+	uploadID := strings.TrimSpace(r.FormValue("upload_id"))
+	if !installUploadIDRe.MatchString(uploadID) {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid upload_id"})
+		return
+	}
+	chunkIndex, err := strconv.Atoi(strings.TrimSpace(r.FormValue("chunk_index")))
+	if err != nil || chunkIndex < 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid chunk_index"})
+		return
+	}
+	totalChunks, err := strconv.Atoi(strings.TrimSpace(r.FormValue("total_chunks")))
+	if err != nil || totalChunks < 1 || totalChunks > 512 || chunkIndex >= totalChunks {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid total_chunks"})
+		return
+	}
+
+	file, _, err := r.FormFile("chunk")
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "missing chunk file"})
+		return
+	}
+	defer func() {
+		if closeErr := file.Close(); closeErr != nil {
+			slog.Debug("close upload chunk reader", "err", closeErr)
+		}
+	}()
+
+	backupsDir := h.Config.BackupsDir()
+	if err := os.MkdirAll(backupsDir, 0o700); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "failed to prepare backups directory"})
+		return
+	}
+	partPath := filepath.Join(backupsDir, ".install-upload-"+uploadID+".part")
+	flags := os.O_CREATE | os.O_WRONLY
+	if chunkIndex == 0 {
+		flags |= os.O_TRUNC
+	} else {
+		flags |= os.O_APPEND
+	}
+	dst, err := os.OpenFile(partPath, flags, 0o600)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "failed to stage upload chunk"})
+		return
+	}
+	fi, statErr := dst.Stat()
+	if statErr != nil {
+		if closeErr := dst.Close(); closeErr != nil {
+			slog.Debug("close staged upload after stat failure", "err", closeErr)
+		}
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "failed to stat staged upload"})
+		return
+	}
+	if fi.Size() > installBackupTotalMaxBytes {
+		if closeErr := dst.Close(); closeErr != nil {
+			slog.Debug("close oversized staged upload", "err", closeErr)
+		}
+		removeInstallTemp(partPath)
+		writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{"ok": false, "error": "backup archive exceeds maximum size"})
+		return
+	}
+	n, copyErr := io.Copy(dst, io.LimitReader(file, installBackupChunkMaxBytes+1))
+	closeErr := dst.Close()
+	if copyErr != nil || closeErr != nil {
+		removeInstallTemp(partPath)
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "failed to write upload chunk"})
+		return
+	}
+	if n > installBackupChunkMaxBytes || fi.Size()+n > installBackupTotalMaxBytes {
+		removeInstallTemp(partPath)
+		writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{"ok": false, "error": "chunk or total backup size exceeded"})
+		return
+	}
+
+	if chunkIndex < totalChunks-1 {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":          true,
+			"done":        false,
+			"chunk_index": chunkIndex,
+		})
+		return
+	}
+
+	stagedName := "install-" + uploadID + ".zip"
+	finalPath := filepath.Join(backupsDir, stagedName)
+	if err := os.Rename(partPath, finalPath); err != nil {
+		removeInstallTemp(partPath)
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "failed to finalize uploaded backup"})
+		return
+	}
+
+	manifest, err := backup.VerifyArchive(finalPath)
+	if err != nil {
+		removeInstallTemp(finalPath)
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "Invalid backup archive: " + err.Error()})
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":          true,
+		"done":        true,
+		"staged_file": stagedName,
+		"manifest":    manifest,
+	})
+}
+
+func (h *Handler) handleInstallBackupInspect(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	installed, dbErr := h.checkAlreadyInstalled()
+	if dbErr != nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ok": false, "error": "database temporarily unavailable"})
+		return
+	}
+	if installed {
+		writeJSON(w, http.StatusForbidden, map[string]any{"ok": false, "error": "already installed"})
+		return
+	}
+
+	name := strings.TrimSpace(r.FormValue("filename"))
+	zipPath, err := h.resolveInstallBackupFile(name)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	manifest, err := backup.VerifyArchive(zipPath)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "Invalid backup archive: " + err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":          true,
+		"staged_file": filepath.Base(zipPath),
+		"manifest":    manifest,
+	})
+}
+
+func (h *Handler) resolveInstallBackupFile(name string) (string, error) {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return "", errors.New("please upload or select a backup ZIP archive")
+	}
+	clean := filepath.Base(name)
+	if clean != name || strings.HasPrefix(clean, ".") || !strings.HasSuffix(strings.ToLower(clean), ".zip") {
+		return "", errors.New("invalid backup filename")
+	}
+	fullPath := filepath.Join(h.Config.BackupsDir(), clean)
+	fi, err := os.Stat(fullPath)
+	if err != nil || fi.IsDir() {
+		return "", errors.New("backup archive not found on server")
+	}
+	return fullPath, nil
+}
+
+func (h *Handler) handleInstallRestorePost(w http.ResponseWriter, r *http.Request) {
+	if err := r.ParseForm(); err != nil {
+		http.Error(w, "Invalid form submission", http.StatusBadRequest)
+		return
+	}
+
+	adminName := strings.TrimSpace(r.FormValue("admin_name"))
+	if adminName == "" {
+		adminName = "Admin"
+	}
+	adminEmail := strings.TrimSpace(r.FormValue("admin_email"))
+	adminPass := r.FormValue("admin_password")
+	adminPassConfirm := r.FormValue("admin_password_confirm")
+	backupFile := strings.TrimSpace(r.FormValue("backup_file"))
+	rewriteURLs := r.FormValue("rewrite_urls") == "1"
+
+	formOverrides := map[string]any{
+		"install_mode":      "restore",
+		"backup_file":       backupFile,
+		"admin_name":        adminName,
+		"admin_email":       adminEmail,
+		"storage_mode":      r.FormValue("storage_mode"),
+		"external_data_dir": r.FormValue("external_data_dir"),
+		"db_driver":         r.FormValue("db_driver"),
+		"db_host":           r.FormValue("db_host"),
+		"db_port":           r.FormValue("db_port"),
+		"db_database":       r.FormValue("db_database"),
+		"db_username":       r.FormValue("db_username"),
+		"db_url":            r.FormValue("db_url"),
+	}
+	renderErr := func(msg string) {
+		formOverrides["error"] = msg
+		h.render(w, r, "install.html", "", h.buildInstallViewData(r, formOverrides))
+	}
+
+	zipPath, err := h.resolveInstallBackupFile(backupFile)
+	if err != nil {
+		renderErr(err.Error())
+		return
+	}
+
+	// Preflight archive integrity before mutating storage or database state.
+	manifest, err := backup.VerifyArchive(zipPath)
+	if err != nil {
+		renderErr("Invalid backup archive: " + err.Error())
+		return
+	}
+
+	components := []backup.Component{}
+	if rawVals := r.Form["restore_components"]; len(rawVals) > 0 {
+		parsed, pErr := backup.ParseComponents(strings.Join(rawVals, ","))
+		if pErr != nil {
+			renderErr(pErr.Error())
+			return
+		}
+		components = parsed
+	} else {
+		for _, c := range manifest.Components {
+			if c != backup.ComponentUsers && c != backup.ComponentMail && c != backup.ComponentSecrets {
+				components = append(components, c)
+			}
+		}
+	}
+	if len(components) == 0 {
+		renderErr("No components selected to restore. Please select at least one component.")
+		return
+	}
+
+	restoreUsers := backup.HasComponent(components, backup.ComponentUsers)
+	if !restoreUsers {
+		if adminEmail == "" || !strings.Contains(adminEmail, "@") || len(adminPass) < 8 {
+			renderErr("Valid admin email and password (min 8 chars) are required when not restoring users from backup.")
+			return
+		}
+		if adminPassConfirm != "" && adminPass != adminPassConfirm {
+			renderErr("Password confirmation does not match.")
+			return
+		}
+	}
+
+	newCfg, needsReconfig, err := h.buildTargetConfigFromInstallForm(r)
+	if err != nil {
+		renderErr(err.Error())
+		return
+	}
+
+	targetDB := h.DB
+	targetCfg := h.Config
+	if needsReconfig {
+		_, statErr := os.Stat(newCfg.DataDir)
+		createdNewDataDir := os.IsNotExist(statErr)
+		if err := newCfg.EnsureDirs(); err != nil {
+			renderErr(core.PublicError(h.Config, "Failed to create storage directories.", err))
+			return
+		}
+		if createdNewDataDir {
+			if err := os.Chmod(newCfg.DataDir, 0o700); err != nil {
+				slog.Warn("install restore chmod data dir failed", "dir", newCfg.DataDir, "err", err)
+			}
+		}
+		if secBytes, err := json.MarshalIndent(map[string]string{
+			"app_key":        newCfg.AppKey,
+			"session_secret": newCfg.SessionSecret,
+		}, "", "  "); err == nil {
+			if wErr := os.WriteFile(filepath.Join(newCfg.DataDir, ".secrets.json"), secBytes, 0o600); wErr != nil {
+				slog.Warn("install restore persist secrets failed", "err", wErr)
+			}
+		}
+		opened, err := db.Open(newCfg)
+		if err != nil {
+			renderErr(core.PublicError(h.Config, "Failed to connect to database.", err))
+			return
+		}
+		if _, err := opened.Migrate(); err != nil {
+			closeInstallDB(opened)
+			renderErr(core.PublicError(h.Config, "Database migration failed.", err))
+			return
+		}
+		targetDB = opened
+		targetCfg = newCfg
+	}
+
+	targetURL := strings.TrimRight(strings.TrimSpace(targetCfg.AppURL), "/")
+	if targetURL == "" {
+		scheme := "http"
+		if core.IsHTTPS(r) {
+			scheme = "https"
+		}
+		if r.Host != "" {
+			targetURL = scheme + "://" + r.Host + core.BasePath(r.Context())
+		}
+	}
+
+	// Run restore BEFORE creating any fresh admin user so that if restore fails (e.g. filesystem
+	// conflict), HasUsers() remains false and /admin/install stays open for retries.
+	// Force: true is safe here because checkAlreadyInstalled() already confirmed zero users
+	// under installSubmitMu, and allows cleanly retrying after a failed prior attempt.
+	res, err := backup.Restore(r.Context(), targetCfg, targetDB, zipPath, backup.RestoreOptions{
+		Components:      components,
+		Force:           true,
+		DefaultAuthorID: "",
+		NewURL:          targetURL,
+		RewriteURLs:     rewriteURLs,
+	})
+	if err != nil {
+		if restoreUsers {
+			// Best-effort rollback of any partially inserted users so the wizard remains retryable.
+			if _, delErr := targetDB.ExecContext(r.Context(), `DELETE FROM api_keys`); delErr != nil {
+				slog.Debug("cleanup api_keys after failed restore", "err", delErr)
+			}
+			if _, delErr := targetDB.ExecContext(r.Context(), `DELETE FROM users`); delErr != nil {
+				slog.Debug("cleanup users after failed restore", "err", delErr)
+			}
+		}
+		if needsReconfig {
+			closeInstallDB(targetDB)
+		}
+		renderErr(core.PublicError(h.Config, "Backup restore failed.", err))
+		return
+	}
+
+	var adminID string
+	if !restoreUsers {
+		targetAuth := auth.NewService(targetDB, targetCfg.SessionSecret)
+		targetAuth.SetEncryptionKey(targetCfg.AppKey)
+		slug := strings.ToLower(strings.ReplaceAll(adminName, " ", "-"))
+		if slug == "" {
+			slug = "admin"
+		}
+		u, err := targetAuth.CreateUser(adminEmail, adminName, adminPass, "admin", slug)
+		if err != nil {
+			if needsReconfig {
+				closeInstallDB(targetDB)
+			}
+			renderErr(core.PublicError(h.Config, "Failed to create initial admin account.", err))
+			return
+		}
+		adminID = u.ID
+		// Assign restored content/media with NULL author references to the newly created admin.
+		for _, stmt := range []string{
+			`UPDATE posts SET author_id = ? WHERE author_id IS NULL`,
+			`UPDATE post_revisions SET author_id = ? WHERE author_id IS NULL`,
+			`UPDATE media SET uploaded_by = ? WHERE uploaded_by IS NULL`,
+		} {
+			if _, uErr := targetDB.ExecContext(r.Context(), stmt, adminID); uErr != nil {
+				slog.Warn("assign restored ownership to new admin failed", "err", uErr)
+			}
+		}
+	}
+
+	// Clean up wizard-uploaded staged archive (keep user-placed FTP archives untouched).
+	if strings.HasPrefix(filepath.Base(zipPath), "install-") {
+		removeInstallTemp(zipPath)
+	}
+
+	var activeAuth *auth.Service
+	if needsReconfig {
+		if err := core.WriteSplitConfig(h.Config.RootDir, targetCfg); err != nil {
+			closeInstallDB(targetDB)
+			renderErr(core.PublicError(h.Config, "Backup restored, but failed to write configuration.", err))
+			return
+		}
+		closeInstallDB(targetDB)
+
+		if h.OnConfigReload != nil {
+			reloadedAuth, reloadErr := h.OnConfigReload()
+			if reloadErr != nil {
+				renderErr(core.PublicError(h.Config, "Backup restored and config saved, but live reload failed (restart process to activate).", reloadErr))
+				return
+			}
+			activeAuth = reloadedAuth
+		} else if reopened, err := db.Open(targetCfg); err == nil {
+			defer closeInstallDB(reopened)
+			activeAuth = auth.NewService(reopened, targetCfg.SessionSecret)
+		}
+	} else {
+		activeAuth = h.Auth
+		if h.Site != nil {
+			h.Site.InvalidateCache()
+		}
+		if h.OnConfigReload != nil {
+			if reloadedAuth, reloadErr := h.OnConfigReload(); reloadErr == nil && reloadedAuth != nil {
+				activeAuth = reloadedAuth
+			}
+		}
+	}
+
+	flashMsg := fmt.Sprintf("Backup restored successfully! (%d files restored)", res.RestoredFiles)
+	if len(res.Warnings) > 0 {
+		flashMsg += " — " + strings.Join(res.Warnings, " ")
+	}
+	setFlash(w, r, "success", flashMsg)
+
+	if !restoreUsers && activeAuth != nil && adminID != "" {
+		if _, sessErr := activeAuth.CreateSession(w, r, adminID); sessErr != nil {
+			slog.Warn("install restore create session failed", "err", sessErr)
+		}
+		http.Redirect(w, r, core.URL(r.Context(), "/admin/dashboard"), http.StatusFound)
+		return
+	}
+	http.Redirect(w, r, core.URL(r.Context(), "/admin/login"), http.StatusFound)
+}
+
+func removeInstallTemp(path string) {
+	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+		slog.Warn("remove temporary install file failed", "path", path, "err", err)
+	}
+}
+
+func closeInstallDB(d *db.DB) {
+	if d == nil {
+		return
+	}
+	if err := d.Close(); err != nil {
+		slog.Debug("close install database failed", "err", err)
+	}
 }
