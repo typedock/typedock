@@ -1,18 +1,25 @@
 package main
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
 	"io"
+	"mime/multipart"
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
+	"github.com/typedock/typedock/internal/backup"
+	"github.com/typedock/typedock/internal/content"
 	"github.com/typedock/typedock/internal/core"
+	"github.com/typedock/typedock/internal/db"
 )
 
 func TestInstallerExternalStorageAndHotReload(t *testing.T) {
@@ -243,5 +250,197 @@ func TestInstallerBrowserLanguageDetection(t *testing.T) {
 	respOv.Body.Close()
 	if !strings.Contains(string(bodyOv), "TypeDock Setup Wizard") {
 		t.Fatalf("expected ?lang=en to override Accept-Language")
+	}
+}
+
+func TestInstallWizardBackupChunkedUploadAndRestore(t *testing.T) {
+	wd, _ := filepath.Abs(".")
+
+	// 1. Create a portable backup ZIP from a populated source instance
+	srcTmp := t.TempDir()
+	srcCfg, err := core.LoadConfig(srcTmp, filepath.Join(srcTmp, "storage"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srcCfg.EnsureDirs(); err != nil {
+		t.Fatal(err)
+	}
+	srcDB, err := db.Open(srcCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = srcDB.Close() }()
+	if _, err := srcDB.Migrate(); err != nil {
+		t.Fatal(err)
+	}
+	srcSite := content.NewSiteService(srcDB)
+	_ = srcSite.Set("site.name", "Restored Wizard Journal", "general")
+	_ = srcSite.Set("theme.active", "kinari", "theme")
+	if err := srcDB.AddTranslationGroup("tg-w1", "post"); err != nil {
+		t.Fatal(err)
+	}
+	now := core.NowUTC()
+	if _, err := srcDB.Exec(`INSERT INTO posts (id, title, slug, post_type, status, body, translation_group_id, published_at, created_at, updated_at) VALUES ('post-w1', 'Recovered Post Title', 'recovered-post', 'post', 'published', '<p>Back online!</p>', 'tg-w1', ?, ?, ?)`, now, now, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(srcCfg.UploadsDir(), "2026"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(srcCfg.UploadsDir(), "2026", "banner.txt"), []byte("restored-upload"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	created, err := backup.Create(context.Background(), srcCfg, srcDB, backup.CreateOptions{
+		Components: []backup.Component{backup.ComponentContent, backup.ComponentSettings, backup.ComponentUploads},
+		Note:       "disaster recovery test",
+	})
+	if err != nil {
+		t.Fatalf("backup.Create: %v", err)
+	}
+	zipBytes, err := os.ReadFile(created.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Boot a fresh uninstalled destination instance
+	dstTmp := t.TempDir()
+	webRoot := filepath.Join(dstTmp, "site")
+	if err := os.MkdirAll(webRoot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, sub := range []string{"themes", "plugins"} {
+		if err := os.Symlink(filepath.Join(wd, sub), filepath.Join(webRoot, sub)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(filepath.Join(wd, "public", "admin"), filepath.Join(webRoot, "admin")); err != nil {
+		t.Fatal(err)
+	}
+	dataDir := filepath.Join(dstTmp, "storage")
+	app, err := newReloadableApp(webRoot, dataDir, nil)
+	if err != nil {
+		t.Fatalf("newReloadableApp: %v", err)
+	}
+	defer app.Close()
+
+	ts := httptest.NewServer(app)
+	defer ts.Close()
+
+	jar, _ := cookiejar.New(nil)
+	client := &http.Client{
+		Jar: jar,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+
+	// Fetch /admin/install to obtain CSRF cookie + token
+	resp, err := client.Get(ts.URL + "/admin/install")
+	if err != nil || resp.StatusCode != 200 {
+		t.Fatalf("GET /admin/install: %v %d", err, resp.StatusCode)
+	}
+	pageBody, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	csrf := extractCSRF(t, string(pageBody))
+
+	// 3. Upload ZIP in 2 chunks to /admin/install/backup-upload
+	mid := len(zipBytes) / 2
+	chunks := [][]byte{zipBytes[:mid], zipBytes[mid:]}
+	uploadID := "deadbeef12345678"
+	var stagedFile string
+	for i, chunk := range chunks {
+		var body bytes.Buffer
+		mw := multipart.NewWriter(&body)
+		_ = mw.WriteField("upload_id", uploadID)
+		_ = mw.WriteField("chunk_index", strconv.Itoa(i))
+		_ = mw.WriteField("total_chunks", strconv.Itoa(len(chunks)))
+		fw, err := mw.CreateFormFile("chunk", "backup.zip")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := fw.Write(chunk); err != nil {
+			t.Fatal(err)
+		}
+		_ = mw.Close()
+
+		req, err := http.NewRequest(http.MethodPost, ts.URL+"/admin/install/backup-upload", &body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", mw.FormDataContentType())
+		req.Header.Set("X-CSRF-Token", csrf)
+		req.Header.Set("Accept", "application/json")
+		upResp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("upload chunk %d: %v", i, err)
+		}
+		upBody, _ := io.ReadAll(upResp.Body)
+		_ = upResp.Body.Close()
+		if upResp.StatusCode != 200 {
+			t.Fatalf("upload chunk %d status=%d body=%s", i, upResp.StatusCode, string(upBody))
+		}
+		var parsed struct {
+			OK         bool   `json:"ok"`
+			Done       bool   `json:"done"`
+			StagedFile string `json:"staged_file"`
+		}
+		if err := json.Unmarshal(upBody, &parsed); err != nil || !parsed.OK {
+			t.Fatalf("chunk %d JSON parse failed: %v body=%s", i, err, string(upBody))
+		}
+		if i == len(chunks)-1 {
+			if !parsed.Done || parsed.StagedFile == "" {
+				t.Fatalf("expected final chunk done=true with staged_file, got %+v", parsed)
+			}
+			stagedFile = parsed.StagedFile
+		}
+	}
+
+	// 4. Submit install wizard in restore mode (without users -> create fresh admin)
+	form := url.Values{
+		"_csrf_token":            {csrf},
+		"install_mode":           {"restore"},
+		"backup_file":            {stagedFile},
+		"restore_components":     {"content", "settings", "uploads"},
+		"storage_mode":           {"local"},
+		"db_driver":              {"sqlite"},
+		"admin_name":             {"Recovery Admin"},
+		"admin_email":            {"recovery@example.com"},
+		"admin_password":         {"RecoveryPass123!"},
+		"admin_password_confirm": {"RecoveryPass123!"},
+	}
+	resResp, err := client.PostForm(ts.URL+"/admin/install", form)
+	if err != nil {
+		t.Fatalf("POST /admin/install restore: %v", err)
+	}
+	_ = resResp.Body.Close()
+	if resResp.StatusCode != http.StatusFound || resResp.Header.Get("Location") != "/admin/dashboard" {
+		t.Fatalf("expected 302 -> /admin/dashboard, got %d %q", resResp.StatusCode, resResp.Header.Get("Location"))
+	}
+
+	// 5. Verify restored site renders on public homepage and upload file is present
+	homeResp, err := client.Get(ts.URL + "/")
+	if err != nil || homeResp.StatusCode != 200 {
+		t.Fatalf("GET / after restore: %v %d", err, homeResp.StatusCode)
+	}
+	homeBody, _ := io.ReadAll(homeResp.Body)
+	_ = homeResp.Body.Close()
+	if !strings.Contains(string(homeBody), "Restored Wizard Journal") || !strings.Contains(string(homeBody), "Recovered Post Title") {
+		t.Fatalf("homepage missing restored content: %s", string(homeBody)[:min(len(homeBody), 500)])
+	}
+	if b, err := os.ReadFile(filepath.Join(webRoot, "uploads", "2026", "banner.txt")); err != nil || string(b) != "restored-upload" {
+		t.Fatalf("restored upload file mismatch: %q err=%v", string(b), err)
+	}
+
+	// 6. Verify backup-inspect and backup-upload are locked down (403) after installation
+	lockResp, err := client.PostForm(ts.URL+"/admin/install/backup-inspect", url.Values{
+		"_csrf_token": {csrf},
+		"filename":    {"anything.zip"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = lockResp.Body.Close()
+	if lockResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 on backup-inspect after install, got %d", lockResp.StatusCode)
 	}
 }

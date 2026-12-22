@@ -73,8 +73,9 @@ type Queue struct {
 	posts *content.PostService
 	auth  *auth.Service
 
-	mu       sync.RWMutex
-	handlers map[string]HandlerFunc
+	mu            sync.RWMutex
+	handlers      map[string]HandlerFunc
+	periodicHooks map[string]func(ctx context.Context) error
 
 	tickMu      sync.Mutex
 	lastTickSec atomic.Int64
@@ -86,14 +87,15 @@ func New(database *db.DB, logger *slog.Logger) *Queue {
 	}
 	host, _ := os.Hostname()
 	return &Queue{
-		db:          database,
-		logger:      logger,
-		workerID:    fmt.Sprintf("%s-%d", host, os.Getpid()),
-		MaxAttempts: 3,
-		LeaseTime:   5 * time.Minute,
-		BackoffBase: 30 * time.Second,
-		HTTPClient:  core.NewSafeHTTPClient(10 * time.Second),
-		handlers:    make(map[string]HandlerFunc),
+		db:            database,
+		logger:        logger,
+		workerID:      fmt.Sprintf("%s-%d", host, os.Getpid()),
+		MaxAttempts:   3,
+		LeaseTime:     5 * time.Minute,
+		BackoffBase:   30 * time.Second,
+		HTTPClient:    core.NewSafeHTTPClient(10 * time.Second),
+		handlers:      make(map[string]HandlerFunc),
+		periodicHooks: make(map[string]func(ctx context.Context) error),
 	}
 }
 
@@ -101,6 +103,29 @@ func (q *Queue) Register(handlerName string, fn HandlerFunc) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	q.handlers[handlerName] = fn
+}
+
+// RegisterPeriodic registers a named periodic hook executed during Tick (both ticker and CLI queue-work).
+func (q *Queue) RegisterPeriodic(name string, fn func(ctx context.Context) error) {
+	if q == nil || name == "" || fn == nil {
+		return
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.periodicHooks == nil {
+		q.periodicHooks = make(map[string]func(ctx context.Context) error)
+	}
+	q.periodicHooks[name] = fn
+}
+
+// UnregisterPeriodic removes a previously registered periodic hook.
+func (q *Queue) UnregisterPeriodic(name string) {
+	if q == nil || name == "" {
+		return
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	delete(q.periodicHooks, name)
 }
 
 // RegisterDefaults wires built-in TypeDock background job handlers.
@@ -375,6 +400,23 @@ func (q *Queue) Tick(ctx context.Context, maxJobs int) (TickResult, error) {
 			q.logger.Warn("external source refresh check failed", "err", err)
 		} else if refreshed > 0 || failed > 0 {
 			q.logger.Info("external source scheduled refresh", "refreshed", refreshed, "failed", failed)
+		}
+	}
+
+	if ctx.Err() == nil {
+		q.mu.RLock()
+		hooks := make(map[string]func(ctx context.Context) error, len(q.periodicHooks))
+		for name, fn := range q.periodicHooks {
+			hooks[name] = fn
+		}
+		q.mu.RUnlock()
+		for name, fn := range hooks {
+			if ctx.Err() != nil {
+				break
+			}
+			if err := fn(ctx); err != nil {
+				q.logger.Warn("periodic hook failed", "hook", name, "err", err)
+			}
 		}
 	}
 

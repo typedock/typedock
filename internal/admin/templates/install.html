@@ -164,8 +164,27 @@
             </div>
         </section>
 
-        <!-- STEP 2: Site Info & Theme -->
+        <!-- STEP 2: Site Info & Theme (or Backup Restore) -->
         <section class="install-step-pane" data-step-pane="2" style="display:none">
+            <h2 style="font-size:.95rem;font-weight:700;margin-bottom:.6rem;color:#0f172a">{{ t('install.mode_heading') }}</h2>
+            <div class="choice-grid">
+                <label class="choice-card">
+                    <div class="choice-title">
+                        <input type="radio" name="install_mode" value="new" {% if install_mode != 'restore' %}checked{% endif %}>
+                        {{ t('install.mode_new_title') }}
+                    </div>
+                    <div class="choice-desc">{{ t('install.mode_new_desc') }}</div>
+                </label>
+                <label class="choice-card">
+                    <div class="choice-title">
+                        <input type="radio" name="install_mode" value="restore" {% if install_mode == 'restore' %}checked{% endif %}>
+                        {{ t('install.mode_restore_title') }}
+                    </div>
+                    <div class="choice-desc">{{ t('install.mode_restore_desc') }}</div>
+                </label>
+            </div>
+
+            <div id="new-site-fields">
             <h2 style="font-size:.95rem;font-weight:700;margin-bottom:.75rem;color:#0f172a">{{ t('install.site_heading') }}</h2>
             <div class="form-group">
                 <label for="site_name">{{ t('install.site_name') }}</label>
@@ -213,6 +232,45 @@
                     <span>{{ t('install.with_demo') }}</span>
                 </label>
             </div>
+            </div>
+
+            <div id="restore-backup-fields" style="display:none">
+                <input type="hidden" id="backup_file" name="backup_file" value="{{ backup_file }}">
+                <div class="sub-panel">
+                    <div class="form-group">
+                        <label for="backup_zip_input">{{ t('install.restore_upload_label') }}</label>
+                        <input type="file" id="backup_zip_input" accept=".zip,application/zip">
+                        <small style="color:#64748b;font-size:.76rem;display:block;margin-top:4px">{{ t('install.restore_upload_hint') }}</small>
+                        <div id="backup-upload-status" style="font-size:.82rem;margin-top:6px"></div>
+                    </div>
+                    {% if server_backups %}
+                    <div class="form-group" style="margin-bottom:0;padding-top:8px;border-top:1px solid #e2e8f0">
+                        <label for="server_backup_select">{{ t('install.restore_server_label') }}</label>
+                        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+                            <select id="server_backup_select" style="flex:1;min-width:200px">
+                                <option value="">{{ t('install.restore_server_none') }}</option>
+                                {% for bf in server_backups %}
+                                <option value="{{ bf }}">{{ bf }}</option>
+                                {% endfor %}
+                            </select>
+                            <button type="button" class="btn btn-secondary btn-sm" id="btn-inspect-backup">{{ t('install.restore_btn_inspect') }}</button>
+                        </div>
+                    </div>
+                    {% endif %}
+                </div>
+
+                <div id="restore-manifest-panel" class="sub-panel" style="display:none">
+                    <div id="restore-manifest-meta" style="font-size:.8rem;color:#334155;margin-bottom:10px"></div>
+                    <strong style="font-size:.84rem;display:block;margin-bottom:6px">{{ t('install.restore_components_heading') }}</strong>
+                    <div id="restore-components-list" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:6px"></div>
+                    <div id="restore-rewrite-wrap" style="margin-top:10px;display:none">
+                        <label class="checkbox-label">
+                            <input type="checkbox" name="rewrite_urls" value="1" id="rewrite_urls" checked>
+                            <span id="restore-rewrite-label">{{ t('install.restore_rewrite_urls') }}</span>
+                        </label>
+                    </div>
+                </div>
+            </div>
 
             <div class="step-actions">
                 <button type="button" class="btn btn-ghost" data-prev-step="1">&larr; {{ t('install.btn_back') }}</button>
@@ -222,6 +280,10 @@
 
         <!-- STEP 3: Admin Account & Confirm -->
         <section class="install-step-pane" data-step-pane="3" style="display:none">
+            <div id="restore-users-notice" class="sub-panel" style="display:none;color:#0f172a;font-size:.85rem">
+                {{ t('install.restore_users_notice') }}
+            </div>
+            <div id="admin-account-fields">
             <h2 style="font-size:.95rem;font-weight:700;margin-bottom:.75rem;color:#0f172a">{{ t('install.admin_heading') }}</h2>
             <div class="form-group">
                 <label for="admin_name">{{ t('install.admin_name') }}</label>
@@ -242,6 +304,7 @@
                 </div>
             </div>
             <div id="pw-strength" style="font-size:.78rem;color:#64748b;margin-top:-6px;margin-bottom:12px"></div>
+            </div>
 
             <div class="sub-panel" id="install-summary" style="font-size:.82rem;line-height:1.7">
                 <strong>{{ t('install.summary_heading') }}</strong>
@@ -277,7 +340,9 @@
     testRunning: "{{ t('install.test_running') }}",
     testOutside: "{{ t('install.test_outside_webroot') }}",
     testFailed: "{{ t('install.test_failed') }}",
-    testRequestFailed: "{{ t('install.test_request_failed') }}"
+    testRequestFailed: "{{ t('install.test_request_failed') }}",
+    btnSubmitNew: "{{ t('install.btn_submit') }}",
+    btnSubmitRestore: "{{ t('install.btn_submit_restore') }}"
   };
 
   const langSelect = document.getElementById('install-lang-select');
@@ -325,11 +390,94 @@
     if (d === 'mysql' && dbPort.value === '5432') dbPort.value = '3306';
   }
 
+  function syncInstallModeUI() {
+    const isRestore = (form.querySelector('input[name="install_mode"]:checked')?.value || 'new') === 'restore';
+    document.getElementById('new-site-fields').style.display = isRestore ? 'none' : '';
+    document.getElementById('restore-backup-fields').style.display = isRestore ? '' : 'none';
+    const siteNameEl = document.getElementById('site_name');
+    if (siteNameEl) siteNameEl.required = !isRestore;
+    const submitBtn = document.getElementById('btn-submit-install');
+    if (submitBtn) submitBtn.textContent = isRestore ? i18n.btnSubmitRestore : i18n.btnSubmitNew;
+    syncAdminRequiredUI();
+  }
+
+  function syncAdminRequiredUI() {
+    const isRestore = (form.querySelector('input[name="install_mode"]:checked')?.value || 'new') === 'restore';
+    const usersChecked = isRestore && !!form.querySelector('input[name="restore_components"][value="users"]:checked');
+    const adminFields = document.getElementById('admin-account-fields');
+    const notice = document.getElementById('restore-users-notice');
+    if (adminFields) adminFields.style.display = usersChecked ? 'none' : '';
+    if (notice) notice.style.display = usersChecked ? '' : 'none';
+    ['admin_name', 'admin_email', 'admin_password'].forEach(id => {
+      const el = document.getElementById(id);
+      if (el) el.required = !usersChecked;
+    });
+  }
+
+  function renderManifest(stagedFile, manifest) {
+    document.getElementById('backup_file').value = stagedFile;
+    const panel = document.getElementById('restore-manifest-panel');
+    const meta = document.getElementById('restore-manifest-meta');
+    const list = document.getElementById('restore-components-list');
+    const rewriteWrap = document.getElementById('restore-rewrite-wrap');
+    panel.style.display = '';
+    meta.innerHTML = '<strong>✓ Verified:</strong> <code>' + escapeHTML(stagedFile) + '</code> — ' +
+      'TypeDock <code>' + escapeHTML(manifest.typedock_version || '-') + '</code> / ' +
+      'DB: <code>' + escapeHTML(manifest.source_db_driver || '-') + '</code> / ' +
+      'Created: <code>' + escapeHTML(manifest.created_at || '-') + '</code>';
+    const labels = {
+      content: 'Content (posts, pages, menus, SEO)',
+      settings: 'Site & Plugin Settings',
+      media_meta: 'Media Library Metadata',
+      uploads: 'Uploaded Files (public/uploads/)',
+      themes: 'Themes',
+      plugins: 'Plugins',
+      embeds_files: 'Embed Templates',
+      locales_files: 'Custom Locales',
+      users: 'Users & API Keys',
+      mail: 'Mail Settings (SMTP)',
+      secrets: 'Secrets (APP_KEY / Credentials)'
+    };
+    const optIn = { users: true, mail: true, secrets: true };
+    list.innerHTML = '';
+    (manifest.components || []).forEach(c => {
+      const lbl = document.createElement('label');
+      lbl.className = 'checkbox-label';
+      const cb = document.createElement('input');
+      cb.type = 'checkbox';
+      cb.name = 'restore_components';
+      cb.value = c;
+      cb.checked = !optIn[c];
+      cb.addEventListener('change', syncAdminRequiredUI);
+      const sp = document.createElement('span');
+      sp.textContent = labels[c] || c;
+      lbl.appendChild(cb);
+      lbl.appendChild(sp);
+      list.appendChild(lbl);
+    });
+    if (manifest.app_url) {
+      rewriteWrap.style.display = '';
+    } else {
+      rewriteWrap.style.display = 'none';
+    }
+    syncAdminRequiredUI();
+  }
+
   function updateSummary() {
     const mode = form.querySelector('input[name="storage_mode"]:checked')?.value || 'local';
     const storagePath = mode === 'external'
       ? (document.getElementById('external_data_dir').value || '(external)')
       : '{{ local_data_dir }}';
+    const isRestore = (form.querySelector('input[name="install_mode"]:checked')?.value || 'new') === 'restore';
+    if (isRestore) {
+      const bf = document.getElementById('backup_file').value || '(none)';
+      const comps = Array.from(form.querySelectorAll('input[name="restore_components"]:checked')).map(c => c.value);
+      document.getElementById('summary-body').innerHTML =
+        'Restore: <strong>' + escapeHTML(bf) + '</strong> (' + escapeHTML(comps.join(', ') || 'default') + ')<br>' +
+        escapeHTML(i18n.summaryDB) + ': <code>' + escapeHTML(dbDriver.value) + '</code> / ' +
+        escapeHTML(i18n.summaryStorage) + ': <code>' + escapeHTML(storagePath) + '</code>';
+      return;
+    }
     const theme = form.querySelector('input[name="theme"]:checked')?.value || 'kinari';
     const siteName = document.getElementById('site_name').value || '';
     document.getElementById('summary-body').innerHTML =
@@ -347,7 +495,83 @@
   document.querySelectorAll('[data-next-step]').forEach(b => b.addEventListener('click', () => showStep(Number(b.dataset.nextStep))));
   document.querySelectorAll('[data-prev-step]').forEach(b => b.addEventListener('click', () => showStep(Number(b.dataset.prevStep))));
   form.querySelectorAll('input[name="storage_mode"]').forEach(r => r.addEventListener('change', syncStorageUI));
+  form.querySelectorAll('input[name="install_mode"]').forEach(r => r.addEventListener('change', syncInstallModeUI));
   dbDriver.addEventListener('change', syncDBUI);
+
+  const csrfToken = form.querySelector('input[name="_csrf_token"]')?.value || '';
+  const zipInput = document.getElementById('backup_zip_input');
+  const uploadStatus = document.getElementById('backup-upload-status');
+  if (zipInput) {
+    zipInput.addEventListener('change', async () => {
+      const file = zipInput.files && zipInput.files[0];
+      if (!file) return;
+      const chunkSize = 2 * 1024 * 1024;
+      const totalChunks = Math.max(1, Math.ceil(file.size / chunkSize));
+      const uploadId = Array.from(crypto.getRandomValues(new Uint8Array(12))).map(b => b.toString(16).padStart(2, '0')).join('');
+      uploadStatus.style.color = '#475569';
+      try {
+        for (let i = 0; i < totalChunks; i++) {
+          uploadStatus.textContent = 'Uploading... ' + Math.round(((i + 1) / totalChunks) * 100) + '%';
+          const fd = new FormData();
+          fd.append('_csrf_token', csrfToken);
+          fd.append('upload_id', uploadId);
+          fd.append('chunk_index', String(i));
+          fd.append('total_chunks', String(totalChunks));
+          fd.append('chunk', file.slice(i * chunkSize, Math.min(file.size, (i + 1) * chunkSize)), file.name);
+          const resp = await fetch('{{ url("/admin/install/backup-upload") }}', {
+            method: 'POST',
+            headers: { 'X-CSRF-Token': csrfToken, 'Accept': 'application/json' },
+            body: fd
+          });
+          const data = await resp.json();
+          if (!data.ok) {
+            uploadStatus.style.color = '#b91c1c';
+            uploadStatus.textContent = '✕ ' + (data.error || 'Upload failed');
+            return;
+          }
+          if (data.done && data.manifest) {
+            uploadStatus.style.color = '#047857';
+            uploadStatus.textContent = '✓ Uploaded & verified (' + file.name + ')';
+            renderManifest(data.staged_file, data.manifest);
+          }
+        }
+      } catch (e) {
+        uploadStatus.style.color = '#b91c1c';
+        uploadStatus.textContent = '✕ Upload error: ' + e.message;
+      }
+    });
+  }
+
+  const inspectBtn = document.getElementById('btn-inspect-backup');
+  if (inspectBtn) {
+    inspectBtn.addEventListener('click', async () => {
+      const selEl = document.getElementById('server_backup_select');
+      const name = selEl ? selEl.value : '';
+      if (!name) return;
+      uploadStatus.style.color = '#475569';
+      uploadStatus.textContent = 'Verifying ' + name + '...';
+      try {
+        const body = new URLSearchParams({ _csrf_token: csrfToken, filename: name });
+        const resp = await fetch('{{ url("/admin/install/backup-inspect") }}', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'X-CSRF-Token': csrfToken, 'Accept': 'application/json' },
+          body: body.toString()
+        });
+        const data = await resp.json();
+        if (!data.ok) {
+          uploadStatus.style.color = '#b91c1c';
+          uploadStatus.textContent = '✕ ' + (data.error || 'Verify failed');
+          return;
+        }
+        uploadStatus.style.color = '#047857';
+        uploadStatus.textContent = '✓ Verified server backup (' + name + ')';
+        renderManifest(data.staged_file, data.manifest);
+      } catch (e) {
+        uploadStatus.style.color = '#b91c1c';
+        uploadStatus.textContent = '✕ Verify error: ' + e.message;
+      }
+    });
+  }
 
   // Password strength & match indicator
   const pw = document.getElementById('admin_password');
@@ -401,6 +625,7 @@
 
   syncStorageUI();
   syncDBUI();
+  syncInstallModeUI();
   showStep(1);
 })();
 </script>
