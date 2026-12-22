@@ -534,10 +534,13 @@ func (s *Service) UpdateUser(id string, name, displayName, email, slug, role, bi
 			return err
 		}
 		_, err = s.db.Exec(`
-			UPDATE users SET name = ?, display_name = ?, email = ?, slug = ?, role = ?, bio = ?, website_url = ?, password_hash = ?, updated_at = ?
+			UPDATE users SET name = ?, display_name = ?, email = ?, slug = ?, role = ?, bio = ?, website_url = ?, password_hash = ?, login_attempts = 0, locked_until = NULL, updated_at = ?
 			WHERE id = ?
 		`, name, core.NullIfBlank(displayName), strings.ToLower(strings.TrimSpace(email)), core.NullIfBlank(slug), role, core.NullIfBlank(bio), core.NullIfBlank(websiteURL), hash, now, id)
 		if err != nil {
+			return err
+		}
+		if err := s.InvalidatePasswordResetTokens(id); err != nil {
 			return err
 		}
 		return s.RevokeUserSessions(id)

@@ -141,7 +141,7 @@ func (q *Queue) RegisterDefaults(posts *content.PostService, authSvc *auth.Servi
 	}
 	if authSvc != nil {
 		q.Register("maintenance:prune_sessions", func(ctx context.Context, payload []byte) error {
-			return authSvc.PruneExpiredSessions()
+			return errors.Join(authSvc.PruneExpiredSessions(), authSvc.PruneExpiredPasswordResetTokens())
 		})
 	}
 	q.Register("webhook:dispatch", q.handleWebhookDispatch)
@@ -456,7 +456,12 @@ func (q *Queue) StartBackgroundTicker(ctx context.Context, interval time.Duratio
 				tickCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 				_, _ = q.Tick(tickCtx, 20)
 				if q.auth != nil {
-					_ = q.auth.PruneExpiredSessions()
+					if err := q.auth.PruneExpiredSessions(); err != nil {
+						q.logger.Warn("prune expired sessions failed", "err", err)
+					}
+					if err := q.auth.PruneExpiredPasswordResetTokens(); err != nil {
+						q.logger.Warn("prune expired password reset tokens failed", "err", err)
+					}
 				}
 				cancel()
 			}

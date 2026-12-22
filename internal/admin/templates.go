@@ -107,6 +107,10 @@ func truncateFilenameMiddle(name string, maxRunes int) string {
 }
 
 func (h *Handler) render(w http.ResponseWriter, r *http.Request, tplName, activeNav string, data map[string]any) {
+	h.renderStatus(w, r, http.StatusOK, tplName, activeNav, data)
+}
+
+func (h *Handler) renderStatus(w http.ResponseWriter, r *http.Request, status int, tplName, activeNav string, data map[string]any) {
 	tpl, err := h.tpl.get(tplName)
 	if err != nil {
 		http.Error(w, fmt.Sprintf("admin template error: %v", err), http.StatusInternalServerError)
@@ -232,6 +236,6 @@ func (h *Handler) render(w http.ResponseWriter, r *http.Request, tplName, active
 	w.Header().Add("Vary", "Cookie")
 	w.Header().Add("Vary", "Accept-Language")
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.WriteHeader(http.StatusOK)
+	w.WriteHeader(status)
 	_, _ = w.Write([]byte(out))
 }

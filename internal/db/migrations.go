@@ -695,6 +695,13 @@ func allMigrations() []Migration {
 				`UPDATE external_sources SET searchable = 1 WHERE COALESCE(mount_path, '') <> '' AND provider IN ('rss', 'generic_json', 'github_docs')`,
 			},
 		},
+		{
+			Version: "20240001000037",
+			Name:    "AddPasswordResetsTokenHashIndex",
+			Fn: func(d *DB) error {
+				return ensureNamedIndex(d, "password_resets", "ix_password_resets_token_hash", `CREATE INDEX ix_password_resets_token_hash ON password_resets (token_hash)`)
+			},
+		},
 	}
 }
 

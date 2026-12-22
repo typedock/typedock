@@ -2,6 +2,16 @@
 {% block title %}{{ t('users.edit_title') }}{% endblock %}
 {% block page_title %}{{ t('users.edit_title') }}: {{ user.Name }}{% endblock %}
 {% block content %}
+{% if user_locked %}
+<div class="alert alert-error mb-4" style="max-width:600px;display:flex;align-items:center;justify-content:space-between;gap:12px">
+    <span>{{ t('users.locked_notice') }}</span>
+    <form method="post" action="{{ url('/admin/users/' + user.ID + '/unlock') }}" style="margin:0">
+        <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
+        <input type="hidden" name="redirect" value="/admin/users/{{ user.ID }}/edit">
+        <button type="submit" class="btn btn-secondary btn-sm">{{ t('users.unlock') }}</button>
+    </form>
+</div>
+{% endif %}
 <div class="card" style="padding:1.25rem;max-width:600px">
     <form method="post" action="{{ url('/admin/users/' + user.ID) }}">
         <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
