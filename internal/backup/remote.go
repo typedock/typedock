@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -22,7 +23,18 @@ const (
 	S3ModeReuseCloudStorage = "cloud-storage"
 	// S3ModeCustom uses dedicated backup-only S3/R2 credentials.
 	S3ModeCustom = "custom"
+	// ScheduledRetryCooldown is the minimum wait before retrying a failed scheduled backup slot.
+	ScheduledRetryCooldown = 15 * time.Minute
 )
+
+var managedBackupFilenameRe = regexp.MustCompile(`^typedock-backup-\d{8}-\d{6}-[0-9a-f]{8,}\.zip$`)
+
+// IsManagedBackupFilename reports whether name matches TypeDock's generated backup archive naming pattern.
+// Retention pruning only deletes managed archives so user-uploaded or unrelated ZIP files are never removed.
+func IsManagedBackupFilename(name string) bool {
+	base := filepath.Base(strings.ReplaceAll(strings.TrimSpace(name), `\`, "/"))
+	return managedBackupFilenameRe.MatchString(base)
+}
 
 // RemoteSettings holds S3 remote backup and scheduling preferences persisted in site_options.
 type RemoteSettings struct {
@@ -33,10 +45,11 @@ type RemoteSettings struct {
 	ScheduleHourUTC    int    // 0-23
 	ScheduleWeekday    int    // 0=Sunday .. 6=Saturday (for weekly)
 	ScheduleComponents []Component
-	LocalRetention     int // 0 = delete local immediately after S3 upload
+	LocalRetention     int // 0 = delete local immediately after confirmed S3 upload
 	RemoteRetention    int // 0 = unlimited
 	NotifyOnFailure    bool
-	LastScheduledAt    string
+	LastScheduledAt    string // timestamp of last SUCCESSFUL scheduled backup
+	LastAttemptAt      string // timestamp of last ATTEMPTED scheduled backup
 	LastError          string
 }
 
@@ -90,6 +103,7 @@ func LoadRemoteSettings(site *content.SiteService) RemoteSettings {
 	rs.RemoteRetention = clampInt(site.GetInt("plugin.backup.remote_retention", 14), 0, 1000)
 	rs.NotifyOnFailure = site.GetString("plugin.backup.notify_on_failure", "1") == "1"
 	rs.LastScheduledAt = strings.TrimSpace(site.GetString("plugin.backup.last_scheduled_at", ""))
+	rs.LastAttemptAt = strings.TrimSpace(site.GetString("plugin.backup.last_attempt_at", ""))
 	rs.LastError = strings.TrimSpace(site.GetString("plugin.backup.last_error", ""))
 	return rs
 }
@@ -184,7 +198,8 @@ func ListRemoteBackups(ctx context.Context, client *s3client.Client, prefix stri
 	return zips, nil
 }
 
-// PruneRemoteBackups removes the oldest ZIP backups in S3 beyond keepCount.
+// PruneRemoteBackups removes the oldest managed TypeDock backup archives in S3 beyond keepCount.
+// Unrelated ZIP objects under the same prefix are never deleted.
 func PruneRemoteBackups(ctx context.Context, client *s3client.Client, prefix string, keepCount int) (int, error) {
 	if keepCount <= 0 {
 		return 0, nil
@@ -193,11 +208,17 @@ func PruneRemoteBackups(ctx context.Context, client *s3client.Client, prefix str
 	if err != nil {
 		return 0, err
 	}
-	if len(list) <= keepCount {
+	var managed []s3client.ObjectInfo
+	for _, item := range list {
+		if IsManagedBackupFilename(item.Key) {
+			managed = append(managed, item)
+		}
+	}
+	if len(managed) <= keepCount {
 		return 0, nil
 	}
 	deleted := 0
-	for _, old := range list[keepCount:] {
+	for _, old := range managed[keepCount:] {
 		if err := client.DeleteObjectContext(ctx, old.Key); err != nil {
 			return deleted, err
 		}
@@ -206,7 +227,8 @@ func PruneRemoteBackups(ctx context.Context, client *s3client.Client, prefix str
 	return deleted, nil
 }
 
-// PruneLocalBackups removes the oldest local ZIP files in dir beyond keepCount.
+// PruneLocalBackups removes the oldest managed TypeDock backup ZIP files in dir beyond keepCount.
+// User-uploaded or unrelated ZIP files (such as manually placed recovery archives) are preserved.
 func PruneLocalBackups(dir string, keepCount int) ([]string, error) {
 	if keepCount < 0 {
 		return nil, nil
@@ -224,7 +246,7 @@ func PruneLocalBackups(dir string, keepCount int) ([]string, error) {
 	}
 	var zips []localZip
 	for _, e := range entries {
-		if e.IsDir() || !strings.HasSuffix(strings.ToLower(e.Name()), ".zip") || strings.HasPrefix(e.Name(), ".") {
+		if e.IsDir() || !IsManagedBackupFilename(e.Name()) {
 			continue
 		}
 		fi, statErr := e.Info()
@@ -253,41 +275,43 @@ func PruneLocalBackups(dir string, keepCount int) ([]string, error) {
 }
 
 // IsScheduleDue reports whether a scheduled backup should run at nowUTC.
+// Failed attempts are retried after ScheduledRetryCooldown until a run succeeds in the current slot.
 func IsScheduleDue(rs RemoteSettings, nowUTC time.Time) bool {
 	nowUTC = nowUTC.UTC()
+	var slot time.Time
 	switch rs.Schedule {
 	case "daily":
 		if nowUTC.Hour() < rs.ScheduleHourUTC {
 			return false
 		}
-		if rs.LastScheduledAt == "" {
-			return true
-		}
-		last, err := time.Parse(time.RFC3339, rs.LastScheduledAt)
-		if err != nil {
-			return true
-		}
-		last = last.UTC()
-		todaySlot := time.Date(nowUTC.Year(), nowUTC.Month(), nowUTC.Day(), rs.ScheduleHourUTC, 0, 0, 0, time.UTC)
-		return last.Before(todaySlot)
+		slot = time.Date(nowUTC.Year(), nowUTC.Month(), nowUTC.Day(), rs.ScheduleHourUTC, 0, 0, 0, time.UTC)
 	case "weekly":
 		daysSince := (int(nowUTC.Weekday()) - rs.ScheduleWeekday + 7) % 7
 		slotDate := nowUTC.AddDate(0, 0, -daysSince)
-		weekSlot := time.Date(slotDate.Year(), slotDate.Month(), slotDate.Day(), rs.ScheduleHourUTC, 0, 0, 0, time.UTC)
-		if nowUTC.Before(weekSlot) {
+		slot = time.Date(slotDate.Year(), slotDate.Month(), slotDate.Day(), rs.ScheduleHourUTC, 0, 0, 0, time.UTC)
+		if nowUTC.Before(slot) {
 			return false
 		}
-		if rs.LastScheduledAt == "" {
-			return true
-		}
-		last, err := time.Parse(time.RFC3339, rs.LastScheduledAt)
-		if err != nil {
-			return true
-		}
-		return last.UTC().Before(weekSlot)
 	default:
 		return false
 	}
+
+	// Already succeeded in this slot -> not due.
+	if rs.LastScheduledAt != "" {
+		if lastSuccess, err := time.Parse(time.RFC3339, rs.LastScheduledAt); err == nil && !lastSuccess.UTC().Before(slot) {
+			return false
+		}
+	}
+
+	// Failed/recent attempt cooldown -> wait before retrying.
+	if rs.LastAttemptAt != "" {
+		if lastAttempt, err := time.Parse(time.RFC3339, rs.LastAttemptAt); err == nil {
+			if nowUTC.Sub(lastAttempt.UTC()) < ScheduledRetryCooldown {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func clampInt(v, minVal, maxVal int) int {

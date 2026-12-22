@@ -39,6 +39,9 @@ type BackupPlugin struct {
 	ctx            *plugin.NativeContext
 	TestHTTPClient *http.Client // optional override for unit tests
 	schedMu        sync.Mutex
+	stopCtx        context.Context
+	stopCancel     context.CancelFunc
+	bgWG           sync.WaitGroup
 }
 
 func NewBackupPlugin() *BackupPlugin { return &BackupPlugin{} }
@@ -56,6 +59,7 @@ func (p *BackupPlugin) Manifest() *plugin.Manifest {
 
 func (p *BackupPlugin) Init(ctx *plugin.NativeContext) error {
 	p.ctx = ctx
+	p.stopCtx, p.stopCancel = context.WithCancel(context.Background())
 	ctx.RegisterAdminMenu("Backups")
 	ctx.RegisterAdminRoute("GET", "/", p.handleIndex)
 	ctx.RegisterAdminRoute("POST", "/create", p.handleCreate)
@@ -67,10 +71,7 @@ func (p *BackupPlugin) Init(ctx *plugin.NativeContext) error {
 	ctx.RegisterAdminRoute("POST", "/remote/delete", p.handleRemoteDelete)
 
 	if ctx.Manager != nil && ctx.Manager.Queue != nil {
-		ctx.Manager.Queue.RegisterPeriodic("backup:scheduled", func(runCtx context.Context) error {
-			_, err := p.RunScheduledIfDue(runCtx, time.Now().UTC())
-			return err
-		})
+		ctx.Manager.Queue.RegisterPeriodic("backup:scheduled", p.handlePeriodicTick)
 	}
 	return nil
 }
@@ -79,7 +80,46 @@ func (p *BackupPlugin) Shutdown() error {
 	if p.ctx != nil && p.ctx.Manager != nil && p.ctx.Manager.Queue != nil {
 		p.ctx.Manager.Queue.UnregisterPeriodic("backup:scheduled")
 	}
+	if p.stopCancel != nil {
+		p.stopCancel()
+	}
+	p.bgWG.Wait()
 	return nil
+}
+
+// handlePeriodicTick runs scheduled backups synchronously when given a generous deadline
+// (e.g. CLI queue-work cron) or asynchronously with a 10-minute bounded budget when called
+// from a short-lived ticker/piggyback context so large uploads do not time out prematurely.
+func (p *BackupPlugin) handlePeriodicTick(ctx context.Context) error {
+	if p.ctx == nil || p.ctx.Site == nil {
+		return nil
+	}
+	now := time.Now().UTC()
+	rs := backup.LoadRemoteSettings(p.ctx.Site)
+	if !backup.IsScheduleDue(rs, now) {
+		return nil
+	}
+	if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) < 2*time.Minute {
+		parent := p.stopCtx
+		if parent == nil {
+			parent = context.Background()
+		}
+		if parent.Err() != nil {
+			return nil
+		}
+		p.bgWG.Add(1)
+		go func() {
+			defer p.bgWG.Done()
+			runCtx, cancel := context.WithTimeout(parent, 10*time.Minute)
+			defer cancel()
+			if _, err := p.RunScheduledIfDue(runCtx, time.Now().UTC()); err != nil {
+				slog.Warn("background scheduled backup failed", "err", err)
+			}
+		}()
+		return nil
+	}
+	_, err := p.RunScheduledIfDue(ctx, now)
+	return err
 }
 
 // CreateBackup generates a portable ZIP backup with default safe components inside BackupsDir
@@ -101,11 +141,15 @@ func (p *BackupPlugin) CreateBackupWithOptions(ctx context.Context, opts backup.
 	if err != nil {
 		return nil, err
 	}
+	kind := "portable"
+	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(opts.Note)), "scheduled") {
+		kind = "scheduled"
+	}
 	rec := &BackupRecord{
 		ID:        res.ID,
 		Filename:  res.Filename,
 		SizeBytes: res.SizeBytes,
-		Kind:      formatComponentsKind(res.Manifest.Components),
+		Kind:      kind,
 		Note:      strings.TrimSpace(opts.Note),
 		CreatedAt: res.Manifest.CreatedAt,
 	}
@@ -114,6 +158,9 @@ func (p *BackupPlugin) CreateBackupWithOptions(ctx context.Context, opts backup.
 		rec.ID, rec.Filename, rec.SizeBytes, rec.Kind, rec.Note, rec.CreatedAt,
 	)
 	if err != nil {
+		if rmErr := os.Remove(res.Path); rmErr != nil && !os.IsNotExist(rmErr) {
+			slog.Warn("remove unrecorded backup archive failed", "path", res.Path, "err", rmErr)
+		}
 		return nil, err
 	}
 	return rec, nil
@@ -124,7 +171,9 @@ func (p *BackupPlugin) RunScheduledIfDue(ctx context.Context, nowUTC time.Time) 
 	if p.ctx == nil || p.ctx.Config == nil || p.ctx.DB == nil || p.ctx.Site == nil {
 		return false, nil
 	}
-	p.schedMu.Lock()
+	if !p.schedMu.TryLock() {
+		return false, nil
+	}
 	defer p.schedMu.Unlock()
 
 	rs := backup.LoadRemoteSettings(p.ctx.Site)
@@ -132,8 +181,9 @@ func (p *BackupPlugin) RunScheduledIfDue(ctx context.Context, nowUTC time.Time) 
 		return false, nil
 	}
 
-	// Mark run timestamp up front so overlapping workers do not trigger duplicate runs.
-	if err := p.ctx.Site.Set("plugin.backup.last_scheduled_at", nowUTC.UTC().Format(time.RFC3339), "plugin:backup"); err != nil {
+	// Record attempt timestamp up front (for retry cooldown), while last_scheduled_at
+	// is persisted only after the scheduled run succeeds completely.
+	if err := p.ctx.Site.Set("plugin.backup.last_attempt_at", nowUTC.UTC().Format(time.RFC3339), "plugin:backup"); err != nil {
 		return false, err
 	}
 
@@ -159,6 +209,7 @@ func (p *BackupPlugin) RunScheduledIfDue(ctx context.Context, nowUTC time.Time) 
 	}
 
 	localPath := filepath.Join(p.ctx.Config.BackupsDir(), rec.Filename)
+	s3Uploaded := false
 	if rs.S3Mode != backup.S3ModeOff {
 		prefix := backup.EnsurePrefix(p.ctx.Site, &rs, nowUTC)
 		s3Cfg, resolveErr := backup.ResolveS3Config(p.ctx.Site, rs)
@@ -175,6 +226,7 @@ func (p *BackupPlugin) RunScheduledIfDue(ctx context.Context, nowUTC time.Time) 
 			p.recordScheduleFailure(ctx, rs, upErr)
 			return true, upErr
 		}
+		s3Uploaded = true
 		if rs.RemoteRetention > 0 {
 			if _, pruneErr := backup.PruneRemoteBackups(ctx, client, prefix, rs.RemoteRetention); pruneErr != nil {
 				p.recordScheduleFailure(ctx, rs, pruneErr)
@@ -183,11 +235,19 @@ func (p *BackupPlugin) RunScheduledIfDue(ctx context.Context, nowUTC time.Time) 
 		}
 	}
 
-	if err := p.pruneLocalRecords(rs.LocalRetention); err != nil {
+	// Never delete the last local backup unless a remote S3 upload was confirmed in this run.
+	effectiveLocalKeep := rs.LocalRetention
+	if !s3Uploaded && effectiveLocalKeep < 1 {
+		effectiveLocalKeep = 1
+	}
+	if err := p.pruneLocalRecords(effectiveLocalKeep); err != nil {
 		p.recordScheduleFailure(ctx, rs, err)
 		return true, err
 	}
 
+	if err := p.ctx.Site.Set("plugin.backup.last_scheduled_at", nowUTC.UTC().Format(time.RFC3339), "plugin:backup"); err != nil {
+		return true, err
+	}
 	if err := p.ctx.Site.Set("plugin.backup.last_error", "", "plugin:backup"); err != nil {
 		return true, err
 	}
@@ -227,7 +287,9 @@ func (p *BackupPlugin) recordScheduleFailure(ctx context.Context, rs backup.Remo
 		return
 	}
 	siteName := p.ctx.Site.GetString("site.name", "TypeDock")
-	if mailErr := p.ctx.Manager.Mail.SendContext(ctx, mail.Message{
+	notifyCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+	defer cancel()
+	if mailErr := p.ctx.Manager.Mail.SendContext(notifyCtx, mail.Message{
 		To:      []string{to},
 		Subject: fmt.Sprintf("[%s] Scheduled backup failed", siteName),
 		Body:    fmt.Sprintf("Scheduled backup failed at %s:\n\n%s\n", core.NowUTC(), msg),
@@ -268,14 +330,6 @@ func (p *BackupPlugin) DeleteBackup(id string) error {
 	}
 	_, err = p.ctx.DB.Exec(`DELETE FROM backups WHERE id = ?`, id)
 	return err
-}
-
-func formatComponentsKind(comps []backup.Component) string {
-	parts := make([]string, 0, len(comps))
-	for _, c := range comps {
-		parts = append(parts, string(c))
-	}
-	return strings.Join(parts, ",")
 }
 
 func (p *BackupPlugin) cloudStorageActive() bool {
@@ -658,7 +712,10 @@ func (p *BackupPlugin) handleCreate(w http.ResponseWriter, r *http.Request) {
 				slog.Warn("cleanup temp download backup failed", "path", res.Path, "err", rmErr)
 			}
 		}()
-		dlName := fmt.Sprintf("typedock-backup-%s-%s.zip", time.Now().UTC().Format("20060102-150405"), res.ID[:8])
+		dlName, nameErr := backup.GenerateBackupFilename(time.Now().UTC())
+		if nameErr != nil {
+			dlName = fmt.Sprintf("typedock-backup-%s-%s.zip", time.Now().UTC().Format("20060102-150405"), res.ID)
+		}
 		w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, dlName))
 		w.Header().Set("Content-Type", "application/zip")
 		w.Header().Set("Cache-Control", "private, no-store")
@@ -741,6 +798,10 @@ func (p *BackupPlugin) handleSaveSettings(w http.ResponseWriter, r *http.Request
 	weekday := parseFormIntDefault(r.FormValue("schedule_weekday"), 0)
 	localRet := parseFormIntDefault(r.FormValue("local_retention"), 3)
 	remoteRet := parseFormIntDefault(r.FormValue("remote_retention"), 14)
+	if s3Mode == backup.S3ModeOff && localRet < 1 {
+		redirectWithMsg(w, r, base, "err", "Local retention must be at least 1 when S3 offsite storage is disabled.")
+		return
+	}
 
 	schedComps := parseFormComponents(r, "schedule_components")
 	var safeSched []string

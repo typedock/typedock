@@ -391,6 +391,20 @@ type completeMultipartRequest struct {
 	Parts   []completeMultipartPart `xml:"Part"`
 }
 
+type completeMultipartResult struct {
+	XMLName  xml.Name `xml:"CompleteMultipartUploadResult"`
+	Location string   `xml:"Location"`
+	Bucket   string   `xml:"Bucket"`
+	Key      string   `xml:"Key"`
+	ETag     string   `xml:"ETag"`
+}
+
+type s3ErrorResponse struct {
+	XMLName xml.Name `xml:"Error"`
+	Code    string   `xml:"Code"`
+	Message string   `xml:"Message"`
+}
+
 func (c *Client) putMultipartFile(ctx context.Context, key, contentType, filePath string, size int64) (err error) {
 	partSize := c.MultipartPartSize
 	if partSize <= 0 {
@@ -568,12 +582,21 @@ func (c *Client) completeMultipartUpload(ctx context.Context, key, uploadID stri
 	defer func() {
 		err = errors.Join(err, resp.Body.Close())
 	}()
+	body, readErr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if readErr != nil {
+		return fmt.Errorf("read s3 complete multipart %s response (%d): %w", key, resp.StatusCode, readErr)
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		body, readErr := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		if readErr != nil {
-			return fmt.Errorf("s3 complete multipart %s failed (%d): %w", key, resp.StatusCode, readErr)
-		}
 		return fmt.Errorf("s3 complete multipart %s failed (%d): %s", key, resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	trimmed := bytes.TrimSpace(body)
+	var errResp s3ErrorResponse
+	if len(trimmed) > 0 && xml.Unmarshal(trimmed, &errResp) == nil && errResp.XMLName.Local == "Error" {
+		return fmt.Errorf("s3 complete multipart %s error (%s): %s", key, strings.TrimSpace(errResp.Code), strings.TrimSpace(errResp.Message))
+	}
+	var okResp completeMultipartResult
+	if err := xml.Unmarshal(trimmed, &okResp); err != nil || okResp.XMLName.Local != "CompleteMultipartUploadResult" || (strings.TrimSpace(okResp.ETag) == "" && strings.TrimSpace(okResp.Key) == "" && strings.TrimSpace(okResp.Location) == "") {
+		return fmt.Errorf("s3 complete multipart %s returned invalid confirmation payload: %s", key, strings.TrimSpace(string(trimmed)))
 	}
 	return nil
 }

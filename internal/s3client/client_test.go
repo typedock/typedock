@@ -64,7 +64,9 @@ func TestMultipartUploadListAndDownloadFile(t *testing.T) {
 			}
 			objects[key] = combined.Bytes()
 			delete(uploads, q.Get("uploadId"))
+			w.Header().Set("Content-Type", "application/xml")
 			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`<CompleteMultipartUploadResult><Bucket>my-bucket</Bucket><Key>` + key + `</Key><ETag>"combined-etag"</ETag></CompleteMultipartUploadResult>`))
 		case r.Method == http.MethodPut:
 			b, _ := io.ReadAll(r.Body)
 			objects[key] = b
@@ -144,5 +146,48 @@ func TestMultipartUploadListAndDownloadFile(t *testing.T) {
 	}
 	if !bytes.Equal(got, payload) {
 		t.Fatalf("downloaded payload mismatch: got %d bytes", len(got))
+	}
+}
+
+func TestMultipartCompleteRejectsHTTP200XMLError(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		switch {
+		case r.Method == http.MethodPost && q.Has("uploads"):
+			w.Header().Set("Content-Type", "application/xml")
+			_, _ = w.Write([]byte(`<InitiateMultipartUploadResult><UploadId>up-err</UploadId></InitiateMultipartUploadResult>`))
+		case r.Method == http.MethodPut && q.Get("uploadId") != "":
+			w.Header().Set("ETag", `"part-1"`)
+			w.WriteHeader(http.StatusOK)
+		case r.Method == http.MethodPost && q.Get("uploadId") != "":
+			// Amazon S3 can return HTTP 200 with an embedded XML <Error> body.
+			w.Header().Set("Content-Type", "application/xml")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?><Error><Code>InternalError</Code><Message>We encountered an internal error. Please try again.</Message></Error>`))
+		default:
+			w.WriteHeader(http.StatusNoContent)
+		}
+	}))
+	defer srv.Close()
+
+	client := New(Config{
+		Endpoint:  srv.URL,
+		Region:    "auto",
+		Bucket:    "my-bucket",
+		AccessKey: "AKIA_TEST",
+		SecretKey: "SECRET_TEST",
+		PathStyle: true,
+	})
+	client.HTTPClient = srv.Client()
+	client.MultipartThreshold = 16
+	client.MultipartPartSize = 16
+
+	srcFile := filepath.Join(t.TempDir(), "big.bin")
+	if err := os.WriteFile(srcFile, bytes.Repeat([]byte("a"), 40), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	err := client.PutFile(context.Background(), "backups/big.zip", "application/zip", srcFile)
+	if err == nil || !strings.Contains(err.Error(), "InternalError") {
+		t.Fatalf("expected HTTP 200 XML error to fail PutFile, got err=%v", err)
 	}
 }

@@ -4,6 +4,7 @@ import (
 	"archive/zip"
 	"bufio"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
@@ -21,13 +22,18 @@ import (
 	"github.com/typedock/typedock/internal/db"
 )
 
-const (
-	// maxArchiveUncompressedBytes guards against Zip Bombs during verification and restore (2 GiB).
-	maxArchiveUncompressedBytes int64 = 2 << 30
-	// maxArchiveFileCount guards against file-count exhaustion bombs.
-	maxArchiveFileCount = 100000
-	// maxSingleFileBytes caps any single extracted file at 512 MiB.
-	maxSingleFileBytes int64 = 512 << 20
+// Archive safety limits enforced consistently during Create, VerifyArchive, and Restore.
+var (
+	// MaxArchiveUncompressedBytes caps total uncompressed archive size (2 GiB).
+	MaxArchiveUncompressedBytes int64 = 2 << 30
+	// MaxArchiveFileCount caps the number of files in a backup archive.
+	MaxArchiveFileCount = 100000
+	// MaxSingleFileBytes caps any single file inside a backup archive (512 MiB).
+	MaxSingleFileBytes int64 = 512 << 20
+	// MaxJSONLLineBytes caps a single JSONL database row (64 MiB).
+	MaxJSONLLineBytes int64 = 64 << 20
+	// MaxManifestBytes caps manifest.json size (16 MiB).
+	MaxManifestBytes int64 = 16 << 20
 )
 
 // CreateOptions configures a portable backup archive run.
@@ -51,6 +57,50 @@ type tableHeader struct {
 	Columns []string `json:"columns"`
 }
 
+type archiveBudget struct {
+	files      int
+	totalBytes int64
+}
+
+func (b *archiveBudget) reserveFile() error {
+	if b.files+1 > MaxArchiveFileCount {
+		return fmt.Errorf("backup exceeds maximum file count limit (%d)", MaxArchiveFileCount)
+	}
+	b.files++
+	return nil
+}
+
+func (b *archiveBudget) addBytes(n int64) error {
+	if n > MaxSingleFileBytes {
+		return fmt.Errorf("archive entry exceeds single-file limit (%d bytes)", MaxSingleFileBytes)
+	}
+	if b.totalBytes+n > MaxArchiveUncompressedBytes {
+		return fmt.Errorf("backup uncompressed size exceeds safety limit (%d bytes)", MaxArchiveUncompressedBytes)
+	}
+	b.totalBytes += n
+	return nil
+}
+
+func randomHex(nBytes int) (string, error) {
+	b := make([]byte, nBytes)
+	if _, err := rand.Read(b); err != nil {
+		return "", fmt.Errorf("generate random token: %w", err)
+	}
+	return hex.EncodeToString(b), nil
+}
+
+// GenerateBackupFilename produces a collision-resistant archive filename using UTC timestamp + 64-bit random hex.
+func GenerateBackupFilename(now time.Time) (string, error) {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	tok, err := randomHex(8)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("typedock-backup-%s-%s.zip", now.UTC().Format("20060102-150405"), tok), nil
+}
+
 // Create generates a portable backup ZIP containing manifest.json, JSONL DB dumps,
 // selected filesystem directories, and optional secrets.json.
 func Create(ctx context.Context, cfg *core.Config, database *db.DB, opts CreateOptions) (res *CreateResult, err error) {
@@ -63,16 +113,30 @@ func Create(ctx context.Context, cfg *core.Config, database *db.DB, opts CreateO
 
 	components := NormalizeComponents(opts.Components)
 	id := core.NewID()
-	stamp := time.Now().UTC().Format("20060102-150405")
-	filename := fmt.Sprintf("typedock-backup-%s-%s.zip", stamp, id[:8])
+	autoNamed := strings.TrimSpace(opts.OutputPath) == ""
 
-	outPath := strings.TrimSpace(opts.OutputPath)
-	if outPath == "" {
+	var filename, outPath string
+	if autoNamed {
 		if err := os.MkdirAll(cfg.BackupsDir(), 0o700); err != nil {
 			return nil, fmt.Errorf("create backups dir: %w", err)
 		}
-		outPath = filepath.Join(cfg.BackupsDir(), filename)
+		for attempt := 0; attempt < 8; attempt++ {
+			candName, genErr := GenerateBackupFilename(time.Now().UTC())
+			if genErr != nil {
+				return nil, genErr
+			}
+			candPath := filepath.Join(cfg.BackupsDir(), candName)
+			if _, statErr := os.Lstat(candPath); os.IsNotExist(statErr) {
+				filename = candName
+				outPath = candPath
+				break
+			}
+		}
+		if outPath == "" {
+			return nil, errors.New("failed to allocate unique backup filename")
+		}
 	} else {
+		outPath = strings.TrimSpace(opts.OutputPath)
 		if err := os.MkdirAll(filepath.Dir(outPath), 0o700); err != nil {
 			return nil, fmt.Errorf("create output parent dir: %w", err)
 		}
@@ -89,8 +153,12 @@ func Create(ctx context.Context, cfg *core.Config, database *db.DB, opts CreateO
 		err = errors.Join(err, cleanupSnap())
 	}()
 
-	tmpPath := outPath + ".tmp-" + id[:8]
-	zf, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	tmpTok, err := randomHex(8)
+	if err != nil {
+		return nil, err
+	}
+	tmpPath := outPath + ".tmp-" + tmpTok
+	zf, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
 		return nil, fmt.Errorf("create temp backup archive: %w", err)
 	}
@@ -104,6 +172,7 @@ func Create(ctx context.Context, cfg *core.Config, database *db.DB, opts CreateO
 	}()
 
 	zw := zip.NewWriter(zf)
+	budget := &archiveBudget{files: 1} // reserve 1 slot for manifest.json
 	manifest := &Manifest{
 		FormatVersion:   FormatVersion,
 		TypeDockVersion: core.Version,
@@ -132,7 +201,7 @@ func Create(ctx context.Context, cfg *core.Config, database *db.DB, opts CreateO
 		if err := ctx.Err(); err != nil {
 			return nil, closeArchiveOnErr(zw, zf, err)
 		}
-		count, entry, dumpErr := dumpTableToZip(ctx, readDB, zw, spec.Name, func(cols []string, row []any) ([]any, bool) {
+		count, entry, dumpErr := dumpTableToZip(ctx, readDB, zw, budget, spec.Name, func(cols []string, row []any) ([]any, bool) {
 			if spec.Name == "users" && !want[ComponentSecrets] {
 				scrubUserTOTP(cols, row)
 			}
@@ -147,7 +216,7 @@ func Create(ctx context.Context, cfg *core.Config, database *db.DB, opts CreateO
 
 	// 2. Dump site_options filtered by selected components (settings / mail / secrets).
 	if want[ComponentSettings] || want[ComponentMail] || want[ComponentSecrets] {
-		count, entry, dumpErr := dumpTableToZip(ctx, readDB, zw, "site_options", func(cols []string, row []any) ([]any, bool) {
+		count, entry, dumpErr := dumpTableToZip(ctx, readDB, zw, budget, "site_options", func(cols []string, row []any) ([]any, bool) {
 			keyName := columnString(cols, row, "key_name")
 			if IsSecretOptionKey(keyName) {
 				return row, want[ComponentSecrets]
@@ -171,7 +240,7 @@ func Create(ctx context.Context, cfg *core.Config, database *db.DB, opts CreateO
 			return nil, closeArchiveOnErr(zw, zf, mErr)
 		}
 		rawSecrets = append(rawSecrets, '\n')
-		entry, wErr := writeBytesToZip(zw, SecretsFilename, rawSecrets)
+		entry, wErr := writeBytesToZip(zw, budget, SecretsFilename, rawSecrets)
 		if wErr != nil {
 			return nil, closeArchiveOnErr(zw, zf, wErr)
 		}
@@ -180,7 +249,7 @@ func Create(ctx context.Context, cfg *core.Config, database *db.DB, opts CreateO
 
 	// 4. Add selected filesystem directories.
 	if want[ComponentUploads] {
-		if fErr := addDirToZip(ctx, zw, cfg.UploadsDir(), "uploads", nil, &manifest.Files); fErr != nil {
+		if fErr := addDirToZip(ctx, zw, budget, cfg.UploadsDir(), "uploads", nil, &manifest.Files); fErr != nil {
 			return nil, closeArchiveOnErr(zw, zf, fmt.Errorf("archive uploads: %w", fErr))
 		}
 	}
@@ -189,7 +258,7 @@ func Create(ctx context.Context, cfg *core.Config, database *db.DB, opts CreateO
 		if opts.ExcludeBundled {
 			skip = bundledThemes
 		}
-		if fErr := addDirToZip(ctx, zw, cfg.ThemesDir, "themes", skip, &manifest.Files); fErr != nil {
+		if fErr := addDirToZip(ctx, zw, budget, cfg.ThemesDir, "themes", skip, &manifest.Files); fErr != nil {
 			return nil, closeArchiveOnErr(zw, zf, fmt.Errorf("archive themes: %w", fErr))
 		}
 	}
@@ -198,7 +267,7 @@ func Create(ctx context.Context, cfg *core.Config, database *db.DB, opts CreateO
 		if opts.ExcludeBundled {
 			skip = bundledPlugins
 		}
-		if fErr := addDirToZip(ctx, zw, cfg.PluginsDir, "plugins", skip, &manifest.Files); fErr != nil {
+		if fErr := addDirToZip(ctx, zw, budget, cfg.PluginsDir, "plugins", skip, &manifest.Files); fErr != nil {
 			return nil, closeArchiveOnErr(zw, zf, fmt.Errorf("archive plugins: %w", fErr))
 		}
 	}
@@ -207,13 +276,13 @@ func Create(ctx context.Context, cfg *core.Config, database *db.DB, opts CreateO
 		if opts.ExcludeBundled {
 			skip = bundledEmbeds
 		}
-		if fErr := addDirToZip(ctx, zw, cfg.EmbedsDir, "embeds", skip, &manifest.Files); fErr != nil {
+		if fErr := addDirToZip(ctx, zw, budget, cfg.EmbedsDir, "embeds", skip, &manifest.Files); fErr != nil {
 			return nil, closeArchiveOnErr(zw, zf, fmt.Errorf("archive embeds: %w", fErr))
 		}
 	}
 	if want[ComponentLocalesFiles] {
 		localesDir := filepath.Join(cfg.DataDir, "locales")
-		if fErr := addDirToZip(ctx, zw, localesDir, "locales", nil, &manifest.Files); fErr != nil {
+		if fErr := addDirToZip(ctx, zw, budget, localesDir, "locales", nil, &manifest.Files); fErr != nil {
 			return nil, closeArchiveOnErr(zw, zf, fmt.Errorf("archive locales: %w", fErr))
 		}
 	}
@@ -224,7 +293,10 @@ func Create(ctx context.Context, cfg *core.Config, database *db.DB, opts CreateO
 		return nil, closeArchiveOnErr(zw, zf, err)
 	}
 	manifestBytes = append(manifestBytes, '\n')
-	if _, err := writeBytesToZip(zw, ManifestFilename, manifestBytes); err != nil {
+	if int64(len(manifestBytes)) > MaxManifestBytes {
+		return nil, closeArchiveOnErr(zw, zf, fmt.Errorf("backup manifest exceeds maximum allowed size (%d bytes)", MaxManifestBytes))
+	}
+	if _, err := writeBytesToZipRaw(zw, ManifestFilename, manifestBytes); err != nil {
 		return nil, closeArchiveOnErr(zw, zf, err)
 	}
 
@@ -234,6 +306,11 @@ func Create(ctx context.Context, cfg *core.Config, database *db.DB, opts CreateO
 	}
 	if err := zf.Close(); err != nil {
 		return nil, err
+	}
+	if autoNamed {
+		if _, statErr := os.Lstat(outPath); statErr == nil {
+			return nil, fmt.Errorf("backup target %q already exists", outPath)
+		}
 	}
 	if err := os.Rename(tmpPath, outPath); err != nil {
 		return nil, fmt.Errorf("finalize backup archive: %w", err)
@@ -272,10 +349,13 @@ func openConsistentReadDB(cfg *core.Config, liveDB *db.DB) (*db.DB, func() error
 	if err := os.MkdirAll(snapDir, 0o700); err != nil {
 		return liveDB, noop, nil
 	}
-	snapPath := filepath.Join(snapDir, ".snap-"+core.NewID()+".db")
+	snapTok, err := randomHex(8)
+	if err != nil {
+		return liveDB, noop, nil
+	}
+	snapPath := filepath.Join(snapDir, ".snap-"+snapTok+".db")
 	escapedSnap := strings.ReplaceAll(snapPath, "'", "''")
 	if _, err := liveDB.Exec(fmt.Sprintf("VACUUM INTO '%s'", escapedSnap)); err != nil {
-		// Fall back cleanly if VACUUM INTO fails (e.g. read-only or restricted env).
 		return liveDB, noop, nil
 	}
 	snapCfg := *cfg
@@ -313,9 +393,13 @@ func dumpTableToZip(
 	ctx context.Context,
 	database *db.DB,
 	zw *zip.Writer,
+	budget *archiveBudget,
 	table string,
 	filter func(cols []string, row []any) ([]any, bool),
 ) (count int, entry FileEntry, err error) {
+	if err := budget.reserveFile(); err != nil {
+		return 0, FileEntry{}, err
+	}
 	rows, err := database.QueryContext(ctx, "SELECT * FROM "+table)
 	if err != nil {
 		return 0, FileEntry{}, err
@@ -352,12 +436,16 @@ func dumpTableToZip(
 	if err != nil {
 		return 0, FileEntry{}, err
 	}
+	if int64(len(headerBytes)) > MaxJSONLLineBytes {
+		return 0, FileEntry{}, fmt.Errorf("table %s header exceeds JSONL line limit", table)
+	}
 	if _, err := bw.Write(headerBytes); err != nil {
 		return 0, FileEntry{}, err
 	}
 	if err := bw.WriteByte('\n'); err != nil {
 		return 0, FileEntry{}, err
 	}
+	entryBytes := int64(len(headerBytes) + 1)
 
 	rawVals := make([]any, len(cols))
 	scanDest := make([]any, len(cols))
@@ -384,6 +472,16 @@ func dumpTableToZip(
 		if err != nil {
 			return 0, FileEntry{}, err
 		}
+		if int64(len(line)) > MaxJSONLLineBytes {
+			return 0, FileEntry{}, fmt.Errorf("row in table %s exceeds maximum JSONL line size (%d bytes)", table, MaxJSONLLineBytes)
+		}
+		entryBytes += int64(len(line) + 1)
+		if entryBytes > MaxSingleFileBytes {
+			return 0, FileEntry{}, fmt.Errorf("table %s dump exceeds single-file archive limit (%d bytes)", table, MaxSingleFileBytes)
+		}
+		if budget.totalBytes+entryBytes > MaxArchiveUncompressedBytes {
+			return 0, FileEntry{}, fmt.Errorf("backup uncompressed size exceeds safety limit (%d bytes)", MaxArchiveUncompressedBytes)
+		}
 		if _, err := bw.Write(line); err != nil {
 			return 0, FileEntry{}, err
 		}
@@ -396,6 +494,9 @@ func dumpTableToZip(
 		return 0, FileEntry{}, err
 	}
 	if err := bw.Flush(); err != nil {
+		return 0, FileEntry{}, err
+	}
+	if err := budget.addBytes(hw.size); err != nil {
 		return 0, FileEntry{}, err
 	}
 
@@ -456,6 +557,7 @@ func scrubUserTOTP(cols []string, row []any) {
 func addDirToZip(
 	ctx context.Context,
 	zw *zip.Writer,
+	budget *archiveBudget,
 	srcDir string,
 	zipPrefix string,
 	skipTopDirs map[string]bool,
@@ -502,7 +604,7 @@ func addDirToZip(
 		if strings.HasPrefix(d.Name(), ".") {
 			return nil
 		}
-		entry, err := writeFileToZip(zw, path, zipPrefix+"/"+slashRel)
+		entry, err := writeFileToZip(zw, budget, path, zipPrefix+"/"+slashRel)
 		if err != nil {
 			return err
 		}
@@ -511,7 +613,10 @@ func addDirToZip(
 	})
 }
 
-func writeFileToZip(zw *zip.Writer, srcPath, zipPath string) (entry FileEntry, err error) {
+func writeFileToZip(zw *zip.Writer, budget *archiveBudget, srcPath, zipPath string) (entry FileEntry, err error) {
+	if err := budget.reserveFile(); err != nil {
+		return FileEntry{}, err
+	}
 	in, err := os.Open(srcPath)
 	if err != nil {
 		return FileEntry{}, err
@@ -519,12 +624,32 @@ func writeFileToZip(zw *zip.Writer, srcPath, zipPath string) (entry FileEntry, e
 	defer func() {
 		err = errors.Join(err, in.Close())
 	}()
+	if fi, statErr := in.Stat(); statErr == nil {
+		if fi.Size() > MaxSingleFileBytes {
+			return FileEntry{}, fmt.Errorf("file %q (%d bytes) exceeds single-file archive limit (%d bytes)", zipPath, fi.Size(), MaxSingleFileBytes)
+		}
+		if budget.totalBytes+fi.Size() > MaxArchiveUncompressedBytes {
+			return FileEntry{}, fmt.Errorf("file %q exceeds total uncompressed archive limit (%d bytes)", zipPath, MaxArchiveUncompressedBytes)
+		}
+	}
 	w, err := zw.Create(zipPath)
 	if err != nil {
 		return FileEntry{}, err
 	}
 	hw := newHashCountingWriter(w)
-	if _, err := io.Copy(hw, in); err != nil {
+	remainingTotal := MaxArchiveUncompressedBytes - budget.totalBytes
+	capBytes := MaxSingleFileBytes
+	if remainingTotal < capBytes {
+		capBytes = remainingTotal
+	}
+	n, err := io.Copy(hw, io.LimitReader(in, capBytes+1))
+	if err != nil {
+		return FileEntry{}, err
+	}
+	if n > capBytes {
+		return FileEntry{}, fmt.Errorf("file %q exceeds archive size safety limits", zipPath)
+	}
+	if err := budget.addBytes(hw.size); err != nil {
 		return FileEntry{}, err
 	}
 	return FileEntry{
@@ -534,7 +659,17 @@ func writeFileToZip(zw *zip.Writer, srcPath, zipPath string) (entry FileEntry, e
 	}, nil
 }
 
-func writeBytesToZip(zw *zip.Writer, zipPath string, data []byte) (FileEntry, error) {
+func writeBytesToZip(zw *zip.Writer, budget *archiveBudget, zipPath string, data []byte) (FileEntry, error) {
+	if err := budget.reserveFile(); err != nil {
+		return FileEntry{}, err
+	}
+	if err := budget.addBytes(int64(len(data))); err != nil {
+		return FileEntry{}, err
+	}
+	return writeBytesToZipRaw(zw, zipPath, data)
+}
+
+func writeBytesToZipRaw(zw *zip.Writer, zipPath string, data []byte) (FileEntry, error) {
 	w, err := zw.Create(zipPath)
 	if err != nil {
 		return FileEntry{}, err
@@ -598,20 +733,23 @@ func readManifestFromZip(zr *zip.Reader) (m *Manifest, err error) {
 		if f.Name != ManifestFilename {
 			continue
 		}
-		if f.UncompressedSize64 > 16<<20 {
+		if f.UncompressedSize64 > uint64(MaxManifestBytes) {
 			return nil, errors.New("backup manifest exceeds maximum allowed size")
 		}
 		rc, err := f.Open()
 		if err != nil {
 			return nil, fmt.Errorf("open manifest: %w", err)
 		}
-		raw, readErr := io.ReadAll(io.LimitReader(rc, 16<<20+1))
+		raw, readErr := io.ReadAll(io.LimitReader(rc, MaxManifestBytes+1))
 		closeErr := rc.Close()
 		if readErr != nil {
 			return nil, errors.Join(readErr, closeErr)
 		}
 		if closeErr != nil {
 			return nil, closeErr
+		}
+		if int64(len(raw)) > MaxManifestBytes {
+			return nil, errors.New("backup manifest exceeds maximum allowed size")
 		}
 		var parsed Manifest
 		if err := json.Unmarshal(raw, &parsed); err != nil {
@@ -638,7 +776,7 @@ func VerifyArchive(zipPath string) (m *Manifest, err error) {
 }
 
 func verifyZipReader(zr *zip.Reader) (*Manifest, error) {
-	if len(zr.File) > maxArchiveFileCount {
+	if len(zr.File) > MaxArchiveFileCount {
 		return nil, fmt.Errorf("backup archive contains too many entries (%d)", len(zr.File))
 	}
 	manifest, err := readManifestFromZip(zr)
@@ -692,16 +830,16 @@ func verifyZipEntryHash(zf *zip.File, entry FileEntry, totalBytes *int64) (err e
 		err = errors.Join(err, rc.Close())
 	}()
 	h := sha256.New()
-	limited := io.LimitReader(rc, maxSingleFileBytes+1)
+	limited := io.LimitReader(rc, MaxSingleFileBytes+1)
 	n, err := io.Copy(h, limited)
 	if err != nil {
 		return fmt.Errorf("read %q: %w", entry.Path, err)
 	}
-	if n > maxSingleFileBytes {
+	if n > MaxSingleFileBytes {
 		return fmt.Errorf("archive entry %q exceeds single-file safety limit", entry.Path)
 	}
 	*totalBytes += n
-	if *totalBytes > maxArchiveUncompressedBytes {
+	if *totalBytes > MaxArchiveUncompressedBytes {
 		return errors.New("archive uncompressed size exceeds safety limit")
 	}
 	if n != entry.Size {

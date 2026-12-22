@@ -166,4 +166,32 @@ func TestRunBackupCreateVerifyRestoreAndS3(t *testing.T) {
 	if _, err := os.Stat(created.Path); err != nil {
 		t.Fatalf("expected local archive at %s: %v", created.Path, err)
 	}
+
+	// 4. Explicit exclusion that empties the component set must fail and NOT restore users
+	usersOnlyCfg, usersOnlyDB := setupCLIBackupEnv(t)
+	uAuth := auth.NewService(usersOnlyDB, usersOnlyCfg.SessionSecret)
+	if _, err := uAuth.CreateUser("only@example.com", "Only", "pass123456!", "admin", "only"); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	errBuf.Reset()
+	if err := RunBackup([]string{"create", "-components", "users", "-json"}, usersOnlyCfg, usersOnlyDB, &out, &errBuf); err != nil {
+		t.Fatalf("create users-only backup: %v", err)
+	}
+	var usersOnlyCreated struct {
+		Path string `json:"path"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &usersOnlyCreated); err != nil {
+		t.Fatal(err)
+	}
+	emptyDstCfg, emptyDstDB := setupCLIBackupEnv(t)
+	out.Reset()
+	errBuf.Reset()
+	if err := RunBackup([]string{"restore", "-without-users", usersOnlyCreated.Path}, emptyDstCfg, emptyDstDB, &out, &errBuf); err == nil {
+		t.Fatal("expected restore -without-users on users-only archive to fail")
+	}
+	var userCount int
+	if err := emptyDstDB.QueryRow(`SELECT COUNT(*) FROM users`).Scan(&userCount); err != nil || userCount != 0 {
+		t.Fatalf("expected zero users restored after rejected -without-users, got count=%d err=%v", userCount, err)
+	}
 }

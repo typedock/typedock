@@ -182,12 +182,11 @@ func (h *Handler) handleInstallGet(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, core.URL(r.Context(), "/admin/login"), http.StatusFound)
 		return
 	}
-
-	if strings.EqualFold(strings.TrimSpace(r.FormValue("install_mode")), "restore") {
-		h.handleInstallRestorePost(w, r)
-		return
+	var overrides map[string]any
+	if strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("install_mode")), "restore") {
+		overrides = map[string]any{"install_mode": "restore"}
 	}
-	h.render(w, r, "install.html", "", h.buildInstallViewData(r, nil))
+	h.render(w, r, "install.html", "", h.buildInstallViewData(r, overrides))
 }
 
 // buildTargetConfigFromInstallForm constructs a cloned *core.Config from installer inputs
@@ -728,7 +727,14 @@ func (h *Handler) handleInstallRestorePost(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	var components []backup.Component
+	// Preflight archive integrity before mutating storage or database state.
+	manifest, err := backup.VerifyArchive(zipPath)
+	if err != nil {
+		renderErr("Invalid backup archive: " + err.Error())
+		return
+	}
+
+	components := []backup.Component{}
 	if rawVals := r.Form["restore_components"]; len(rawVals) > 0 {
 		parsed, pErr := backup.ParseComponents(strings.Join(rawVals, ","))
 		if pErr != nil {
@@ -737,16 +743,15 @@ func (h *Handler) handleInstallRestorePost(w http.ResponseWriter, r *http.Reques
 		}
 		components = parsed
 	} else {
-		m, iErr := backup.InspectArchive(zipPath)
-		if iErr != nil {
-			renderErr("Invalid backup archive: " + iErr.Error())
-			return
-		}
-		for _, c := range m.Components {
+		for _, c := range manifest.Components {
 			if c != backup.ComponentUsers && c != backup.ComponentMail && c != backup.ComponentSecrets {
 				components = append(components, c)
 			}
 		}
+	}
+	if len(components) == 0 {
+		renderErr("No components selected to restore. Please select at least one component.")
+		return
 	}
 
 	restoreUsers := backup.HasComponent(components, backup.ComponentUsers)
@@ -803,6 +808,45 @@ func (h *Handler) handleInstallRestorePost(w http.ResponseWriter, r *http.Reques
 		targetCfg = newCfg
 	}
 
+	targetURL := strings.TrimRight(strings.TrimSpace(targetCfg.AppURL), "/")
+	if targetURL == "" {
+		scheme := "http"
+		if core.IsHTTPS(r) {
+			scheme = "https"
+		}
+		if r.Host != "" {
+			targetURL = scheme + "://" + r.Host + core.BasePath(r.Context())
+		}
+	}
+
+	// Run restore BEFORE creating any fresh admin user so that if restore fails (e.g. filesystem
+	// conflict), HasUsers() remains false and /admin/install stays open for retries.
+	// Force: true is safe here because checkAlreadyInstalled() already confirmed zero users
+	// under installSubmitMu, and allows cleanly retrying after a failed prior attempt.
+	res, err := backup.Restore(r.Context(), targetCfg, targetDB, zipPath, backup.RestoreOptions{
+		Components:      components,
+		Force:           true,
+		DefaultAuthorID: "",
+		NewURL:          targetURL,
+		RewriteURLs:     rewriteURLs,
+	})
+	if err != nil {
+		if restoreUsers {
+			// Best-effort rollback of any partially inserted users so the wizard remains retryable.
+			if _, delErr := targetDB.ExecContext(r.Context(), `DELETE FROM api_keys`); delErr != nil {
+				slog.Debug("cleanup api_keys after failed restore", "err", delErr)
+			}
+			if _, delErr := targetDB.ExecContext(r.Context(), `DELETE FROM users`); delErr != nil {
+				slog.Debug("cleanup users after failed restore", "err", delErr)
+			}
+		}
+		if needsReconfig {
+			closeInstallDB(targetDB)
+		}
+		renderErr(core.PublicError(h.Config, "Backup restore failed.", err))
+		return
+	}
+
 	var adminID string
 	if !restoreUsers {
 		targetAuth := auth.NewService(targetDB, targetCfg.SessionSecret)
@@ -820,32 +864,16 @@ func (h *Handler) handleInstallRestorePost(w http.ResponseWriter, r *http.Reques
 			return
 		}
 		adminID = u.ID
-	}
-
-	targetURL := strings.TrimRight(strings.TrimSpace(targetCfg.AppURL), "/")
-	if targetURL == "" {
-		scheme := "http"
-		if core.IsHTTPS(r) {
-			scheme = "https"
+		// Assign restored content/media with NULL author references to the newly created admin.
+		for _, stmt := range []string{
+			`UPDATE posts SET author_id = ? WHERE author_id IS NULL`,
+			`UPDATE post_revisions SET author_id = ? WHERE author_id IS NULL`,
+			`UPDATE media SET uploaded_by = ? WHERE uploaded_by IS NULL`,
+		} {
+			if _, uErr := targetDB.ExecContext(r.Context(), stmt, adminID); uErr != nil {
+				slog.Warn("assign restored ownership to new admin failed", "err", uErr)
+			}
 		}
-		if r.Host != "" {
-			targetURL = scheme + "://" + r.Host + core.BasePath(r.Context())
-		}
-	}
-
-	res, err := backup.Restore(r.Context(), targetCfg, targetDB, zipPath, backup.RestoreOptions{
-		Components:      components,
-		Force:           false,
-		DefaultAuthorID: adminID,
-		NewURL:          targetURL,
-		RewriteURLs:     rewriteURLs,
-	})
-	if err != nil {
-		if needsReconfig {
-			closeInstallDB(targetDB)
-		}
-		renderErr(core.PublicError(h.Config, "Backup restore failed.", err))
-		return
 	}
 
 	// Clean up wizard-uploaded staged archive (keep user-placed FTP archives untouched).

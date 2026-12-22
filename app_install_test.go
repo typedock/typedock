@@ -444,3 +444,150 @@ func TestInstallWizardBackupChunkedUploadAndRestore(t *testing.T) {
 		t.Fatalf("expected 403 on backup-inspect after install, got %d", lockResp.StatusCode)
 	}
 }
+
+func TestInstallWizardGetDoesNotRestoreAndFailureRemainsRetryable(t *testing.T) {
+	wd, _ := filepath.Abs(".")
+
+	// Create a portable backup archive containing an upload file and a post
+	srcTmp := t.TempDir()
+	srcCfg, err := core.LoadConfig(srcTmp, filepath.Join(srcTmp, "storage"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srcCfg.EnsureDirs(); err != nil {
+		t.Fatal(err)
+	}
+	srcDB, err := db.Open(srcCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = srcDB.Close() }()
+	if _, err := srcDB.Migrate(); err != nil {
+		t.Fatal(err)
+	}
+	if err := srcDB.AddTranslationGroup("tg-retry", "post"); err != nil {
+		t.Fatal(err)
+	}
+	now := core.NowUTC()
+	if _, err := srcDB.Exec(`INSERT INTO posts (id, title, slug, post_type, status, body, translation_group_id, published_at, created_at, updated_at) VALUES ('p-retry', 'Retry OK', 'retry-ok', 'post', 'published', '<p>ok</p>', 'tg-retry', ?, ?, ?)`, now, now, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(srcCfg.UploadsDir(), "2026"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(srcCfg.UploadsDir(), "2026", "conflict.txt"), []byte("ok"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	created, err := backup.Create(context.Background(), srcCfg, srcDB, backup.CreateOptions{
+		Components: []backup.Component{backup.ComponentContent, backup.ComponentUploads},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Boot fresh destination instance and place backup ZIP into storage/backups/
+	dstTmp := t.TempDir()
+	webRoot := filepath.Join(dstTmp, "site")
+	if err := os.MkdirAll(webRoot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, sub := range []string{"themes", "plugins"} {
+		if err := os.Symlink(filepath.Join(wd, sub), filepath.Join(webRoot, sub)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(filepath.Join(wd, "public", "admin"), filepath.Join(webRoot, "admin")); err != nil {
+		t.Fatal(err)
+	}
+	dataDir := filepath.Join(dstTmp, "storage")
+	app, err := newReloadableApp(webRoot, dataDir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer app.Close()
+
+	ts := httptest.NewServer(app)
+	defer ts.Close()
+
+	serverZip := filepath.Join(dataDir, "backups", "manual-recovery.zip")
+	rawZip, err := os.ReadFile(created.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(serverZip, rawZip, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	jar, _ := cookiejar.New(nil)
+	client := &http.Client{
+		Jar: jar,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+
+	// 1. GET /admin/install?install_mode=restore&backup_file=... MUST only render wizard (never execute restore)
+	getResp, err := client.Get(ts.URL + "/admin/install?install_mode=restore&backup_file=manual-recovery.zip&admin_email=x@example.com&admin_password=StrongPass123!")
+	if err != nil {
+		t.Fatal(err)
+	}
+	getBody, _ := io.ReadAll(getResp.Body)
+	_ = getResp.Body.Close()
+	if getResp.StatusCode != http.StatusOK || !strings.Contains(string(getBody), "install-form") {
+		t.Fatalf("expected GET /admin/install?install_mode=restore to render form 200, got %d", getResp.StatusCode)
+	}
+	if _, err := os.Stat(filepath.Join(webRoot, "uploads", "2026", "conflict.txt")); !os.IsNotExist(err) {
+		t.Fatal("GET /admin/install?install_mode=restore must not extract files or mutate state")
+	}
+	csrf := extractCSRF(t, string(getBody))
+
+	// 2. Introduce a filesystem conflict blocking uploads/2026/conflict.txt (a directory where a file belongs)
+	conflictPath := filepath.Join(webRoot, "uploads", "2026", "conflict.txt")
+	if err := os.MkdirAll(conflictPath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	form := url.Values{
+		"_csrf_token":            {csrf},
+		"install_mode":           {"restore"},
+		"backup_file":            {"manual-recovery.zip"},
+		"restore_components":     {"content", "uploads"},
+		"storage_mode":           {"local"},
+		"db_driver":              {"sqlite"},
+		"admin_name":             {"Retry Admin"},
+		"admin_email":            {"retry@example.com"},
+		"admin_password":         {"RetryPass123!"},
+		"admin_password_confirm": {"RetryPass123!"},
+	}
+	failResp, err := client.PostForm(ts.URL+"/admin/install", form)
+	if err != nil {
+		t.Fatal(err)
+	}
+	failBody, _ := io.ReadAll(failResp.Body)
+	_ = failResp.Body.Close()
+	if failResp.StatusCode != http.StatusOK || !strings.Contains(string(failBody), "Backup restore failed") {
+		t.Fatalf("expected restore error page on filesystem conflict, got status=%d", failResp.StatusCode)
+	}
+
+	// 3. Wizard MUST remain open (200 OK, NOT 302 -> /admin/login) so user can retry!
+	retryGet, err := client.Get(ts.URL + "/admin/install")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = retryGet.Body.Close()
+	if retryGet.StatusCode != http.StatusOK {
+		t.Fatalf("expected /admin/install to remain open (200) after failed restore, got %d %q", retryGet.StatusCode, retryGet.Header.Get("Location"))
+	}
+
+	// 4. Remove filesystem conflict and retry POST -> must succeed cleanly!
+	if err := os.RemoveAll(conflictPath); err != nil {
+		t.Fatal(err)
+	}
+	okResp, err := client.PostForm(ts.URL+"/admin/install", form)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = okResp.Body.Close()
+	if okResp.StatusCode != http.StatusFound || okResp.Header.Get("Location") != "/admin/dashboard" {
+		t.Fatalf("expected retry restore 302 -> /admin/dashboard, got %d %q", okResp.StatusCode, okResp.Header.Get("Location"))
+	}
+}

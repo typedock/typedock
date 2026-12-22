@@ -18,12 +18,11 @@ import (
 	"github.com/typedock/typedock/internal/db"
 )
 
-const maxJSONLLineBytes = 64 << 20 // 64 MiB max single DB row
-
 // RestoreOptions controls selective component restore behavior.
 type RestoreOptions struct {
 	// Components selects which components from the archive to restore.
-	// When empty, restores all components present in the archive except Secrets unless IncludeSecrets is true.
+	// Nil means default (all non-secret components present in the archive).
+	// A non-nil empty slice is treated as an explicit empty selection and returns an error.
 	Components []Component
 	// Force allows overwriting data in a non-empty database.
 	Force bool
@@ -75,17 +74,17 @@ func Restore(ctx context.Context, cfg *core.Config, database *db.DB, zipPath str
 		return nil, fmt.Errorf("backup schema version %s is newer than this TypeDock version (%s); upgrade TypeDock first", manifest.SchemaVersion, destSchema)
 	}
 
-	// Resolve effective components to restore (intersection with archive contents).
-	selected := resolveRestoreComponents(manifest, opts.Components)
-	if len(selected) == 0 {
-		return nil, errors.New("none of the requested components exist in this backup archive")
+	// Resolve effective components to restore (distinguishing nil default from explicit empty).
+	selected, err := resolveRestoreComponents(manifest, opts.Components)
+	if err != nil {
+		return nil, err
 	}
 	want := map[Component]bool{}
 	for _, c := range selected {
 		want[c] = true
 	}
 
-	// Guard against accidentally clobbering a live DB unless --force was requested.
+	// Guard against accidentally clobbering existing data unless --force was requested.
 	if !opts.Force {
 		if err := ensureSafeNonForcedRestore(ctx, database, want); err != nil {
 			return nil, err
@@ -121,8 +120,36 @@ func Restore(ctx context.Context, cfg *core.Config, database *db.DB, zipPath str
 		}
 	}
 
-	// Clear destination tables belonging to selected components in reverse FK order.
-	if err := clearSelectedTables(ctx, database, want); err != nil {
+	// Extract selected filesystem trees BEFORE mutating DB tables so filesystem conflicts
+	// fail fast without leaving a partially-mutated database.
+	fileTargets := []struct {
+		comp   Component
+		prefix string
+		dir    string
+	}{
+		{ComponentUploads, "uploads/", cfg.UploadsDir()},
+		{ComponentThemes, "themes/", cfg.ThemesDir},
+		{ComponentPlugins, "plugins/", cfg.PluginsDir},
+		{ComponentEmbedsFiles, "embeds/", cfg.EmbedsDir},
+		{ComponentLocalesFiles, "locales/", filepath.Join(cfg.DataDir, "locales")},
+	}
+	for _, ft := range fileTargets {
+		if !want[ft.comp] {
+			continue
+		}
+		count, eErr := extractPrefixFromZip(ctx, &zr.Reader, ft.prefix, ft.dir)
+		if eErr != nil {
+			return nil, fmt.Errorf("restore %s files: %w", ft.comp, eErr)
+		}
+		result.RestoredFiles += count
+	}
+
+	// Tables referenced by unselected components must be updated in place (upsert + delete only stale IDs)
+	// so ON DELETE CASCADE / ON DELETE SET NULL foreign keys never destroy unselected component data.
+	preserveTables := preserveFKTables(want)
+
+	// Clear destination tables belonging to selected components (excluding preserveTables) in reverse FK order.
+	if err := clearSelectedTables(ctx, database, want, preserveTables); err != nil {
 		return nil, err
 	}
 
@@ -156,7 +183,7 @@ func Restore(ctx context.Context, cfg *core.Config, database *db.DB, zipPath str
 			continue
 		}
 
-		n, rErr := restoreTableFromZip(ctx, database, zf, spec, func(cols []string, row []any) ([]any, bool, error) {
+		transform := func(cols []string, row []any) ([]any, bool, error) {
 			switch spec.Name {
 			case "users":
 				if id := columnString(cols, row, "id"); id != "" {
@@ -182,12 +209,12 @@ func Restore(ctx context.Context, cfg *core.Config, database *db.DB, zipPath str
 			case "posts":
 				remapUserColumn(cols, row, "author_id", knownUsers, opts.DefaultAuthorID)
 				if doRewriteURL {
-					rewriteStringColumns(cols, row, oldURL, newURL, "body", "excerpt")
+					rewriteStringColumns(cols, row, oldURL, newURL, "body", "body_markdown", "excerpt")
 				}
 			case "post_revisions":
 				remapUserColumn(cols, row, "author_id", knownUsers, opts.DefaultAuthorID)
 				if doRewriteURL {
-					rewriteStringColumns(cols, row, oldURL, newURL, "body")
+					rewriteStringColumns(cols, row, oldURL, newURL, "body", "body_markdown")
 				}
 			case "seo_meta":
 				ogID := columnString(cols, row, "og_image_id")
@@ -217,7 +244,15 @@ func Restore(ctx context.Context, cfg *core.Config, database *db.DB, zipPath str
 				}
 			}
 			return row, true, nil
-		})
+		}
+
+		var n int
+		var rErr error
+		if preserveTables[spec.Name] {
+			n, rErr = restoreTablePreserveFK(ctx, database, zf, spec, transform)
+		} else {
+			n, rErr = restoreTableFromZip(ctx, database, zf, spec, transform)
+		}
 		if rErr != nil {
 			return nil, fmt.Errorf("restore table %s: %w", spec.Name, rErr)
 		}
@@ -246,29 +281,6 @@ func Restore(ctx context.Context, cfg *core.Config, database *db.DB, zipPath str
 		result.Warnings = append(result.Warnings, fmt.Sprintf("Skipped %d external source credential record(s) because they could not be decrypted with the backup key.", extCredSkipped))
 	}
 
-	// Restore selected filesystem trees.
-	fileTargets := []struct {
-		comp   Component
-		prefix string
-		dir    string
-	}{
-		{ComponentUploads, "uploads/", cfg.UploadsDir()},
-		{ComponentThemes, "themes/", cfg.ThemesDir},
-		{ComponentPlugins, "plugins/", cfg.PluginsDir},
-		{ComponentEmbedsFiles, "embeds/", cfg.EmbedsDir},
-		{ComponentLocalesFiles, "locales/", filepath.Join(cfg.DataDir, "locales")},
-	}
-	for _, ft := range fileTargets {
-		if !want[ft.comp] {
-			continue
-		}
-		count, eErr := extractPrefixFromZip(ctx, &zr.Reader, ft.prefix, ft.dir)
-		if eErr != nil {
-			return nil, fmt.Errorf("restore %s files: %w", ft.comp, eErr)
-		}
-		result.RestoredFiles += count
-	}
-
 	// Bump in-process DB cache generation counters so caches refresh immediately.
 	database.BumpSiteOptionsGen()
 	database.BumpContentGen()
@@ -277,8 +289,22 @@ func Restore(ctx context.Context, cfg *core.Config, database *db.DB, zipPath str
 	return result, nil
 }
 
-func resolveRestoreComponents(manifest *Manifest, requested []Component) []Component {
-	if len(requested) == 0 {
+func preserveFKTables(want map[Component]bool) map[string]bool {
+	out := map[string]bool{}
+	if want[ComponentUsers] && (!want[ComponentContent] || !want[ComponentMediaMeta]) {
+		out["users"] = true
+	}
+	if want[ComponentMediaMeta] && !want[ComponentContent] {
+		out["media"] = true
+	}
+	if want[ComponentSettings] && !want[ComponentSecrets] {
+		out["external_sources"] = true
+	}
+	return out
+}
+
+func resolveRestoreComponents(manifest *Manifest, requested []Component) ([]Component, error) {
+	if requested == nil {
 		// Default restore: all components in archive except secrets unless explicitly requested.
 		var out []Component
 		for _, c := range manifest.Components {
@@ -286,7 +312,13 @@ func resolveRestoreComponents(manifest *Manifest, requested []Component) []Compo
 				out = append(out, c)
 			}
 		}
-		return out
+		if len(out) == 0 {
+			return nil, errors.New("backup archive contains no restorable non-secret components; select components explicitly")
+		}
+		return out, nil
+	}
+	if len(requested) == 0 {
+		return nil, errors.New("no components selected to restore")
 	}
 	want := map[Component]bool{}
 	for _, c := range requested {
@@ -298,32 +330,78 @@ func resolveRestoreComponents(manifest *Manifest, requested []Component) []Compo
 			out = append(out, m.ID)
 		}
 	}
-	return out
+	if len(out) == 0 {
+		return nil, errors.New("none of the requested components exist in this backup archive")
+	}
+	return out, nil
 }
 
 func ensureSafeNonForcedRestore(ctx context.Context, database *db.DB, want map[Component]bool) error {
-	// Non-forced restore is allowed on a fresh/empty content DB (e.g. Install Wizard where only
-	// the newly created admin user might exist when users is NOT selected).
+	checkCount := func(label, query string) error {
+		var count int
+		if err := database.QueryRowContext(ctx, query).Scan(&count); err != nil {
+			return fmt.Errorf("check existing %s before restore: %w", label, err)
+		}
+		if count > 0 {
+			return fmt.Errorf("destination database already contains %s (%d row(s)); re-run with --force to overwrite", label, count)
+		}
+		return nil
+	}
+
 	if want[ComponentContent] {
-		var postCount int
-		if err := database.QueryRowContext(ctx, `SELECT COUNT(*) FROM posts`).Scan(&postCount); err == nil && postCount > 0 {
-			return errors.New("destination database already contains posts; re-run with --force to overwrite")
+		for _, tbl := range []string{"posts", "post_revisions", "categories", "tags", "menus", "menu_items", "seo_meta", "slot_placements", "embeds", "reader_scopes"} {
+			if err := checkCount(tbl, "SELECT COUNT(*) FROM "+tbl); err != nil {
+				return err
+			}
+		}
+		// Migration seeds the single default "en" locale; any additional locale counts as existing data.
+		if err := checkCount("custom locales", `SELECT COUNT(*) FROM locales WHERE code <> 'en'`); err != nil {
+			return err
+		}
+	}
+	if want[ComponentSettings] {
+		for _, tbl := range []string{"external_sources", "plugin_kv", "change_log"} {
+			if err := checkCount(tbl, "SELECT COUNT(*) FROM "+tbl); err != nil {
+				return err
+			}
+		}
+		// Migration seeds the single default "site.language" = "en" option; any other setting counts as existing data.
+		if err := checkCount("site_options", `SELECT COUNT(*) FROM site_options WHERE key_name NOT LIKE 'mail.%' AND NOT (key_name = 'site.language' AND (value = '"en"' OR value = 'en'))`); err != nil {
+			return err
+		}
+	}
+	if want[ComponentMediaMeta] {
+		for _, tbl := range []string{"media", "media_tags"} {
+			if err := checkCount(tbl, "SELECT COUNT(*) FROM "+tbl); err != nil {
+				return err
+			}
 		}
 	}
 	if want[ComponentUsers] {
-		var userCount int
-		if err := database.QueryRowContext(ctx, `SELECT COUNT(*) FROM users`).Scan(&userCount); err == nil && userCount > 0 {
-			return errors.New("destination database already contains users; re-run with --force to overwrite or omit users")
+		for _, tbl := range []string{"users", "api_keys"} {
+			if err := checkCount(tbl, "SELECT COUNT(*) FROM "+tbl); err != nil {
+				return err
+			}
+		}
+	}
+	if want[ComponentMail] {
+		if err := checkCount("mail settings", `SELECT COUNT(*) FROM site_options WHERE key_name LIKE 'mail.%' AND value <> '' AND value <> '""'`); err != nil {
+			return err
+		}
+	}
+	if want[ComponentSecrets] {
+		if err := checkCount("external_source_credentials", `SELECT COUNT(*) FROM external_source_credentials`); err != nil {
+			return err
 		}
 	}
 	return nil
 }
 
-func clearSelectedTables(ctx context.Context, database *db.DB, want map[Component]bool) error {
+func clearSelectedTables(ctx context.Context, database *db.DB, want map[Component]bool, preserveTables map[string]bool) error {
 	// Delete in reverse FK order so child tables clear before parents.
 	for i := len(orderedTables) - 1; i >= 0; i-- {
 		spec := orderedTables[i]
-		if !want[spec.Component] {
+		if !want[spec.Component] || preserveTables[spec.Name] {
 			continue
 		}
 		// Break self-referencing parent_id links before deleting rows for strict FK engines.
@@ -377,6 +455,175 @@ func getDestTableColumns(ctx context.Context, database *db.DB, table string) (co
 	return cols, nil
 }
 
+// restoreTablePreserveFK upserts rows in place by primary key `id` and deletes only stale IDs
+// absent from the backup, so matching rows never fire ON DELETE CASCADE / ON DELETE SET NULL
+// against unselected components.
+func restoreTablePreserveFK(
+	ctx context.Context,
+	database *db.DB,
+	zf *zip.File,
+	spec tableSpec,
+	transform func(cols []string, row []any) ([]any, bool, error),
+) (restored int, err error) {
+	destCols, err := getDestTableColumns(ctx, database, spec.Name)
+	if err != nil {
+		return 0, err
+	}
+	existingIDs, err := loadExistingIDs(ctx, database, spec.Name)
+	if err != nil {
+		return 0, err
+	}
+
+	rc, err := zf.Open()
+	if err != nil {
+		return 0, err
+	}
+	defer func() {
+		err = errors.Join(err, rc.Close())
+	}()
+
+	reader := bufio.NewReaderSize(rc, 64*1024)
+	headerLine, err := readLineLimited(reader, MaxJSONLLineBytes)
+	if errors.Is(err, io.EOF) && len(headerLine) == 0 {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	var hdr tableHeader
+	if err := json.Unmarshal(headerLine, &hdr); err != nil {
+		return 0, fmt.Errorf("parse header: %w", err)
+	}
+	if len(hdr.Columns) == 0 {
+		return 0, nil
+	}
+
+	activeIdx := make([]int, 0, len(hdr.Columns))
+	activeCols := make([]string, 0, len(hdr.Columns))
+	idPos := -1
+	for i, c := range hdr.Columns {
+		lc := strings.ToLower(c)
+		if !destCols[lc] {
+			continue
+		}
+		if lc == "id" {
+			idPos = len(activeCols)
+		}
+		activeIdx = append(activeIdx, i)
+		activeCols = append(activeCols, c)
+	}
+	if len(activeCols) == 0 || idPos < 0 {
+		return 0, nil
+	}
+
+	type parsedRow struct {
+		id   string
+		args []any
+	}
+	var pending []parsedRow
+	restoredIDs := map[string]bool{}
+	for {
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
+		line, rErr := readLineLimited(reader, MaxJSONLLineBytes)
+		if errors.Is(rErr, io.EOF) && len(line) == 0 {
+			break
+		}
+		if rErr != nil && !errors.Is(rErr, io.EOF) {
+			return 0, rErr
+		}
+		line = bytes.TrimSpace(line)
+		if len(line) == 0 {
+			if errors.Is(rErr, io.EOF) {
+				break
+			}
+			continue
+		}
+		rawRow, dErr := decodeJSONLRow(line)
+		if dErr != nil {
+			return 0, dErr
+		}
+		if len(rawRow) != len(hdr.Columns) {
+			return 0, fmt.Errorf("row column count mismatch in %s: got %d, want %d", spec.Name, len(rawRow), len(hdr.Columns))
+		}
+		if transform != nil {
+			var keep bool
+			var tErr error
+			rawRow, keep, tErr = transform(hdr.Columns, rawRow)
+			if tErr != nil {
+				return 0, tErr
+			}
+			if !keep {
+				if errors.Is(rErr, io.EOF) {
+					break
+				}
+				continue
+			}
+		}
+		args := make([]any, len(activeIdx))
+		for outPos, srcIdx := range activeIdx {
+			args[outPos] = rawRow[srcIdx]
+		}
+		rowID, _ := args[idPos].(string)
+		if rowID != "" {
+			restoredIDs[rowID] = true
+		}
+		pending = append(pending, parsedRow{id: rowID, args: args})
+		if errors.Is(rErr, io.EOF) {
+			break
+		}
+	}
+
+	// Remove stale rows absent from the backup first so unique indexes (email, slug) do not collide.
+	for oldID := range existingIDs {
+		if restoredIDs[oldID] {
+			continue
+		}
+		if _, err := database.ExecContext(ctx, "DELETE FROM "+spec.Name+" WHERE id = ?", oldID); err != nil {
+			return restored, fmt.Errorf("delete stale row %s in %s: %w", oldID, spec.Name, err)
+		}
+	}
+
+	placeholders := strings.TrimRight(strings.Repeat("?,", len(activeCols)), ",")
+	insertSQL := fmt.Sprintf("INSERT INTO %s (%s) VALUES (%s)", spec.Name, strings.Join(activeCols, ", "), placeholders)
+
+	var setClauses []string
+	var updateArgIdx []int
+	for i, col := range activeCols {
+		if i == idPos {
+			continue
+		}
+		setClauses = append(setClauses, col+" = ?")
+		updateArgIdx = append(updateArgIdx, i)
+	}
+	updateSQL := fmt.Sprintf("UPDATE %s SET %s WHERE id = ?", spec.Name, strings.Join(setClauses, ", "))
+
+	for _, pr := range pending {
+		if err := ctx.Err(); err != nil {
+			return restored, err
+		}
+		if pr.id != "" && existingIDs[pr.id] {
+			if len(setClauses) > 0 {
+				uArgs := make([]any, 0, len(updateArgIdx)+1)
+				for _, idx := range updateArgIdx {
+					uArgs = append(uArgs, pr.args[idx])
+				}
+				uArgs = append(uArgs, pr.id)
+				if _, err := database.ExecContext(ctx, updateSQL, uArgs...); err != nil {
+					return restored, err
+				}
+			}
+		} else {
+			if _, err := database.ExecContext(ctx, insertSQL, pr.args...); err != nil {
+				return restored, err
+			}
+		}
+		restored++
+	}
+	return restored, nil
+}
+
 func restoreTableFromZip(
 	ctx context.Context,
 	database *db.DB,
@@ -398,7 +645,7 @@ func restoreTableFromZip(
 	}()
 
 	reader := bufio.NewReaderSize(rc, 64*1024)
-	headerLine, err := readLineLimited(reader, maxJSONLLineBytes)
+	headerLine, err := readLineLimited(reader, MaxJSONLLineBytes)
 	if errors.Is(err, io.EOF) && len(headerLine) == 0 {
 		return 0, nil
 	}
@@ -450,7 +697,7 @@ func restoreTableFromZip(
 		if err := ctx.Err(); err != nil {
 			return inserted, err
 		}
-		line, rErr := readLineLimited(reader, maxJSONLLineBytes)
+		line, rErr := readLineLimited(reader, MaxJSONLLineBytes)
 		if errors.Is(rErr, io.EOF) && len(line) == 0 {
 			break
 		}
@@ -551,7 +798,7 @@ func restoreSiteOptionsFromZip(
 	}()
 
 	reader := bufio.NewReaderSize(rc, 64*1024)
-	headerLine, err := readLineLimited(reader, maxJSONLLineBytes)
+	headerLine, err := readLineLimited(reader, MaxJSONLLineBytes)
 	if errors.Is(err, io.EOF) && len(headerLine) == 0 {
 		return 0, nil
 	}
@@ -564,7 +811,7 @@ func restoreSiteOptionsFromZip(
 	}
 
 	for {
-		line, rErr := readLineLimited(reader, maxJSONLLineBytes)
+		line, rErr := readLineLimited(reader, MaxJSONLLineBytes)
 		if errors.Is(rErr, io.EOF) && len(line) == 0 {
 			break
 		}
@@ -797,7 +1044,7 @@ func readZipFileBytes(zf *zip.File) (data []byte, err error) {
 	defer func() {
 		err = errors.Join(err, rc.Close())
 	}()
-	return io.ReadAll(io.LimitReader(rc, maxSingleFileBytes))
+	return io.ReadAll(io.LimitReader(rc, MaxSingleFileBytes))
 }
 
 func extractPrefixFromZip(ctx context.Context, zr *zip.Reader, prefix, destDir string) (int, error) {
@@ -854,7 +1101,7 @@ func extractSingleZipFile(zf *zip.File, targetPath string) (err error) {
 			}
 		}
 	}()
-	if _, err := io.Copy(tmp, io.LimitReader(rc, maxSingleFileBytes)); err != nil {
+	if _, err := io.Copy(tmp, io.LimitReader(rc, MaxSingleFileBytes)); err != nil {
 		closeErr := tmp.Close()
 		return errors.Join(err, closeErr)
 	}

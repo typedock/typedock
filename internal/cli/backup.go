@@ -342,7 +342,7 @@ func runBackupRestore(args []string, cfg *core.Config, database *db.DB, stdout, 
 		return &ExitError{Code: 1, Err: errors.New("backup restore requires <archive.zip> or -from-s3 <key>")}
 	}
 
-	var components []backup.Component
+	components := []backup.Component{}
 	if strings.TrimSpace(*compFlag) != "" {
 		parsed, err := backup.ParseComponents(*compFlag)
 		if err != nil {
@@ -369,6 +369,9 @@ func runBackupRestore(args []string, cfg *core.Config, database *db.DB, stdout, 
 	}
 	if *withoutMail {
 		components = removeComponent(components, backup.ComponentMail)
+	}
+	if len(components) == 0 {
+		return &ExitError{Code: 1, Err: errors.New("no components left to restore after applying exclusions")}
 	}
 
 	res, err := backup.Restore(context.Background(), cfg, database, zipPath, backup.RestoreOptions{

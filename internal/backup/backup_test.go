@@ -85,8 +85,12 @@ func TestPortableBackupAndRestoreFullWithSecretResealing(t *testing.T) {
 	if err := srcDB.AddTranslationGroup("tg-child", "page"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := srcDB.Exec(`INSERT INTO posts (id, title, slug, post_type, status, body, excerpt, author_id, parent_id, translation_group_id, created_at, updated_at) VALUES (?, ?, ?, 'page', 'published', ?, ?, ?, NULL, ?, ?, ?)`,
-		"post-parent", "Parent Page", "parent", `<p>Visit https://old.example.com/docs</p>`, "summary", srcUser.ID, "tg-parent", now, now); err != nil {
+	if _, err := srcDB.Exec(`INSERT INTO posts (id, title, slug, post_type, status, body, body_markdown, excerpt, author_id, parent_id, translation_group_id, created_at, updated_at) VALUES (?, ?, ?, 'page', 'published', ?, ?, ?, ?, NULL, ?, ?, ?)`,
+		"post-parent", "Parent Page", "parent", `<p>Visit https://old.example.com/docs</p>`, "Visit [Docs](https://old.example.com/docs)", "summary", srcUser.ID, "tg-parent", now, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := srcDB.Exec(`INSERT INTO post_revisions (id, post_id, title, body, body_markdown, author_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+		"rev-1", "post-parent", "Parent Page", `<p>Rev https://old.example.com/rev</p>`, "Rev https://old.example.com/rev", srcUser.ID, now); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := srcDB.Exec(`INSERT INTO posts (id, title, slug, post_type, status, body, excerpt, author_id, parent_id, translation_group_id, created_at, updated_at) VALUES (?, ?, ?, 'page', 'published', ?, ?, ?, ?, ?, ?, ?)`,
@@ -229,13 +233,23 @@ func TestPortableBackupAndRestoreFullWithSecretResealing(t *testing.T) {
 		t.Fatalf("re-sealed external creds mismatch: %#v err=%v", creds, err)
 	}
 
-	// Verify URL rewrite and parent/child hierarchy
-	var body, parentID string
-	if err := dstDB.QueryRow(`SELECT body FROM posts WHERE id = 'post-parent'`).Scan(&body); err != nil {
+	// Verify URL rewrite (including body_markdown on posts & revisions) and parent/child hierarchy
+	var body, bodyMD, parentID string
+	if err := dstDB.QueryRow(`SELECT body, body_markdown FROM posts WHERE id = 'post-parent'`).Scan(&body, &bodyMD); err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(body, "https://new.example.com/docs") {
 		t.Fatalf("expected rewritten URL in post body, got %q", body)
+	}
+	if !strings.Contains(bodyMD, "https://new.example.com/docs") {
+		t.Fatalf("expected rewritten URL in post body_markdown, got %q", bodyMD)
+	}
+	var revBody, revMD string
+	if err := dstDB.QueryRow(`SELECT body, body_markdown FROM post_revisions WHERE id = 'rev-1'`).Scan(&revBody, &revMD); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(revBody, "https://new.example.com/rev") || !strings.Contains(revMD, "https://new.example.com/rev") {
+		t.Fatalf("expected rewritten URL in post_revisions body & body_markdown, got body=%q md=%q", revBody, revMD)
 	}
 	if err := dstDB.QueryRow(`SELECT parent_id FROM posts WHERE id = 'post-child'`).Scan(&parentID); err != nil {
 		t.Fatal(err)
@@ -522,5 +536,227 @@ func TestS3PrefixGenerationRetentionAndSchedule(t *testing.T) {
 	}
 	if len(remaining) != 2 {
 		t.Fatalf("expected 2 backups remaining, got %d", len(remaining))
+	}
+}
+
+func TestConsecutiveBackupsHaveDistinctFilenames(t *testing.T) {
+	ctx := context.Background()
+	cfg, database := setupTestInstance(t, "https://uniq.example.com")
+
+	r1, err := Create(ctx, cfg, database, CreateOptions{Components: []Component{ComponentContent}})
+	if err != nil {
+		t.Fatalf("Create 1: %v", err)
+	}
+	r2, err := Create(ctx, cfg, database, CreateOptions{Components: []Component{ComponentContent}})
+	if err != nil {
+		t.Fatalf("Create 2: %v", err)
+	}
+	if r1.Filename == r2.Filename || r1.Path == r2.Path {
+		t.Fatalf("expected distinct filenames for back-to-back backups, got %q and %q", r1.Filename, r2.Filename)
+	}
+	for _, p := range []string{r1.Path, r2.Path} {
+		if _, err := VerifyArchive(p); err != nil {
+			t.Fatalf("VerifyArchive(%s): %v", p, err)
+		}
+	}
+}
+
+func TestSelectiveRestorePreservesUnselectedFKRelationships(t *testing.T) {
+	ctx := context.Background()
+	cfg, database := setupTestInstance(t, "https://fk.example.com")
+	authSvc := auth.NewService(database, cfg.SessionSecret)
+	authSvc.SetEncryptionKey(cfg.AppKey)
+
+	u, err := authSvc.CreateUser("author@example.com", "Author", "pass123456!", "admin", "author")
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := core.NowUTC()
+	if err := database.AddTranslationGroup("tg-fk", "post"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.Exec(`INSERT INTO media (id, path, original_filename, mime_type, file_size, folder, uploaded_by, created_at) VALUES ('med-1', '2026/a.jpg', 'a.jpg', 'image/jpeg', 100, '/', ?, ?)`, u.ID, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.Exec(`INSERT INTO posts (id, title, slug, post_type, status, body, author_id, translation_group_id, created_at, updated_at) VALUES ('p-fk', 'FK Post', 'fk-post', 'post', 'published', '<p>fk</p>', ?, 'tg-fk', ?, ?)`, u.ID, now, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.Exec(`INSERT INTO seo_meta (id, target_type, target_id, seo_title, og_image_id, created_at, updated_at) VALUES ('seo-1', 'post', 'p-fk', 'SEO', 'med-1', ?, ?)`, now, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.Exec(`INSERT INTO external_sources (id, slug, name, provider, status, config, created_at, updated_at) VALUES ('ext-fk', 'gh', 'GH', 'github', 'active', '{}', ?, ?)`, now, now); err != nil {
+		t.Fatal(err)
+	}
+	encCred, err := external.EncryptCredentials(cfg.AppKey, map[string]string{"token": "keep-me"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.Exec(`INSERT INTO external_source_credentials (source_id, payload, created_at, updated_at) VALUES ('ext-fk', ?, ?, ?)`, encCred, now, now); err != nil {
+		t.Fatal(err)
+	}
+
+	// Create full backup (without secrets)
+	archive, err := Create(ctx, cfg, database, CreateOptions{
+		Components: []Component{ComponentContent, ComponentSettings, ComponentMediaMeta, ComponentUsers},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Settings-only restore (without secrets) MUST preserve existing external_source_credentials
+	if _, err := Restore(ctx, cfg, database, archive.Path, RestoreOptions{
+		Components: []Component{ComponentSettings},
+		Force:      true,
+	}); err != nil {
+		t.Fatalf("settings-only restore: %v", err)
+	}
+	var gotCred string
+	if err := database.QueryRow(`SELECT payload FROM external_source_credentials WHERE source_id = 'ext-fk'`).Scan(&gotCred); err != nil {
+		t.Fatalf("external_source_credentials deleted during settings-only restore: %v", err)
+	}
+
+	// 2. Media-meta-only restore MUST preserve existing seo_meta.og_image_id
+	if _, err := Restore(ctx, cfg, database, archive.Path, RestoreOptions{
+		Components: []Component{ComponentMediaMeta},
+		Force:      true,
+	}); err != nil {
+		t.Fatalf("media_meta-only restore: %v", err)
+	}
+	var gotOG string
+	if err := database.QueryRow(`SELECT COALESCE(og_image_id, '') FROM seo_meta WHERE id = 'seo-1'`).Scan(&gotOG); err != nil || gotOG != "med-1" {
+		t.Fatalf("seo_meta.og_image_id lost during media_meta-only restore: got=%q err=%v", gotOG, err)
+	}
+
+	// 3. Users-only restore MUST preserve existing posts.author_id
+	if _, err := Restore(ctx, cfg, database, archive.Path, RestoreOptions{
+		Components: []Component{ComponentUsers},
+		Force:      true,
+	}); err != nil {
+		t.Fatalf("users-only restore: %v", err)
+	}
+	var gotAuthor string
+	if err := database.QueryRow(`SELECT COALESCE(author_id, '') FROM posts WHERE id = 'p-fk'`).Scan(&gotAuthor); err != nil || gotAuthor != u.ID {
+		t.Fatalf("posts.author_id lost during users-only restore: got=%q want=%q err=%v", gotAuthor, u.ID, err)
+	}
+}
+
+func TestNonForcedRestoreGuardChecksAllSelectedComponents(t *testing.T) {
+	ctx := context.Background()
+	srcCfg, srcDB := setupTestInstance(t, "https://src.example.com")
+	archive, err := Create(ctx, srcCfg, srcDB, CreateOptions{
+		Components: []Component{ComponentContent, ComponentSettings, ComponentMediaMeta},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Destination with only a category (no posts) must reject non-forced content restore
+	dstCfg1, dstDB1 := setupTestInstance(t, "https://dst1.example.com")
+	if _, err := dstDB1.Exec(`INSERT INTO categories (id, name, slug, created_at) VALUES ('c1', 'Cat', 'cat', ?)`, core.NowUTC()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Restore(ctx, dstCfg1, dstDB1, archive.Path, RestoreOptions{
+		Components: []Component{ComponentContent},
+	}); err == nil {
+		t.Fatal("expected non-forced content restore to fail when categories exist")
+	}
+
+	// Destination with plugin_kv must reject non-forced settings restore
+	dstCfg2, dstDB2 := setupTestInstance(t, "https://dst2.example.com")
+	if _, err := dstDB2.Exec(`INSERT INTO plugin_kv (plugin_slug, k, v, updated_at) VALUES ('p', 'k', 'v', ?)`, core.NowUTC()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Restore(ctx, dstCfg2, dstDB2, archive.Path, RestoreOptions{
+		Components: []Component{ComponentSettings},
+	}); err == nil {
+		t.Fatal("expected non-forced settings restore to fail when plugin_kv exists")
+	}
+
+	// Explicit empty component slice must return an error instead of restoring defaults
+	dstCfg3, dstDB3 := setupTestInstance(t, "https://dst3.example.com")
+	if _, err := Restore(ctx, dstCfg3, dstDB3, archive.Path, RestoreOptions{
+		Components: []Component{},
+	}); err == nil {
+		t.Fatal("expected explicit empty component slice to fail restore")
+	}
+}
+
+func TestCreateEnforcesArchiveLimitsMatchingVerify(t *testing.T) {
+	ctx := context.Background()
+	cfg, database := setupTestInstance(t, "https://lim.example.com")
+
+	origSingle := MaxSingleFileBytes
+	MaxSingleFileBytes = 128
+	t.Cleanup(func() { MaxSingleFileBytes = origSingle })
+
+	uploadFile := filepath.Join(cfg.UploadsDir(), "2026", "exact.bin")
+	if err := os.MkdirAll(filepath.Dir(uploadFile), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Exactly at limit -> succeeds and passes VerifyArchive
+	if err := os.WriteFile(uploadFile, bytes.Repeat([]byte("x"), 128), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	res, err := Create(ctx, cfg, database, CreateOptions{Components: []Component{ComponentUploads}})
+	if err != nil {
+		t.Fatalf("expected file at exact limit to succeed: %v", err)
+	}
+	if _, err := VerifyArchive(res.Path); err != nil {
+		t.Fatalf("VerifyArchive failed for archive created at exact limit: %v", err)
+	}
+
+	// 1 byte over limit -> Create must fail cleanly
+	if err := os.WriteFile(uploadFile, bytes.Repeat([]byte("x"), 129), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Create(ctx, cfg, database, CreateOptions{Components: []Component{ComponentUploads}}); err == nil {
+		t.Fatal("expected Create to reject file exceeding MaxSingleFileBytes")
+	}
+}
+
+func TestRetentionPruningPreservesUnrelatedZipFilesAndRetryCooldown(t *testing.T) {
+	tmp := t.TempDir()
+	// Create 2 managed backups and 1 unrelated user ZIP
+	unrelated := filepath.Join(tmp, "manual-export.zip")
+	if err := os.WriteFile(unrelated, []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	b1 := filepath.Join(tmp, "typedock-backup-20261220-030000-1111111111111111.zip")
+	b2 := filepath.Join(tmp, "typedock-backup-20261221-030000-2222222222222222.zip")
+	if err := os.WriteFile(b1, []byte("old"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(b2, []byte("new"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	oldTime := time.Date(2026, 12, 20, 3, 0, 0, 0, time.UTC)
+	newTime := time.Date(2026, 12, 21, 3, 0, 0, 0, time.UTC)
+	_ = os.Chtimes(b1, oldTime, oldTime)
+	_ = os.Chtimes(b2, newTime, newTime)
+
+	removed, err := PruneLocalBackups(tmp, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(removed) != 1 || removed[0] != filepath.Base(b1) {
+		t.Fatalf("expected only oldest managed backup pruned, got %v", removed)
+	}
+	if _, err := os.Stat(unrelated); err != nil {
+		t.Fatalf("unrelated manual-export.zip must NOT be deleted: %v", err)
+	}
+
+	// Failed attempt retries after cooldown while succeeded slot does not
+	now := time.Date(2026, 12, 22, 4, 0, 0, 0, time.UTC)
+	rs := RemoteSettings{
+		Schedule:        "daily",
+		ScheduleHourUTC: 3,
+		LastAttemptAt:   now.Add(-5 * time.Minute).Format(time.RFC3339),
+	}
+	if IsScheduleDue(rs, now) {
+		t.Fatal("expected cooldown to delay immediate retry after failed attempt")
+	}
+	rs.LastAttemptAt = now.Add(-20 * time.Minute).Format(time.RFC3339)
+	if !IsScheduleDue(rs, now) {
+		t.Fatal("expected failed scheduled run to retry after cooldown")
 	}
 }

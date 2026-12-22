@@ -98,6 +98,9 @@ func TestBackupPluginCreateVerifyDelete(t *testing.T) {
 	if rec.SizeBytes <= 0 {
 		t.Fatalf("expected non-empty backup zip, got %d bytes", rec.SizeBytes)
 	}
+	if len(rec.Kind) > 20 {
+		t.Fatalf("backups.kind %q exceeds VARCHAR(20) schema limit (%d chars)", rec.Kind, len(rec.Kind))
+	}
 
 	// Inspect ZIP contents
 	zr, err := zip.OpenReader(filepath.Join(cfg.BackupsDir(), rec.Filename))
@@ -914,5 +917,50 @@ func TestBackupPluginScheduledS3ReuseAndDownloadSecrets(t *testing.T) {
 		if strings.HasSuffix(e.Name(), ".zip") {
 			t.Fatalf("direct secret download must not leave %q in BackupsDir", e.Name())
 		}
+	}
+}
+
+func TestScheduledBackupNeverDeletesLocalWhenS3Disabled(t *testing.T) {
+	mgr, cfg, _, _, _ := setupNativeTestEnv(t)
+	bp := NewBackupPlugin()
+	mgr.RegisterNative(bp)
+	if err := mgr.Enable("backup"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Force local_retention=0 with s3_mode=off in DB -> RunScheduledIfDue must keep at least 1 local backup.
+	_ = mgr.Site.Set("plugin.backup.s3_mode", backup.S3ModeOff, "plugin:backup")
+	_ = mgr.Site.Set("plugin.backup.schedule", "daily", "plugin:backup")
+	_ = mgr.Site.Set("plugin.backup.schedule_hour_utc", 3, "plugin:backup")
+	_ = mgr.Site.Set("plugin.backup.local_retention", 0, "plugin:backup")
+
+	now := time.Date(2026, 12, 22, 4, 0, 0, 0, time.UTC)
+	ran, err := bp.RunScheduledIfDue(context.Background(), now)
+	if err != nil || !ran {
+		t.Fatalf("RunScheduledIfDue failed: ran=%v err=%v", ran, err)
+	}
+	list, err := bp.ListBackups()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(list) != 1 {
+		t.Fatalf("expected local backup preserved when S3 disabled & local_retention=0, got %d", len(list))
+	}
+	if _, err := os.Stat(filepath.Join(cfg.BackupsDir(), list[0].Filename)); err != nil {
+		t.Fatalf("expected local backup file to exist on disk: %v", err)
+	}
+
+	// Saving local_retention=0 with s3_mode=off via settings form must be rejected.
+	form := url.Values{
+		"s3_mode":         {backup.S3ModeOff},
+		"schedule":        {"daily"},
+		"local_retention": {"0"},
+	}
+	req := httptest.NewRequest(http.MethodPost, "/admin/plugins/backup/_frame/settings", strings.NewReader(form.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	rec := httptest.NewRecorder()
+	bp.handleSaveSettings(rec, req)
+	if !strings.Contains(rec.Header().Get("Location"), "err=") {
+		t.Fatalf("expected settings save error when S3 disabled & local_retention=0, got Location=%q", rec.Header().Get("Location"))
 	}
 }
