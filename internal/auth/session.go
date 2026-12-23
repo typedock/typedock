@@ -61,8 +61,11 @@ func (s *Service) SetEncryptionKey(key string) {
 	s.encryptionKey = strings.TrimSpace(key)
 }
 
-// HashPassword hashes a plaintext password with bcrypt.
+// HashPassword validates password limits and hashes a plaintext password with bcrypt.
 func HashPassword(password string) (string, error) {
+	if err := ValidatePassword(password); err != nil {
+		return "", err
+	}
 	b, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
 	if err != nil {
 		return "", err
@@ -433,8 +436,8 @@ func (s *Service) CreateUser(email, name, password, role, slug string) (*User, e
 	if email == "" || !strings.Contains(email, "@") {
 		return nil, errors.New("valid email is required")
 	}
-	if len(password) < 8 {
-		return nil, errors.New("password must be at least 8 characters")
+	if err := ValidatePassword(password); err != nil {
+		return nil, err
 	}
 	if !IsValidRole(role) {
 		role = "contributor"
@@ -512,22 +515,25 @@ func (s *Service) FindOrCreateServiceAccount(name string) (*User, error) {
 
 // UpdateUser updates profile, role, and optionally password.
 // When the password or role changes, all active sessions for the user are revoked.
+// When the password or email changes, pending password reset tokens are invalidated.
 func (s *Service) UpdateUser(id string, name, displayName, email, slug, role, bio, websiteURL, newPassword string) error {
 	now := core.NowUTC()
 	if !IsValidRole(role) {
 		role = "contributor"
 	}
-	var prevRole string
+	normalizedEmail := strings.ToLower(strings.TrimSpace(email))
+	var prevRole, prevEmail string
 	if prev, err := s.GetUserByID(id); err == nil && prev != nil {
 		prevRole = prev.Role
+		prevEmail = strings.ToLower(strings.TrimSpace(prev.Email))
 		if prev.IsServiceAccount() && newPassword != "" {
 			return ErrServiceAccountLogin
 		}
 	}
 
 	if newPassword != "" {
-		if len(newPassword) < 8 {
-			return errors.New("password must be at least 8 characters")
+		if err := ValidatePassword(newPassword); err != nil {
+			return err
 		}
 		hash, err := HashPassword(newPassword)
 		if err != nil {
@@ -536,26 +542,35 @@ func (s *Service) UpdateUser(id string, name, displayName, email, slug, role, bi
 		_, err = s.db.Exec(`
 			UPDATE users SET name = ?, display_name = ?, email = ?, slug = ?, role = ?, bio = ?, website_url = ?, password_hash = ?, login_attempts = 0, locked_until = NULL, updated_at = ?
 			WHERE id = ?
-		`, name, core.NullIfBlank(displayName), strings.ToLower(strings.TrimSpace(email)), core.NullIfBlank(slug), role, core.NullIfBlank(bio), core.NullIfBlank(websiteURL), hash, now, id)
+		`, name, core.NullIfBlank(displayName), normalizedEmail, core.NullIfBlank(slug), role, core.NullIfBlank(bio), core.NullIfBlank(websiteURL), hash, now, id)
 		if err != nil {
 			return err
 		}
-		if err := s.InvalidatePasswordResetTokens(id); err != nil {
-			return err
+		cleanupErr := errors.Join(
+			s.InvalidatePasswordResetTokens(id),
+			s.RevokeUserSessions(id),
+		)
+		if cleanupErr != nil {
+			return &CleanupError{Action: "user and password updated", Err: cleanupErr}
 		}
-		return s.RevokeUserSessions(id)
+		return nil
 	}
 	_, err := s.db.Exec(`
 		UPDATE users SET name = ?, display_name = ?, email = ?, slug = ?, role = ?, bio = ?, website_url = ?, updated_at = ?
 		WHERE id = ?
-	`, name, core.NullIfBlank(displayName), strings.ToLower(strings.TrimSpace(email)), core.NullIfBlank(slug), role, core.NullIfBlank(bio), core.NullIfBlank(websiteURL), now, id)
+	`, name, core.NullIfBlank(displayName), normalizedEmail, core.NullIfBlank(slug), role, core.NullIfBlank(bio), core.NullIfBlank(websiteURL), now, id)
 	if err != nil {
 		return err
 	}
+	var cleanupErrs []error
+	if prevEmail != "" && prevEmail != normalizedEmail {
+		cleanupErrs = append(cleanupErrs, s.InvalidatePasswordResetTokens(id))
+	}
 	if prevRole != "" && prevRole != role {
-		if err := s.RevokeUserSessions(id); err != nil {
-			return err
-		}
+		cleanupErrs = append(cleanupErrs, s.RevokeUserSessions(id))
+	}
+	if cleanupErr := errors.Join(cleanupErrs...); cleanupErr != nil {
+		return &CleanupError{Action: "user updated", Err: cleanupErr}
 	}
 	return nil
 }

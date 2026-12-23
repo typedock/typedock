@@ -170,22 +170,53 @@ func runUserResetPassword(args []string, authSvc *auth.Service, stdin io.Reader,
 		generatedPassword = gen
 	}
 
-	if err := authSvc.ResetPassword(u.ID, newPassword); err != nil {
+	if err := auth.ValidatePassword(newPassword); err != nil {
 		return err
+	}
+
+	resetErr := authSvc.ResetPassword(u.ID, newPassword)
+	var cleanupErr *auth.CleanupError
+	isCleanupOnly := errors.As(resetErr, &cleanupErr)
+	if resetErr != nil && !isCleanupOnly {
+		return resetErr
 	}
 
 	if *asJSON {
 		payload := map[string]any{
 			"user_id":          u.ID,
 			"email":            u.Email,
+			"password_updated": true,
 			"unlocked":         true,
-			"sessions_revoked": true,
+			"sessions_revoked": !isCleanupOnly,
 		}
 		if generatedPassword != "" {
 			payload["generated_password"] = generatedPassword
 		}
-		return WriteJSON(stdout, payload)
+		if isCleanupOnly {
+			payload["cleanup_error"] = cleanupErr.Err.Error()
+		}
+		if err := WriteJSON(stdout, payload); err != nil {
+			return err
+		}
+		if isCleanupOnly {
+			return cleanupErr
+		}
+		return nil
 	}
+
+	if isCleanupOnly {
+		if generatedPassword != "" {
+			if _, err := fmt.Fprintf(stdout, "Password reset for %s (account unlocked), but post-update cleanup failed: %v\nGenerated password (save now, shown once): %s\n", u.Email, cleanupErr.Err, generatedPassword); err != nil {
+				return err
+			}
+		} else {
+			if _, err := fmt.Fprintf(stdout, "Password reset for %s (account unlocked), but post-update cleanup failed: %v\n", u.Email, cleanupErr.Err); err != nil {
+				return err
+			}
+		}
+		return cleanupErr
+	}
+
 	if generatedPassword != "" {
 		_, err = fmt.Fprintf(stdout, "Password reset for %s (account unlocked, active sessions revoked).\nGenerated password (save now, shown once): %s\n", u.Email, generatedPassword)
 		return err
@@ -249,17 +280,30 @@ func runUserDisable2FA(args []string, authSvc *auth.Service, stdout, stderr io.W
 	if err := authSvc.DisableTOTP(u.ID); err != nil {
 		return err
 	}
-	if err := authSvc.RevokeUserSessions(u.ID); err != nil {
-		return err
-	}
-
+	revokeErr := authSvc.RevokeUserSessions(u.ID)
 	if *asJSON {
-		return WriteJSON(stdout, map[string]any{
+		payload := map[string]any{
 			"user_id":          u.ID,
 			"email":            u.Email,
 			"two_factor_reset": true,
-			"sessions_revoked": true,
-		})
+			"sessions_revoked": revokeErr == nil,
+		}
+		if revokeErr != nil {
+			payload["cleanup_error"] = revokeErr.Error()
+		}
+		if err := WriteJSON(stdout, payload); err != nil {
+			return err
+		}
+		if revokeErr != nil {
+			return &auth.CleanupError{Action: "2FA disabled", Err: revokeErr}
+		}
+		return nil
+	}
+	if revokeErr != nil {
+		if _, err := fmt.Fprintf(stdout, "Disabled 2FA for %s, but revoking active sessions failed: %v\n", u.Email, revokeErr); err != nil {
+			return err
+		}
+		return &auth.CleanupError{Action: "2FA disabled", Err: revokeErr}
 	}
 	_, err = fmt.Fprintf(stdout, "Disabled 2FA for %s (active sessions revoked).\n", u.Email)
 	return err

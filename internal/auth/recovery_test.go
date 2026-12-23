@@ -162,3 +162,150 @@ func TestUpdateUserPasswordAlsoUnlocksAccount(t *testing.T) {
 		t.Fatalf("Authenticate after UpdateUser password change failed: %v", err)
 	}
 }
+
+func TestUpdateUserEmailChangeInvalidatesResetTokens(t *testing.T) {
+	_, svc := setupAuthDB(t)
+	u, err := svc.CreateUser("old@example.com", "Owner", "initialpass123", "admin", "owner")
+	if err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+	tok, _, err := svc.CreatePasswordResetToken(u.Email, PasswordResetTokenTTL)
+	if err != nil {
+		t.Fatalf("CreatePasswordResetToken: %v", err)
+	}
+
+	// Unrelated profile edit preserves outstanding reset tokens.
+	if err := svc.UpdateUser(u.ID, "Owner Renamed", "Owner Display", u.Email, u.Slug, u.Role, "updated bio", "https://example.com", ""); err != nil {
+		t.Fatalf("UpdateUser profile only: %v", err)
+	}
+	if _, err := svc.VerifyPasswordResetToken(tok); err != nil {
+		t.Fatalf("token should remain valid after unrelated profile edit: %v", err)
+	}
+
+	// Email-only update must invalidate outstanding reset tokens.
+	if err := svc.UpdateUser(u.ID, "Owner Renamed", "Owner Display", "new@example.com", u.Slug, u.Role, "updated bio", "https://example.com", ""); err != nil {
+		t.Fatalf("UpdateUser email change: %v", err)
+	}
+	if _, err := svc.VerifyPasswordResetToken(tok); !errors.Is(err, ErrInvalidResetToken) {
+		t.Fatalf("token after email change = %v, want ErrInvalidResetToken", err)
+	}
+}
+
+func TestPasswordBcryptByteLimitRejected(t *testing.T) {
+	_, svc := setupAuthDB(t)
+	u, err := svc.CreateUser("jp@example.com", "JP", "validpass123", "admin", "jp")
+	if err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+	// 25 Japanese characters = 75 UTF-8 bytes (> 72-byte bcrypt limit).
+	longJP := "あいうえおかきくけこさしすせそたちつてとなにぬねの"
+	if len([]byte(longJP)) <= MaxPasswordBytes {
+		t.Fatalf("test fixture must exceed %d bytes, got %d", MaxPasswordBytes, len([]byte(longJP)))
+	}
+	if err := ValidatePassword(longJP); !errors.Is(err, ErrPasswordTooLong) {
+		t.Fatalf("ValidatePassword = %v, want ErrPasswordTooLong", err)
+	}
+	if err := svc.ResetPassword(u.ID, longJP); !errors.Is(err, ErrPasswordTooLong) {
+		t.Fatalf("ResetPassword = %v, want ErrPasswordTooLong", err)
+	}
+	tok, _, err := svc.CreatePasswordResetToken(u.Email, PasswordResetTokenTTL)
+	if err != nil {
+		t.Fatalf("CreatePasswordResetToken: %v", err)
+	}
+	if _, err := svc.ConsumePasswordResetToken(tok, longJP); !errors.Is(err, ErrPasswordTooLong) {
+		t.Fatalf("ConsumePasswordResetToken = %v, want ErrPasswordTooLong", err)
+	}
+	// Token must not be consumed on validation failure.
+	if _, err := svc.VerifyPasswordResetToken(tok); err != nil {
+		t.Fatalf("token should remain valid after ErrPasswordTooLong: %v", err)
+	}
+}
+
+func TestOverlappingPasswordResetTokensCannotOverwriteEachOther(t *testing.T) {
+	_, svc := setupAuthDB(t)
+	u, err := svc.CreateUser("race@example.com", "Race", "initialpass123", "admin", "race")
+	if err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+	tok1, _, err := svc.CreatePasswordResetToken(u.Email, PasswordResetTokenTTL)
+	if err != nil {
+		t.Fatalf("CreatePasswordResetToken 1: %v", err)
+	}
+	tok2, _, err := svc.CreatePasswordResetToken(u.Email, PasswordResetTokenTTL)
+	if err != nil {
+		t.Fatalf("CreatePasswordResetToken 2: %v", err)
+	}
+
+	type result struct {
+		pass string
+		err  error
+	}
+	ch := make(chan result, 2)
+	start := make(chan struct{})
+	for _, tc := range []struct{ tok, pass string }{
+		{tok1, "winner-pass-one-123"},
+		{tok2, "winner-pass-two-456"},
+	} {
+		go func(tok, pass string) {
+			<-start
+			_, err := svc.ConsumePasswordResetToken(tok, pass)
+			ch <- result{pass: pass, err: err}
+		}(tc.tok, tc.pass)
+	}
+	close(start)
+
+	r1, r2 := <-ch, <-ch
+	successes := 0
+	var winningPass string
+	for _, r := range []result{r1, r2} {
+		if r.err == nil {
+			successes++
+			winningPass = r.pass
+		} else if !errors.Is(r.err, ErrInvalidResetToken) && !errors.Is(r.err, ErrConcurrentPasswordReset) {
+			t.Fatalf("unexpected concurrent reset error: %v", r.err)
+		}
+	}
+	if successes != 1 {
+		t.Fatalf("expected exactly 1 successful overlapping reset, got %d (r1=%v, r2=%v)", successes, r1.err, r2.err)
+	}
+	if _, err := svc.Authenticate(u.Email, winningPass); err != nil {
+		t.Fatalf("winning password should authenticate cleanly: %v", err)
+	}
+}
+
+func TestPasswordResetCleanupFailureReportsSavedState(t *testing.T) {
+	database, svc := setupAuthDB(t)
+	u, err := svc.CreateUser("cleanup@example.com", "Cleanup", "initialpass123", "admin", "cleanup")
+	if err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+	tok1, _, err := svc.CreatePasswordResetToken(u.Email, PasswordResetTokenTTL)
+	if err != nil {
+		t.Fatalf("CreatePasswordResetToken 1: %v", err)
+	}
+	tok2, _, err := svc.CreatePasswordResetToken(u.Email, PasswordResetTokenTTL)
+	if err != nil {
+		t.Fatalf("CreatePasswordResetToken 2: %v", err)
+	}
+
+	// Simulate post-update session-revocation failure by dropping the sessions table.
+	if _, err := database.Exec(`DROP TABLE sessions`); err != nil {
+		t.Fatalf("drop sessions: %v", err)
+	}
+
+	updated, err := svc.ConsumePasswordResetToken(tok1, "updatedpass456")
+	var cleanupErr *CleanupError
+	if !errors.As(err, &cleanupErr) {
+		t.Fatalf("expected *CleanupError, got %v", err)
+	}
+	if updated == nil || updated.ID != u.ID {
+		t.Fatalf("expected updated user alongside CleanupError, got %+v", updated)
+	}
+	// Primary password update succeeded and sibling token was still invalidated.
+	if _, err := svc.Authenticate(u.Email, "updatedpass456"); err != nil {
+		t.Fatalf("new password must be active despite cleanup error: %v", err)
+	}
+	if _, err := svc.VerifyPasswordResetToken(tok2); !errors.Is(err, ErrInvalidResetToken) {
+		t.Fatalf("sibling token should still be invalidated even when session revocation fails, got %v", err)
+	}
+}

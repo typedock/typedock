@@ -145,3 +145,56 @@ func TestRunUserListUnlockResetPasswordAndDisable2FA(t *testing.T) {
 		t.Fatalf("expected 2FA disabled, user=%+v err=%v", after2FA, err)
 	}
 }
+
+func TestRunUserResetPasswordRejectsOver72BytesAndPrintsGeneratedOnCleanupError(t *testing.T) {
+	cfg := core.DefaultConfig(t.TempDir())
+	cfg.DBSQLitePath = ":memory:"
+	database, err := db.Open(cfg)
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := database.Close(); err != nil {
+			t.Errorf("close db: %v", err)
+		}
+	})
+	if _, err := database.Migrate(); err != nil {
+		t.Fatalf("Migrate: %v", err)
+	}
+	authSvc := auth.NewService(database, "cli-test-secret")
+	u, err := authSvc.CreateUser("admin@example.com", "Admin", "initialpass123", "admin", "admin")
+	if err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+
+	// Reject >72-byte password cleanly before updating DB.
+	var out, errBuf bytes.Buffer
+	longJP := "あいうえおかきくけこさしすせそたちつてとなにぬねの"
+	if err := RunUser([]string{"reset-password", "-email", u.Email, "-password-stdin"}, authSvc, strings.NewReader(longJP+"\n"), &out, &errBuf); err == nil {
+		t.Fatal("expected error for >72-byte password")
+	}
+
+	// Simulate session-revocation failure during -generate: generated password must still be printed.
+	if _, err := database.Exec(`DROP TABLE sessions`); err != nil {
+		t.Fatalf("drop sessions: %v", err)
+	}
+	out.Reset()
+	err = RunUser([]string{"reset-password", "-email", u.Email, "-generate", "-json"}, authSvc, nil, &out, &errBuf)
+	if err == nil {
+		t.Fatal("expected CleanupError when sessions table is missing")
+	}
+	var payload struct {
+		PasswordUpdated   bool   `json:"password_updated"`
+		GeneratedPassword string `json:"generated_password"`
+		CleanupError      string `json:"cleanup_error"`
+	}
+	if jsonErr := json.Unmarshal(out.Bytes(), &payload); jsonErr != nil {
+		t.Fatalf("expected JSON payload with generated password despite cleanup error, got %q (%v)", out.String(), jsonErr)
+	}
+	if !payload.PasswordUpdated || len(payload.GeneratedPassword) < 16 || payload.CleanupError == "" {
+		t.Fatalf("unexpected partial-cleanup JSON payload: %+v", payload)
+	}
+	if _, authErr := authSvc.Authenticate(u.Email, payload.GeneratedPassword); authErr != nil {
+		t.Fatalf("Authenticate with printed generated password failed: %v", authErr)
+	}
+}

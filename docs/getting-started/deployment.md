@@ -89,7 +89,7 @@ pkill -x app.fcgi || true
 
 ### Emergency Admin Account Recovery (Password / Lockout / 2FA)
 
-- **Via Email** (when Mail Settings are configured): Open `/admin/forgot-password` from the login page to request a 30-minute single-use password reset link. (Email resets clear lockouts and revoke sessions, while preserving existing 2FA enrollment.)
+- **Via Email** (when both Mail Settings and a valid canonical `APP_URL` are configured): Open `/admin/forgot-password` from the login page to request a 30-minute single-use password reset link. (Email resets clear lockouts and revoke sessions, while preserving existing 2FA enrollment. In CGI / multi-worker FastCGI setups, per-account reset throttling and account lockouts are DB-backed, while IP-based rate limits are process-local — configure upstream rate limiting at Apache/Nginx/Cloudflare for production deployments.)
 - **Via CLI** (SSH / VPS / Docker):
   ```bash
   ./typedock -cli user list
@@ -100,7 +100,7 @@ pkill -x app.fcgi || true
 - **Via FTP / File Manager (Shared Hosting without SSH)**:
   1. Create a plain-text file named `.recovery` inside your configured `DataDir` (for example `storage/.recovery` or `<site>-storage/.recovery` outside `public_html`) containing a single line with a random secret of **at least 24 characters**.
   2. Within **30 minutes** of uploading the file, open `/admin/recovery` in your browser and enter that code.
-  3. Select the target account and choose the recovery actions (new password, clear lockout, and/or disable 2FA). TypeDock immediately deletes `.recovery` when applying recovery (or after 5 invalid code attempts).
+  3. Select the target account and choose the recovery actions (new password, clear lockout, and/or disable 2FA). TypeDock immediately deletes `.recovery` and revokes existing sessions when applying recovery (or deletes `.recovery` after 5 invalid code attempts).
 
 ---
 

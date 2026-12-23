@@ -251,17 +251,18 @@ func (h *Handler) handleLoginGet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	h.render(w, r, "login.html", "", map[string]any{
-		"mail_configured": h.isMailConfigured(),
+		"email_reset_enabled": h.isEmailPasswordResetAvailable(),
 	})
 }
 
 func (h *Handler) handleLoginPost(w http.ResponseWriter, r *http.Request) {
 	email := strings.TrimSpace(r.FormValue("email"))
+	emailResetEnabled := h.isEmailPasswordResetAvailable()
 	if !h.allowAuthRate(r, "login") {
 		h.renderStatus(w, r, http.StatusTooManyRequests, "login.html", "", map[string]any{
-			"error":           "Too many login attempts. Please wait a moment and try again.",
-			"email":           email,
-			"mail_configured": h.isMailConfigured(),
+			"error":               "Too many login attempts. Please wait a moment and try again.",
+			"email":               email,
+			"email_reset_enabled": emailResetEnabled,
 		})
 		return
 	}
@@ -269,22 +270,22 @@ func (h *Handler) handleLoginPost(w http.ResponseWriter, r *http.Request) {
 	user, err := h.Auth.Authenticate(email, pass)
 	if err != nil {
 		h.render(w, r, "login.html", "", map[string]any{
-			"error":           err.Error(),
-			"email":           email,
-			"mail_configured": h.isMailConfigured(),
+			"error":               err.Error(),
+			"email":               email,
+			"email_reset_enabled": emailResetEnabled,
 		})
 		return
 	}
 	if user.TwoFactorEnabled {
 		if _, err := h.Auth.CreateSessionWith2FA(w, r, user.ID, false); err != nil {
-			h.render(w, r, "login.html", "", map[string]any{"error": "Failed to create session", "mail_configured": h.isMailConfigured()})
+			h.render(w, r, "login.html", "", map[string]any{"error": "Failed to create session", "email_reset_enabled": emailResetEnabled})
 			return
 		}
 		http.Redirect(w, r, core.URL(r.Context(), "/admin/login/2fa"), http.StatusFound)
 		return
 	}
 	if _, err := h.Auth.CreateSession(w, r, user.ID); err != nil {
-		h.render(w, r, "login.html", "", map[string]any{"error": "Failed to create session", "mail_configured": h.isMailConfigured()})
+		h.render(w, r, "login.html", "", map[string]any{"error": "Failed to create session", "email_reset_enabled": emailResetEnabled})
 		return
 	}
 	http.Redirect(w, r, core.URL(r.Context(), "/admin/dashboard"), http.StatusFound)
@@ -1461,6 +1462,7 @@ func (h *Handler) handleUserEdit(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handleUserUnlock(w http.ResponseWriter, r *http.Request) {
+	tr := h.reqTranslator(r)
 	id := r.PathValue("id")
 	redirect := "/admin/users"
 	if strings.TrimSpace(r.FormValue("redirect")) == "/admin/users/"+id+"/edit" {
@@ -1468,15 +1470,16 @@ func (h *Handler) handleUserUnlock(w http.ResponseWriter, r *http.Request) {
 	}
 	u, err := h.Auth.GetUserByID(id)
 	if err != nil || u == nil {
-		setFlash(w, r, "error", "User not found.")
+		setFlash(w, r, "error", tr.Text("users.not_found", nil))
 		http.Redirect(w, r, core.URL(r.Context(), "/admin/users"), http.StatusFound)
 		return
 	}
 	if err := h.Auth.ClearLoginAttempts(u.ID); err != nil {
-		setFlash(w, r, "error", "Failed to unlock user: "+err.Error())
+		slog.Error("admin unlock user failed", "target_user_id", u.ID, "err", err)
+		setFlash(w, r, "error", tr.Text("users.unlock_failed", nil))
 	} else {
 		slog.Info("admin unlocked user account", "target_user_id", u.ID)
-		setFlash(w, r, "success", fmt.Sprintf("Account unlocked for %s.", u.Email))
+		setFlash(w, r, "success", tr.Text("users.unlocked_success", map[string]any{"email": u.Email}))
 	}
 	http.Redirect(w, r, core.URL(r.Context(), redirect), http.StatusFound)
 }

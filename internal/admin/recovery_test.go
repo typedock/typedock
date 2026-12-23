@@ -144,7 +144,7 @@ func TestAdminEmailPasswordResetFlow(t *testing.T) {
 		t.Fatalf("expected redirect to login when mail disabled, status=%d loc=%q", res.Code, res.Header().Get("Location"))
 	}
 
-	// 2. Configure mail transport and capture outbound messages.
+	// 2. Configure mail transport, but verify missing/invalid APP_URL still disables email reset.
 	if err := env.mailSvc.SaveSettings(mail.Settings{
 		Driver:    mail.DriverSMTP,
 		FromEmail: "noreply@example.test",
@@ -156,6 +156,23 @@ func TestAdminEmailPasswordResetFlow(t *testing.T) {
 	env.mailSvc.SendFuncContext = func(_ context.Context, _ mail.Settings, msg mail.Message) error {
 		sent = append(sent, msg)
 		return nil
+	}
+
+	env.cfg.AppURL = ""
+	res = env.send(httptest.NewRequest(http.MethodGet, "/blog/admin/login", nil))
+	if strings.Contains(res.Body.String(), "/admin/forgot-password") {
+		t.Fatalf("forgot-password link must stay hidden when APP_URL is empty")
+	}
+	env.cfg.AppURL = "javascript:alert(1)"
+	res = env.send(httptest.NewRequest(http.MethodGet, "/blog/admin/forgot-password", nil))
+	if res.Code != http.StatusFound || res.Header().Get("Location") != "/blog/admin/login" {
+		t.Fatalf("invalid APP_URL should disable forgot-password, status=%d", res.Code)
+	}
+
+	// Restore valid canonical APP_URL and verify Host header spoofing is ignored.
+	env.cfg.AppURL = "https://cms.example.test"
+	if err := env.auth.SetAdminLocale(context.Background(), u.ID, "ja"); err != nil {
+		t.Fatalf("SetAdminLocale: %v", err)
 	}
 
 	res = env.send(httptest.NewRequest(http.MethodGet, "/blog/admin/login", nil))
@@ -176,13 +193,17 @@ func TestAdminEmailPasswordResetFlow(t *testing.T) {
 		t.Fatalf("unknown email status=%d sent=%d", res.Code, len(sent))
 	}
 
-	// 4. Known email sends reset link under /blog.
+	// 4. Known email sends reset link using canonical APP_URL (ignoring spoofed Host) in recipient's locale.
 	form = url.Values{"_csrf_token": {csrf}, "email": {"admin@example.test"}}
 	req = httptest.NewRequest(http.MethodPost, "/blog/admin/forgot-password", strings.NewReader(form.Encode()))
+	req.Host = "evil.attacker.invalid"
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	res = env.send(req, csrfCookies...)
 	if res.Code != http.StatusOK || len(sent) != 1 {
 		t.Fatalf("known email status=%d sent=%d", res.Code, len(sent))
+	}
+	if !strings.Contains(sent[0].Subject, "パスワード再設定") {
+		t.Fatalf("expected Japanese reset email subject for ja recipient, got %q", sent[0].Subject)
 	}
 
 	re := regexp.MustCompile(`https://cms\.example\.test/blog/admin/reset-password\?token=([a-f0-9]+)`)
@@ -296,7 +317,7 @@ func TestAdminFileRecoveryFlow(t *testing.T) {
 		t.Fatalf("expired .recovery status=%d, want 404", res.Code)
 	}
 
-	// 4. Symlink -> 404.
+	// 4. Symlink -> 404 (skip symlink creation on platforms without symlink privileges).
 	if err := os.Remove(recFile); err != nil {
 		t.Fatal(err)
 	}
@@ -304,14 +325,13 @@ func TestAdminFileRecoveryFlow(t *testing.T) {
 	if err := os.WriteFile(targetFile, []byte(validCode+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(targetFile, recFile); err != nil {
-		t.Fatal(err)
-	}
-	if res := env.send(httptest.NewRequest(http.MethodGet, "/blog/admin/recovery", nil)); res.Code != http.StatusNotFound {
-		t.Fatalf("symlink .recovery status=%d, want 404", res.Code)
-	}
-	if err := os.Remove(recFile); err != nil {
-		t.Fatal(err)
+	if err := os.Symlink(targetFile, recFile); err == nil {
+		if res := env.send(httptest.NewRequest(http.MethodGet, "/blog/admin/recovery", nil)); res.Code != http.StatusNotFound {
+			t.Fatalf("symlink .recovery status=%d, want 404", res.Code)
+		}
+		if err := os.Remove(recFile); err != nil {
+			t.Fatal(err)
+		}
 	}
 
 	// 5. 5 invalid attempts delete the .recovery file automatically.
@@ -456,5 +476,239 @@ func TestAdminUnlockOtherUser(t *testing.T) {
 	// Editor can now log in again.
 	if _, err := env.auth.Authenticate("editor@example.test", "editorpass123"); err != nil {
 		t.Fatalf("editor Authenticate after admin unlock failed: %v", err)
+	}
+}
+
+func TestAdminFileRecoveryValidationPreservesFileAndCheckboxesAndUnlockRevokesSessions(t *testing.T) {
+	env := setupRecoveryTestEnv(t, "")
+	u, err := env.auth.CreateUser("owner@example.test", "Owner", "originalpass123", "admin", "owner")
+	if err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+	// Create an active session and lock the account.
+	sessRec := httptest.NewRecorder()
+	sessReq := httptest.NewRequest(http.MethodGet, "/admin/dashboard", nil)
+	if _, err := env.auth.CreateSession(sessRec, sessReq, u.ID); err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	activeSessionCookie := sessRec.Result().Cookies()[0]
+	for i := 0; i < auth.MaxLoginAttempts; i++ {
+		if _, _, err := env.auth.RecordFailed2FAAttempt(u.ID); err != nil {
+			t.Fatalf("RecordFailed2FAAttempt: %v", err)
+		}
+	}
+
+	recFile := filepath.Join(env.cfg.DataDir, ".recovery")
+	validCode := "recovery-validation-secret-code-123456789"
+	if err := os.WriteFile(recFile, []byte(validCode+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	getRec := env.send(httptest.NewRequest(http.MethodGet, "/admin/recovery", nil))
+	cookies := getRec.Result().Cookies()
+	csrf := extractCSRF(cookies)
+
+	verifyForm := url.Values{"_csrf_token": {csrf}, "code": {validCode}}
+	req := httptest.NewRequest(http.MethodPost, "/admin/recovery", strings.NewReader(verifyForm.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	verifyRes := env.send(req, cookies...)
+	grantRe := regexp.MustCompile(`name="recovery_grant"\s+value="([^"]+)"`)
+	grantMatches := grantRe.FindStringSubmatch(verifyRes.Body.String())
+	if len(grantMatches) != 2 {
+		t.Fatalf("missing recovery_grant in verify response")
+	}
+	grant := grantMatches[1]
+
+	// 1. Over-72-byte Japanese password with unlock UNCHECKED and disable_2fa CHECKED:
+	//    must fail with 400, preserve .recovery file, and preserve both checkbox states.
+	longJP := "あいうえおかきくけこさしすせそたちつてとなにぬねの"
+	badForm := url.Values{
+		"_csrf_token":      {csrf},
+		"recovery_grant":   {grant},
+		"user_id":          {u.ID},
+		"password":         {longJP},
+		"password_confirm": {longJP},
+		"disable_2fa":      {"1"},
+	}
+	req = httptest.NewRequest(http.MethodPost, "/admin/recovery/apply", strings.NewReader(badForm.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	badRes := env.send(req, cookies...)
+	if badRes.Code != http.StatusBadRequest {
+		t.Fatalf("over-72-byte password status=%d, want 400", badRes.Code)
+	}
+	if _, err := os.Stat(recFile); err != nil {
+		t.Fatalf(".recovery file must be preserved on password validation error, stat err=%v", err)
+	}
+	body := badRes.Body.String()
+	if strings.Contains(body, `name="unlock" value="1" checked`) {
+		t.Fatalf("expected unlock checkbox to remain unchecked after validation error")
+	}
+	if !strings.Contains(body, `name="disable_2fa" value="1" checked`) {
+		t.Fatalf("expected disable_2fa checkbox to remain checked after validation error")
+	}
+
+	// 2. Unlock-only recovery must also revoke existing sessions consistently.
+	unlockOnlyForm := url.Values{
+		"_csrf_token":    {csrf},
+		"recovery_grant": {grant},
+		"user_id":        {u.ID},
+		"unlock":         {"1"},
+	}
+	req = httptest.NewRequest(http.MethodPost, "/admin/recovery/apply", strings.NewReader(unlockOnlyForm.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	applyRes := env.send(req, cookies...)
+	if applyRes.Code != http.StatusFound || applyRes.Header().Get("Location") != "/admin/login" {
+		t.Fatalf("unlock-only recovery status=%d loc=%q", applyRes.Code, applyRes.Header().Get("Location"))
+	}
+	if _, err := os.Stat(recFile); !os.IsNotExist(err) {
+		t.Fatalf("expected .recovery deleted after unlock-only apply, err=%v", err)
+	}
+	checkReq := httptest.NewRequest(http.MethodGet, "/admin/dashboard", nil)
+	checkReq.AddCookie(activeSessionCookie)
+	if su, _, err := env.auth.AuthenticateRequest(checkReq); err != nil || su != nil {
+		t.Fatalf("unlock-only file recovery must revoke existing sessions, user=%v err=%v", su, err)
+	}
+}
+
+func TestBuildResetPasswordURLCanonicalOrigins(t *testing.T) {
+	cases := []struct {
+		name     string
+		appURL   string
+		basePath string
+		wantURL  string
+		wantOK   bool
+	}{
+		{"root", "https://example.com", "", "https://example.com/admin/reset-password?token=abc", true},
+		{"subdir via basePath", "https://example.com", "/blog", "https://example.com/blog/admin/reset-password?token=abc", true},
+		{"subdir in APP_URL and basePath (no duplicate)", "https://example.com/blog", "/blog", "https://example.com/blog/admin/reset-password?token=abc", true},
+		{"subdir in APP_URL only (stripped proxy)", "https://example.com/blog", "", "https://example.com/blog/admin/reset-password?token=abc", true},
+		{"empty APP_URL rejected", "", "", "", false},
+		{"invalid scheme rejected", "ftp://example.com", "", "", false},
+		{"userinfo rejected", "https://user:pass@example.com", "", "", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := &Handler{Config: &core.Config{AppURL: tc.appURL}}
+			req := httptest.NewRequest(http.MethodPost, "/admin/forgot-password", nil)
+			req.Host = "spoofed.invalid"
+			req = req.WithContext(core.WithBasePath(req.Context(), tc.basePath))
+			got, ok := h.buildResetPasswordURL(req, "abc")
+			if ok != tc.wantOK || got != tc.wantURL {
+				t.Fatalf("buildResetPasswordURL() = (%q, %v), want (%q, %v)", got, ok, tc.wantURL, tc.wantOK)
+			}
+		})
+	}
+}
+
+func TestDBBackedResetEmailThrottleAcrossHandlers(t *testing.T) {
+	env := setupRecoveryTestEnv(t, "")
+	env.cfg.AppURL = "https://cms.example.test"
+	if _, err := env.auth.CreateUser("cgi@example.test", "CGI", "initialpass123", "admin", "cgi"); err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+	if err := env.mailSvc.SaveSettings(mail.Settings{
+		Driver:    mail.DriverSMTP,
+		FromEmail: "noreply@example.test",
+		SMTPHost:  "smtp.example.test",
+	}, "", false); err != nil {
+		t.Fatalf("SaveSettings: %v", err)
+	}
+	sentCount := 0
+	env.mailSvc.SendFuncContext = func(_ context.Context, _ mail.Settings, _ mail.Message) error {
+		sentCount++
+		return nil
+	}
+
+	// Simulate fresh CGI processes (new Handler + fresh in-memory limiters per request).
+	for i := 0; i < emailResetMaxPerWindow+2; i++ {
+		h, err := NewHandler(Handler{
+			Config: env.cfg,
+			DB:     env.db,
+			Auth:   env.auth,
+			Site:   env.site,
+			Posts:  content.NewPostService(env.db),
+			Mail:   env.mailSvc,
+		})
+		if err != nil {
+			t.Fatalf("NewHandler: %v", err)
+		}
+		mux := http.NewServeMux()
+		h.Register(mux)
+		getRes := httptest.NewRecorder()
+		mux.ServeHTTP(getRes, httptest.NewRequest(http.MethodGet, "/admin/forgot-password", nil))
+		cookies := getRes.Result().Cookies()
+		csrf := extractCSRF(cookies)
+
+		form := url.Values{"_csrf_token": {csrf}, "email": {"cgi@example.test"}}
+		req := httptest.NewRequest(http.MethodPost, "/admin/forgot-password", strings.NewReader(form.Encode()))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		for _, c := range cookies {
+			req.AddCookie(c)
+		}
+		postRes := httptest.NewRecorder()
+		mux.ServeHTTP(postRes, req)
+		if postRes.Code != http.StatusOK {
+			t.Fatalf("CGI request %d status=%d", i, postRes.Code)
+		}
+	}
+	if sentCount != emailResetMaxPerWindow {
+		t.Fatalf("DB-backed reset email throttle sent %d emails across fresh handlers, want %d", sentCount, emailResetMaxPerWindow)
+	}
+}
+
+func TestEmailResetCleanupFailureReportsSavedState(t *testing.T) {
+	env := setupRecoveryTestEnv(t, "")
+	env.cfg.AppURL = "https://cms.example.test"
+	u, err := env.auth.CreateUser("partial@example.test", "Partial", "initialpass123", "admin", "partial")
+	if err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+	rawToken, _, err := env.auth.CreatePasswordResetToken(u.Email, auth.PasswordResetTokenTTL)
+	if err != nil {
+		t.Fatalf("CreatePasswordResetToken: %v", err)
+	}
+
+	getReset := env.send(httptest.NewRequest(http.MethodGet, "/admin/reset-password?token="+rawToken, nil))
+	cookies := getReset.Result().Cookies()
+	csrf := extractCSRF(cookies)
+
+	// Force post-update session revocation failure after password update commits.
+	if _, err := env.db.Exec(`DROP TABLE sessions`); err != nil {
+		t.Fatalf("drop sessions: %v", err)
+	}
+
+	form := url.Values{
+		"_csrf_token":      {csrf},
+		"token":            {rawToken},
+		"password":         {"savednewpass789"},
+		"password_confirm": {"savednewpass789"},
+	}
+	req := httptest.NewRequest(http.MethodPost, "/admin/reset-password", strings.NewReader(form.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	res := env.send(req, cookies...)
+	if res.Code != http.StatusFound || res.Header().Get("Location") != "/admin/login" {
+		t.Fatalf("expected redirect to login with partial-cleanup warning, got status=%d loc=%q", res.Code, res.Header().Get("Location"))
+	}
+	if _, err := env.auth.Authenticate(u.Email, "savednewpass789"); err != nil {
+		t.Fatalf("new password should be saved despite cleanup error: %v", err)
+	}
+}
+
+func TestRecordFailedRecoveryAttemptFailurePropagation(t *testing.T) {
+	// Make .recovery.attempts a directory so writing the attempt counter fails cleanly.
+	dataDir := t.TempDir()
+	recFile := filepath.Join(dataDir, recoveryFileName)
+	if err := os.WriteFile(recFile, []byte("valid-recovery-code-1234567890-abcdef\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fi, err := os.Stat(recFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(dataDir, recoveryAttemptsFileName), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	exhausted, deleted, err := recordFailedRecoveryAttempt(dataDir, recFile, fi.ModTime())
+	if err == nil || exhausted || deleted {
+		t.Fatalf("expected attempt-persistence error, got exhausted=%v deleted=%v err=%v", exhausted, deleted, err)
 	}
 }
