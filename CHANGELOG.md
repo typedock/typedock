@@ -6,6 +6,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-12-23
+
+### Added
+- **Portable Multi-DB Backup & Restore, S3 Scheduling, CLI & Install Wizard Restore** (#39, `internal/backup/`, `internal/s3client/`, `internal/cli/backup.go`, `internal/plugin/native/backup.go`, `internal/plugin/native/cloud_storage.go`, `internal/admin/install.go`): Replaced the SQLite-only backup module with a portable ZIP + `manifest.json` + JSONL backup/restore engine supporting SQLite, MySQL, PostgreSQL, libSQL, and cross-DB migrations with 11 selectable components, Zip Slip/symlink/checksum guards, transparent secret re-sealing, and automatic 2FA reset when restoring users without secrets. Extracted a shared pure-Go S3 client with multipart uploads and optional `cloud-storage` key prefixes, added `typedock -cli backup <create|list|verify|restore>`, added scheduled daily/weekly S3 backups with retention pruning and failure notifications, and added Step 2 "Restore from Backup (.zip)" in `/admin/install` (chunked browser uploads and pre-placed `storage/backups/` archives).
+- **Admin Account Recovery (Email, Shared-Hosting `.recovery` File & CLI) and User Unlock** (#40, `internal/auth/recovery.go`, `internal/admin/recovery.go`, `internal/cli/user.go`, `internal/admin/handler.go`, `internal/db/migrations.go`): Added three recovery paths plus admin unlock controls:
+  - **Email Password Reset** (`/admin/forgot-password`, `/admin/reset-password`): Active when both Mail Settings and a valid canonical `APP_URL` are configured; stores SHA-256 hashed 30-minute single-use tokens (`20240001000037_AddPasswordResetsTokenHashIndex`), uses optimistic CAS password updates, preserves 2FA enrollment, enforces DB-backed per-account throttling across CGI/FastCGI workers, and localizes emails to the recipient's admin locale.
+  - **SSH-less Shared Hosting Emergency Recovery** (`<DataDir>/.recovery` + `/admin/recovery`): 30-minute single-use regular-file recovery code (min 24 chars, cross-process `.recovery.lock` attempt accounting, auto-deleted on apply or after 5 failed attempts) allowing account selection, password reset, lockout clearing, and 2FA disabling with consistent session revocation.
+  - **CLI Recovery & Admin Unlock**: Added `typedock -cli user <list|reset-password|unlock|disable-2fa>`, `POST /admin/users/{id}/unlock` (`users:manage` permission) with locked badges/buttons on `/admin/users` and `/admin/users/{id}/edit`, automatic unlock on password updates, bcrypt 72-byte validation without truncation, and `CleanupError` reporting for partial post-update cleanup failures.
+
 ## [0.7.0] - 2026-12-20
 
 ### Added
