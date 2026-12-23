@@ -17,6 +17,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/typedock/typedock/internal/core"
 )
@@ -1018,5 +1019,91 @@ func TestHybridKeyRotationAndUpdaterSecurityGuards(t *testing.T) {
 		Asset:          Asset{URL: srv.URL + "/bin"},
 	}, "", filepath.Join(t.TempDir(), "bin")); err == nil || !strings.Contains(err.Error(), "unverified") {
 		t.Fatalf("expected unverified update rejection, got: %v", err)
+	}
+}
+
+func TestEvaluateRecommendation48hDelay(t *testing.T) {
+	base := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	pub := base.Format(time.RFC3339)
+	wantRecAt := base.Add(DefaultRecommendDelay).Format(time.RFC3339)
+
+	cases := []struct {
+		name      string
+		avail     bool
+		published string
+		now       time.Time
+		wantRec   bool
+		wantRecAt string
+	}{
+		{"not available", false, pub, base.Add(72 * time.Hour), false, ""},
+		{"1 hour after publish", true, pub, base.Add(1 * time.Hour), false, wantRecAt},
+		{"just under 48h", true, pub, base.Add(48*time.Hour - time.Second), false, wantRecAt},
+		{"exactly 48h", true, pub, base.Add(48 * time.Hour), true, wantRecAt},
+		{"72 hours after publish", true, pub, base.Add(72 * time.Hour), true, wantRecAt},
+		{"future publish timestamp", true, pub, base.Add(-1 * time.Hour), false, wantRecAt},
+		{"missing publish timestamp", true, "", base, true, ""},
+		{"invalid publish timestamp", true, "not-a-timestamp", base, false, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			gotRec, gotRecAt := EvaluateRecommendation(tc.avail, tc.published, tc.now, DefaultRecommendDelay)
+			if gotRec != tc.wantRec || gotRecAt != tc.wantRecAt {
+				t.Fatalf("EvaluateRecommendation(%v, %q, %v) = (%v, %q), want (%v, %q)",
+					tc.avail, tc.published, tc.now, gotRec, gotRecAt, tc.wantRec, tc.wantRecAt)
+			}
+		})
+	}
+}
+
+func TestParseManifestAndRefreshRecommendation(t *testing.T) {
+	origVer := core.Version
+	core.Version = "0.7.1"
+	t.Cleanup(func() { core.Version = origVer })
+
+	pubTime := time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC)
+	now := pubTime.Add(12 * time.Hour)
+
+	ghPayload := `{
+		"tag_name": "v0.7.2",
+		"published_at": "` + pubTime.Format(time.RFC3339) + `",
+		"body": "Bug fixes",
+		"html_url": "https://github.com/typedock/typedock/releases/tag/v0.7.2",
+		"assets": [
+			{"name": "typedock_0.7.2_linux_amd64.tar.gz", "browser_download_url": "https://github.com/typedock/typedock/releases/download/v0.7.2/typedock_0.7.2_linux_amd64.tar.gz"}
+		]
+	}`
+
+	upd := NewUpdater(&core.Config{})
+	upd.Platform = "linux/amd64"
+	upd.Now = func() time.Time { return now }
+
+	res, err := upd.ParseManifest([]byte(ghPayload), DefaultManifestURL)
+	if err != nil {
+		t.Fatalf("ParseManifest: %v", err)
+	}
+	if !res.UpdateAvailable {
+		t.Fatal("expected UpdateAvailable=true")
+	}
+	if res.UpdateRecommended {
+		t.Fatal("expected UpdateRecommended=false before 48h")
+	}
+	wantRecAt := pubTime.Add(48 * time.Hour).Format(time.RFC3339)
+	if res.RecommendedAt != wantRecAt {
+		t.Fatalf("RecommendedAt = %q, want %q", res.RecommendedAt, wantRecAt)
+	}
+
+	// Re-evaluate after 48h elapsed: becomes recommended without refetching.
+	res.RefreshRecommendation(pubTime.Add(49*time.Hour), DefaultRecommendDelay)
+	if !res.UpdateAvailable || !res.UpdateRecommended {
+		t.Fatalf("expected UpdateAvailable=true and UpdateRecommended=true after 49h, got avail=%v rec=%v",
+			res.UpdateAvailable, res.UpdateRecommended)
+	}
+
+	// After upgrading core.Version to 0.7.2, cached entry no longer recommends.
+	core.Version = "0.7.2"
+	res.RefreshRecommendation(pubTime.Add(49*time.Hour), DefaultRecommendDelay)
+	if res.UpdateAvailable || res.UpdateRecommended {
+		t.Fatalf("expected no update after upgrading to 0.7.2, got avail=%v rec=%v",
+			res.UpdateAvailable, res.UpdateRecommended)
 	}
 }

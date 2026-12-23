@@ -666,5 +666,12 @@
   "auth.recovery_success": "Account recovery completed for {{email}} ({{actions}}). The .recovery file has been deleted and existing sessions were revoked.",
   "auth.recovery_cleanup_warning": "Account recovery applied for {{email}} ({{actions}}) and .recovery was deleted, but revoking existing sessions or invalidating pending tokens partially failed.",
   "auth.recovery_partial_error": "The .recovery file was consumed. Partially completed for {{email}} ({{actions}}), but another requested action failed. Upload a new .recovery file to retry.",
-  "auth.recovery_failed_consumed": "The .recovery file was consumed, but applying recovery failed. Upload a new .recovery file to retry."
+  "auth.recovery_failed_consumed": "The .recovery file was consumed, but applying recovery failed. Upload a new .recovery file to retry.",
+  "update.banner_title": "TypeDock {{version}} is available",
+  "update.banner_detail": "Running {{current}}. Review release notes and update from System & Updates.",
+  "update.banner_action": "Review Update",
+  "update.banner_dismiss": "Dismiss update notice",
+  "update.last_checked": "Last checked",
+  "update.delay_notice": "Released less than 48 hours ago. Automatic update recommendations begin after {{recommended_at}}, or you can install it manually now.",
+  "update.recommended_badge": "Update recommended"
 }

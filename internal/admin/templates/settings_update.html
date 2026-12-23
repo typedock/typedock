@@ -51,7 +51,20 @@
         <p>
             <strong>Latest Version:</strong> <code>{{ check_result.LatestVersion }}</code>
             (Current: <code>{{ check_result.CurrentVersion }}</code>, Platform: <code>{{ check_result.Platform }}</code>)
+            {% if check_result.UpdateAvailable and check_result.UpdateRecommended %}
+            <span class="badge" style="margin-left:6px;background:#dbeafe;color:#1e40af">{{ t('update.recommended_badge') }}</span>
+            {% endif %}
         </p>
+        {% if last_checked_at %}
+        <p class="mt-1 text-xs text-slate-500">
+            {{ t('update.last_checked') }}: <code>{{ format_time(last_checked_at) }}</code>
+        </p>
+        {% endif %}
+        {% if update_delay_notice %}
+        <div class="mt-3 p-3 rounded bg-amber-50 border border-amber-200 text-amber-900 text-xs">
+            {{ update_delay_notice }}
+        </div>
+        {% endif %}
         {% if check_result.Asset.Filename %}
         <p class="mt-1 text-xs text-slate-500">
             Artifact: <code>{{ check_result.Asset.Filename }}</code>

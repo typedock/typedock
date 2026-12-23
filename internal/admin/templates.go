@@ -134,6 +134,12 @@ func (h *Handler) renderStatus(w http.ResponseWriter, r *http.Request, status in
 		initial = strings.ToUpper(string([]rune(user.Name)[0:1]))
 	}
 	flashSuccess, flashError := popFlash(w, r)
+	hideSidebar, _ := data["hide_sidebar"].(bool)
+	canManageUpdates := !hideSidebar && user != nil && auth.Can(user, "settings:manage") && (!user.TwoFactorEnabled || auth.TwoFactorVerified(r.Context()))
+	updateCheckOnLogin := false
+	if canManageUpdates {
+		updateCheckOnLogin = popUpdateCheckPendingCookie(w, r)
+	}
 
 	var pluginAdminMenu any
 	if h.Plugins != nil {
@@ -177,6 +183,9 @@ func (h *Handler) renderStatus(w http.ResponseWriter, r *http.Request, status in
 		"active_nav":              activeNav,
 		"flash_success":           flashSuccess,
 		"flash_error":             flashError,
+		"can_manage_updates":      canManageUpdates,
+		"update_check_on_login":   updateCheckOnLogin,
+		"current_version":         core.Version,
 		"plugin_admin_menu":       pluginAdminMenu,
 		"url": func(p string) string {
 			return core.URL(r.Context(), p)

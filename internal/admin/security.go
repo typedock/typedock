@@ -99,6 +99,9 @@ func (h *Handler) handleLogin2FAPost(w http.ResponseWriter, r *http.Request) {
 			slog.Warn("failed to mark session 2FA verified", "user_id", u.ID, "err", markErr)
 		}
 	}
+	if auth.Can(u, "settings:manage") {
+		setUpdateCheckPendingCookie(w, r)
+	}
 	http.Redirect(w, r, core.URL(r.Context(), "/admin/dashboard"), http.StatusFound)
 }
 

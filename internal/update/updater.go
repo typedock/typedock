@@ -32,6 +32,10 @@ import (
 // When no custom manifest URL is configured, CheckLatest uses this endpoint automatically.
 const DefaultManifestURL = "https://api.github.com/repos/typedock/typedock/releases/latest"
 
+// DefaultRecommendDelay is the wait period after a release is published before
+// automatic update checks recommend upgrading to it.
+const DefaultRecommendDelay = 48 * time.Hour
+
 const (
 	maxManifestBytes     = 2 << 20   // 2 MiB
 	maxChecksumBytes     = 1 << 20   // 1 MiB
@@ -95,15 +99,56 @@ type githubAsset struct {
 
 // CheckResult reports current vs latest available release metadata.
 type CheckResult struct {
-	CurrentVersion  string `json:"current_version"`
-	LatestVersion   string `json:"latest_version"`
-	UpdateAvailable bool   `json:"update_available"`
-	PublishedAt     string `json:"published_at,omitempty"`
-	Notes           string `json:"notes,omitempty"`
-	ReleaseURL      string `json:"release_url,omitempty"`
-	Source          string `json:"source,omitempty"`
-	Platform        string `json:"platform"`
-	Asset           Asset  `json:"asset"`
+	CurrentVersion    string `json:"current_version"`
+	LatestVersion     string `json:"latest_version"`
+	UpdateAvailable   bool   `json:"update_available"`
+	UpdateRecommended bool   `json:"update_recommended"`
+	RecommendedAt     string `json:"recommended_at,omitempty"`
+	PublishedAt       string `json:"published_at,omitempty"`
+	Notes             string `json:"notes,omitempty"`
+	ReleaseURL        string `json:"release_url,omitempty"`
+	Source            string `json:"source,omitempty"`
+	Platform          string `json:"platform"`
+	Asset             Asset  `json:"asset"`
+}
+
+// RefreshRecommendation re-evaluates UpdateAvailable against core.Version and
+// UpdateRecommended / RecommendedAt against now and delay.
+func (r *CheckResult) RefreshRecommendation(now time.Time, delay time.Duration) {
+	if r == nil {
+		return
+	}
+	r.CurrentVersion = core.Version
+	r.UpdateAvailable = isNewerVersion(core.Version, r.LatestVersion)
+	r.UpdateRecommended, r.RecommendedAt = EvaluateRecommendation(r.UpdateAvailable, r.PublishedAt, now, delay)
+}
+
+// EvaluateRecommendation reports whether an available release has aged past delay
+// since publishedAt, along with the RFC3339 timestamp when recommendation starts.
+func EvaluateRecommendation(updateAvailable bool, publishedAt string, now time.Time, delay time.Duration) (bool, string) {
+	if !updateAvailable {
+		return false, ""
+	}
+	if delay <= 0 {
+		return true, ""
+	}
+	raw := strings.TrimSpace(publishedAt)
+	if raw == "" {
+		return true, ""
+	}
+	pubTime, err := time.Parse(time.RFC3339Nano, raw)
+	if err != nil {
+		pubTime, err = core.ParseTime(raw)
+		if err != nil {
+			return false, ""
+		}
+	}
+	recAt := pubTime.UTC().Add(delay)
+	recAtStr := recAt.Format(time.RFC3339)
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	return !now.UTC().Before(recAt), recAtStr
 }
 
 // ApplyResult summarizes a completed binary self-update.
@@ -138,10 +183,12 @@ type extractedArchive struct {
 type Updater struct {
 	Config                 *core.Config
 	HTTPClient             *http.Client
-	Platform               string // defaults to runtime.GOOS + "/" + runtime.GOARCH
-	AllowInsecureHTTP      bool   // tests only; production enforces HTTPS-only downloads
-	AllowDowngrade         bool   // tests only; production refuses same/older versions
-	DisableEmbeddedKeyring bool   // tests only; simulates a build without release_keyring.json
+	Platform               string           // defaults to runtime.GOOS + "/" + runtime.GOARCH
+	Now                    func() time.Time // defaults to time.Now
+	RecommendDelay         time.Duration    // defaults to DefaultRecommendDelay (48h)
+	AllowInsecureHTTP      bool             // tests only; production enforces HTTPS-only downloads
+	AllowDowngrade         bool             // tests only; production refuses same/older versions
+	DisableEmbeddedKeyring bool             // tests only; simulates a build without release_keyring.json
 }
 
 func NewUpdater(cfg *core.Config) *Updater {
@@ -166,6 +213,33 @@ func (u *Updater) platformKey() string {
 	return runtime.GOOS + "/" + runtime.GOARCH
 }
 
+func (u *Updater) now() time.Time {
+	if u != nil && u.Now != nil {
+		return u.Now()
+	}
+	return time.Now().UTC()
+}
+
+func (u *Updater) recommendDelay() time.Duration {
+	if u != nil && u.RecommendDelay > 0 {
+		return u.RecommendDelay
+	}
+	return DefaultRecommendDelay
+}
+
+// ValidateManifestURL validates that rawURL is a valid HTTPS URL (or HTTP when allowInsecureHTTP is true).
+func ValidateManifestURL(rawURL string, allowInsecureHTTP bool) (string, error) {
+	parsed, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return "", fmt.Errorf("invalid update URL: %w", err)
+	}
+	scheme := strings.ToLower(parsed.Scheme)
+	if scheme != "https" && !(allowInsecureHTTP && scheme == "http") {
+		return "", fmt.Errorf("update URL must use https:// (got %q)", parsed.Scheme)
+	}
+	return parsed.String(), nil
+}
+
 // ResolveManifestURL returns the effective update source URL, falling back to DefaultManifestURL.
 func (u *Updater) ResolveManifestURL(manifestURL string) string {
 	manifestURL = strings.TrimSpace(manifestURL)
@@ -188,12 +262,23 @@ func (u *Updater) CheckLatest(ctx context.Context, manifestURL string) (*CheckRe
 		return nil, fmt.Errorf("fetch update manifest: %w", err)
 	}
 
+	return u.ParseManifest(raw, resolvedURL)
+}
+
+// ParseManifest parses raw GitHub Releases API JSON or custom manifest.json bytes
+// into a CheckResult with 48-hour recommendation delay evaluated.
+func (u *Updater) ParseManifest(raw []byte, sourceURL string) (*CheckResult, error) {
 	plat := u.platformKey()
 
 	// Detect GitHub Releases API response (contains "tag_name").
 	var gh githubRelease
 	if err := json.Unmarshal(raw, &gh); err == nil && strings.TrimSpace(gh.TagName) != "" {
-		return u.parseGitHubRelease(&gh, plat, resolvedURL)
+		res, err := u.parseGitHubRelease(&gh, plat, sourceURL)
+		if err != nil {
+			return nil, err
+		}
+		res.RefreshRecommendation(u.now(), u.recommendDelay())
+		return res, nil
 	}
 
 	// Fall back to custom TypeDock manifest.json format.
@@ -226,17 +311,19 @@ func (u *Updater) CheckLatest(ctx context.Context, manifestURL string) (*CheckRe
 		asset.Filename = filenameFromURL(asset.URL)
 	}
 
-	return &CheckResult{
+	res := &CheckResult{
 		CurrentVersion:  core.Version,
 		LatestVersion:   m.Version,
 		UpdateAvailable: isNewerVersion(core.Version, m.Version),
 		PublishedAt:     m.PublishedAt,
 		Notes:           m.Notes,
 		ReleaseURL:      core.SanitizeSafeURL(m.ReleaseURL, false),
-		Source:          resolvedURL,
+		Source:          sourceURL,
 		Platform:        plat,
 		Asset:           asset,
-	}, nil
+	}
+	res.RefreshRecommendation(u.now(), u.recommendDelay())
+	return res, nil
 }
 
 func (u *Updater) parseGitHubRelease(gh *githubRelease, plat, sourceURL string) (*CheckResult, error) {

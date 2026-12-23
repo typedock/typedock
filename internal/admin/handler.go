@@ -34,32 +34,36 @@ import (
 
 // Handler serves all /admin/* web pages and /admin/api/* endpoints.
 type Handler struct {
-	Config            *core.Config
-	DB                *db.DB
-	Auth              *auth.Service
-	Site              *content.SiteService
-	Posts             *content.PostService
-	Categories        *content.CategoryService
-	Tags              *content.TagService
-	Menus             *content.MenuService
-	Media             *media.Service
-	ThemeLoader       *theme.Loader
-	ThemeSettings     *theme.SettingsService
-	Components        *component.Registry
-	Slots             *component.SlotService
-	Plugins           *plugin.Manager
-	Reader            *reader.Service
-	External          *external.Service
-	Embeds            *embed.Service
-	EmbedLoader       *embed.Loader
-	HTTPFetcher       *cache.HTTPFetcher
-	Queue             *queue.Queue
-	Mail              *mail.Service
-	OnConfigReload    func() (*auth.Service, error)
-	tpl               *templateEngine
-	locales           *adminCatalog
-	authLimiter       *core.RateLimiter
-	resetEmailLimiter *core.RateLimiter
+	Config                  *core.Config
+	DB                      *db.DB
+	Auth                    *auth.Service
+	Site                    *content.SiteService
+	Posts                   *content.PostService
+	Categories              *content.CategoryService
+	Tags                    *content.TagService
+	Menus                   *content.MenuService
+	Media                   *media.Service
+	ThemeLoader             *theme.Loader
+	ThemeSettings           *theme.SettingsService
+	Components              *component.Registry
+	Slots                   *component.SlotService
+	Plugins                 *plugin.Manager
+	Reader                  *reader.Service
+	External                *external.Service
+	Embeds                  *embed.Service
+	EmbedLoader             *embed.Loader
+	HTTPFetcher             *cache.HTTPFetcher
+	Queue                   *queue.Queue
+	Mail                    *mail.Service
+	OnConfigReload          func() (*auth.Service, error)
+	tpl                     *templateEngine
+	locales                 *adminCatalog
+	authLimiter             *core.RateLimiter
+	resetEmailLimiter       *core.RateLimiter
+	fallbackUpdateFetcher   *cache.HTTPFetcher
+	updateNowFunc           func() time.Time
+	updateRecommendDelay    time.Duration
+	updateAllowInsecureHTTP bool
 }
 
 var authLimiterInitMu sync.Mutex
@@ -287,6 +291,9 @@ func (h *Handler) handleLoginPost(w http.ResponseWriter, r *http.Request) {
 	if _, err := h.Auth.CreateSession(w, r, user.ID); err != nil {
 		h.render(w, r, "login.html", "", map[string]any{"error": "Failed to create session", "email_reset_enabled": emailResetEnabled})
 		return
+	}
+	if auth.Can(user, "settings:manage") {
+		setUpdateCheckPendingCookie(w, r)
 	}
 	http.Redirect(w, r, core.URL(r.Context(), "/admin/dashboard"), http.StatusFound)
 }
