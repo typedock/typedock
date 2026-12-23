@@ -34,31 +34,32 @@ import (
 
 // Handler serves all /admin/* web pages and /admin/api/* endpoints.
 type Handler struct {
-	Config         *core.Config
-	DB             *db.DB
-	Auth           *auth.Service
-	Site           *content.SiteService
-	Posts          *content.PostService
-	Categories     *content.CategoryService
-	Tags           *content.TagService
-	Menus          *content.MenuService
-	Media          *media.Service
-	ThemeLoader    *theme.Loader
-	ThemeSettings  *theme.SettingsService
-	Components     *component.Registry
-	Slots          *component.SlotService
-	Plugins        *plugin.Manager
-	Reader         *reader.Service
-	External       *external.Service
-	Embeds         *embed.Service
-	EmbedLoader    *embed.Loader
-	HTTPFetcher    *cache.HTTPFetcher
-	Queue          *queue.Queue
-	Mail           *mail.Service
-	OnConfigReload func() (*auth.Service, error)
-	tpl            *templateEngine
-	locales        *adminCatalog
-	authLimiter    *core.RateLimiter
+	Config            *core.Config
+	DB                *db.DB
+	Auth              *auth.Service
+	Site              *content.SiteService
+	Posts             *content.PostService
+	Categories        *content.CategoryService
+	Tags              *content.TagService
+	Menus             *content.MenuService
+	Media             *media.Service
+	ThemeLoader       *theme.Loader
+	ThemeSettings     *theme.SettingsService
+	Components        *component.Registry
+	Slots             *component.SlotService
+	Plugins           *plugin.Manager
+	Reader            *reader.Service
+	External          *external.Service
+	Embeds            *embed.Service
+	EmbedLoader       *embed.Loader
+	HTTPFetcher       *cache.HTTPFetcher
+	Queue             *queue.Queue
+	Mail              *mail.Service
+	OnConfigReload    func() (*auth.Service, error)
+	tpl               *templateEngine
+	locales           *adminCatalog
+	authLimiter       *core.RateLimiter
+	resetEmailLimiter *core.RateLimiter
 }
 
 var authLimiterInitMu sync.Mutex
@@ -108,6 +109,7 @@ func NewHandler(h Handler) (*Handler, error) {
 		h.locales.dir = filepath.Join(h.Config.DataDir, "locales", "core")
 	}
 	h.authLimiter = core.NewStrictRateLimiter(20, time.Minute, 10000)
+	h.resetEmailLimiter = core.NewStrictRateLimiter(3, 10*time.Minute, 10000)
 	return &h, nil
 }
 
@@ -132,6 +134,7 @@ func (h *Handler) Register(mux *http.ServeMux) {
 	mux.Handle("GET /admin/login", wrap(http.HandlerFunc(h.handleLoginGet)))
 	mux.Handle("POST /admin/login", wrap(http.HandlerFunc(h.handleLoginPost)))
 	mux.Handle("POST /admin/logout", wrap(http.HandlerFunc(h.handleLogout)))
+	h.registerRecoveryRoutes(mux, wrap)
 	mux.Handle("GET /admin", authed(func(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, core.URL(r.Context(), "/admin/dashboard"), http.StatusFound)
 	}))
@@ -181,6 +184,7 @@ func (h *Handler) Register(mux *http.ServeMux) {
 	mux.Handle("POST /admin/users", requirePerm("users:manage", h.handleUserCreate))
 	mux.Handle("GET /admin/users/{id}/edit", requirePerm("users:manage", h.handleUserEdit))
 	mux.Handle("POST /admin/users/{id}", requirePerm("users:manage", h.handleUserUpdate))
+	mux.Handle("POST /admin/users/{id}/unlock", requirePerm("users:manage", h.handleUserUnlock))
 	mux.Handle("POST /admin/users/{id}/delete", requirePerm("users:manage", h.handleUserDelete))
 
 	// Themes, Theme Settings & Slots
@@ -246,16 +250,19 @@ func (h *Handler) handleLoginGet(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, core.URL(r.Context(), "/admin/dashboard"), http.StatusFound)
 		return
 	}
-	h.render(w, r, "login.html", "", nil)
+	h.render(w, r, "login.html", "", map[string]any{
+		"email_reset_enabled": h.isEmailPasswordResetAvailable(),
+	})
 }
 
 func (h *Handler) handleLoginPost(w http.ResponseWriter, r *http.Request) {
 	email := strings.TrimSpace(r.FormValue("email"))
+	emailResetEnabled := h.isEmailPasswordResetAvailable()
 	if !h.allowAuthRate(r, "login") {
-		w.WriteHeader(http.StatusTooManyRequests)
-		h.render(w, r, "login.html", "", map[string]any{
-			"error": "Too many login attempts. Please wait a moment and try again.",
-			"email": email,
+		h.renderStatus(w, r, http.StatusTooManyRequests, "login.html", "", map[string]any{
+			"error":               "Too many login attempts. Please wait a moment and try again.",
+			"email":               email,
+			"email_reset_enabled": emailResetEnabled,
 		})
 		return
 	}
@@ -263,21 +270,22 @@ func (h *Handler) handleLoginPost(w http.ResponseWriter, r *http.Request) {
 	user, err := h.Auth.Authenticate(email, pass)
 	if err != nil {
 		h.render(w, r, "login.html", "", map[string]any{
-			"error": err.Error(),
-			"email": email,
+			"error":               err.Error(),
+			"email":               email,
+			"email_reset_enabled": emailResetEnabled,
 		})
 		return
 	}
 	if user.TwoFactorEnabled {
 		if _, err := h.Auth.CreateSessionWith2FA(w, r, user.ID, false); err != nil {
-			h.render(w, r, "login.html", "", map[string]any{"error": "Failed to create session"})
+			h.render(w, r, "login.html", "", map[string]any{"error": "Failed to create session", "email_reset_enabled": emailResetEnabled})
 			return
 		}
 		http.Redirect(w, r, core.URL(r.Context(), "/admin/login/2fa"), http.StatusFound)
 		return
 	}
 	if _, err := h.Auth.CreateSession(w, r, user.ID); err != nil {
-		h.render(w, r, "login.html", "", map[string]any{"error": "Failed to create session"})
+		h.render(w, r, "login.html", "", map[string]any{"error": "Failed to create session", "email_reset_enabled": emailResetEnabled})
 		return
 	}
 	http.Redirect(w, r, core.URL(r.Context(), "/admin/dashboard"), http.StatusFound)
@@ -1408,9 +1416,21 @@ func (h *Handler) handleMenuDelete(w http.ResponseWriter, r *http.Request) {
 
 // --- Users ---
 
+type adminUserRow struct {
+	*auth.User
+	IsLocked bool
+}
+
 func (h *Handler) handleUsersIndex(w http.ResponseWriter, r *http.Request) {
 	users, _ := h.Auth.ListUsers()
-	data := map[string]any{"users": users}
+	rows := make([]adminUserRow, 0, len(users))
+	for _, u := range users {
+		rows = append(rows, adminUserRow{
+			User:     u,
+			IsLocked: auth.IsUserLocked(u),
+		})
+	}
+	data := map[string]any{"users": rows}
 	if cur := auth.CurrentUser(r.Context()); cur != nil {
 		for k, v := range h.buildTOTPViewData(cur) {
 			data[k] = v
@@ -1435,7 +1455,33 @@ func (h *Handler) handleUserEdit(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	h.render(w, r, "users_edit.html", "users", map[string]any{"user": u})
+	h.render(w, r, "users_edit.html", "users", map[string]any{
+		"user":        u,
+		"user_locked": auth.IsUserLocked(u),
+	})
+}
+
+func (h *Handler) handleUserUnlock(w http.ResponseWriter, r *http.Request) {
+	tr := h.reqTranslator(r)
+	id := r.PathValue("id")
+	redirect := "/admin/users"
+	if strings.TrimSpace(r.FormValue("redirect")) == "/admin/users/"+id+"/edit" {
+		redirect = "/admin/users/" + id + "/edit"
+	}
+	u, err := h.Auth.GetUserByID(id)
+	if err != nil || u == nil {
+		setFlash(w, r, "error", tr.Text("users.not_found", nil))
+		http.Redirect(w, r, core.URL(r.Context(), "/admin/users"), http.StatusFound)
+		return
+	}
+	if err := h.Auth.ClearLoginAttempts(u.ID); err != nil {
+		slog.Error("admin unlock user failed", "target_user_id", u.ID, "err", err)
+		setFlash(w, r, "error", tr.Text("users.unlock_failed", nil))
+	} else {
+		slog.Info("admin unlocked user account", "target_user_id", u.ID)
+		setFlash(w, r, "success", tr.Text("users.unlocked_success", map[string]any{"email": u.Email}))
+	}
+	http.Redirect(w, r, core.URL(r.Context(), redirect), http.StatusFound)
 }
 
 func (h *Handler) handleUserUpdate(w http.ResponseWriter, r *http.Request) {

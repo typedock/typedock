@@ -20,5 +20,10 @@
         </div>
         <button type="submit" class="btn btn-primary" style="width:100%;justify-content:center">Sign in</button>
     </form>
+    {% if email_reset_enabled %}
+    <div style="text-align:center;margin-top:1rem;font-size:.875rem">
+        <a href="{{ url('/admin/forgot-password') }}" style="color:#64748b;text-decoration:underline">{{ t('auth.forgot_link') }}</a>
+    </div>
+    {% endif %}
 </div>
 {% endblock %}

@@ -178,7 +178,7 @@ func main() {
 		forceCGI  = fs.Bool("cgi", false, "Force CGI mode")
 		rootDir   = fs.String("root", "", "Application root directory (defaults to executable or working dir)")
 		dataDir   = fs.String("data", "", "Override storage/data directory")
-		_         = fs.String("cli", "", "Run CLI command: migrate, seed, apikey, apply, export-state, search, doctor, check, theme, plugin, queue-work, check-update, update, rollback, version")
+		_         = fs.String("cli", "", "Run CLI command: migrate, seed, user, apikey, apply, export-state, search, doctor, check, theme, plugin, backup, queue-work, check-update, update, rollback, version")
 	)
 	if err := fs.Parse(globalArgs); err != nil {
 		os.Exit(1)
@@ -564,6 +564,13 @@ func runCLI(cmd string, args []string, cfg *core.Config, database *db.DB) error 
 			fmt.Println("Seeded site options & demo content (admin user already exists)")
 		}
 		return nil
+	case "user":
+		if _, err := database.Migrate(); err != nil {
+			return err
+		}
+		authSvc := auth.NewService(database, cfg.SessionSecret)
+		authSvc.SetEncryptionKey(cfg.AppKey)
+		return cli.RunUser(args, authSvc, os.Stdin, os.Stdout, os.Stderr)
 	case "apikey":
 		if _, err := database.Migrate(); err != nil {
 			return err
@@ -636,7 +643,12 @@ func runCLI(cmd string, args []string, cfg *core.Config, database *db.DB) error 
 		if err != nil {
 			return err
 		}
-		_ = authSvc.PruneExpiredSessions()
+		if err := authSvc.PruneExpiredSessions(); err != nil {
+			slog.Warn("prune expired sessions failed", "err", err)
+		}
+		if err := authSvc.PruneExpiredPasswordResetTokens(); err != nil {
+			slog.Warn("prune expired password reset tokens failed", "err", err)
+		}
 		fmt.Printf("Queue work complete: published_scheduled=%d processed=%d succeeded=%d failed=%d external_refreshed=%d external_refresh_failed=%d\n",
 			res.PublishedScheduled, res.Processed, res.Succeeded, res.Failed, res.ExternalRefreshed, res.ExternalRefreshFailed)
 		return nil
@@ -683,7 +695,7 @@ func runCLI(cmd string, args []string, cfg *core.Config, database *db.DB) error 
 		fmt.Println("Rolled back binary and admin assets from previous backup")
 		return nil
 	default:
-		return fmt.Errorf("unknown cli command: %q (supported: migrate, seed, apikey, apply, export-state, search, doctor, check, theme, plugin, queue-work, check-update, update, rollback, version)", cmd)
+		return fmt.Errorf("unknown cli command: %q (supported: migrate, seed, user, apikey, apply, export-state, search, doctor, check, theme, plugin, backup, queue-work, check-update, update, rollback, version)", cmd)
 	}
 }
 

@@ -1,0 +1,68 @@
+{% extends "base.html" %}
+{% block title %}{{ t('auth.recovery_title') }}{% endblock %}
+{% block content %}
+<div class="login-box" style="max-width:460px;margin:6vh auto;padding:2rem;background:#fff;border-radius:12px;box-shadow:0 4px 24px rgba(0,0,0,.08)">
+    <div style="text-align:center;margin-bottom:1.5rem">
+        <img src="{{ asset('/admin/assets/img/typedock_logo.svg') }}" alt="TypeDock" style="height:36px;margin:0 auto 0.75rem">
+        <h1 style="font-size:1.25rem;font-weight:700">{{ t('auth.recovery_title') }}</h1>
+        <p style="color:#64748b;font-size:.875rem;margin-top:.25rem">{{ t('auth.recovery_desc') }}</p>
+    </div>
+
+    {% if error %}<div class="alert alert-error mb-4">{{ error }}</div>{% endif %}
+
+    {% if step == 'exhausted' %}
+        {% if exhausted_deleted %}
+        <div class="alert alert-error mb-4">{{ t('auth.recovery_exhausted') }}</div>
+        {% endif %}
+        <a href="{{ url('/admin/login') }}" class="btn btn-secondary" style="width:100%;justify-content:center">{{ t('auth.back_to_login') }}</a>
+    {% elif step == 'apply' %}
+        <form method="post" action="{{ url('/admin/recovery/apply') }}">
+            <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
+            <input type="hidden" name="recovery_grant" value="{{ recovery_grant }}">
+            <div class="form-group">
+                <label for="user_id">{{ t('auth.recovery_select_user') }}</label>
+                <select id="user_id" name="user_id" required>
+                    {% for u in users %}
+                    <option value="{{ u.ID }}" {% if selected_user_id == u.ID %}selected{% endif %}>
+                        {{ u.Email }} ({{ u.Role }}{% if u.Locked %} · {{ t('users.locked_badge') }}{% endif %}{% if u.TwoFactorEnabled %} · 2FA{% endif %})
+                    </option>
+                    {% endfor %}
+                </select>
+            </div>
+            <div class="form-group">
+                <label for="password">{{ t('auth.recovery_new_password') }}</label>
+                <input type="password" id="password" name="password" minlength="8" autocomplete="new-password">
+            </div>
+            <div class="form-group">
+                <label for="password_confirm">{{ t('auth.confirm_password') }}</label>
+                <input type="password" id="password_confirm" name="password_confirm" minlength="8" autocomplete="new-password">
+            </div>
+            <div class="form-group" style="display:flex;flex-direction:column;gap:.5rem;margin:1rem 0">
+                <label style="display:flex;align-items:center;gap:.5rem;font-weight:500;cursor:pointer">
+                    <input type="checkbox" name="unlock" value="1" {% if unlock_checked %}checked{% endif %} style="width:auto">
+                    <span>{{ t('auth.recovery_unlock') }}</span>
+                </label>
+                <label style="display:flex;align-items:center;gap:.5rem;font-weight:500;cursor:pointer">
+                    <input type="checkbox" name="disable_2fa" value="1" {% if disable_2fa_checked %}checked{% endif %} style="width:auto">
+                    <span>{{ t('auth.recovery_disable_2fa') }}</span>
+                </label>
+            </div>
+            <p style="font-size:.75rem;color:#64748b;margin-bottom:1rem">{{ t('auth.recovery_auto_delete_note') }}</p>
+            <button type="submit" class="btn btn-primary" style="width:100%;justify-content:center">{{ t('auth.recovery_apply_btn') }}</button>
+        </form>
+    {% else %}
+        <form method="post" action="{{ url('/admin/recovery') }}">
+            <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
+            <div class="form-group">
+                <label for="code">{{ t('auth.recovery_code_label') }}</label>
+                <input type="password" id="code" name="code" autocomplete="off" required autofocus>
+                <small style="color:#64748b;display:block;margin-top:.25rem">{{ t('auth.recovery_code_hint') }}</small>
+            </div>
+            <button type="submit" class="btn btn-primary" style="width:100%;justify-content:center">{{ t('auth.recovery_verify_btn') }}</button>
+        </form>
+        <div style="text-align:center;margin-top:1rem;font-size:.875rem">
+            <a href="{{ url('/admin/login') }}" style="color:#64748b;text-decoration:underline">{{ t('auth.back_to_login') }}</a>
+        </div>
+    {% endif %}
+</div>
+{% endblock %}

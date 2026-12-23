@@ -40,6 +40,7 @@
                     <td>
                         <strong>{{ u.Name }}</strong>
                         {% if u.ID == current_user.ID %}<span class="badge" style="background:#e0f2fe;color:#0369a1;margin-left:4px">{{ t('users.you') }}</span>{% endif %}
+                        {% if u.IsLocked %}<span class="badge" style="background:#fee2e2;color:#b91c1c;margin-left:4px">{{ t('users.locked_badge') }}</span>{% endif %}
                         {% if u.Slug %} <small style="color:#64748b">(@{{ u.Slug }})</small>{% endif %}
                     </td>
                     <td>{{ u.Email }}</td>
@@ -52,6 +53,12 @@
                         {% endif %}
                     </td>
                     <td style="text-align:right;white-space:nowrap">
+                        {% if u.IsLocked %}
+                        <form method="post" action="{{ url('/admin/users/' + u.ID + '/unlock') }}" style="display:inline">
+                            <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
+                            <button type="submit" class="btn btn-secondary btn-sm">{{ t('users.unlock') }}</button>
+                        </form>
+                        {% endif %}
                         <a href="{{ url('/admin/users/' + u.ID + '/edit') }}" class="btn btn-secondary btn-sm">{{ t('users.edit') }}</a>
                         {% if u.ID != current_user.ID %}
                         <form method="post" action="{{ url('/admin/users/' + u.ID + '/delete') }}" style="display:inline" onsubmit="return confirm('{{ t('users.confirm_del') }}')">
