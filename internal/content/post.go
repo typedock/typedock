@@ -847,7 +847,10 @@ func (s *PostService) finishPostSave(id, postType string, in PostInput) (*Post, 
 	return p, nil
 }
 
-// Autosave updates title, body, and excerpt for the given post and records a revision.
+// ErrAutosaveRequiresDraft is returned when autosave is attempted on a non-draft post.
+var ErrAutosaveRequiresDraft = errors.New("autosave is only allowed for draft posts")
+
+// Autosave updates title, body, and excerpt for the given draft post and records a revision.
 func (s *PostService) Autosave(id, title, body, excerpt, authorID string) error {
 	return s.AutosaveContext(context.Background(), id, title, body, excerpt, authorID)
 }
@@ -859,6 +862,9 @@ func (s *PostService) AutosaveContext(ctx context.Context, id, title, body, exce
 	}
 	if existing == nil {
 		return errors.New("post not found")
+	}
+	if existing.Status != "draft" {
+		return ErrAutosaveRequiresDraft
 	}
 	preparedBody, hasGate, err := PrepareBodyForSave(body, existing.Body)
 	if err != nil {
@@ -877,7 +883,6 @@ func (s *PostService) AutosaveContext(ctx context.Context, id, title, body, exce
 	}
 	revisionErr := s.createRevision(id, title, preparedBody, "", authorID)
 	s.notifyChange()
-	s.emitPostChange(ctx, existing, existing.Status, now)
 	if revisionErr != nil {
 		return &PartialPostSaveError{PostID: id, Err: fmt.Errorf("save revision: %w", revisionErr)}
 	}

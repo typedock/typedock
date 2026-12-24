@@ -71,7 +71,7 @@ func TestAdminPostSaveAutosaveAndRevisionRestoreRespectConfiguredEmbedHosts(t *t
 	form := url.Values{
 		"title":  {"Docswell Post"},
 		"body":   {embedBody},
-		"status": {"published"},
+		"status": {"draft"},
 	}
 	req := httptest.NewRequest(http.MethodPost, "/admin/posts", strings.NewReader(form.Encode()))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
@@ -158,4 +158,44 @@ func TestAdminPostSaveAutosaveAndRevisionRestoreRespectConfiguredEmbedHosts(t *t
 		t.Fatalf("GetByID after restore: %v", err)
 	}
 	checkEmbed("revision restore", restored.Body)
+}
+
+func TestAdminAutosaveRejectsNonDraftPosts(t *testing.T) {
+	h, user, _ := setupTagPickerAdminHandler(t)
+	origBody := `{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"published body"}]}]}`
+	p, err := h.Posts.Create(content.PostInput{
+		Title:    "Live Post",
+		Body:     origBody,
+		Status:   "published",
+		AuthorID: user.ID,
+	})
+	if err != nil {
+		t.Fatalf("create post: %v", err)
+	}
+
+	payload, err := json.Marshal(map[string]any{
+		"title":   "Work in progress",
+		"body":    `{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"unfinished"}]}]}`,
+		"excerpt": "unfinished excerpt",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/admin/api/posts/"+p.ID+"/autosave", strings.NewReader(string(payload)))
+	req.Header.Set("Content-Type", "application/json")
+	req.SetPathValue("id", p.ID)
+	req = req.WithContext(auth.WithUser(req.Context(), user))
+	rec := httptest.NewRecorder()
+	h.handleAPIAutosave(rec, req)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("status = %d, want %d; body=%s", rec.Code, http.StatusConflict, rec.Body.String())
+	}
+
+	got, err := h.Posts.GetByID(p.ID)
+	if err != nil || got == nil {
+		t.Fatalf("GetByID: %v, %v", got, err)
+	}
+	if got.Title != "Live Post" || got.Body != origBody {
+		t.Fatalf("published post was modified by autosave: title=%q body=%q", got.Title, got.Body)
+	}
 }

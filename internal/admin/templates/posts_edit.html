@@ -431,8 +431,10 @@
   });
 
   const statusEl = document.getElementById('autosave-status');
+  const postStatus = '{{ post.Status }}';
   let timer = null;
   function scheduleAutosave() {
+    if (postStatus !== 'draft') return;
     clearTimeout(timer);
     timer = setTimeout(async () => {
       try {
@@ -451,7 +453,9 @@
       } catch (_) {}
     }, 30000);
   }
-  document.getElementById('post-form')?.addEventListener('input', scheduleAutosave);
+  if (postStatus === 'draft') {
+    document.getElementById('post-form')?.addEventListener('input', scheduleAutosave);
+  }
 })();
 </script>
 {% endif %}
