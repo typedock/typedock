@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/typedock/typedock/internal/auth"
 	"github.com/typedock/typedock/internal/content"
 	"github.com/typedock/typedock/internal/core"
 	"github.com/typedock/typedock/internal/embed"
@@ -18,10 +19,10 @@ func (h *Handler) registerEmbedRoutes(
 	requirePerm func(string, http.HandlerFunc) http.Handler,
 ) {
 	mux.Handle("GET /admin/embeds", requirePerm("embeds:manage", h.handleEmbedsIndex))
-	mux.Handle("POST /admin/embeds/templates/upload", requirePerm("embeds:manage", h.handleEmbedTemplateUpload))
-	mux.Handle("POST /admin/embeds/templates/{slug}/replace", requirePerm("embeds:manage", h.handleEmbedTemplateReplace))
-	mux.Handle("POST /admin/embeds/templates/{slug}/rollback", requirePerm("embeds:manage", h.handleEmbedTemplateRollback))
-	mux.Handle("POST /admin/embeds/templates/{slug}/restore-bundled", requirePerm("embeds:manage", h.handleEmbedTemplateRestoreBundled))
+	mux.Handle("POST /admin/embeds/templates/upload", requirePerm("settings:manage", h.handleEmbedTemplateUpload))
+	mux.Handle("POST /admin/embeds/templates/{slug}/replace", requirePerm("settings:manage", h.handleEmbedTemplateReplace))
+	mux.Handle("POST /admin/embeds/templates/{slug}/rollback", requirePerm("settings:manage", h.handleEmbedTemplateRollback))
+	mux.Handle("POST /admin/embeds/templates/{slug}/restore-bundled", requirePerm("settings:manage", h.handleEmbedTemplateRestoreBundled))
 	mux.Handle("GET /admin/embeds/new", requirePerm("embeds:manage", h.handleEmbedNew))
 	mux.Handle("POST /admin/embeds", requirePerm("embeds:manage", h.handleEmbedCreate))
 	mux.Handle("POST /admin/embeds/clear-cache", requirePerm("embeds:manage", h.handleEmbedsClearAllCache))
@@ -110,9 +111,12 @@ func (h *Handler) handleEmbedsIndex(w http.ResponseWriter, r *http.Request) {
 	}
 
 	stateless := h.isStateless()
-	canUploadTemplates := stateless
-	if !stateless && h.Config != nil {
-		canUploadTemplates = core.CheckDirWritable(h.Config.EmbedsDir)
+	canUploadTemplates := false
+	if u := auth.CurrentUser(r.Context()); auth.Can(u, "settings:manage") {
+		canUploadTemplates = stateless
+		if !stateless && h.Config != nil {
+			canUploadTemplates = core.CheckDirWritable(h.Config.EmbedsDir)
+		}
 	}
 	h.render(w, r, "embeds_index.html", "embeds", map[string]any{
 		"embed_rows":           rows,
