@@ -16,6 +16,7 @@ import (
 	"github.com/typedock/typedock/internal/content"
 	"github.com/typedock/typedock/internal/core"
 	"github.com/typedock/typedock/internal/i18n"
+	"github.com/typedock/typedock/internal/pkgstore"
 )
 
 func init() {
@@ -175,10 +176,11 @@ func (c cachedTemplate) isFresh() bool {
 
 // Engine renders Pongo2 dynamic theme layouts and component templates with per-file mtime auto-reload caching.
 type Engine struct {
-	Loader   *Loader
-	Settings *SettingsService
-	Menus    *content.MenuService
-	Site     *content.SiteService
+	Loader       *Loader
+	Settings     *SettingsService
+	Menus        *content.MenuService
+	Site         *content.SiteService
+	MediaBaseURL string
 
 	mu      sync.RWMutex
 	cache   map[string]cachedTemplate
@@ -195,8 +197,35 @@ func NewEngine(loader *Loader, settings *SettingsService, menus *content.MenuSer
 	}
 }
 
+func (e *Engine) resolveDefaultDir() string {
+	if e.Loader != nil {
+		if dm, err := e.Loader.Load("default"); err == nil && dm != nil && dm.Dir != "" {
+			return dm.Dir
+		}
+		return filepath.Join(e.Loader.ThemesDir, "default")
+	}
+	return ""
+}
+
 func (e *Engine) getTemplate(themeSlug, relPath string) (*pongo2.Template, error) {
-	cacheKey := themeSlug + ":" + relPath
+	if e.Loader != nil {
+		if m, err := e.Loader.Load(themeSlug); err == nil && m != nil {
+			return e.getTemplateForManifest(m, relPath)
+		}
+	}
+	return e.getTemplateForManifest(&Manifest{
+		Slug: themeSlug,
+		Dir:  filepath.Join(e.Loader.ThemesDir, themeSlug),
+	}, relPath)
+}
+
+func (e *Engine) getTemplateForManifest(m *Manifest, relPath string) (*pongo2.Template, error) {
+	activeDir := m.Dir
+	if activeDir == "" {
+		activeDir = filepath.Join(e.Loader.ThemesDir, m.Slug)
+	}
+	defaultDir := e.resolveDefaultDir()
+	cacheKey := m.Slug + ":" + m.ContentHash + ":" + defaultDir + ":" + relPath
 
 	e.mu.RLock()
 	entry, ok := e.cache[cacheKey]
@@ -205,14 +234,12 @@ func (e *Engine) getTemplate(themeSlug, relPath string) (*pongo2.Template, error
 		return entry.tpl, nil
 	}
 
-	activeDir := filepath.Join(e.Loader.ThemesDir, themeSlug)
-	defaultDir := filepath.Join(e.Loader.ThemesDir, "default")
 	fl := &fallbackLoader{activeDir: activeDir, defaultDir: defaultDir}
 	absPath := fl.resolveRel(relPath)
 	if absPath == "" {
-		return nil, fmt.Errorf("template %q not found in theme %q", relPath, themeSlug)
+		return nil, fmt.Errorf("template %q not found in theme %q", relPath, m.Slug)
 	}
-	ts := pongo2.NewSet("theme:"+themeSlug, fl)
+	ts := pongo2.NewSet("theme:"+m.Slug, fl)
 	tpl, err := ts.FromFile(absPath)
 	if err != nil {
 		return nil, fmt.Errorf("parse template %s: %w", relPath, err)
@@ -236,7 +263,7 @@ func (e *Engine) translationContext(themeDir, locale string, ctx pongo2.Context)
 	}
 	primary := i18n.Primary(locale)
 	themeDir = filepath.Join(themeDir, "locales")
-	defaultDir := filepath.Join(e.Loader.ThemesDir, "default", "locales")
+	defaultDir := filepath.Join(e.resolveDefaultDir(), "locales")
 	var translator i18n.Translator
 	for _, dir := range []string{themeDir, defaultDir} {
 		if locale != "en" {
@@ -270,7 +297,7 @@ func (e *Engine) RenderComponent(templateName string, data map[string]any) (stri
 		return "", err
 	}
 	relPath := filepath.ToSlash(filepath.Join("components", templateName))
-	tpl, err := e.getTemplate(m.Slug, relPath)
+	tpl, err := e.getTemplateForManifest(m, relPath)
 	if err != nil {
 		return "", err
 	}
@@ -289,9 +316,13 @@ func (e *Engine) HasLayout(layoutName string) bool {
 	if err != nil {
 		return false
 	}
+	activeDir := m.Dir
+	if activeDir == "" {
+		activeDir = filepath.Join(e.Loader.ThemesDir, m.Slug)
+	}
 	fl := &fallbackLoader{
-		activeDir:  filepath.Join(e.Loader.ThemesDir, m.Slug),
-		defaultDir: filepath.Join(e.Loader.ThemesDir, "default"),
+		activeDir:  activeDir,
+		defaultDir: e.resolveDefaultDir(),
 	}
 	return fl.resolveRel("layouts/"+layoutName) != ""
 }
@@ -303,7 +334,7 @@ func (e *Engine) RenderLayout(layoutName string, data map[string]any, compRender
 	if err != nil {
 		return "", err
 	}
-	tpl, err := e.getTemplate(m.Slug, "layouts/"+layoutName)
+	tpl, err := e.getTemplateForManifest(m, "layouts/"+layoutName)
 	if err != nil {
 		return "", err
 	}
@@ -361,6 +392,9 @@ func (e *Engine) RenderLayout(layoutName string, data map[string]any, compRender
 		},
 		"asset": func(p string) string {
 			rel := strings.TrimPrefix(p, "/")
+			if m.IsOverride && m.ContentHash != "" {
+				return core.MediaPublicURL(e.MediaBaseURL, rc.BasePath, pkgstore.PublicAssetURLPath(pkgstore.KindTheme, m.Slug, m.ContentHash, rel))
+			}
 			u := rc.URL("/themes/" + m.Slug + "/assets/" + rel)
 			assetsRoot := ""
 			if m.Dir != "" {

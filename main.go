@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -33,10 +34,12 @@ import (
 	"github.com/typedock/typedock/internal/frontend"
 	"github.com/typedock/typedock/internal/mail"
 	"github.com/typedock/typedock/internal/media"
+	"github.com/typedock/typedock/internal/pkgstore"
 	"github.com/typedock/typedock/internal/plugin"
 	"github.com/typedock/typedock/internal/plugin/native"
 	"github.com/typedock/typedock/internal/queue"
 	"github.com/typedock/typedock/internal/reader"
+	"github.com/typedock/typedock/internal/s3client"
 	"github.com/typedock/typedock/internal/search"
 	"github.com/typedock/typedock/internal/seo"
 	"github.com/typedock/typedock/internal/theme"
@@ -92,7 +95,14 @@ func (ra *reloadableApp) Reload() (*auth.Service, error) {
 	if err != nil {
 		return nil, fmt.Errorf("load config: %w", err)
 	}
-	if !cfg.SkipStartupInit {
+	if cfg.Stateless {
+		if err := cfg.ValidateStateless(core.StatelessValidateWeb); err != nil {
+			return nil, fmt.Errorf("invalid stateless configuration: %w", err)
+		}
+		if err := cfg.EnsureWorkDirs(); err != nil {
+			return nil, fmt.Errorf("ensure work dirs: %w", err)
+		}
+	} else if !cfg.SkipStartupInit {
 		if err := cfg.EnsureDirs(); err != nil {
 			return nil, fmt.Errorf("ensure dirs: %w", err)
 		}
@@ -101,7 +111,7 @@ func (ra *reloadableApp) Reload() (*auth.Service, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open db: %w", err)
 	}
-	if !cfg.SkipStartupInit {
+	if !cfg.Stateless && !cfg.SkipStartupInit {
 		if _, err := database.Migrate(); err != nil {
 			_ = database.Close()
 			return nil, fmt.Errorf("migrate db: %w", err)
@@ -112,7 +122,8 @@ func (ra *reloadableApp) Reload() (*auth.Service, error) {
 		}
 	}
 
-	h, q, authSvc, err := buildApp(cfg, database, ra.logger, ra.Reload, ra.disablePiggyback)
+	effectiveDisablePiggyback := ra.disablePiggyback || cfg.Stateless
+	h, q, authSvc, err := buildApp(cfg, database, ra.logger, ra.Reload, effectiveDisablePiggyback)
 	if err != nil {
 		_ = database.Close()
 		return nil, err
@@ -128,7 +139,7 @@ func (ra *reloadableApp) Reload() (*auth.Service, error) {
 	ra.currentQ = q
 	ra.handler.Store(&h)
 
-	if ra.isTicker && q != nil {
+	if ra.isTicker && q != nil && !cfg.Stateless {
 		tickCtx, cancel := context.WithCancel(context.Background())
 		ra.stopTick = cancel
 		q.StartBackgroundTicker(tickCtx, 30*time.Second)
@@ -178,7 +189,7 @@ func main() {
 		forceCGI  = fs.Bool("cgi", false, "Force CGI mode")
 		rootDir   = fs.String("root", "", "Application root directory (defaults to executable or working dir)")
 		dataDir   = fs.String("data", "", "Override storage/data directory")
-		_         = fs.String("cli", "", "Run CLI command: migrate, seed, user, apikey, apply, export-state, search, doctor, check, theme, plugin, backup, queue-work, check-update, update, rollback, version")
+		_         = fs.String("cli", "", "Run CLI command: migrate, seed, user, apikey, apply, export-state, search, doctor, check, theme, plugin, packages, backup, queue-work, check-update, update, rollback, version")
 	)
 	if err := fs.Parse(globalArgs); err != nil {
 		os.Exit(1)
@@ -207,16 +218,31 @@ func main() {
 			fmt.Fprintf(os.Stderr, "failed to load config: %v\n", err)
 			os.Exit(1)
 		}
-		if err := cfg.EnsureDirs(); err != nil {
-			fmt.Fprintf(os.Stderr, "failed to create runtime directories: %v\n", err)
-			os.Exit(1)
+		if cfg.Stateless {
+			if err := validateStatelessCLICommand(cliCmd, cfg); err != nil {
+				fmt.Fprintf(os.Stderr, "cli error: %s\n", err.Error())
+				os.Exit(cli.ExitCode(err))
+			}
+			if err := cfg.EnsureWorkDirs(); err != nil {
+				fmt.Fprintf(os.Stderr, "failed to create stateless work directories: %v\n", err)
+				os.Exit(1)
+			}
+		} else {
+			if err := cfg.EnsureDirs(); err != nil {
+				fmt.Fprintf(os.Stderr, "failed to create runtime directories: %v\n", err)
+				os.Exit(1)
+			}
 		}
 		database, err := db.Open(cfg)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "failed to open database: %v\n", err)
 			os.Exit(1)
 		}
-		defer database.Close()
+		defer func() {
+			if closeErr := database.Close(); closeErr != nil {
+				fmt.Fprintf(os.Stderr, "warning: failed to close database: %v\n", closeErr)
+			}
+		}()
 
 		if err := runCLI(cliCmd, cliArgs, cfg, database); err != nil {
 			if msg := err.Error(); msg != "" {
@@ -235,6 +261,12 @@ func main() {
 
 	isFCGI := *forceFCGI || (!*forceCGI && core.IsFastCGI())
 	isCGI := !isFCGI && (*forceCGI || core.IsCGI())
+	if isFCGI || isCGI {
+		if preCfg, preErr := core.LoadConfig(resolvedRoot, *dataDir); preErr == nil && preCfg.Stateless {
+			fmt.Fprintln(os.Stderr, "failed to initialize application: TYPEDOCK_STATELESS=true is not supported under FastCGI or CGI; use standalone HTTP container mode or unset TYPEDOCK_STATELESS")
+			os.Exit(1)
+		}
+	}
 	if isCGI {
 		// Limit OS threads per CGI process to respect shared hosting RLimitNPROC / LVE limits.
 		runtime.GOMAXPROCS(1)
@@ -262,7 +294,9 @@ func main() {
 		return
 	}
 
-	app.StartTicker()
+	if !parseEnvBool(os.Getenv("TYPEDOCK_STATELESS")) {
+		app.StartTicker()
+	}
 
 	srv := &http.Server{
 		Addr:              listenAddr,
@@ -312,6 +346,18 @@ func buildApp(
 	authSvc := auth.NewService(database, cfg.SessionSecret)
 	authSvc.SetEncryptionKey(cfg.AppKey)
 	mediaSvc := media.NewService(database, cfg.UploadsDir(), cfg.UploadMaxBytes)
+	var pStore *pkgstore.Store
+	if cfg.Stateless {
+		storageDrv, err := buildStatelessStorage(cfg)
+		if err != nil {
+			return nil, nil, nil, fmt.Errorf("init stateless object storage: %w", err)
+		}
+		mediaSvc.ConfigureStateless(storageDrv, filepath.Join(cfg.EffectiveWorkDir(), "tmp"), cfg.MediaBaseURL)
+		pStore = pkgstore.NewStore(database, storageDrv, cfg.EffectiveWorkDir())
+		pStore.SyncGenFunc = func() string { return siteSvc.SyncGen("packages") }
+	} else if cfg.MediaBaseURL != "" {
+		mediaSvc.SetMediaBaseURL(cfg.MediaBaseURL)
+	}
 	slotSvc := component.NewSlotService(database)
 	readerScopeSvc := reader.NewScopeService(database)
 	readerPassMgr := reader.NewPassManager(cfg.SessionSecret)
@@ -322,8 +368,11 @@ func buildApp(
 	queueSvc.RegisterDefaults(postSvc, authSvc)
 
 	themeLoader := theme.NewLoader(cfg.ThemesDir, siteSvc, slotSvc)
+	themeLoader.PkgStore = pStore
+	themeLoader.MediaBaseURL = cfg.MediaBaseURL
 	themeSettings := theme.NewSettingsService(siteSvc)
 	themeEngine := theme.NewEngine(themeLoader, themeSettings, menuSvc, siteSvc)
+	themeEngine.MediaBaseURL = cfg.MediaBaseURL
 
 	compRegistry := component.NewRegistry()
 	component.RegisterCoreComponents(compRegistry, component.ProviderDeps{
@@ -335,7 +384,7 @@ func buildApp(
 		Site:             siteSvc,
 		RenderReaderGate: readerSvc.RenderGateHTML,
 	})
-	cacheStore := cache.NewStore(filepath.Join(cfg.DataDir, "cache"))
+	cacheStore := cache.NewStore(filepath.Join(cfg.EffectiveWorkDir(), "cache"))
 	extClient := core.NewSafeHTTPClient(10 * time.Second)
 	if externalHTTPClientOverride != nil {
 		extClient = externalHTTPClientOverride
@@ -345,6 +394,7 @@ func buildApp(
 	extSvc.BasePath = cfg.AppBasePath
 
 	embedLoader := embedpkg.NewLoader(cfg.EmbedsDir)
+	embedLoader.PkgStore = pStore
 	embedSvc := embedpkg.NewService(database, embedLoader, cacheStore)
 	embedRenderer := &embedpkg.Renderer{
 		Loader:        embedLoader,
@@ -355,12 +405,16 @@ func buildApp(
 		Tags:          tagSvc,
 		ThemeLoader:   themeLoader,
 		ThemeSettings: themeSettings,
+		MediaBaseURL:  cfg.MediaBaseURL,
 	}
 	var searchSvc *search.Service
 	postSvc.OnChange = func() {
 		embedSvc.ClearCache()
 		if searchSvc != nil {
 			searchSvc.Invalidate()
+		}
+		if cfg.Stateless {
+			siteSvc.BumpSyncGen("content")
 		}
 	}
 	extSvc.RegisterComponent(compRegistry)
@@ -373,6 +427,13 @@ func buildApp(
 
 	mailSvc := mail.NewService(siteSvc, cfg.AppKey)
 	pluginMgr := plugin.NewManager(cfg, database, siteSvc, postSvc, catSvc, tagSvc, mediaSvc, compRegistry, logger)
+	pluginMgr.PkgStore = pStore
+	if cfg.Stateless {
+		pluginMgr.Cache.SetMaxTTL(5 * time.Minute)
+		if statelessSyncIntervalOverride > 0 {
+			pluginMgr.SyncInterval = statelessSyncIntervalOverride
+		}
+	}
 	postSvc.OnLifecycle = pluginMgr.HandlePostLifecycle
 	pluginMgr.BindMailProvider(mailSvc)
 	pluginMgr.BindExternalService(extSvc)
@@ -429,6 +490,16 @@ func buildApp(
 	seoSvc := seo.NewService(cfg, siteSvc, postSvc, catSvc, tagSvc)
 	seoSvc.External = extSvc
 
+	syncPackages := func(force bool) {
+		if pluginMgr.SyncPackagesIfNeeded(force) {
+			if pStore != nil {
+				pStore.InvalidateMetaCache()
+			}
+			themeLoader.InvalidateCache()
+			embedLoader.InvalidateCache()
+		}
+	}
+
 	searchSvc = search.NewService(postSvc, catSvc, tagSvc, siteSvc, extSvc, pluginMgr, cacheStore)
 	frontendHandler := &frontend.Handler{
 		Config:     cfg,
@@ -438,6 +509,8 @@ func buildApp(
 		Categories: catSvc,
 		Tags:       tagSvc,
 		Users:      authSvc,
+		Media:      mediaSvc,
+		PkgStore:   pStore,
 		Engine:     themeEngine,
 		Components: compRenderer,
 		SEO:        seoSvc,
@@ -452,6 +525,34 @@ func buildApp(
 		if _, err := w.Write([]byte(`{"status":"ok"}`)); err != nil {
 			slog.Debug("write healthz response failed", "err", err)
 		}
+	})
+	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Cache-Control", "no-store")
+		writeReady := func(status int, payload string) {
+			if status != http.StatusOK {
+				w.WriteHeader(status)
+			}
+			if _, wErr := w.Write([]byte(payload)); wErr != nil {
+				slog.Debug("write readyz response failed", "err", wErr)
+			}
+		}
+		if err := database.PingContext(r.Context()); err != nil {
+			writeReady(http.StatusServiceUnavailable, `{"status":"not_ready","reason":"database_unavailable"}`)
+			return
+		}
+		if cfg.Stateless {
+			st, err := database.MigrationStatus()
+			if err != nil || !st.UpToDate {
+				writeReady(http.StatusServiceUnavailable, `{"status":"not_ready","reason":"schema_not_ready"}`)
+				return
+			}
+			if _, err := themeLoader.LoadActiveStrict(); err != nil {
+				writeReady(http.StatusServiceUnavailable, `{"status":"not_ready","reason":"active_theme_unavailable"}`)
+				return
+			}
+		}
+		writeReady(http.StatusOK, `{"status":"ready"}`)
 	})
 
 	// Plugin public routes (/plugins/{slug}/...)
@@ -490,10 +591,13 @@ func buildApp(
 	frontendHandler.Register(mux)
 
 	var handler http.Handler = mux
-	if !disablePiggyback {
+	if !disablePiggyback && !cfg.Stateless {
 		handler = queueSvc.PiggybackMiddleware(60 * time.Second)(handler)
 	}
 	handler = pluginMgr.RedirectMiddleware()(handler)
+	if cfg.Stateless {
+		handler = statelessPackageSyncMiddleware(syncPackages)(handler)
+	}
 	handler = core.GzipMiddleware()(handler)
 	handler = core.SecurityHeadersMiddleware()(handler)
 	handler = frontendHandler.LocaleMiddleware(handler)
@@ -503,10 +607,61 @@ func buildApp(
 	return handler, queueSvc, authSvc, nil
 }
 
+func ensureSchemaForCLI(cfg *core.Config, database *db.DB) error {
+	if cfg != nil && cfg.Stateless {
+		st, err := database.MigrationStatus()
+		if err != nil {
+			return fmt.Errorf("check schema migrations: %w", err)
+		}
+		if !st.UpToDate {
+			return fmt.Errorf("database schema is not up to date (%d pending migrations); run `-cli migrate` first", st.PendingCount)
+		}
+		return nil
+	}
+	_, err := database.Migrate()
+	return err
+}
+
+func validateStatelessCLICommand(cmd string, cfg *core.Config) error {
+	switch cmd {
+	case "backup", "restore":
+		return fmt.Errorf("`-cli %s` is disabled in stateless mode; use managed database snapshots and object storage retention", cmd)
+	case "update", "rollback":
+		return fmt.Errorf("`-cli %s` is disabled in stateless mode; deploy a new container image and run `-cli migrate`", cmd)
+	case "migrate", "seed":
+		return cfg.ValidateStateless(core.StatelessValidateInitCLI)
+	case "doctor":
+		return nil
+	default:
+		return cfg.ValidateStateless(core.StatelessValidateWorkerCLI)
+	}
+}
+
 func runCLI(cmd string, args []string, cfg *core.Config, database *db.DB) error {
 	switch cmd {
 	case "migrate":
-		res, err := database.Migrate()
+		migFS := flag.NewFlagSet("migrate", flag.ContinueOnError)
+		statusOnly := migFS.Bool("status", false, "Show migration status without modifying schema")
+		jsonOut := migFS.Bool("json", false, "Emit JSON output (with -status)")
+		if err := migFS.Parse(args); err != nil {
+			return err
+		}
+		if *statusOnly {
+			st, err := database.MigrationStatus()
+			if err != nil {
+				return err
+			}
+			if *jsonOut {
+				return cli.WriteJSON(os.Stdout, st)
+			}
+			fmt.Printf("Driver: %s | Applied: %d | Pending: %d | UpToDate: %v\n",
+				st.Driver, st.AppliedCount, st.PendingCount, st.UpToDate)
+			for _, p := range st.Pending {
+				fmt.Printf("  [PENDING] %s\n", p)
+			}
+			return nil
+		}
+		res, err := database.MigrateWithLock()
 		if err != nil {
 			return err
 		}
@@ -525,7 +680,7 @@ func runCLI(cmd string, args []string, cfg *core.Config, database *db.DB) error 
 			return err
 		}
 		email, pass, demo := *seedEmail, *seedPass, *seedDemo
-		if _, err := database.Migrate(); err != nil {
+		if err := ensureSchemaForCLI(cfg, database); err != nil {
 			return err
 		}
 		hasUsers, err := database.HasUsers()
@@ -544,6 +699,9 @@ func runCLI(cmd string, args []string, cfg *core.Config, database *db.DB) error 
 				pass = os.Getenv("TYPEDOCK_ADMIN_PASSWORD")
 			}
 			if pass == "" {
+				if cfg != nil && cfg.Stateless {
+					return fmt.Errorf("TYPEDOCK_ADMIN_PASSWORD (or -password) is required for initial admin creation in stateless mode")
+				}
 				pass = core.GenerateKey()[:24]
 				generatedPass = true
 			}
@@ -565,30 +723,30 @@ func runCLI(cmd string, args []string, cfg *core.Config, database *db.DB) error 
 		}
 		return nil
 	case "user":
-		if _, err := database.Migrate(); err != nil {
+		if err := ensureSchemaForCLI(cfg, database); err != nil {
 			return err
 		}
 		authSvc := auth.NewService(database, cfg.SessionSecret)
 		authSvc.SetEncryptionKey(cfg.AppKey)
 		return cli.RunUser(args, authSvc, os.Stdin, os.Stdout, os.Stderr)
 	case "apikey":
-		if _, err := database.Migrate(); err != nil {
+		if err := ensureSchemaForCLI(cfg, database); err != nil {
 			return err
 		}
 		authSvc := auth.NewService(database, cfg.SessionSecret)
 		return cli.RunAPIKey(args, authSvc, os.Stdout, os.Stderr)
 	case "apply":
-		if _, err := database.Migrate(); err != nil {
+		if err := ensureSchemaForCLI(cfg, database); err != nil {
 			return err
 		}
 		return cli.RunApply(args, buildStateEngine(cfg, database), os.Stdout, os.Stderr)
 	case "export-state":
-		if _, err := database.Migrate(); err != nil {
+		if err := ensureSchemaForCLI(cfg, database); err != nil {
 			return err
 		}
 		return cli.RunExportState(args, buildStateEngine(cfg, database), os.Stdout, os.Stderr)
 	case "search":
-		if _, err := database.Migrate(); err != nil {
+		if err := ensureSchemaForCLI(cfg, database); err != nil {
 			return err
 		}
 		return cli.RunSearch(args, cfg, database, os.Stdout, os.Stderr)
@@ -596,21 +754,53 @@ func runCLI(cmd string, args []string, cfg *core.Config, database *db.DB) error 
 		authSvc := auth.NewService(database, cfg.SessionSecret)
 		return cli.RunDoctor(args, cfg, database, authSvc, os.Stdout, os.Stderr)
 	case "check":
-		if _, err := database.Migrate(); err != nil {
+		if err := ensureSchemaForCLI(cfg, database); err != nil {
 			return err
 		}
 		return cli.RunCheck(args, cfg, database, os.Stdout, os.Stderr)
+	case "packages":
+		if cfg == nil || !cfg.Stateless {
+			return fmt.Errorf("`-cli packages` is only applicable when TYPEDOCK_STATELESS=true")
+		}
+		if err := ensureSchemaForCLI(cfg, database); err != nil {
+			return err
+		}
+		if len(args) == 0 || args[0] != "rebuild" {
+			return fmt.Errorf("usage: -cli packages rebuild [-kind theme|plugin|embed] [-slug <slug>]")
+		}
+		pfs := flag.NewFlagSet("packages rebuild", flag.ContinueOnError)
+		kind := pfs.String("kind", "", "Optional package kind filter (theme, plugin, embed)")
+		slug := pfs.String("slug", "", "Optional package slug filter")
+		if err := pfs.Parse(args[1:]); err != nil {
+			return err
+		}
+		drv, err := buildStatelessStorage(cfg)
+		if err != nil {
+			return err
+		}
+		pStore := pkgstore.NewStore(database, drv, cfg.EffectiveWorkDir())
+		n, err := pStore.RebuildRuntime(context.Background(), *kind, *slug)
+		if err != nil {
+			return err
+		}
+		siteSvc := content.NewSiteService(database)
+		siteSvc.BumpSyncGen("packages")
+		fmt.Printf("Rebuilt %d package runtime bundle(s) to format v%d\n", n, pkgstore.RuntimeFormatVersion)
+		return nil
 	case "theme":
 		return cli.RunTheme(args, cfg, os.Stdout, os.Stderr)
 	case "plugin":
 		return cli.RunPlugin(args, cfg, os.Stdout, os.Stderr)
 	case "backup":
-		if _, err := database.Migrate(); err != nil {
+		if cfg != nil && cfg.Stateless {
+			return fmt.Errorf("`-cli backup` is disabled in stateless mode; use managed database snapshots and object storage retention")
+		}
+		if err := ensureSchemaForCLI(cfg, database); err != nil {
 			return err
 		}
 		return cli.RunBackup(args, cfg, database, os.Stdout, os.Stderr)
 	case "queue-work":
-		if _, err := database.Migrate(); err != nil {
+		if err := ensureSchemaForCLI(cfg, database); err != nil {
 			return err
 		}
 		siteSvc := content.NewSiteService(database)
@@ -620,7 +810,17 @@ func runCLI(cmd string, args []string, cfg *core.Config, database *db.DB) error 
 		authSvc := auth.NewService(database, cfg.SessionSecret)
 		mediaSvc := media.NewService(database, cfg.UploadsDir(), cfg.UploadMaxBytes)
 
-		cacheStore := cache.NewStore(filepath.Join(cfg.DataDir, "cache"))
+		var pStore *pkgstore.Store
+		if cfg.Stateless {
+			drv, err := buildStatelessStorage(cfg)
+			if err != nil {
+				return fmt.Errorf("init stateless object storage: %w", err)
+			}
+			mediaSvc.ConfigureStateless(drv, filepath.Join(cfg.EffectiveWorkDir(), "tmp"), cfg.MediaBaseURL)
+			pStore = pkgstore.NewStore(database, drv, cfg.EffectiveWorkDir())
+		}
+
+		cacheStore := cache.NewStore(filepath.Join(cfg.EffectiveWorkDir(), "cache"))
 		httpFetcher := cache.NewHTTPFetcher(cacheStore, core.NewSafeHTTPClient(10*time.Second), slog.Default())
 		extSvc := external.NewServiceWithFetcher(database, cfg.AppKey, httpFetcher)
 		extSvc.BasePath = cfg.AppBasePath
@@ -630,6 +830,10 @@ func runCLI(cmd string, args []string, cfg *core.Config, database *db.DB) error 
 
 		mailSvc := mail.NewService(siteSvc, cfg.AppKey)
 		pluginMgr := plugin.NewManager(cfg, database, siteSvc, postSvc, catSvc, tagSvc, mediaSvc, component.NewRegistry(), slog.Default())
+		pluginMgr.PkgStore = pStore
+		if cfg.Stateless {
+			pluginMgr.Cache.SetMaxTTL(5 * time.Minute)
+		}
 		postSvc.OnLifecycle = pluginMgr.HandlePostLifecycle
 		pluginMgr.BindMailProvider(mailSvc)
 		pluginMgr.BindExternalService(extSvc)
@@ -643,6 +847,9 @@ func runCLI(cmd string, args []string, cfg *core.Config, database *db.DB) error 
 		if err != nil {
 			return err
 		}
+		if res.PublishedScheduled > 0 && cfg.Stateless {
+			siteSvc.BumpSyncGen("content")
+		}
 		if err := authSvc.PruneExpiredSessions(); err != nil {
 			slog.Warn("prune expired sessions failed", "err", err)
 		}
@@ -653,7 +860,7 @@ func runCLI(cmd string, args []string, cfg *core.Config, database *db.DB) error 
 			res.PublishedScheduled, res.Processed, res.Succeeded, res.Failed, res.ExternalRefreshed, res.ExternalRefreshFailed)
 		return nil
 	case "check-update":
-		if _, err := database.Migrate(); err != nil {
+		if err := ensureSchemaForCLI(cfg, database); err != nil {
 			return err
 		}
 		upd := update.NewUpdater(cfg)
@@ -667,7 +874,10 @@ func runCLI(cmd string, args []string, cfg *core.Config, database *db.DB) error 
 			chk.CurrentVersion, chk.LatestVersion, chk.UpdateAvailable, chk.Platform)
 		return nil
 	case "update":
-		if _, err := database.Migrate(); err != nil {
+		if cfg != nil && cfg.Stateless {
+			return fmt.Errorf("`-cli update` is disabled in stateless mode; deploy a new container image and run `-cli migrate`")
+		}
+		if err := ensureSchemaForCLI(cfg, database); err != nil {
 			return err
 		}
 		upd := update.NewUpdater(cfg)
@@ -689,14 +899,28 @@ func runCLI(cmd string, args []string, cfg *core.Config, database *db.DB) error 
 			res.Version, res.TargetBinary, res.DBBackupPath, res.Verification, res.AssetsUpdated)
 		return nil
 	case "rollback":
+		if cfg != nil && cfg.Stateless {
+			return fmt.Errorf("`-cli rollback` is disabled in stateless mode; switch back to the previous container revision in your orchestrator")
+		}
 		if err := update.NewUpdater(cfg).Rollback(""); err != nil {
 			return err
 		}
 		fmt.Println("Rolled back binary and admin assets from previous backup")
 		return nil
 	default:
-		return fmt.Errorf("unknown cli command: %q (supported: migrate, seed, user, apikey, apply, export-state, search, doctor, check, theme, plugin, backup, queue-work, check-update, update, rollback, version)", cmd)
+		return fmt.Errorf("unknown cli command: %q (supported: migrate, seed, user, apikey, apply, export-state, search, doctor, check, theme, plugin, packages, backup, queue-work, check-update, update, rollback, version)", cmd)
 	}
+}
+
+func buildStatelessStorage(cfg *core.Config) (media.KeyedStorageDriver, error) {
+	if statelessStorageOverride != nil {
+		return statelessStorageOverride, nil
+	}
+	client, drvName, err := s3client.NewFromCoreConfig(cfg)
+	if err != nil {
+		return nil, err
+	}
+	return media.NewS3KeyedStorage(client, drvName), nil
 }
 
 func resolveRootDir(explicit string) string {
@@ -725,4 +949,37 @@ func resolveRootDir(explicit string) string {
 	return "."
 }
 
-var externalHTTPClientOverride *http.Client
+func statelessPackageSyncMiddleware(syncFn func(force bool)) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		if syncFn == nil {
+			return next
+		}
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			p := r.URL.Path
+			if !skipStatelessPackageSyncPath(p) {
+				force := r.URL.Query().Get("preview") == "1" ||
+					strings.HasPrefix(p, "/admin/") || p == "/admin"
+				syncFn(force)
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
+}
+
+func skipStatelessPackageSyncPath(p string) bool {
+	if p == "/healthz" || p == "/readyz" || p == "/favicon.ico" {
+		return true
+	}
+	for _, prefix := range []string{"/assets/", "/uploads/", "/themes/", "/admin/assets/", "/admin/dist/"} {
+		if strings.HasPrefix(p, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+var (
+	externalHTTPClientOverride    *http.Client
+	statelessStorageOverride      media.KeyedStorageDriver
+	statelessSyncIntervalOverride time.Duration
+)

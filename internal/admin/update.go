@@ -443,6 +443,11 @@ func (h *Handler) handleAPIUpdateStatus(w http.ResponseWriter, r *http.Request) 
 }
 
 func (h *Handler) handleSettingsUpdateConfig(w http.ResponseWriter, r *http.Request) {
+	if h.isStateless() {
+		setFlash(w, r, "error", "In-place self-updates are disabled in stateless mode. Deploy a new container image and run `-cli migrate`.")
+		http.Redirect(w, r, core.URL(r.Context(), "/admin/settings/update"), http.StatusFound)
+		return
+	}
 	// For security, update source URL and hybrid signinghybrid signing public keys cannot be modified via the web UI or database.
 	setFlash(w, r, "error", "For security, update source URL and release signingrelease signing public keys must be configured via server environment variables (UPDATE_MANIFEST_URL, UPDATE_PUBLIC_KEYS) or config.json outside webroot.")
 	http.Redirect(w, r, core.URL(r.Context(), "/admin/settings/update"), http.StatusFound)
@@ -468,6 +473,11 @@ func (h *Handler) handleSettingsUpdateCheck(w http.ResponseWriter, r *http.Reque
 }
 
 func (h *Handler) handleSettingsUpdateApply(w http.ResponseWriter, r *http.Request) {
+	if h.isStateless() {
+		setFlash(w, r, "error", "In-place self-updates are disabled in stateless mode. Deploy a new container image after running `-cli migrate`.")
+		http.Redirect(w, r, core.URL(r.Context(), "/admin/settings/update"), http.StatusFound)
+		return
+	}
 	manifestURL, _, keyringErr := h.resolveUpdateSettings()
 	if keyringErr != nil {
 		setFlash(w, r, "error", "Self-update blocked: "+core.PublicError(h.Config, "invalid or corrupt release keyring", keyringErr))
@@ -539,6 +549,11 @@ func (h *Handler) handleSettingsUpdateApply(w http.ResponseWriter, r *http.Reque
 }
 
 func (h *Handler) handleSettingsUpdateRollback(w http.ResponseWriter, r *http.Request) {
+	if h.isStateless() {
+		setFlash(w, r, "error", "In-place rollback is disabled in stateless mode. Switch back to the previous container revision in your orchestrator.")
+		http.Redirect(w, r, core.URL(r.Context(), "/admin/settings/update"), http.StatusFound)
+		return
+	}
 	if err := update.NewUpdater(h.Config).Rollback(""); err != nil {
 		setFlash(w, r, "error", "Rollback failed: "+core.PublicError(h.Config, "unable to restore previous binary", err))
 		http.Redirect(w, r, core.URL(r.Context(), "/admin/settings/update"), http.StatusFound)

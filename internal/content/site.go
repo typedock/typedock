@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strconv"
 	"strings"
 	"sync"
@@ -390,4 +391,41 @@ func (s *SiteService) Info() SiteInfo {
 		FaviconURL:        optionString(snap, "site.favicon_url", ""),
 		EmbedAllowedHosts: optionString(snap, "content.embed_allowed_hosts", ""),
 	}
+}
+
+// BumpSyncGen advances a cross-instance generation token stored in site_options
+// (e.g. "content", "packages", "external") so sibling stateless instances invalidate caches promptly.
+func (s *SiteService) BumpSyncGen(kind string) {
+	if s == nil || s.db == nil || strings.TrimSpace(kind) == "" {
+		return
+	}
+	key := "sync." + strings.TrimSpace(kind) + "_gen"
+	if err := s.Set(key, core.NewID(), "sync"); err != nil {
+		slog.Warn("bump sync generation failed", "key", key, "err", err)
+	}
+}
+
+// SyncGen returns the current cross-instance generation token for kind from the short-lived site_options snapshot.
+func (s *SiteService) SyncGen(kind string) string {
+	if s == nil || s.db == nil || strings.TrimSpace(kind) == "" {
+		return ""
+	}
+	return s.GetString("sync."+strings.TrimSpace(kind)+"_gen", "")
+}
+
+// SyncGenFresh queries the database directly for the latest cross-instance generation token,
+// bypassing the short-lived site_options cache (used for admin preview and immediate checks).
+func (s *SiteService) SyncGenFresh(kind string) string {
+	if s == nil || s.db == nil || strings.TrimSpace(kind) == "" {
+		return ""
+	}
+	var raw sql.NullString
+	err := s.db.QueryRow(`SELECT value FROM site_options WHERE key_name = ? LIMIT 1`, "sync."+strings.TrimSpace(kind)+"_gen").Scan(&raw)
+	if err != nil || !raw.Valid || raw.String == "" {
+		return ""
+	}
+	if decoded, ok := decodeOptionValue(raw.String).(string); ok {
+		return decoded
+	}
+	return strings.Trim(raw.String, `"`)
 }

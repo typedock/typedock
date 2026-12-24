@@ -704,5 +704,22 @@
   "update.banner_dismiss": "アップデート通知を閉じる",
   "update.last_checked": "最終確認",
   "update.delay_notice": "公開から48時間以内のリリースです。自動でのアップデート推奨は {{recommended_at}} 以降に表示されます（今すぐ手動で更新することもできます）。",
-  "update.recommended_badge": "アップデート推奨"
+  "update.recommended_badge": "アップデート推奨",
+  "themes.upload_title": "ZIP からテーマを追加",
+  "themes.upload_desc": "theme.json を含むテーマの .zip アーカイブ（直下または単一の親ディレクトリ直下）をアップロードします（最大 32 MB）。",
+  "themes.upload_btn": "テーマ ZIP をインストール",
+  "embeds.upload_title": "ZIP から Embed テンプレートを追加",
+  "embeds.upload_desc": "embed.json と template.html を含む Embed テンプレートの .zip アーカイブをアップロードします（style.css は任意）。",
+  "embeds.upload_btn": "Embed テンプレート ZIP をインストール",
+  "packages.badge_bundled": "同梱版",
+  "packages.badge_custom": "追加版",
+  "packages.replace_or_restore": "ZIP 差し替え・復元",
+  "packages.replace_btn": "ZIP で差し替え",
+  "packages.rollback_btn": "直前の版に戻す",
+  "packages.restore_bundled_btn": "同梱版に戻す",
+  "packages.slug_optional_placeholder": "スラッグ（ZIPに親フォルダがあれば省略可）",
+  "packages.dir_not_writable": "ディレクトリへの書き込み権限がないため、ZIP アップロードは利用できません。",
+  "stateless.env_managed": "環境管理中",
+  "stateless.backup_operator_notice": "この環境のバックアップと復元はサーバー管理者が行います。",
+  "stateless.backup_schedule_paused": "移行前の自動バックアップ設定は停止中です。"
 }

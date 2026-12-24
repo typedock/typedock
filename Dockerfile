@@ -33,8 +33,7 @@ RUN mkdir -p /app/storage/backups /app/storage/cache /app/storage/logs /app/stor
 
 USER typedock
 
-ENV TYPEDOCK_HTTP_ADDR=":8080" \
-    TYPEDOCK_DATA_DIR="/app/storage" \
+ENV TYPEDOCK_DATA_DIR="/app/storage" \
     TYPEDOCK_PUBLIC_DIR="/app/public" \
     TYPEDOCK_THEMES_DIR="/app/themes" \
     TYPEDOCK_PLUGINS_DIR="/app/plugins" \
@@ -45,7 +44,7 @@ EXPOSE 8080
 VOLUME ["/app/storage", "/app/public/uploads"]
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-    CMD wget -qO- http://127.0.0.1:8080/healthz >/dev/null || exit 1
+    CMD sh -c 'wget -qO- "http://127.0.0.1:${PORT:-8080}/healthz" >/dev/null || exit 1'
 
 ENTRYPOINT ["/app/typedock"]
 CMD ["-root", "/app"]

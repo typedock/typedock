@@ -204,3 +204,59 @@ func TestMediaImportFromURLDedupAndSSRF(t *testing.T) {
 		t.Fatalf("expected deduplicated hit by external_id: res=%+v hits=%d", res3, hits)
 	}
 }
+
+func TestCanonicalURLAndIndexedRelPathLookup(t *testing.T) {
+	tmp := t.TempDir()
+	cfg := core.DefaultConfig(tmp)
+	cfg.DBSQLitePath = ":memory:"
+	database, err := db.Open(cfg)
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer func() { _ = database.Close() }()
+	if _, err := database.Migrate(); err != nil {
+		t.Fatalf("Migrate: %v", err)
+	}
+
+	svc := NewService(database, filepath.Join(tmp, "uploads"), 10<<20)
+	svc.SetMediaBaseURL("https://cdn-a.example.com/site")
+
+	var pngBuf bytes.Buffer
+	img := image.NewRGBA(image.Rect(0, 0, 4, 4))
+	img.Set(0, 0, color.RGBA{R: 10, G: 20, B: 30, A: 255})
+	if err := png.Encode(&pngBuf, img); err != nil {
+		t.Fatalf("png.Encode: %v", err)
+	}
+	item, err := svc.Upload("hero.png", bytes.NewReader(pngBuf.Bytes()), "", "/blog")
+	if err != nil {
+		t.Fatalf("Upload: %v", err)
+	}
+	wantURL := "https://cdn-a.example.com/site/uploads/" + item.Path
+	wantCanonical := "/blog/uploads/" + item.Path
+	if item.URL != wantURL {
+		t.Fatalf("item.URL = %q, want %q", item.URL, wantURL)
+	}
+	if item.CanonicalURL != wantCanonical {
+		t.Fatalf("item.CanonicalURL = %q, want %q", item.CanonicalURL, wantCanonical)
+	}
+
+	// Verify FindByRelPath resolves cleanly and rejects mismatched path with same ID.
+	found, err := svc.FindByRelPath(item.Path, "")
+	if err != nil || found == nil || found.ID != item.ID {
+		t.Fatalf("FindByRelPath(%q) = (%+v, %v), want %s", item.Path, found, err, item.ID)
+	}
+	wrongPath := "1999/01/" + item.ID + ".png"
+	if bad, err := svc.FindByRelPath(wrongPath, ""); err != nil || bad != nil {
+		t.Fatalf("FindByRelPath(%q) = (%+v, %v), want (nil, nil)", wrongPath, bad, err)
+	}
+
+	// Verify the primary lookup query uses the primary-key index instead of scanning media.
+	var id, parent, notused int
+	var detail string
+	if err := database.QueryRow(`EXPLAIN QUERY PLAN SELECT id FROM media WHERE id = ? LIMIT 1`, item.ID).Scan(&id, &parent, &notused, &detail); err != nil {
+		t.Fatalf("EXPLAIN QUERY PLAN: %v", err)
+	}
+	if strings.Contains(strings.ToUpper(detail), "SCAN") {
+		t.Fatalf("expected indexed PK lookup for media proxy, got plan: %s", detail)
+	}
+}

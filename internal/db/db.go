@@ -36,6 +36,7 @@ var (
 // transactions before Tx existed). Add a forwarding method here instead of reaching for it.
 type DB struct {
 	sqlDB          *sql.DB
+	pinnedConn     *sql.Conn
 	Driver         string
 	siteOptionsGen atomic.Uint64
 	contentGen     atomic.Uint64
@@ -246,6 +247,8 @@ func TranslateDDL(driver, stmt string) string {
 	case "postgres":
 		out := strings.ReplaceAll(stmt, "DATETIME", "TIMESTAMP")
 		out = strings.ReplaceAll(out, "INTEGER PRIMARY KEY AUTOINCREMENT", "SERIAL PRIMARY KEY")
+		out = strings.ReplaceAll(out, " MEDIUMTEXT", " TEXT")
+		out = strings.ReplaceAll(out, " BLOB", " BYTEA")
 		return out
 	case "mysql":
 		out := strings.ReplaceAll(stmt, "TEXT PRIMARY KEY", "VARCHAR(255) PRIMARY KEY")
@@ -253,49 +256,82 @@ func TranslateDDL(driver, stmt string) string {
 		out = strings.ReplaceAll(out, "TEXT UNIQUE", "VARCHAR(255) UNIQUE")
 		out = strings.ReplaceAll(out, "TEXT NOT NULL DEFAULT ''", "VARCHAR(500) NOT NULL DEFAULT ''")
 		out = strings.ReplaceAll(out, "TEXT DEFAULT ''", "VARCHAR(500) DEFAULT ''")
+		out = strings.ReplaceAll(out, " BLOB", " MEDIUMBLOB")
 		trimmed := strings.TrimSpace(out)
 		if strings.HasPrefix(strings.ToUpper(trimmed), "CREATE TABLE") && !strings.Contains(strings.ToUpper(trimmed), "ENGINE=") {
 			out = strings.TrimRight(out, "; \t\n") + " ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci"
 		}
 		return out
 	default:
-		return stmt
+		out := strings.ReplaceAll(stmt, " MEDIUMTEXT", " TEXT")
+		return out
 	}
 }
 
 func (d *DB) Exec(query string, args ...any) (sql.Result, error) {
+	if d.pinnedConn != nil {
+		return d.pinnedConn.ExecContext(context.Background(), d.Rebind(query), args...)
+	}
 	return d.sqlDB.Exec(d.Rebind(query), args...)
 }
 
 func (d *DB) ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error) {
+	if d.pinnedConn != nil {
+		return d.pinnedConn.ExecContext(ctx, d.Rebind(query), args...)
+	}
 	return d.sqlDB.ExecContext(ctx, d.Rebind(query), args...)
 }
 
 func (d *DB) Query(query string, args ...any) (*sql.Rows, error) {
+	if d.pinnedConn != nil {
+		return d.pinnedConn.QueryContext(context.Background(), d.Rebind(query), args...)
+	}
 	return d.sqlDB.Query(d.Rebind(query), args...)
 }
 
 func (d *DB) QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error) {
+	if d.pinnedConn != nil {
+		return d.pinnedConn.QueryContext(ctx, d.Rebind(query), args...)
+	}
 	return d.sqlDB.QueryContext(ctx, d.Rebind(query), args...)
 }
 
 func (d *DB) QueryRow(query string, args ...any) *sql.Row {
+	if d.pinnedConn != nil {
+		return d.pinnedConn.QueryRowContext(context.Background(), d.Rebind(query), args...)
+	}
 	return d.sqlDB.QueryRow(d.Rebind(query), args...)
 }
 
 func (d *DB) QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row {
+	if d.pinnedConn != nil {
+		return d.pinnedConn.QueryRowContext(ctx, d.Rebind(query), args...)
+	}
 	return d.sqlDB.QueryRowContext(ctx, d.Rebind(query), args...)
 }
 
 func (d *DB) Prepare(query string) (*sql.Stmt, error) {
+	if d.pinnedConn != nil {
+		return d.pinnedConn.PrepareContext(context.Background(), d.Rebind(query))
+	}
 	return d.sqlDB.Prepare(d.Rebind(query))
 }
 
 func (d *DB) PrepareContext(ctx context.Context, query string) (*sql.Stmt, error) {
+	if d.pinnedConn != nil {
+		return d.pinnedConn.PrepareContext(ctx, d.Rebind(query))
+	}
 	return d.sqlDB.PrepareContext(ctx, d.Rebind(query))
 }
 
 func (d *DB) Begin() (*Tx, error) {
+	if d.pinnedConn != nil {
+		tx, err := d.pinnedConn.BeginTx(context.Background(), nil)
+		if err != nil {
+			return nil, err
+		}
+		return &Tx{tx: tx, driver: d.Driver}, nil
+	}
 	tx, err := d.sqlDB.Begin()
 	if err != nil {
 		return nil, err
@@ -304,6 +340,13 @@ func (d *DB) Begin() (*Tx, error) {
 }
 
 func (d *DB) BeginTx(ctx context.Context, opts *sql.TxOptions) (*Tx, error) {
+	if d.pinnedConn != nil {
+		tx, err := d.pinnedConn.BeginTx(ctx, opts)
+		if err != nil {
+			return nil, err
+		}
+		return &Tx{tx: tx, driver: d.Driver}, nil
+	}
 	tx, err := d.sqlDB.BeginTx(ctx, opts)
 	if err != nil {
 		return nil, err
@@ -442,9 +485,62 @@ func openSQLite(path string) (*DB, error) {
 	return &DB{sqlDB: sqlDB, Driver: "sqlite"}, nil
 }
 
-func openMySQL(cfg *core.Config) (*DB, error) {
+func applyPoolConfig(sqlDB *sql.DB, cfg *core.Config, defOpen, defIdle int) {
+	maxOpen := defOpen
+	maxIdle := defIdle
+	if cfg != nil {
+		if cfg.DBMaxOpenConns > 0 {
+			maxOpen = cfg.DBMaxOpenConns
+		}
+		if cfg.DBMaxIdleConns > 0 {
+			maxIdle = cfg.DBMaxIdleConns
+		}
+	}
+	if maxIdle > maxOpen {
+		maxIdle = maxOpen
+	}
+	sqlDB.SetMaxOpenConns(maxOpen)
+	sqlDB.SetMaxIdleConns(maxIdle)
+	sqlDB.SetConnMaxLifetime(5 * time.Minute)
+}
+
+func pingWithRetry(sqlDB *sql.DB, attempts int) error {
+	if attempts < 1 {
+		attempts = 1
+	}
+	var lastErr error
+	for i := 0; i < attempts; i++ {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		err := sqlDB.PingContext(ctx)
+		cancel()
+		if err == nil {
+			return nil
+		}
+		lastErr = err
+		if i+1 < attempts {
+			time.Sleep(time.Duration(i+1) * 500 * time.Millisecond)
+		}
+	}
+	return lastErr
+}
+
+// BuildMySQLDSN constructs a go-sql-driver/mysql DSN from cfg without exposing secrets in errors.
+func BuildMySQLDSN(cfg *core.Config) (string, error) {
 	dsn := strings.TrimSpace(cfg.DBURL)
-	if dsn == "" {
+	socket := strings.TrimSpace(cfg.DBSocket)
+	if dsn != "" && socket != "" {
+		return "", fmt.Errorf("DB_URL and DB_SOCKET cannot be used together")
+	}
+	if dsn != "" {
+		return dsn, nil
+	}
+	mc := mysql.NewConfig()
+	mc.User = cfg.DBUsername
+	mc.Passwd = cfg.DBPassword
+	if socket != "" {
+		mc.Net = "unix"
+		mc.Addr = socket
+	} else {
 		port := cfg.DBPort
 		if port <= 0 {
 			port = 3306
@@ -453,26 +549,35 @@ func openMySQL(cfg *core.Config) (*DB, error) {
 		if host == "" {
 			host = "127.0.0.1"
 		}
-		mc := mysql.NewConfig()
-		mc.User = cfg.DBUsername
-		mc.Passwd = cfg.DBPassword
 		mc.Net = "tcp"
 		mc.Addr = fmt.Sprintf("%s:%d", host, port)
-		mc.DBName = cfg.DBDatabase
-		mc.Params = map[string]string{"charset": "utf8mb4"}
-		mc.Loc = time.UTC
-		mc.ParseTime = false
-		mc.MultiStatements = false
-		dsn = mc.FormatDSN()
+	}
+	mc.DBName = cfg.DBDatabase
+	mc.Params = map[string]string{"charset": "utf8mb4"}
+	if tlsMode := strings.TrimSpace(cfg.DBTLS); tlsMode != "" {
+		mc.TLSConfig = tlsMode
+	}
+	mc.Loc = time.UTC
+	mc.ParseTime = false
+	mc.MultiStatements = false
+	return mc.FormatDSN(), nil
+}
+
+func openMySQL(cfg *core.Config) (*DB, error) {
+	dsn, err := BuildMySQLDSN(cfg)
+	if err != nil {
+		return nil, err
 	}
 	sqlDB, err := sql.Open("mysql", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open mysql: %w", err)
 	}
-	sqlDB.SetMaxOpenConns(10)
-	sqlDB.SetMaxIdleConns(5)
-	sqlDB.SetConnMaxLifetime(5 * time.Minute)
-	if err := sqlDB.Ping(); err != nil {
+	applyPoolConfig(sqlDB, cfg, 10, 5)
+	attempts := 1
+	if cfg != nil && cfg.Stateless {
+		attempts = 3
+	}
+	if err := pingWithRetry(sqlDB, attempts); err != nil {
 		_ = sqlDB.Close()
 		return nil, fmt.Errorf("ping mysql: %w", err)
 	}
@@ -497,7 +602,15 @@ func openPostgres(cfg *core.Config) (*DB, error) {
 			Path:   "/" + cfg.DBDatabase,
 		}
 		q := u.Query()
-		q.Set("sslmode", "prefer")
+		sslMode := strings.TrimSpace(cfg.DBTLS)
+		if sslMode == "" {
+			sslMode = "prefer"
+		} else if strings.EqualFold(sslMode, "true") || sslMode == "1" {
+			sslMode = "require"
+		} else if strings.EqualFold(sslMode, "false") || sslMode == "0" {
+			sslMode = "disable"
+		}
+		q.Set("sslmode", sslMode)
 		u.RawQuery = q.Encode()
 		dsn = u.String()
 	}
@@ -505,10 +618,12 @@ func openPostgres(cfg *core.Config) (*DB, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open postgres: %w", err)
 	}
-	sqlDB.SetMaxOpenConns(10)
-	sqlDB.SetMaxIdleConns(5)
-	sqlDB.SetConnMaxLifetime(5 * time.Minute)
-	if err := sqlDB.Ping(); err != nil {
+	applyPoolConfig(sqlDB, cfg, 10, 5)
+	attempts := 1
+	if cfg != nil && cfg.Stateless {
+		attempts = 3
+	}
+	if err := pingWithRetry(sqlDB, attempts); err != nil {
 		_ = sqlDB.Close()
 		return nil, fmt.Errorf("ping postgres: %w", err)
 	}

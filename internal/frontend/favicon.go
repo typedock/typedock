@@ -28,6 +28,10 @@ func (h *Handler) serveFavicon(w http.ResponseWriter, r *http.Request) {
 					rel, _, _ = strings.Cut(rel, "?")
 					rel, _, _ = strings.Cut(rel, "#")
 					if rel != "" && !strings.Contains(rel, "..") {
+						if h.Config.Stateless && h.Media != nil {
+							h.Media.ServeUploadProxy(w, r, rel)
+							return
+						}
 						base := h.Config.UploadsDir()
 						full := filepath.Join(base, filepath.FromSlash(rel))
 						if tryServeSafeFile(w, r, base, full, "public, max-age=3600") {

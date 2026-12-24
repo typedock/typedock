@@ -119,6 +119,35 @@ func (e *Engine) Apply(doc *Document, baseDir string, dryRun bool) (*Result, err
 		e.reconcileExternalSources(doc.ExternalSources, dryRun, res)
 	}
 
+	if !dryRun && e.Config != nil && e.Config.Stateless && e.Site != nil {
+		var bumpContent, bumpExternal, bumpPackages bool
+		for _, ch := range res.Changes {
+			if ch.Action != ActionCreate && ch.Action != ActionUpdate && ch.Action != ActionDelete {
+				continue
+			}
+			switch ch.Resource {
+			case "external_source":
+				bumpExternal = true
+			case "plugin":
+				bumpPackages = true
+			case "theme":
+				bumpPackages = true
+				bumpContent = true
+			default:
+				bumpContent = true
+			}
+		}
+		if bumpContent {
+			e.Site.BumpSyncGen("content")
+		}
+		if bumpExternal {
+			e.Site.BumpSyncGen("external")
+		}
+		if bumpPackages {
+			e.Site.BumpSyncGen("packages")
+		}
+	}
+
 	if res.HasErrors {
 		return res, fmt.Errorf("apply finished with %d error(s)", res.Summary.Errors)
 	}

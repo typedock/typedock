@@ -2,9 +2,10 @@
 
 TypeDock ships as a single static Go binary (`CGO_ENABLED=0`) alongside drop-in `public/`, `themes/`, and `plugins/` directories. The same binary runs in three primary modes (plus a standard CGI compatibility fallback):
 
-1. **Docker (Zero-Touch Container)** — Environment-driven bootstrap, ready immediately on first boot.
-2. **Standalone HTTP** — Direct HTTP server for local development, VPS, or reverse-proxy setups.
-3. **Apache FastCGI (`mod_fcgid`)** — Drop-in upload for shared hosting (Linux `amd64`/`arm64` and FreeBSD `amd64`).
+1. **Docker (Zero-Touch Container)** — Persistent-volume single container with environment-driven bootstrap.
+2. **Stateless Containers (Cloud Run / AWS ECS Express Mode)** — Ephemeral containers backed by managed SQL + GCS/S3 object storage with zero persistent volumes.
+3. **Standalone HTTP** — Direct HTTP server for local development, VPS, or reverse-proxy setups.
+4. **Apache FastCGI (`mod_fcgid`)** — Drop-in upload for shared hosting (Linux `amd64`/`arm64` and FreeBSD `amd64`).
 
 ---
 
@@ -38,6 +39,82 @@ volumes:
   - ./themes/client-brand:/app/themes/client-brand:ro
   - ./plugins/custom-crm:/app/plugins/custom-crm:ro
 ```
+
+---
+
+## 1b. Stateless Containers (Cloud Run & AWS ECS Express Mode)
+
+For managed container platforms with ephemeral filesystems and horizontal scaling, enable **`TYPEDOCK_STATELESS=true`**. TypeDock keeps the exact same single pure-Go binary (`CGO_ENABLED=0`) with no cloud SDK bloat:
+
+- **Database** (`mysql`, `postgres`, or `libsql`) stores posts, settings, sessions, plugin KV, and lightweight `runtime.zip` bundles for custom themes/plugins/embeds.
+- **Object Storage** (`gs://` via GCS XML API or `s3://` via S3 API) stores uploaded media, public package `assets/` (CSS/JS/images/fonts), and unmodified `source.zip` originals.
+- **Cold-start speed**: Only the lightweight `runtime.zip` (templates, manifests, server JS — no heavy images/fonts) is extracted to `/tmp/typedock` on boot.
+- **Multi-instance cache sync**: Content and package mutations advance `sync.*_gen` tokens in `site_options`, keeping Embed, Search, and package state aligned across instances within seconds.
+- **Health checks**: Use `/healthz` for liveness and `/readyz` for readiness (verifies DB reachability, up-to-date schema migrations, and active theme restoration).
+
+### Option A: Google Cloud Run + Cloud SQL for MySQL + GCS
+
+1. Provision a private Cloud SQL for MySQL instance, a private GCS bucket, and a service account with Cloud SQL Client, Secret Manager Accessor, and bucket object read/write permissions.
+2. Configure environment variables (inject `APP_KEY`, `SESSION_SECRET`, and `DB_URL` from Secret Manager):
+   ```dotenv
+   APP_ENV=production
+   APP_URL=https://www.example.com
+   TYPEDOCK_STATELESS=true
+   TYPEDOCK_MEDIA_URI=gs://example-private/site-a/
+   S3_AUTH=gcp-metadata
+   # Optional CDN base URL (omit to stream /uploads/ and /assets/ through Cloud Run)
+   # TYPEDOCK_MEDIA_BASE_URL=https://cdn.example.com/site-a/
+   DB_DRIVER=mysql
+   DB_MAX_OPEN_CONNS=5
+   DB_MAX_IDLE_CONNS=2
+   ```
+   Example `DB_URL`: `user:password@unix(/cloudsql/PROJECT:REGION:INSTANCE)/typedock?charset=utf8mb4` (or set `DB_SOCKET=/cloudsql/PROJECT:REGION:INSTANCE` with `DB_USERNAME`, `DB_PASSWORD`, `DB_DATABASE`).
+3. Run one-shot initialization using **Cloud Run Jobs** with the same image:
+   ```bash
+   # Preflight check
+   /app/typedock -root /app -cli doctor
+   # Check & apply schema migrations (uses advisory DB lock)
+   /app/typedock -root /app -cli migrate -status
+   /app/typedock -root /app -cli migrate
+   # Create initial admin (inject TYPEDOCK_ADMIN_PASSWORD only on this job, never on the web service)
+   /app/typedock -root /app -cli seed -email admin@example.com -demo=false
+   ```
+4. Deploy the Cloud Run Web service (listens automatically on `PORT`) with startup/readiness probe set to `/readyz` and liveness probe set to `/healthz`.
+5. If using scheduled posts, webhooks, or external source refresh, schedule a Cloud Run Job running `/app/typedock -root /app -cli queue-work` via Cloud Scheduler.
+
+### Option B: AWS ECS Express Mode + Aurora Serverless v2 + S3
+
+1. Provision an **Aurora Serverless v2** cluster (**minimum 0.5 ACU recommended; 0 ACU auto-pause is not recommended** due to cold-resume latency on health checks) and a private S3 bucket.
+2. Grant the **ECS Task IAM Role** scoped `s3:GetObject`, `s3:PutObject`, `s3:DeleteObject`, and `s3:ListBucket` permissions on the bucket prefix.
+3. Configure environment variables (inject `APP_KEY`, `SESSION_SECRET`, and `DB_URL` from AWS Secrets Manager):
+   ```dotenv
+   APP_ENV=production
+   APP_URL=https://www.example.com
+   TYPEDOCK_STATELESS=true
+   TYPEDOCK_MEDIA_URI=s3://example-private/site-a/
+   S3_AUTH=aws-ecs
+   S3_REGION=ap-northeast-1
+   TRUSTED_PROXIES=10.0.0.0/16
+   # Optional CloudFront base URL
+   # TYPEDOCK_MEDIA_BASE_URL=https://cdn.example.com/site-a/
+   DB_DRIVER=mysql
+   DB_MAX_OPEN_CONNS=5
+   DB_MAX_IDLE_CONNS=2
+   ```
+   Example `DB_URL`: `user:password@tcp(cluster.example.ap-northeast-1.rds.amazonaws.com:3306)/typedock?charset=utf8mb4&tls=true` (or `sslmode=require` for PostgreSQL).
+4. Run initial migration and admin creation via one-shot `aws ecs run-task` overriding the command to `-root /app -cli migrate` and `-root /app -cli seed -email admin@example.com -demo=false`.
+5. Schedule `-root /app -cli queue-work` with EventBridge Scheduler → ECS `RunTask` when background queue features are used.
+
+### Upgrades, Backups & Account Recovery in Stateless Mode
+
+- **Zero-downtime upgrades**:
+  1. Take a managed database snapshot.
+  2. Run `-cli migrate -status` and `-cli migrate` in a one-shot job using the **new** container image.
+  3. If a major release updates the `runtime.zip` schema, run `-cli packages rebuild` to regenerate runtime bundles from the `source.zip` originals in object storage.
+  4. Roll out the new image to the Web service (orchestrator waits for `/readyz`) **and update the scheduled `queue-work` job image at the same time**.
+- **Backups**: The built-in `Backup & Export` plugin and `-cli backup` are disabled in stateless mode (existing DB config/history is preserved). Protect the site using managed DB point-in-time recovery, object storage versioning/replication, and secret key backups.
+- **Admin recovery**: File-based `<DataDir>/.recovery` is disabled on ephemeral filesystems. Use email password reset (`/admin/forgot-password`) or run `-cli user reset-password / unlock / disable-2fa` in a management job.
+- **Theme / package ZIP limits**: Admin ZIP uploads are subject to runtime HTTP limits (e.g. 32 MiB on Cloud Run HTTP/1). For media-heavy themes exceeding this limit, host large static media directly on your CDN and reference those URLs in the theme.
 
 ---
 

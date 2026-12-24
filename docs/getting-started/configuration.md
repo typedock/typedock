@@ -21,7 +21,7 @@ If secrets remain inside a web-accessible `<root>/config.json`, TypeDock display
 | `APP_URL` | `""` | Canonical public site URL (e.g. `https://example.com`). |
 | `APP_BASE_PATH` | auto-detected | Subdirectory mount path (e.g. `/blog`). Auto-detected under FastCGI and CGI. |
 | `TYPEDOCK_HTTP_ADDR` | `:8080` | Standalone HTTP listen address (`-http` flag takes precedence). Also falls back to `PORT`. |
-| `TRUSTED_PROXIES` | *(loopback & private IPs)* | Comma-separated proxy IPs/CIDRs allowed to supply `X-Forwarded-For`, `X-Real-IP`, `CF-Connecting-IP`, `X-Forwarded-Proto`, and `Cf-Visitor` (`trusted_proxies` in `config.json`). Supports `none` (never trust), `*` (trust all), or explicit CIDRs (e.g. Cloudflare IP ranges). FastCGI/CGI gateways are always trusted. |
+| `TRUSTED_PROXIES` | *(loopback & private IPs)* | Comma-separated proxy IPs/CIDRs allowed to supply `X-Forwarded-For`, `X-Real-IP`, `CF-Connecting-IP`, `X-Forwarded-Proto`, and `Cf-Visitor` (`trusted_proxies` in `config.json`). Supports `private` (default loopback/RFC1918), `none` (never trust), `*` (trust all), or explicit CIDRs (e.g. ALB VPC CIDR or Cloudflare IP ranges). FastCGI/CGI gateways are always trusted. |
 | `TYPEDOCK_SKIP_STARTUP_INIT` | `false` | Skip `EnsureDirs()`, `Migrate()`, and env-bootstrap checks on boot (`skip_startup_init` in `config.json`). Useful for CGI mode after initial setup; run `-cli migrate` manually on upgrades. |
 | `APP_KEY` | auto-generated | 256-bit app key (`base64:...`). Auto-persisted to `storage/.secrets.json` if omitted. |
 | `SESSION_SECRET` | auto-generated | 256-bit session signing key. Auto-persisted to `storage/.secrets.json` if omitted. |
@@ -34,6 +34,8 @@ If secrets remain inside a web-accessible `<root>/config.json`, TypeDock display
 | `TYPEDOCK_PUBLIC_DIR` | `<root>/public` (or `<root>` in flat FastCGI/CGI) | Public assets and uploads directory. |
 | `TYPEDOCK_THEMES_DIR` | `<root>/themes` | Themes directory. |
 | `TYPEDOCK_PLUGINS_DIR` | `<root>/plugins` | Drop-in JS plugins directory. |
+| `TYPEDOCK_EMBEDS_DIR` | `<root>/embeds` | Embed templates directory. |
+| `TYPEDOCK_WORK_DIR` | `<tmp>/typedock` (stateless) | Ephemeral working directory for caches, temporary upload processing, and extracted `runtime.zip` bundles in stateless mode. |
 
 ## Database Configuration
 
@@ -48,8 +50,27 @@ TypeDock defaults to zero-config embedded SQLite (WAL mode + busy timeout).
 | `DB_DATABASE` | `""` | Database name. |
 | `DB_USERNAME` | `""` | Database user. |
 | `DB_PASSWORD` | `""` | Database password. |
-| `DB_URL` | `""` | Full connection URL (`postgres://...` or `libsql://...`). |
+| `DB_URL` | `""` | Full connection DSN/URL (MySQL DSN including `unix(...)` / `tls=true`, `postgres://...`, or `libsql://...`). Cannot be combined with `DB_SOCKET`. |
+| `DB_SOCKET` | `""` | MySQL Unix domain socket path (e.g. `/cloudsql/PROJECT:REGION:INSTANCE`). Combined with `DB_USERNAME`, `DB_PASSWORD`, and `DB_DATABASE`. |
+| `DB_TLS` | `""` | TLS/SSL mode when building a DSN from `DB_HOST` (MySQL `tls` config such as `true` / `preferred`; PostgreSQL `sslmode` such as `require` / `verify-full`). |
+| `DB_MAX_OPEN_CONNS` | `10` | Maximum open connections in the MySQL/PostgreSQL pool. Size for `(max instances × pool) + jobs`. |
+| `DB_MAX_IDLE_CONNS` | `5` | Maximum idle connections in the MySQL/PostgreSQL pool. |
 | `DB_AUTH_TOKEN` | `""` | Auth token for libSQL / Turso HTTP transport. |
+
+## Stateless Container Mode (Cloud Run / ECS Express)
+
+Enable `TYPEDOCK_STATELESS=true` for ephemeral container environments without persistent local volumes. In stateless mode, secrets (`APP_KEY`, `SESSION_SECRET`), an external database (`mysql`, `postgres`, or `libsql`), and object storage (`TYPEDOCK_MEDIA_URI`) are strictly validated on startup; web startup never runs implicit migrations, auto-seed, or the web installer.
+
+| Variable | Default | Description |
+|---|---|---|
+| `TYPEDOCK_STATELESS` | `false` | Opt in to stateless external persistence (never inferred from Docker, `PORT`, or DB driver). Rejected under FastCGI/CGI. |
+| `TYPEDOCK_MEDIA_URI` | `""` | Required in stateless mode. Object storage bucket and optional site prefix (`gs://bucket/prefix/` or `s3://bucket/prefix/`). |
+| `TYPEDOCK_MEDIA_BASE_URL` | `""` | Optional public CDN base URL (e.g. `https://cdn.example.com/site-a/`). Must be HTTPS in production. When blank, `/uploads/` and `/assets/` are streamed directly from TypeDock. |
+| `S3_AUTH` | `gcp-metadata` for `gs://`, `sigv4` for `s3://` | Object storage auth provider: `gcp-metadata` (Cloud Run service account token via GCS XML API), `aws-ecs` (ECS Fargate Task Role via `AWS_CONTAINER_CREDENTIALS_RELATIVE_URI` + SigV4 `X-Amz-Security-Token`), or `sigv4` (static keys). |
+| `S3_ENDPOINT` | auto (`storage.googleapis.com` or `s3.<region>.amazonaws.com`) | Custom S3-compatible endpoint URL. |
+| `S3_REGION` | `AWS_REGION` / `us-east-1` / `auto` | AWS/S3 signing region. |
+| `S3_ACCESS_KEY` / `S3_SECRET_KEY` | `""` | Static credentials required only when `S3_AUTH=sigv4`. |
+| `S3_PATH_STYLE` | `true` for `gs://`, `false` for `s3://` | Force path-style S3 URLs (`true` / `1`). |
 
 ## Zero-Touch Headless Bootstrap (Docker / CI)
 

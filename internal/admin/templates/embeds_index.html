@@ -96,20 +96,55 @@
     </div>
     <div class="card-body">
         {% if templates %}
-        <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:12px">
+        <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(280px,1fr));gap:12px">
             {% for tpl in templates %}
-            <div style="border:1px solid #e2e8f0;border-radius:8px;padding:12px 14px;background:#f8fafc">
-                <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
+            <div style="border:1px solid #e2e8f0;border-radius:8px;padding:12px 14px;background:#f8fafc;display:flex;flex-direction:column;gap:8px">
+                <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
                     <strong style="font-size:14px">{{ tpl.Name }}</strong>
-                    <code style="font-size:11px;color:#475569">{{ tpl.Slug }}</code>
+                    <div style="display:flex;gap:4px;align-items:center">
+                        {% if stateless %}
+                            {% if tpl.IsOverride %}
+                                <span class="badge" style="background:#fef3c7;color:#92400e">{{ t('packages.badge_custom') }}</span>
+                            {% else %}
+                                <span class="badge">{{ t('packages.badge_bundled') }}</span>
+                            {% endif %}
+                        {% endif %}
+                        <code style="font-size:11px;color:#475569">{{ tpl.Slug }}</code>
+                    </div>
                 </div>
                 {% if tpl.Description %}
-                <p class="text-xs text-slate-500" style="margin:6px 0 0">{{ tpl.Description }}</p>
+                <p class="text-xs text-slate-500" style="margin:0">{{ tpl.Description }}</p>
                 {% endif %}
                 {% if tpl.Version or tpl.Author %}
-                <div class="text-xs text-slate-500" style="margin-top:8px;opacity:.8">
+                <div class="text-xs text-slate-500" style="opacity:.8">
                     {% if tpl.Version %}v{{ tpl.Version }}{% endif %}{% if tpl.Author %} · {{ tpl.Author }}{% endif %}
                 </div>
+                {% endif %}
+                {% if can_upload_templates %}
+                <details style="border-top:1px solid #e2e8f0;padding-top:6px">
+                    <summary class="text-xs text-slate-500" style="cursor:pointer">{{ t('packages.replace_or_restore') }}</summary>
+                    <form method="post" action="{{ url('/admin/embeds/templates/' + tpl.Slug + '/replace') }}" enctype="multipart/form-data" style="display:flex;flex-direction:column;gap:6px;margin-top:6px">
+                        <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
+                        <input type="file" name="embed_zip" accept=".zip" required class="form-input" style="font-size:12px">
+                        <button type="submit" class="btn btn-secondary btn-sm">{{ t('packages.replace_btn') }}</button>
+                    </form>
+                    {% if stateless %}
+                    <div style="display:flex;gap:6px;margin-top:6px;flex-wrap:wrap">
+                        {% if tpl.HasPrevious %}
+                        <form method="post" action="{{ url('/admin/embeds/templates/' + tpl.Slug + '/rollback') }}">
+                            <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
+                            <button type="submit" class="btn btn-ghost btn-sm">{{ t('packages.rollback_btn') }}</button>
+                        </form>
+                        {% endif %}
+                        {% if tpl.IsOverride and tpl.HasBundled %}
+                        <form method="post" action="{{ url('/admin/embeds/templates/' + tpl.Slug + '/restore-bundled') }}">
+                            <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
+                            <button type="submit" class="btn btn-ghost btn-sm">{{ t('packages.restore_bundled_btn') }}</button>
+                        </form>
+                        {% endif %}
+                    </div>
+                    {% endif %}
+                </details>
                 {% endif %}
             </div>
             {% endfor %}
@@ -118,6 +153,18 @@
         <p class="text-sm text-slate-500">{{ t('embeds.no_templates') }}</p>
         {% endif %}
         <p class="text-xs text-slate-500" style="margin-top:12px;margin-bottom:0">{{ t('embeds.templates_hint') }}</p>
+        {% if can_upload_templates %}
+        <div style="margin-top:16px;padding-top:14px;border-top:1px solid #e2e8f0">
+            <h3 style="font-size:14px;font-weight:600;margin:0 0 6px">{{ t('embeds.upload_title') }}</h3>
+            <p class="text-xs text-slate-500" style="margin:0 0 10px">{{ t('embeds.upload_desc') }}</p>
+            <form method="post" action="{{ url('/admin/embeds/templates/upload') }}" enctype="multipart/form-data" style="display:flex;flex-wrap:wrap;gap:8px;align-items:center">
+                <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
+                <input type="file" name="embed_zip" accept=".zip" required class="form-input" style="max-width:320px">
+                <input type="text" name="slug" placeholder="{{ t('packages.slug_optional_placeholder') }}" class="form-input" style="max-width:220px">
+                <button type="submit" class="btn btn-primary btn-sm">{{ t('embeds.upload_btn') }}</button>
+            </form>
+        </div>
+        {% endif %}
     </div>
 </div>
 

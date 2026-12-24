@@ -28,6 +28,10 @@ type Manifest struct {
 	Migrations   []string `json:"migrations,omitempty"`
 	Native       bool     `json:"-"`
 	Dir          string   `json:"-"`
+	ContentHash  string   `json:"-"`
+	IsOverride   bool     `json:"-"`
+	HasBundled   bool     `json:"-"`
+	HasPrevious  bool     `json:"-"`
 }
 
 // AdminMenuItem describes an entry displayed under "Plugins" in the admin sidebar.
@@ -48,10 +52,11 @@ type RedirectResolver func(path string, r *http.Request) *RedirectMatch
 
 // PluginInfo summarizes an installed plugin (JS drop-in or Go native) for the admin UI.
 type PluginInfo struct {
-	Manifest   *Manifest
-	Enabled    bool
-	LoadError  string
-	AdminEntry string // e.g. /admin/plugins/<slug>
+	Manifest                *Manifest
+	Enabled                 bool
+	LoadError               string
+	AdminEntry              string // e.g. /admin/plugins/<slug>
+	StatelessDisabledReason string // non-empty when disabled/managed by stateless runtime
 }
 
 // NativePlugin is implemented by bundled Go modules (backup, import-wordpress, image-optimizer, cloud-storage).

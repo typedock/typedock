@@ -170,7 +170,7 @@ func (s *Service) BuildMeta(r *http.Request, pageType string, post *content.Post
 			m.AuthorName = post.AuthorName
 		}
 		if post.OGImageURL != "" {
-			m.OGImage = s.AbsoluteURL(r, post.OGImageURL)
+			m.OGImage = s.mediaAbsoluteURL(r, post.OGImageURL)
 		}
 		if post.HasReaderGate {
 			m.Paywall = true
@@ -178,7 +178,7 @@ func (s *Service) BuildMeta(r *http.Request, pageType string, post *content.Post
 	}
 
 	if m.OGImage != "" && strings.HasPrefix(m.OGImage, "/") {
-		m.OGImage = s.AbsoluteURL(r, m.OGImage)
+		m.OGImage = s.mediaAbsoluteURL(r, m.OGImage)
 	}
 	if pageType == "search" || pageType == "404" {
 		m.Robots = "noindex, follow"
@@ -190,6 +190,17 @@ func (s *Service) BuildMeta(r *http.Request, pageType string, post *content.Post
 		m.Robots = "noindex, nofollow"
 	}
 	return m
+}
+
+func (s *Service) mediaAbsoluteURL(r *http.Request, raw string) string {
+	v := strings.TrimSpace(raw)
+	if v == "" || strings.HasPrefix(v, "http://") || strings.HasPrefix(v, "https://") {
+		return v
+	}
+	if s.Config != nil && s.Config.MediaBaseURL != "" && strings.HasPrefix(v, "/uploads/") {
+		return core.MediaPublicURL(s.Config.MediaBaseURL, "", v)
+	}
+	return s.AbsoluteURL(r, v)
 }
 
 // RenderHeadHTML renders canonical, robots, OGP, Twitter Card, RSS link, and JSON-LD script tags.

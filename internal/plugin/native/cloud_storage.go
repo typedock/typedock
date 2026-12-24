@@ -51,14 +51,14 @@ func (p *CloudStoragePlugin) Init(ctx *plugin.NativeContext) error {
 	ctx.RegisterAdminRoute("GET", "/", p.handleIndex)
 	ctx.RegisterAdminRoute("POST", "/save", p.handleSave)
 	ctx.RegisterAdminRoute("POST", "/test", p.handleTest)
-	if ctx.Media != nil {
+	if ctx.Media != nil && (ctx.Config == nil || !ctx.Config.Stateless) {
 		ctx.Media.SetStorageDriver(p)
 	}
 	return nil
 }
 
 func (p *CloudStoragePlugin) Shutdown() error {
-	if p.ctx != nil && p.ctx.Media != nil {
+	if p.ctx != nil && p.ctx.Media != nil && (p.ctx.Config == nil || !p.ctx.Config.Stateless) {
 		p.ctx.Media.SetStorageDriver(nil)
 	}
 	return nil
@@ -167,6 +167,13 @@ func (p *CloudStoragePlugin) loadConfig() S3Config {
 }
 
 func (p *CloudStoragePlugin) handleIndex(w http.ResponseWriter, r *http.Request) {
+	if p.ctx != nil && p.ctx.Config != nil && p.ctx.Config.Stateless {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		if _, wErr := fmt.Fprintf(w, `<!doctype html><html><head><meta charset="utf-8"><style>body{font-family:system-ui,-apple-system,sans-serif;margin:0;padding:24px;color:#0f172a;background:#fff}.box{background:#eff6ff;border:1px solid #bfdbfe;color:#1e3a8a;padding:14px 16px;border-radius:8px;max-width:560px;font-size:14px;line-height:1.6}</style></head><body><h2>Cloud Storage (Environment Managed)</h2><div class="box">In stateless container mode, object storage is configured exclusively via environment variables (<code>TYPEDOCK_MEDIA_URI</code>, <code>S3_AUTH</code>, and optional <code>TYPEDOCK_MEDIA_BASE_URL</code>). Changes in this UI are disabled to prevent drift across instances.</div></body></html>`); wErr != nil {
+			slog.Debug("write stateless cloud storage notice failed", "err", wErr)
+		}
+		return
+	}
 	tr := adminLabel(r)
 	cfg := p.loadConfig()
 	base := core.URL(r.Context(), "/admin/plugins/cloud-storage/_frame")
@@ -257,6 +264,10 @@ button{margin-top:14px;background:#0f172a;color:#fff;border:0;padding:9px 16px;b
 
 func (p *CloudStoragePlugin) handleSave(w http.ResponseWriter, r *http.Request) {
 	base := core.URL(r.Context(), "/admin/plugins/cloud-storage/_frame/")
+	if p.ctx != nil && p.ctx.Config != nil && p.ctx.Config.Stateless {
+		redirectWithMsg(w, r, base, "err", "Cloud storage settings are managed via environment variables in stateless mode.")
+		return
+	}
 	ps := "0"
 	if r.FormValue("path_style") == "1" {
 		ps = "1"

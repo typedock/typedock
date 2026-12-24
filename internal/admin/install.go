@@ -175,6 +175,10 @@ func boolStatus(ok bool) string {
 }
 
 func (h *Handler) handleInstallGet(w http.ResponseWriter, r *http.Request) {
+	if h.isStateless() {
+		http.Error(w, "Web installer is disabled in stateless mode. Initialize the database using `-cli migrate` and `-cli seed`.", http.StatusForbidden)
+		return
+	}
 	installed, dbErr := h.checkAlreadyInstalled()
 	if dbErr != nil {
 		slog.Error("install check failed (database unavailable)", "err", dbErr)
@@ -287,6 +291,10 @@ func (h *Handler) buildTargetConfigFromInstallForm(r *http.Request) (newCfg *cor
 
 // handleInstallTestDB verifies storage writability and database connectivity during setup.
 func (h *Handler) handleInstallTestDB(w http.ResponseWriter, r *http.Request) {
+	if h.isStateless() {
+		writeJSON(w, http.StatusForbidden, map[string]any{"ok": false, "error": "Web installer is disabled in stateless mode."})
+		return
+	}
 	w.Header().Set("Content-Type", "application/json")
 	installed, dbErr := h.checkAlreadyInstalled()
 	if dbErr != nil {
@@ -337,6 +345,10 @@ func (h *Handler) handleInstallTestDB(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handleInstallPost(w http.ResponseWriter, r *http.Request) {
+	if h.isStateless() {
+		http.Error(w, "Web installer is disabled in stateless mode. Initialize the database using `-cli migrate` and `-cli seed`.", http.StatusForbidden)
+		return
+	}
 	installSubmitMu.Lock()
 	defer installSubmitMu.Unlock()
 
@@ -531,6 +543,10 @@ func (h *Handler) handleInstallPost(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handleInstallBackupUpload(w http.ResponseWriter, r *http.Request) {
+	if h.isStateless() {
+		writeJSON(w, http.StatusForbidden, map[string]any{"ok": false, "error": "Backup restore via installer is disabled in stateless mode. Restore the managed database and object storage directly."})
+		return
+	}
 	w.Header().Set("Content-Type", "application/json")
 	installed, dbErr := h.checkAlreadyInstalled()
 	if dbErr != nil {
@@ -654,6 +670,10 @@ func (h *Handler) handleInstallBackupUpload(w http.ResponseWriter, r *http.Reque
 }
 
 func (h *Handler) handleInstallBackupInspect(w http.ResponseWriter, r *http.Request) {
+	if h.isStateless() {
+		writeJSON(w, http.StatusForbidden, map[string]any{"ok": false, "error": "Backup restore via installer is disabled in stateless mode."})
+		return
+	}
 	w.Header().Set("Content-Type", "application/json")
 	installed, dbErr := h.checkAlreadyInstalled()
 	if dbErr != nil {
@@ -701,6 +721,10 @@ func (h *Handler) resolveInstallBackupFile(name string) (string, error) {
 }
 
 func (h *Handler) handleInstallRestorePost(w http.ResponseWriter, r *http.Request) {
+	if h.isStateless() {
+		http.Error(w, "Backup restore via installer is disabled in stateless mode. Restore the managed database and object storage directly.", http.StatusForbidden)
+		return
+	}
 	if err := r.ParseForm(); err != nil {
 		http.Error(w, "Invalid form submission", http.StatusBadRequest)
 		return

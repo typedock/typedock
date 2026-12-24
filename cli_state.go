@@ -13,6 +13,7 @@ import (
 	"github.com/typedock/typedock/internal/db"
 	"github.com/typedock/typedock/internal/external"
 	"github.com/typedock/typedock/internal/media"
+	"github.com/typedock/typedock/internal/pkgstore"
 	"github.com/typedock/typedock/internal/plugin"
 	"github.com/typedock/typedock/internal/plugin/native"
 	"github.com/typedock/typedock/internal/state"
@@ -28,16 +29,38 @@ func buildStateEngine(cfg *core.Config, database *db.DB) *state.Engine {
 	slotSvc := component.NewSlotService(database)
 	mediaSvc := media.NewService(database, cfg.UploadsDir(), cfg.UploadMaxBytes)
 
+	var pStore *pkgstore.Store
+	if cfg != nil && cfg.Stateless {
+		if drv, err := buildStatelessStorage(cfg); err == nil && drv != nil {
+			mediaSvc.ConfigureStateless(drv, filepath.Join(cfg.EffectiveWorkDir(), "tmp"), cfg.MediaBaseURL)
+			pStore = pkgstore.NewStore(database, drv, cfg.EffectiveWorkDir())
+			pStore.SyncGenFunc = func() string { return siteSvc.SyncGen("packages") }
+		}
+	}
+	postSvc.OnChange = func() {
+		if cfg != nil && cfg.Stateless {
+			siteSvc.BumpSyncGen("content")
+		}
+	}
+
 	themeLoader := theme.NewLoader(cfg.ThemesDir, siteSvc, slotSvc)
+	if pStore != nil {
+		themeLoader.PkgStore = pStore
+		themeLoader.MediaBaseURL = cfg.MediaBaseURL
+	}
 	themeSettings := theme.NewSettingsService(siteSvc)
 
-	cacheStore := cache.NewStore(filepath.Join(cfg.DataDir, "cache"))
+	cacheStore := cache.NewStore(filepath.Join(cfg.EffectiveWorkDir(), "cache"))
 	httpFetcher := cache.NewHTTPFetcher(cacheStore, core.NewSafeHTTPClient(10*time.Second), slog.Default())
 	extSvc := external.NewServiceWithFetcher(database, cfg.AppKey, httpFetcher)
 	extSvc.BasePath = cfg.AppBasePath
 
 	compRegistry := component.NewRegistry()
 	pluginMgr := plugin.NewManager(cfg, database, siteSvc, postSvc, catSvc, tagSvc, mediaSvc, compRegistry, slog.Default())
+	if pStore != nil {
+		pluginMgr.PkgStore = pStore
+		pluginMgr.Cache.SetMaxTTL(5 * time.Minute)
+	}
 	pluginMgr.BindExternalService(extSvc)
 	native.RegisterAll(pluginMgr)
 	pluginMgr.BootAll()

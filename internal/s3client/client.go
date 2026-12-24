@@ -30,23 +30,30 @@ const (
 	DefaultMultipartPartSize int64 = 8 << 20
 )
 
-// Config holds S3 / Cloudflare R2 / MinIO connection settings.
+// Config holds S3 / Cloudflare R2 / MinIO / GCS XML API connection settings.
 type Config struct {
-	Endpoint  string
-	Region    string
-	Bucket    string
-	AccessKey string
-	SecretKey string
-	PublicURL string
-	Prefix    string
-	PathStyle bool
+	Endpoint     string
+	Region       string
+	Bucket       string
+	AccessKey    string
+	SecretKey    string
+	SessionToken string
+	PublicURL    string
+	Prefix       string
+	PathStyle    bool
+	AuthMode     string // "sigv4" (default), "gcp-metadata", "aws-ecs"
 }
 
 // IsConfigured reports whether minimum credentials and bucket info are present.
 func (c Config) IsConfigured() bool {
-	return strings.TrimSpace(c.Endpoint) != "" &&
-		strings.TrimSpace(c.Bucket) != "" &&
-		strings.TrimSpace(c.AccessKey) != "" &&
+	if strings.TrimSpace(c.Endpoint) == "" || strings.TrimSpace(c.Bucket) == "" {
+		return false
+	}
+	mode := strings.ToLower(strings.TrimSpace(c.AuthMode))
+	if mode == AuthGCPMetadata || mode == AuthAWSECS {
+		return true
+	}
+	return strings.TrimSpace(c.AccessKey) != "" &&
 		strings.TrimSpace(c.SecretKey) != ""
 }
 
@@ -58,16 +65,23 @@ type ObjectInfo struct {
 	ETag         string
 }
 
-// Client is a pure-Go AWS Signature Version 4 S3-compatible object storage client.
+// Client is a pure-Go AWS Signature Version 4 and GCS XML API object storage client.
 type Client struct {
-	Cfg                Config
-	HTTPClient         *http.Client
-	Now                func() time.Time
-	MultipartThreshold int64
-	MultipartPartSize  int64
+	Cfg                        Config
+	HTTPClient                 *http.Client
+	MetadataHTTPClient         *http.Client
+	GCPMetadataURL             string
+	ECSMetadataURL             string
+	AllowInsecureBearerForTest bool
+	Now                        func() time.Time
+	MultipartThreshold         int64
+	MultipartPartSize          int64
+
+	gcpTokens *cachedBearerToken
+	ecsCreds  *cachedAWSCreds
 }
 
-// New creates a new SigV4 S3 client with SSRF-safe dialing and redirect blocking.
+// New creates a new S3/GCS client with SSRF-safe dialing and redirect blocking.
 func New(cfg Config) *Client {
 	if strings.TrimSpace(cfg.Region) == "" {
 		cfg.Region = "auto"
@@ -78,6 +92,8 @@ func New(cfg Config) *Client {
 		Now:                func() time.Time { return time.Now().UTC() },
 		MultipartThreshold: DefaultMultipartThreshold,
 		MultipartPartSize:  DefaultMultipartPartSize,
+		gcpTokens:          &cachedBearerToken{},
+		ecsCreds:           &cachedAWSCreds{},
 	}
 }
 
@@ -214,6 +230,10 @@ func (c *Client) SignRequest(req *http.Request, payload []byte) {
 
 // SignRequestWithHash applies AWS Signature Version 4 headers using a precomputed SHA-256 hex payload hash.
 func (c *Client) SignRequestWithHash(req *http.Request, payloadHash string) {
+	c.signRequestWithCreds(req, payloadHash, c.Cfg.AccessKey, c.Cfg.SecretKey, c.Cfg.SessionToken)
+}
+
+func (c *Client) signRequestWithCreds(req *http.Request, payloadHash, accessKey, secretKey, sessionToken string) {
 	now := c.Now().UTC()
 	amzDate := now.Format("20060102T150405Z")
 	dateStamp := now.Format("20060102")
@@ -221,6 +241,9 @@ func (c *Client) SignRequestWithHash(req *http.Request, payloadHash string) {
 	req.Header.Set("Host", req.URL.Host)
 	req.Header.Set("X-Amz-Date", amzDate)
 	req.Header.Set("X-Amz-Content-Sha256", payloadHash)
+	if sessionToken != "" {
+		req.Header.Set("X-Amz-Security-Token", sessionToken)
+	}
 
 	canonicalURI := req.URL.EscapedPath()
 	if canonicalURI == "" {
@@ -231,6 +254,9 @@ func (c *Client) SignRequestWithHash(req *http.Request, payloadHash string) {
 	signedHeaderNames := []string{"host", "x-amz-content-sha256", "x-amz-date"}
 	if ct := req.Header.Get("Content-Type"); ct != "" {
 		signedHeaderNames = append(signedHeaderNames, "content-type")
+	}
+	if sessionToken != "" {
+		signedHeaderNames = append(signedHeaderNames, "x-amz-security-token")
 	}
 	sort.Strings(signedHeaderNames)
 
@@ -268,7 +294,7 @@ func (c *Client) SignRequestWithHash(req *http.Request, payloadHash string) {
 		sha256Hex([]byte(canonicalReq)),
 	}, "\n")
 
-	kDate := hmacSHA256([]byte("AWS4"+c.Cfg.SecretKey), dateStamp)
+	kDate := hmacSHA256([]byte("AWS4"+secretKey), dateStamp)
 	kRegion := hmacSHA256(kDate, region)
 	kService := hmacSHA256(kRegion, "s3")
 	kSigning := hmacSHA256(kService, "aws4_request")
@@ -276,7 +302,7 @@ func (c *Client) SignRequestWithHash(req *http.Request, payloadHash string) {
 
 	authHeader := fmt.Sprintf(
 		"AWS4-HMAC-SHA256 Credential=%s/%s, SignedHeaders=%s, Signature=%s",
-		c.Cfg.AccessKey, scope, signedHeadersStr, signature,
+		accessKey, scope, signedHeadersStr, signature,
 	)
 	req.Header.Set("Authorization", authHeader)
 }
@@ -300,7 +326,9 @@ func (c *Client) PutObjectContext(ctx context.Context, key, contentType string, 
 		req.Header.Set("Content-Type", contentType)
 	}
 	req.ContentLength = int64(len(data))
-	c.SignRequest(req, data)
+	if err := c.authorizeRequest(ctx, req, sha256Hex(data)); err != nil {
+		return err
+	}
 	resp, err := c.HTTPClient.Do(req)
 	if err != nil {
 		return err
@@ -358,7 +386,9 @@ func (c *Client) putSingleFile(ctx context.Context, key, contentType, filePath s
 		req.Header.Set("Content-Type", contentType)
 	}
 	req.ContentLength = size
-	c.SignRequestWithHash(req, hash)
+	if err := c.authorizeRequest(ctx, req, hash); err != nil {
+		return err
+	}
 	resp, err := c.HTTPClient.Do(req)
 	if err != nil {
 		return err
@@ -485,7 +515,9 @@ func (c *Client) initiateMultipartUpload(ctx context.Context, key, contentType s
 	if contentType != "" {
 		req.Header.Set("Content-Type", contentType)
 	}
-	c.SignRequest(req, nil)
+	if err := c.authorizeRequest(ctx, req, sha256Hex(nil)); err != nil {
+		return "", err
+	}
 	resp, err := c.HTTPClient.Do(req)
 	if err != nil {
 		return "", err
@@ -529,7 +561,9 @@ func (c *Client) uploadPart(ctx context.Context, key, uploadID string, partNumbe
 		return "", err
 	}
 	req.ContentLength = int64(len(data))
-	c.SignRequest(req, data)
+	if err := c.authorizeRequest(ctx, req, sha256Hex(data)); err != nil {
+		return "", err
+	}
 	resp, err := c.HTTPClient.Do(req)
 	if err != nil {
 		return "", err
@@ -574,7 +608,9 @@ func (c *Client) completeMultipartUpload(ctx context.Context, key, uploadID stri
 	}
 	req.Header.Set("Content-Type", "application/xml")
 	req.ContentLength = int64(len(payload))
-	c.SignRequest(req, payload)
+	if err := c.authorizeRequest(ctx, req, sha256Hex(payload)); err != nil {
+		return err
+	}
 	resp, err := c.HTTPClient.Do(req)
 	if err != nil {
 		return err
@@ -618,7 +654,9 @@ func (c *Client) abortMultipartUpload(ctx context.Context, key, uploadID string)
 	if err != nil {
 		return err
 	}
-	c.SignRequest(req, nil)
+	if err := c.authorizeRequest(ctx, req, sha256Hex(nil)); err != nil {
+		return err
+	}
 	resp, err := c.HTTPClient.Do(req)
 	if err != nil {
 		return err
@@ -647,7 +685,9 @@ func (c *Client) GetObjectContext(ctx context.Context, key string) (data []byte,
 	if err != nil {
 		return nil, err
 	}
-	c.SignRequest(req, nil)
+	if err := c.authorizeRequest(ctx, req, sha256Hex(nil)); err != nil {
+		return nil, err
+	}
 	resp, err := c.HTTPClient.Do(req)
 	if err != nil {
 		return nil, err
@@ -655,10 +695,106 @@ func (c *Client) GetObjectContext(ctx context.Context, key string) (data []byte,
 	defer func() {
 		err = errors.Join(err, resp.Body.Close())
 	}()
+	if resp.StatusCode == http.StatusNotFound {
+		return nil, ErrNotFound
+	}
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("s3 GET %s failed (%d)", key, resp.StatusCode)
 	}
 	return io.ReadAll(resp.Body)
+}
+
+// HeadObjectContext fetches metadata for key without downloading its body.
+func (c *Client) HeadObjectContext(ctx context.Context, key string) (meta *ObjectMeta, err error) {
+	target, err := c.ObjectURL(key)
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodHead, target, nil)
+	if err != nil {
+		return nil, err
+	}
+	if err := c.authorizeRequest(ctx, req, sha256Hex(nil)); err != nil {
+		return nil, err
+	}
+	resp, err := c.HTTPClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		err = errors.Join(err, resp.Body.Close())
+	}()
+	if resp.StatusCode == http.StatusNotFound {
+		return nil, ErrNotFound
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("s3 HEAD %s failed (%d)", key, resp.StatusCode)
+	}
+	return &ObjectMeta{
+		ContentType:   resp.Header.Get("Content-Type"),
+		ContentLength: resp.ContentLength,
+		ETag:          resp.Header.Get("ETag"),
+		LastModified:  resp.Header.Get("Last-Modified"),
+	}, nil
+}
+
+// OpenObjectContext streams an object with optional conditional GET / Range headers.
+// The caller owns resp.Body when StatusCode is 200 or 206 and must close it.
+func (c *Client) OpenObjectContext(ctx context.Context, key string, opts OpenOptions) (*ObjectStream, error) {
+	target, err := c.ObjectURL(key)
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
+	if err != nil {
+		return nil, err
+	}
+	if opts.IfNoneMatch != "" {
+		req.Header.Set("If-None-Match", opts.IfNoneMatch)
+	}
+	if opts.IfModifiedSince != "" {
+		req.Header.Set("If-Modified-Since", opts.IfModifiedSince)
+	}
+	if opts.Range != "" {
+		req.Header.Set("Range", opts.Range)
+	}
+	if err := c.authorizeRequest(ctx, req, sha256Hex(nil)); err != nil {
+		return nil, err
+	}
+	resp, err := c.HTTPClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode == http.StatusNotFound {
+		return nil, errors.Join(ErrNotFound, resp.Body.Close())
+	}
+	if resp.StatusCode == http.StatusNotModified {
+		if closeErr := resp.Body.Close(); closeErr != nil {
+			return nil, closeErr
+		}
+		return &ObjectStream{
+			StatusCode: http.StatusNotModified,
+			Meta: ObjectMeta{
+				ETag:         resp.Header.Get("ETag"),
+				LastModified: resp.Header.Get("Last-Modified"),
+			},
+		}, nil
+	}
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
+		closeErr := resp.Body.Close()
+		return nil, errors.Join(fmt.Errorf("s3 GET %s failed (%d)", key, resp.StatusCode), closeErr)
+	}
+	return &ObjectStream{
+		StatusCode: resp.StatusCode,
+		Meta: ObjectMeta{
+			ContentType:   resp.Header.Get("Content-Type"),
+			ContentLength: resp.ContentLength,
+			ContentRange:  resp.Header.Get("Content-Range"),
+			ETag:          resp.Header.Get("ETag"),
+			LastModified:  resp.Header.Get("Last-Modified"),
+		},
+		Body: resp.Body,
+	}, nil
 }
 
 // DownloadFile streams key to destPath atomically via a temporary file.
@@ -671,7 +807,9 @@ func (c *Client) DownloadFile(ctx context.Context, key, destPath string) (err er
 	if err != nil {
 		return err
 	}
-	c.SignRequest(req, nil)
+	if err := c.authorizeRequest(ctx, req, sha256Hex(nil)); err != nil {
+		return err
+	}
 	resp, err := c.HTTPClient.Do(req)
 	if err != nil {
 		return err
@@ -679,6 +817,9 @@ func (c *Client) DownloadFile(ctx context.Context, key, destPath string) (err er
 	defer func() {
 		err = errors.Join(err, resp.Body.Close())
 	}()
+	if resp.StatusCode == http.StatusNotFound {
+		return ErrNotFound
+	}
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("s3 GET %s failed (%d)", key, resp.StatusCode)
 	}
@@ -729,7 +870,9 @@ func (c *Client) DeleteObjectContext(ctx context.Context, key string) (err error
 	if err != nil {
 		return err
 	}
-	c.SignRequest(req, nil)
+	if err := c.authorizeRequest(ctx, req, sha256Hex(nil)); err != nil {
+		return err
+	}
 	resp, err := c.HTTPClient.Do(req)
 	if err != nil {
 		return err
@@ -737,6 +880,9 @@ func (c *Client) DeleteObjectContext(ctx context.Context, key string) (err error
 	defer func() {
 		err = errors.Join(err, resp.Body.Close())
 	}()
+	if resp.StatusCode == http.StatusNotFound {
+		return nil
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return fmt.Errorf("s3 DELETE %s failed (%d)", key, resp.StatusCode)
 	}
@@ -788,7 +934,9 @@ func (c *Client) ListObjects(ctx context.Context, prefix string) ([]ObjectInfo, 
 		if err != nil {
 			return nil, err
 		}
-		c.SignRequest(req, nil)
+		if err := c.authorizeRequest(ctx, req, sha256Hex(nil)); err != nil {
+			return nil, err
+		}
 		resp, err := c.HTTPClient.Do(req)
 		if err != nil {
 			return nil, err
@@ -832,15 +980,22 @@ func (c *Client) ListObjects(ctx context.Context, prefix string) ([]ObjectInfo, 
 
 // TestConnection performs a bucket HEAD request to verify credentials and connectivity.
 func (c *Client) TestConnection() (err error) {
+	return c.TestConnectionContext(context.Background())
+}
+
+// TestConnectionContext performs a bucket HEAD request with context support.
+func (c *Client) TestConnectionContext(ctx context.Context) (err error) {
 	target, err := c.ObjectURL("")
 	if err != nil {
 		return err
 	}
-	req, err := http.NewRequest(http.MethodHead, target, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodHead, target, nil)
 	if err != nil {
 		return err
 	}
-	c.SignRequest(req, nil)
+	if err := c.authorizeRequest(ctx, req, sha256Hex(nil)); err != nil {
+		return err
+	}
 	resp, err := c.HTTPClient.Do(req)
 	if err != nil {
 		return err

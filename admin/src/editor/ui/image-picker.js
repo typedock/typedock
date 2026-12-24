@@ -1,6 +1,6 @@
 function mediaToImageAttrs(media) {
   return {
-    src: media.url,
+    src: media.canonical_url || media.url,
     alt: media.alt_text || media.original_filename || '',
     title: media.original_filename || '',
     width: media.width || null,
@@ -18,7 +18,7 @@ export function openImagePicker(editor) {
   picker.openPicker({
     accept: 'image',
     onSelect: (media) => {
-      if (!media?.url) return
+      if (!media?.canonical_url && !media?.url) return
       editor.chain().focus().setImage(mediaToImageAttrs(media)).run()
     },
   })

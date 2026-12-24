@@ -54,10 +54,10 @@ func (s *Service) FindBySourceURL(sourceURL, basePath string) (*Item, error) {
 	}
 	hash := SourceURLHash(sourceURL)
 	row := s.db.QueryRow(`
-		SELECT id, path, original_filename, mime_type, file_size, width, height, alt_text, caption, folder, uploaded_by, created_at
+		SELECT id, path, original_filename, mime_type, file_size, width, height, alt_text, caption, folder, uploaded_by, storage_driver, storage_key, created_at
 		FROM media WHERE source_hash = ? LIMIT 1
 	`, hash)
-	it, err := scanMedia(row, basePath)
+	it, err := s.scanMedia(row, basePath)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -72,10 +72,10 @@ func (s *Service) FindByExternalID(externalSource, externalID, basePath string) 
 		return nil, nil
 	}
 	row := s.db.QueryRow(`
-		SELECT id, path, original_filename, mime_type, file_size, width, height, alt_text, caption, folder, uploaded_by, created_at
+		SELECT id, path, original_filename, mime_type, file_size, width, height, alt_text, caption, folder, uploaded_by, storage_driver, storage_key, created_at
 		FROM media WHERE external_source = ? AND external_id = ? LIMIT 1
 	`, externalSource, externalID)
-	it, err := scanMedia(row, basePath)
+	it, err := s.scanMedia(row, basePath)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}

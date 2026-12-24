@@ -14,7 +14,7 @@ TypeDock narrows the attack surface by design:
 - **Declarative themes with zero code execution** — Themes are Pongo2 templates, CSS, and a typed `theme.json` manifest (`settings`, `menus`, `slots`, declarative `fetch`). Coding agents can scaffold custom client themes safely against an explicit contract.
 - **Sandboxed drop-in JavaScript plugins** — Third-party and custom plugins run inside a [`goja`](https://github.com/dop251/goja) ES sandbox with strict execution timeouts, exception isolation, manifest-declared capabilities (`provides`), and iframe-isolated admin UIs.
 - **Structured content & Markdown output** — Posts and pages are stored as Tiptap 3 JSON ASTs, rendered safely on the server to HTML and clean Markdown (`/{postsSlug}/{slug}.md`).
-- **Deploy anywhere** — Runs as a standalone HTTP server, an Apache `mod_fcgid` FastCGI binary on shared hosting (Linux & FreeBSD, with a standard CGI fallback), or a zero-touch Docker container.
+- **Deploy anywhere** — Runs as a standalone HTTP server, an Apache `mod_fcgid` FastCGI binary on shared hosting (Linux & FreeBSD, with a standard CGI fallback), a zero-touch Docker container, or a **Stateless container** on Google Cloud Run / AWS ECS Express Mode (`TYPEDOCK_STATELESS=true` with managed SQL + GCS/S3).
 - **Bring your own database** — Starts zero-config with embedded SQLite (WAL mode) and scales to MySQL, PostgreSQL, or libSQL/Turso.
 
 ## Core Capabilities
@@ -93,12 +93,15 @@ go test ./...
 ## CLI Commands
 
 ```bash
-./typedock -cli version       # Print version
-./typedock -cli migrate       # Run database migrations
-./typedock -cli queue-work    # Process scheduled posts and queued jobs (cron)
-./typedock -cli check-update  # Check configured update manifest
-./typedock -cli update        # Apply signed binary update
-./typedock -cli rollback      # Roll back to previous binary backup
+./typedock -cli version           # Print version
+./typedock -cli doctor            # Diagnose DB, migrations, storage, and secrets
+./typedock -cli migrate -status   # Check pending schema migrations
+./typedock -cli migrate           # Run database migrations (with advisory lock)
+./typedock -cli packages rebuild  # Rebuild stateless runtime.zip bundles from source.zip
+./typedock -cli queue-work        # Process scheduled posts and queued jobs (cron / scheduled job)
+./typedock -cli check-update      # Check configured update manifest
+./typedock -cli update            # Apply signed binary update (traditional mode)
+./typedock -cli rollback          # Roll back to previous binary backup (traditional mode)
 ```
 
 ## Documentation
