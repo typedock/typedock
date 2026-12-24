@@ -25,7 +25,7 @@ export async function uploadImage(file) {
   // Admin upload returns { ok: true, media: {...} }; external API returns { data: {...} }.
   const media = payload.media || payload.data || payload
   return {
-    src: media.url,
+    src: media.canonical_url || media.url,
     alt: media.alt_text || file.name || '',
     mediaId: media.id || null,
   }

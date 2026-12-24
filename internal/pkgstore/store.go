@@ -8,10 +8,12 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
 	"path"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/typedock/typedock/internal/core"
 	"github.com/typedock/typedock/internal/db"
@@ -54,6 +56,11 @@ type PublishInput struct {
 	UploadLimit int // max parallel object storage uploads (default 8)
 }
 
+type cachedActiveMeta struct {
+	gen string
+	rel *Release // nil caches "no active release"
+}
+
 // Store manages 3-tier stateless package persistence (source.zip & assets in object storage,
 // lightweight runtime.zip & generation metadata in DB, extracted runtime files in WorkDir).
 type Store struct {
@@ -61,16 +68,43 @@ type Store struct {
 	storage media.KeyedStorageDriver
 	workDir string
 
-	mu sync.Mutex
+	// SyncGenFunc optionally returns the current cross-instance packages generation token
+	// (e.g. SiteService.SyncGen("packages")). When set, warm EnsureExtracted calls reuse
+	// cached active release metadata and already-extracted runtime directories with zero DB BLOB reads.
+	SyncGenFunc func() string
+
+	mu              sync.Mutex
+	cacheMu         sync.RWMutex
+	activeMetaCache map[string]cachedActiveMeta
+	blobReads       atomic.Int64
 }
 
 // NewStore creates a stateless package Store.
 func NewStore(database *db.DB, storage media.KeyedStorageDriver, workDir string) *Store {
 	return &Store{
-		db:      database,
-		storage: storage,
-		workDir: workDir,
+		db:              database,
+		storage:         storage,
+		workDir:         workDir,
+		activeMetaCache: make(map[string]cachedActiveMeta),
 	}
+}
+
+// InvalidateMetaCache clears the in-process active release metadata cache.
+func (s *Store) InvalidateMetaCache() {
+	if s == nil {
+		return
+	}
+	s.cacheMu.Lock()
+	s.activeMetaCache = make(map[string]cachedActiveMeta)
+	s.cacheMu.Unlock()
+}
+
+// BlobReadCount returns how many times runtime_zip BLOBs were fetched from the database (useful for diagnostics/tests).
+func (s *Store) BlobReadCount() int64 {
+	if s == nil {
+		return 0
+	}
+	return s.blobReads.Load()
 }
 
 // Storage returns the underlying object storage driver.
@@ -82,7 +116,9 @@ func (s *Store) Storage() media.KeyedStorageDriver {
 }
 
 // Publish builds runtime.zip, uploads source.zip and public assets to object storage,
-// and activates the new release in DB only after all uploads succeed.
+// stages the release as inactive first, and then performs a single atomic SQL UPDATE
+// to switch generations (preserving the existing active release if staging fails, and
+// remaining portable across SQLite, MySQL, PostgreSQL, and libSQL/D1).
 func (s *Store) Publish(ctx context.Context, in PublishInput) (*Release, error) {
 	if s == nil || s.db == nil || s.storage == nil {
 		return nil, errors.New("stateless package store is not configured")
@@ -100,17 +136,8 @@ func (s *Store) Publish(ctx context.Context, in PublishInput) (*Release, error) 
 		return nil, err
 	}
 
-	// Reject duplicate identical content already active for this slug.
-	existing, err := s.FindByHash(ctx, in.Kind, in.Slug, contentHash)
-	if err != nil {
-		return nil, err
-	}
-	if existing != nil && existing.Status == StatusActive {
-		return existing, nil
-	}
-
 	// 1. Upload unmodified source.zip to private packages/ prefix.
-	sourceRelKey := fmt.Sprintf("packages/%s/%s/%s/source.zip", in.Kind, in.Slug, contentHash)
+	sourceRelKey := fmt.Sprintf("packages/%s/%s/%s/source.zip", PluralKind(in.Kind), in.Slug, contentHash)
 	sourceKey, err := s.storage.PutObject(ctx, sourceRelKey, "application/zip", in.SourceZip)
 	if err != nil {
 		return nil, fmt.Errorf("upload source.zip: %w", err)
@@ -119,8 +146,8 @@ func (s *Store) Publish(ctx context.Context, in PublishInput) (*Release, error) 
 		return nil, fmt.Errorf("verify uploaded source.zip: %w", err)
 	}
 
-	// 2. Upload public static assets in bounded parallel workers.
-	assetsRelPrefix := fmt.Sprintf("assets/%s/%s/%s", in.Kind, in.Slug, contentHash)
+	// 2. Upload public static assets under canonical plural path matching public CDN URLs.
+	assetsRelPrefix := PublicAssetRelPrefix(in.Kind, in.Slug, contentHash)
 	assetsPrefix, err := s.uploadAssetsParallel(ctx, assetsRelPrefix, pubAssets, in.UploadLimit)
 	if err != nil {
 		return nil, fmt.Errorf("upload public assets: %w", err)
@@ -132,7 +159,7 @@ func (s *Store) Publish(ctx context.Context, in PublishInput) (*Release, error) 
 		}
 	}
 
-	// 3. Verify runtime.zip extraction into WorkDir before switching DB generation.
+	// 3. Verify runtime.zip extraction into WorkDir before touching DB.
 	if _, err := ExtractRuntimeZipToDir(rtZip, s.runtimeDir(in.Kind, in.Slug, contentHash)); err != nil {
 		return nil, fmt.Errorf("verify runtime.zip extraction: %w", err)
 	}
@@ -151,68 +178,72 @@ func (s *Store) Publish(ctx context.Context, in PublishInput) (*Release, error) 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	// Rotate existing statuses: previous -> inactive, active -> previous.
-	if _, err := s.db.ExecContext(ctx,
-		`UPDATE package_releases SET status = ?, updated_at = ? WHERE kind = ? AND slug = ? AND status = ?`,
-		StatusInactive, now, in.Kind, in.Slug, StatusPrevious,
-	); err != nil {
-		return nil, fmt.Errorf("archive previous release: %w", err)
-	}
-	if _, err := s.db.ExecContext(ctx,
-		`UPDATE package_releases SET status = ?, updated_at = ? WHERE kind = ? AND slug = ? AND status = ?`,
-		StatusPrevious, now, in.Kind, in.Slug, StatusActive,
-	); err != nil {
-		return nil, fmt.Errorf("demote active release: %w", err)
-	}
-
-	if existing != nil {
-		if _, err := s.db.ExecContext(ctx, `
-			UPDATE package_releases
-			SET version = ?, runtime_format_version = ?, runtime_manifest_json = ?, runtime_zip = ?,
-			    source_key = ?, assets_prefix = ?, status = ?, updated_at = ?
-			WHERE id = ?
-		`, manifest.Version, manifest.FormatVersion, string(manifestJSON), rtZip, sourceKey, assetsPrefix, StatusActive, now, existing.ID); err != nil {
-			return nil, fmt.Errorf("reactivate package release: %w", err)
-		}
-		existing.Version = manifest.Version
-		existing.RuntimeFormatVersion = manifest.FormatVersion
-		existing.Manifest = manifest
-		existing.SourceKey = sourceKey
-		existing.AssetsPrefix = assetsPrefix
-		existing.Status = StatusActive
-		existing.UpdatedAt = now
-		return existing, nil
-	}
-
-	id := core.NewID()
+	// 4. Stage release row as inactive first so any DB error leaves the current active release intact.
+	// Using ON CONFLICT DO NOTHING makes concurrent publication of identical content across instances safe.
+	stagedID := core.NewID()
 	if _, err := s.db.ExecContext(ctx, `
 		INSERT INTO package_releases (
 			id, kind, slug, version, content_hash, source_sha256,
 			runtime_format_version, runtime_manifest_json, runtime_zip,
 			source_key, assets_prefix, status, created_by, created_at, updated_at
 		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-	`, id, in.Kind, in.Slug, manifest.Version, contentHash, manifest.SourceSHA256,
+		ON CONFLICT(kind, slug, content_hash) DO NOTHING
+	`, stagedID, in.Kind, in.Slug, manifest.Version, contentHash, manifest.SourceSHA256,
 		manifest.FormatVersion, string(manifestJSON), rtZip,
-		sourceKey, assetsPrefix, StatusActive, userArg, now, now); err != nil {
-		return nil, fmt.Errorf("insert package release: %w", err)
+		sourceKey, assetsPrefix, StatusInactive, userArg, now, now); err != nil {
+		return nil, fmt.Errorf("stage package release: %w", err)
 	}
 
-	return &Release{
-		ID:                   id,
-		Kind:                 in.Kind,
-		Slug:                 in.Slug,
-		Version:              manifest.Version,
-		ContentHash:          contentHash,
-		SourceSHA256:         manifest.SourceSHA256,
-		RuntimeFormatVersion: manifest.FormatVersion,
-		Manifest:             manifest,
-		SourceKey:            sourceKey,
-		AssetsPrefix:         assetsPrefix,
-		Status:               StatusActive,
-		CreatedBy:            in.CreatedBy,
-		CreatedAt:            now,
-		UpdatedAt:            now,
-	}, nil
+	target, err := s.FindByHash(ctx, in.Kind, in.Slug, contentHash)
+	if err != nil {
+		return nil, fmt.Errorf("locate staged release: %w", err)
+	}
+	if target == nil {
+		return nil, errors.New("staged package release missing after insert")
+	}
+	if target.Status == StatusActive {
+		s.InvalidateMetaCache()
+		return target, nil
+	}
+
+	// Refresh payload if an older inactive/previous record with the same hash was reused.
+	if target.ID != stagedID {
+		if _, err := s.db.ExecContext(ctx, `
+			UPDATE package_releases
+			SET version = ?, runtime_format_version = ?, runtime_manifest_json = ?, runtime_zip = ?,
+			    source_key = ?, assets_prefix = ?, updated_at = ?
+			WHERE id = ?
+		`, manifest.Version, manifest.FormatVersion, string(manifestJSON), rtZip, sourceKey, assetsPrefix, now, target.ID); err != nil {
+			return nil, fmt.Errorf("refresh staged release: %w", err)
+		}
+	}
+
+	// 5. Single atomic SQL statement to promote target -> active, demote old active -> previous,
+	// and archive old previous -> inactive without ever leaving zero active releases.
+	if _, err := s.db.ExecContext(ctx, `
+		UPDATE package_releases
+		SET status = CASE
+			WHEN id = ? THEN ?
+			WHEN status = ? THEN ?
+			WHEN status = ? THEN ?
+			ELSE status
+		END,
+		updated_at = ?
+		WHERE kind = ? AND slug = ? AND (id = ? OR status IN (?, ?))
+	`, target.ID, StatusActive, StatusActive, StatusPrevious, StatusPrevious, StatusInactive,
+		now, in.Kind, in.Slug, target.ID, StatusActive, StatusPrevious); err != nil {
+		return nil, fmt.Errorf("activate package release: %w", err)
+	}
+
+	s.InvalidateMetaCache()
+	target.Version = manifest.Version
+	target.RuntimeFormatVersion = manifest.FormatVersion
+	target.Manifest = manifest
+	target.SourceKey = sourceKey
+	target.AssetsPrefix = assetsPrefix
+	target.Status = StatusActive
+	target.UpdatedAt = now
+	return target, nil
 }
 
 func (s *Store) uploadAssetsParallel(ctx context.Context, assetsRelPrefix string, assets map[string][]byte, concurrency int) (string, error) {
@@ -283,11 +314,10 @@ func (s *Store) uploadAssetsParallel(ctx context.Context, assetsRelPrefix string
 }
 
 func (s *Store) runtimeDir(kind, slug, contentHash string) string {
-	plural := kind + "s"
-	return filepath.Join(s.workDir, plural, slug, contentHash)
+	return filepath.Join(s.workDir, PluralKind(kind), slug, contentHash)
 }
 
-// FindByHash looks up a release by (kind, slug, contentHash).
+// FindByHash looks up a release by (kind, slug, contentHash) without loading runtime_zip.
 func (s *Store) FindByHash(ctx context.Context, kind, slug, contentHash string) (*Release, error) {
 	if s == nil || s.db == nil {
 		return nil, nil
@@ -307,11 +337,37 @@ func (s *Store) FindByHash(ctx context.Context, kind, slug, contentHash string) 
 	return rel, err
 }
 
-// GetActive returns the active release metadata for (kind, slug), or nil if none is active.
+// GetActive returns the active release metadata for (kind, slug) without loading runtime_zip,
+// or nil if none is active.
 func (s *Store) GetActive(ctx context.Context, kind, slug string) (*Release, error) {
 	if s == nil || s.db == nil {
 		return nil, nil
 	}
+	cacheKey := kind + ":" + slug
+	if s.SyncGenFunc != nil {
+		gen := s.SyncGenFunc()
+		s.cacheMu.RLock()
+		ent, ok := s.activeMetaCache[cacheKey]
+		s.cacheMu.RUnlock()
+		if ok && ent.gen == gen {
+			return ent.rel, nil
+		}
+		rel, err := s.queryActiveMeta(ctx, kind, slug)
+		if err != nil {
+			return nil, err
+		}
+		s.cacheMu.Lock()
+		if s.activeMetaCache == nil {
+			s.activeMetaCache = make(map[string]cachedActiveMeta)
+		}
+		s.activeMetaCache[cacheKey] = cachedActiveMeta{gen: gen, rel: rel}
+		s.cacheMu.Unlock()
+		return rel, nil
+	}
+	return s.queryActiveMeta(ctx, kind, slug)
+}
+
+func (s *Store) queryActiveMeta(ctx context.Context, kind, slug string) (*Release, error) {
 	row := s.db.QueryRowContext(ctx, `
 		SELECT id, kind, slug, version, content_hash, source_sha256,
 		       runtime_format_version, runtime_manifest_json, source_key, assets_prefix,
@@ -371,51 +427,53 @@ func (s *Store) ListActive(ctx context.Context, kind string) (out []*Release, er
 	return out, rows.Err()
 }
 
-// EnsureExtracted fetches runtime_zip for the active release of (kind, slug) and extracts it
-// into the instance's WorkDir, returning the extracted directory path and release metadata.
+// EnsureExtracted resolves the active release for (kind, slug) and ensures its lightweight runtime bundle
+// is extracted in WorkDir. On warm requests where the extraction marker matches the active release's
+// RuntimeSHA256, it returns immediately without reading the runtime_zip BLOB from the database.
 // Returns ("", nil, nil) when no active DB release exists (bundled fallback applies).
 func (s *Store) EnsureExtracted(ctx context.Context, kind, slug string) (string, *Release, error) {
 	if s == nil || s.db == nil {
 		return "", nil, nil
 	}
-	var (
-		rel          Release
-		manifestJSON string
-		runtimeZip   []byte
-		createdBy    sql.NullString
-	)
-	err := s.db.QueryRowContext(ctx, `
-		SELECT id, kind, slug, version, content_hash, source_sha256,
-		       runtime_format_version, runtime_manifest_json, runtime_zip,
-		       source_key, assets_prefix, status, created_by, created_at, updated_at
-		FROM package_releases
-		WHERE kind = ? AND slug = ? AND status = ?
-		LIMIT 1
-	`, kind, slug, StatusActive).Scan(
-		&rel.ID, &rel.Kind, &rel.Slug, &rel.Version, &rel.ContentHash, &rel.SourceSHA256,
-		&rel.RuntimeFormatVersion, &manifestJSON, &runtimeZip,
-		&rel.SourceKey, &rel.AssetsPrefix, &rel.Status, &createdBy, &rel.CreatedAt, &rel.UpdatedAt,
-	)
-	if errors.Is(err, sql.ErrNoRows) {
-		return "", nil, nil
-	}
+	rel, err := s.GetActive(ctx, kind, slug)
 	if err != nil {
 		return "", nil, fmt.Errorf("load active %s %q: %w", kind, slug, err)
 	}
-	rel.CreatedBy = createdBy.String
+	if rel == nil {
+		return "", nil, nil
+	}
 	if rel.RuntimeFormatVersion < 1 || rel.RuntimeFormatVersion > RuntimeFormatVersion {
 		return "", nil, fmt.Errorf("unsupported runtime_format_version %d for %s %q", rel.RuntimeFormatVersion, kind, slug)
 	}
+
 	destDir := s.runtimeDir(kind, slug, rel.ContentHash)
+	if rel.Manifest != nil && rel.Manifest.RuntimeSHA256 != "" {
+		markerPath := filepath.Join(destDir, ".typedock-ready")
+		if rawMarker, rErr := os.ReadFile(markerPath); rErr == nil && strings.TrimSpace(string(rawMarker)) == rel.Manifest.RuntimeSHA256 {
+			return destDir, rel, nil
+		}
+	}
+
+	// Cache miss (cold start or new generation): fetch runtime_zip BLOB once and extract.
+	var runtimeZip []byte
+	if err := s.db.QueryRowContext(ctx,
+		`SELECT runtime_zip FROM package_releases WHERE id = ? LIMIT 1`,
+		rel.ID,
+	).Scan(&runtimeZip); err != nil {
+		return "", nil, fmt.Errorf("fetch runtime_zip for %s %q: %w", kind, slug, err)
+	}
+	s.blobReads.Add(1)
+
 	man, err := ExtractRuntimeZipToDir(runtimeZip, destDir)
 	if err != nil {
 		return "", nil, fmt.Errorf("extract runtime.zip for %s %q: %w", kind, slug, err)
 	}
 	rel.Manifest = man
-	return destDir, &rel, nil
+	return destDir, rel, nil
 }
 
-// RollbackToPrevious promotes the previous release back to active and demotes the current active to previous.
+// RollbackToPrevious promotes the previous release back to active and demotes the current active to previous
+// in a single atomic SQL UPDATE statement.
 func (s *Store) RollbackToPrevious(ctx context.Context, kind, slug string) (*Release, error) {
 	if s == nil || s.db == nil {
 		return nil, errors.New("stateless package store is not configured")
@@ -455,32 +513,23 @@ func (s *Store) RollbackToPrevious(ctx context.Context, kind, slug string) (*Rel
 	}
 
 	now := core.NowUTC()
-	var activeID string
-	if scanErr := s.db.QueryRowContext(ctx,
-		`SELECT id FROM package_releases WHERE kind = ? AND slug = ? AND status = ? LIMIT 1`,
-		kind, slug, StatusActive,
-	).Scan(&activeID); scanErr != nil && !errors.Is(scanErr, sql.ErrNoRows) {
-		return nil, scanErr
-	}
-
-	if activeID != "" {
-		if _, err := s.db.ExecContext(ctx,
-			`UPDATE package_releases SET status = ?, updated_at = ? WHERE id = ?`,
-			StatusPrevious, now, activeID,
-		); err != nil {
-			return nil, err
-		}
-	}
-	if _, err := s.db.ExecContext(ctx,
-		`UPDATE package_releases SET status = ?, updated_at = ? WHERE id = ?`,
-		StatusActive, now, prevID,
-	); err != nil {
+	if _, err := s.db.ExecContext(ctx, `
+		UPDATE package_releases
+		SET status = CASE
+			WHEN id = ? THEN ?
+			WHEN status = ? THEN ?
+			ELSE status
+		END,
+		updated_at = ?
+		WHERE kind = ? AND slug = ? AND (id = ? OR status = ?)
+	`, prevID, StatusActive, StatusActive, StatusPrevious, now, kind, slug, prevID, StatusActive); err != nil {
 		return nil, err
 	}
+	s.InvalidateMetaCache()
 	return s.GetActive(ctx, kind, slug)
 }
 
-// RestoreBundled deactivates DB overrides for (kind, slug) so the image-bundled version takes effect.
+// RestoreBundled atomically deactivates DB overrides for (kind, slug) so the image-bundled version takes effect.
 func (s *Store) RestoreBundled(ctx context.Context, kind, slug string) error {
 	if s == nil || s.db == nil {
 		return errors.New("stateless package store is not configured")
@@ -488,18 +537,20 @@ func (s *Store) RestoreBundled(ctx context.Context, kind, slug string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := core.NowUTC()
-	// Demote active to previous so operators can still roll back if needed.
-	if _, err := s.db.ExecContext(ctx,
-		`UPDATE package_releases SET status = ?, updated_at = ? WHERE kind = ? AND slug = ? AND status = ?`,
-		StatusInactive, now, kind, slug, StatusPrevious,
-	); err != nil {
+	if _, err := s.db.ExecContext(ctx, `
+		UPDATE package_releases
+		SET status = CASE
+			WHEN status = ? THEN ?
+			WHEN status = ? THEN ?
+			ELSE status
+		END,
+		updated_at = ?
+		WHERE kind = ? AND slug = ? AND status IN (?, ?)
+	`, StatusActive, StatusPrevious, StatusPrevious, StatusInactive, now, kind, slug, StatusActive, StatusPrevious); err != nil {
 		return err
 	}
-	_, err := s.db.ExecContext(ctx,
-		`UPDATE package_releases SET status = ?, updated_at = ? WHERE kind = ? AND slug = ? AND status = ?`,
-		StatusPrevious, now, kind, slug, StatusActive,
-	)
-	return err
+	s.InvalidateMetaCache()
+	return nil
 }
 
 // RebuildRuntime downloads source.zip from object storage and regenerates runtime.zip
@@ -582,6 +633,7 @@ func (s *Store) RebuildRuntime(ctx context.Context, kind, slug string) (int, err
 		}
 		rebuilt++
 	}
+	s.InvalidateMetaCache()
 	return rebuilt, nil
 }
 

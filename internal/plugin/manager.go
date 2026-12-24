@@ -125,8 +125,10 @@ type Manager struct {
 	ListThemeSlots func() []ThemeSlotOption
 	Cache          *Cache
 	Logger         *slog.Logger
+	SyncInterval   time.Duration
 
 	mu                    sync.RWMutex
+	syncMu                sync.Mutex
 	lastPackagesGen       string
 	lastSyncCheck         time.Time
 	natives               map[string]NativePlugin
@@ -408,30 +410,44 @@ func (m *Manager) BootAll() {
 }
 
 // SyncPackagesIfNeeded checks cross-instance sync.packages_gen and reloads plugins when changed.
-// When force is true (e.g. admin or preview request), bypasses the local check interval and site_options cache.
+// When force is true (e.g. admin or preview request), bypasses the local check interval.
 func (m *Manager) SyncPackagesIfNeeded(force bool) bool {
 	if m == nil || m.Site == nil || !m.IsStateless() {
 		return false
 	}
+	interval := m.SyncInterval
+	if interval <= 0 {
+		interval = 5 * time.Second
+	}
 	m.mu.RLock()
-	lastGen := m.lastPackagesGen
 	lastCheck := m.lastSyncCheck
 	m.mu.RUnlock()
 
-	if !force && time.Since(lastCheck) < 5*time.Second {
+	if !force && time.Since(lastCheck) < interval {
 		return false
 	}
-	var curGen string
-	if force {
-		curGen = m.Site.SyncGenFresh("packages")
-	} else {
-		curGen = m.Site.SyncGen("packages")
+
+	m.syncMu.Lock()
+	defer m.syncMu.Unlock()
+
+	m.mu.RLock()
+	lastGen := m.lastPackagesGen
+	lastCheck = m.lastSyncCheck
+	m.mu.RUnlock()
+	if !force && time.Since(lastCheck) < interval {
+		return false
 	}
+
+	curGen := m.Site.SyncGenFresh("packages")
 	if curGen == lastGen {
 		m.mu.Lock()
 		m.lastSyncCheck = time.Now()
 		m.mu.Unlock()
 		return false
+	}
+	m.Site.InvalidateCache()
+	if m.PkgStore != nil {
+		m.PkgStore.InvalidateMetaCache()
 	}
 	m.BootAll()
 	return true

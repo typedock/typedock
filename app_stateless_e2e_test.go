@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/typedock/typedock/internal/backup"
 	"github.com/typedock/typedock/internal/content"
@@ -25,6 +26,7 @@ import (
 	"github.com/typedock/typedock/internal/plugin"
 	"github.com/typedock/typedock/internal/plugin/native"
 	"github.com/typedock/typedock/internal/s3client"
+	"github.com/typedock/typedock/internal/state"
 	"github.com/typedock/typedock/internal/theme"
 )
 
@@ -400,6 +402,11 @@ func TestStatelessMultiInstanceJourneyCDNAndCacheSync(t *testing.T) {
 	if recThemeB.Code != http.StatusOK || !strings.Contains(recThemeB.Body.String(), wantThemeCSS) {
 		t.Fatalf("Instance B expected custom theme CDN asset %q, got status=%d body=%s", wantThemeCSS, recThemeB.Code, recThemeB.Body.String())
 	}
+	// Verify rendered CDN URL maps 1:1 to an existing object key in bucket (P2-1).
+	wantBucketKey := "site-a/assets/themes/corp/" + installedTheme.ContentHash + "/css/corp.css"
+	if !storage.HasKey(wantBucketKey) {
+		t.Fatalf("expected object storage key %q to exist for direct CDN origin delivery", wantBucketKey)
+	}
 
 	// Verify asset is also directly streamable from /assets/... on Instance A (for CDN origin or no-CDN mode).
 	recAssetA := httptest.NewRecorder()
@@ -548,5 +555,207 @@ func TestTraditionalThemeAndEmbedTemplateZipInstallAndReplace(t *testing.T) {
 	em2, err := el.InstallZip(embV2, "ticker", true, "", existingEmbeds)
 	if err != nil || em2.Version != "2.0.0" {
 		t.Fatalf("traditional embed Replace v2 = (%+v, %v)", em2, err)
+	}
+}
+
+func TestStatelessReviewRegressions(t *testing.T) {
+	rootDir, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("getwd: %v", err)
+	}
+	sharedDir := t.TempDir()
+	sharedDBPath := filepath.Join(sharedDir, "shared.db")
+	storage := newFakeStatelessStorage()
+
+	oldStorage := statelessStorageOverride
+	statelessStorageOverride = storage
+	defer func() { statelessStorageOverride = oldStorage }()
+
+	oldSyncInterval := statelessSyncIntervalOverride
+	statelessSyncIntervalOverride = 20 * time.Millisecond
+	defer func() { statelessSyncIntervalOverride = oldSyncInterval }()
+
+	makeCfg := func(workName, mediaBaseURL string) *core.Config {
+		cfg := core.DefaultConfig(rootDir)
+		cfg.DBDriver = "sqlite"
+		cfg.DBSQLitePath = sharedDBPath
+		cfg.Stateless = true
+		cfg.WorkDir = filepath.Join(sharedDir, workName)
+		cfg.AppURL = "https://cms.example.com"
+		cfg.AppKey = "base64:0123456789abcdef0123456789abcdef"
+		cfg.SessionSecret = "base64:fedcba9876543210fedcba9876543210"
+		cfg.MediaURI = "gs://priv-bucket/site-a/"
+		cfg.S3Auth = "gcp-metadata"
+		cfg.MediaBaseURL = mediaBaseURL
+		if err := cfg.EnsureWorkDirs(); err != nil {
+			t.Fatalf("EnsureWorkDirs: %v", err)
+		}
+		return cfg
+	}
+
+	cfgA := makeCfg("work-a", "https://cdn-a.example.com/site-a")
+	dbA, err := db.Open(cfgA)
+	if err != nil {
+		t.Fatalf("open dbA: %v", err)
+	}
+	defer func() { _ = dbA.Close() }()
+	if _, err := dbA.MigrateWithLock(); err != nil {
+		t.Fatalf("MigrateWithLock: %v", err)
+	}
+	if err := runCLI("seed", []string{"-email", "admin@example.com", "-password", "super-secret-pass", "-demo=false"}, cfgA, dbA); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+
+	cfgB := makeCfg("work-b", "https://cdn-b.example.com/site-a")
+	dbB, err := db.Open(cfgB)
+	if err != nil {
+		t.Fatalf("open dbB: %v", err)
+	}
+	defer func() { _ = dbB.Close() }()
+
+	hB, err := buildAppHandler(cfgB, dbB, slog.Default())
+	if err != nil {
+		t.Fatalf("buildAppHandler B: %v", err)
+	}
+
+	// 1. P1-4: Upload with CDN A enabled -> editor persists item.CanonicalURL -> Instance B renders CDN B.
+	mediaSvcA := media.NewService(dbA, cfgA.UploadsDir(), cfgA.UploadMaxBytes)
+	mediaSvcA.ConfigureStateless(storage, filepath.Join(cfgA.EffectiveWorkDir(), "tmp"), cfgA.MediaBaseURL)
+	pngBytes := []byte{
+		0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+		0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+		0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+		0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4,
+		0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41,
+		0x54, 0x78, 0x9C, 0x63, 0x00, 0x01, 0x00, 0x00,
+		0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00,
+		0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE,
+		0x42, 0x60, 0x82,
+	}
+	uploaded, err := mediaSvcA.Upload("cdn-switch.png", bytes.NewReader(pngBytes), "", "")
+	if err != nil {
+		t.Fatalf("Upload with CDN A: %v", err)
+	}
+	if !strings.HasPrefix(uploaded.URL, "https://cdn-a.example.com/site-a/uploads/") {
+		t.Fatalf("expected CDN A preview URL, got %q", uploaded.URL)
+	}
+	if uploaded.CanonicalURL != "/uploads/"+uploaded.Path {
+		t.Fatalf("CanonicalURL = %q, want %q", uploaded.CanonicalURL, "/uploads/"+uploaded.Path)
+	}
+	postSvcA := content.NewPostService(dbA)
+	postCDN, err := postSvcA.Create(content.PostInput{
+		Title:        "CDN Migration Post",
+		Slug:         "cdn-migration",
+		BodyMarkdown: "![hero](" + uploaded.CanonicalURL + ")",
+		PostType:     "post",
+		Status:       "published",
+	})
+	if err != nil {
+		t.Fatalf("create postCDN: %v", err)
+	}
+	recCDN := httptest.NewRecorder()
+	hB.ServeHTTP(recCDN, httptest.NewRequest(http.MethodGet, "/posts/"+postCDN.Slug, nil))
+	if recCDN.Code != http.StatusOK {
+		t.Fatalf("GET /posts/%s = %d", postCDN.Slug, recCDN.Code)
+	}
+	wantCDNB := "https://cdn-b.example.com/site-a/uploads/" + uploaded.Path
+	if !strings.Contains(recCDN.Body.String(), wantCDNB) || strings.Contains(recCDN.Body.String(), "cdn-a.example.com") {
+		t.Fatalf("expected post rendered on CDN B to use %q without cdn-a; body=%s", wantCDNB, recCDN.Body.String())
+	}
+
+	// 2. P2-3: CLI state.Engine.Apply() invalidates a warmed 3600s Embed cache on sibling Instance B.
+	embedLoaderA := embedpkg.NewLoader(cfgA.EmbedsDir)
+	embedSvcA := embedpkg.NewService(dbA, embedLoaderA, nil)
+	if _, err := embedSvcA.Create(embedpkg.EmbedInput{
+		Name:            "CLI Sync Feed",
+		Slug:            "cli-sync",
+		Template:        "text-list",
+		SourceType:      "posts",
+		SourceConfig:    embedpkg.SourceConfig{Count: 10},
+		CacheTTLSeconds: 3600,
+		Status:          "active",
+	}); err != nil {
+		t.Fatalf("create embed: %v", err)
+	}
+	recEmbWarm := httptest.NewRecorder()
+	hB.ServeHTTP(recEmbWarm, httptest.NewRequest(http.MethodGet, "/embeds/cli-sync/iframe", nil))
+	if recEmbWarm.Code != http.StatusOK || strings.Contains(recEmbWarm.Body.String(), "Applied Via CLI") {
+		t.Fatalf("initial embed render unexpected: code=%d", recEmbWarm.Code)
+	}
+
+	eng := buildStateEngine(cfgA, dbA)
+	bodyMD := "Published through CLI Apply"
+	applyDoc := &state.Document{
+		APIVersion: state.APIVersion,
+		Posts: &state.ContentCollectionSpec{
+			Items: []state.ContentItemSpec{{
+				ExternalSource: "cli",
+				ExternalID:     "cli-post-1",
+				Slug:           "applied-via-cli",
+				Title:          "Applied Via CLI",
+				Status:         "published",
+				BodyMarkdown:   &bodyMD,
+			}},
+		},
+	}
+	if _, err := eng.Apply(applyDoc, "", false); err != nil {
+		t.Fatalf("state.Engine.Apply: %v", err)
+	}
+	// Refresh Instance B's site_options snapshot and request Embed again -> must be cache MISS with new post.
+	dbB.BumpSiteOptionsGen()
+	recEmbAfter := httptest.NewRecorder()
+	hB.ServeHTTP(recEmbAfter, httptest.NewRequest(http.MethodGet, "/embeds/cli-sync/iframe", nil))
+	if recEmbAfter.Code != http.StatusOK || !strings.Contains(recEmbAfter.Body.String(), "Applied Via CLI") {
+		t.Fatalf("expected Embed on Instance B to reflect CLI Apply post; code=%d body=%s", recEmbAfter.Code, recEmbAfter.Body.String())
+	}
+
+	// 3. P2-4: Enabling a plugin on Instance A makes /plugins/{slug}/... return 200 on Instance B
+	// directly without rendering any frontend page first.
+	pStoreA := pkgstore.NewStore(dbA, storage, cfgA.EffectiveWorkDir())
+	siteSvcA := content.NewSiteService(dbA)
+	pluginZip := buildZipBytes(t, map[string][]byte{
+		"hello-sync/plugin.json": []byte(`{"name":"Hello Sync","slug":"hello-sync","version":"1.0.0","runtime":"js","entry":"main.js"}`),
+		"hello-sync/main.js": []byte(`
+			function boot(ctx) {
+				ctx.registerRoute("GET", "/ping", function(req) {
+					return { status: 200, body: "pong-sync", content_type: "text/plain" };
+				});
+			}
+		`),
+	})
+	pmA := plugin.NewManager(cfgA, dbA, siteSvcA, postSvcA, nil, nil, mediaSvcA, nil, slog.Default())
+	pmA.PkgStore = pStoreA
+	if _, err := pmA.InstallZip(bytes.NewReader(pluginZip), int64(len(pluginZip))); err != nil {
+		t.Fatalf("InstallZip hello-sync: %v", err)
+	}
+
+	// Before enabling, Instance B returns 404 on the direct plugin route.
+	recPlug404 := httptest.NewRecorder()
+	hB.ServeHTTP(recPlug404, httptest.NewRequest(http.MethodGet, "/plugins/hello-sync/ping", nil))
+	if recPlug404.Code != http.StatusNotFound {
+		t.Fatalf("GET /plugins/hello-sync/ping before enable = %d, want 404", recPlug404.Code)
+	}
+
+	if err := pmA.Enable("hello-sync"); err != nil {
+		t.Fatalf("Enable hello-sync on Instance A: %v", err)
+	}
+	time.Sleep(35 * time.Millisecond)
+
+	// Hit the direct plugin route on Instance B WITHOUT rendering any frontend page.
+	recPlug200 := httptest.NewRecorder()
+	hB.ServeHTTP(recPlug200, httptest.NewRequest(http.MethodGet, "/plugins/hello-sync/ping", nil))
+	if recPlug200.Code != http.StatusOK || strings.TrimSpace(recPlug200.Body.String()) != "pong-sync" {
+		t.Fatalf("GET /plugins/hello-sync/ping after enable = %d %q, want 200 pong-sync", recPlug200.Code, recPlug200.Body.String())
+	}
+
+	// 4. P2-6: /readyz must return 503 when configured active theme does not exist.
+	if err := siteSvcA.Set("theme.active", "nonexistent-theme", "theme"); err != nil {
+		t.Fatalf("set theme.active: %v", err)
+	}
+	dbB.BumpSiteOptionsGen()
+	recReadyFail := httptest.NewRecorder()
+	hB.ServeHTTP(recReadyFail, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+	if recReadyFail.Code != http.StatusServiceUnavailable || !strings.Contains(recReadyFail.Body.String(), "active_theme_unavailable") {
+		t.Fatalf("/readyz with missing active theme = %d %q, want 503 active_theme_unavailable", recReadyFail.Code, recReadyFail.Body.String())
 	}
 }

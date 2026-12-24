@@ -36,6 +36,7 @@ var (
 // transactions before Tx existed). Add a forwarding method here instead of reaching for it.
 type DB struct {
 	sqlDB          *sql.DB
+	pinnedConn     *sql.Conn
 	Driver         string
 	siteOptionsGen atomic.Uint64
 	contentGen     atomic.Uint64
@@ -268,38 +269,69 @@ func TranslateDDL(driver, stmt string) string {
 }
 
 func (d *DB) Exec(query string, args ...any) (sql.Result, error) {
+	if d.pinnedConn != nil {
+		return d.pinnedConn.ExecContext(context.Background(), d.Rebind(query), args...)
+	}
 	return d.sqlDB.Exec(d.Rebind(query), args...)
 }
 
 func (d *DB) ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error) {
+	if d.pinnedConn != nil {
+		return d.pinnedConn.ExecContext(ctx, d.Rebind(query), args...)
+	}
 	return d.sqlDB.ExecContext(ctx, d.Rebind(query), args...)
 }
 
 func (d *DB) Query(query string, args ...any) (*sql.Rows, error) {
+	if d.pinnedConn != nil {
+		return d.pinnedConn.QueryContext(context.Background(), d.Rebind(query), args...)
+	}
 	return d.sqlDB.Query(d.Rebind(query), args...)
 }
 
 func (d *DB) QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error) {
+	if d.pinnedConn != nil {
+		return d.pinnedConn.QueryContext(ctx, d.Rebind(query), args...)
+	}
 	return d.sqlDB.QueryContext(ctx, d.Rebind(query), args...)
 }
 
 func (d *DB) QueryRow(query string, args ...any) *sql.Row {
+	if d.pinnedConn != nil {
+		return d.pinnedConn.QueryRowContext(context.Background(), d.Rebind(query), args...)
+	}
 	return d.sqlDB.QueryRow(d.Rebind(query), args...)
 }
 
 func (d *DB) QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row {
+	if d.pinnedConn != nil {
+		return d.pinnedConn.QueryRowContext(ctx, d.Rebind(query), args...)
+	}
 	return d.sqlDB.QueryRowContext(ctx, d.Rebind(query), args...)
 }
 
 func (d *DB) Prepare(query string) (*sql.Stmt, error) {
+	if d.pinnedConn != nil {
+		return d.pinnedConn.PrepareContext(context.Background(), d.Rebind(query))
+	}
 	return d.sqlDB.Prepare(d.Rebind(query))
 }
 
 func (d *DB) PrepareContext(ctx context.Context, query string) (*sql.Stmt, error) {
+	if d.pinnedConn != nil {
+		return d.pinnedConn.PrepareContext(ctx, d.Rebind(query))
+	}
 	return d.sqlDB.PrepareContext(ctx, d.Rebind(query))
 }
 
 func (d *DB) Begin() (*Tx, error) {
+	if d.pinnedConn != nil {
+		tx, err := d.pinnedConn.BeginTx(context.Background(), nil)
+		if err != nil {
+			return nil, err
+		}
+		return &Tx{tx: tx, driver: d.Driver}, nil
+	}
 	tx, err := d.sqlDB.Begin()
 	if err != nil {
 		return nil, err
@@ -308,6 +340,13 @@ func (d *DB) Begin() (*Tx, error) {
 }
 
 func (d *DB) BeginTx(ctx context.Context, opts *sql.TxOptions) (*Tx, error) {
+	if d.pinnedConn != nil {
+		tx, err := d.pinnedConn.BeginTx(ctx, opts)
+		if err != nil {
+			return nil, err
+		}
+		return &Tx{tx: tx, driver: d.Driver}, nil
+	}
 	tx, err := d.sqlDB.BeginTx(ctx, opts)
 	if err != nil {
 		return nil, err

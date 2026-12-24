@@ -32,12 +32,44 @@ const (
 	// RuntimeManifestFilename is written at the root of every generated runtime.zip.
 	RuntimeManifestFilename = "runtime-manifest.json"
 
-	MaxZipBytes        int64 = 32 << 20 // 32 MiB upload archive limit (matches Cloud Run HTTP/1 cap)
-	MaxExtractedBytes  int64 = 64 << 20 // 64 MiB total uncompressed limit
-	MaxSingleFileBytes int64 = 16 << 20 // 16 MiB per file limit
-	MaxRuntimeZipBytes int64 = 4 << 20  // 4 MiB lightweight runtime bundle limit
-	MaxFileCount             = 2000
+	MaxZipBytes              int64 = 32 << 20 // 32 MiB upload archive limit (matches Cloud Run HTTP/1 cap)
+	MaxExtractedBytes        int64 = 64 << 20 // 64 MiB total uncompressed limit
+	MaxSingleFileBytes       int64 = 16 << 20 // 16 MiB per file limit
+	MaxRuntimeZipBytes       int64 = 4 << 20  // 4 MiB compressed lightweight runtime bundle limit
+	MaxRuntimeExtractedBytes int64 = 16 << 20 // 16 MiB uncompressed runtime bundle extraction limit
+	MaxFileCount                   = 2000
 )
+
+// PluralKind returns the canonical plural path segment ("themes", "plugins", "embeds")
+// shared across both object storage keys and public CDN/proxy URLs.
+func PluralKind(kind string) string {
+	switch kind {
+	case KindTheme:
+		return "themes"
+	case KindPlugin:
+		return "plugins"
+	case KindEmbed:
+		return "embeds"
+	default:
+		return kind + "s"
+	}
+}
+
+// PublicAssetRelPrefix returns the canonical relative object storage prefix (without leading slash)
+// for published assets, matching the public URL path "/assets/{pluralKind}/{slug}/{hash}".
+func PublicAssetRelPrefix(kind, slug, contentHash string) string {
+	return fmt.Sprintf("assets/%s/%s/%s", PluralKind(kind), slug, contentHash)
+}
+
+// PublicAssetURLPath returns the canonical site-relative public URL path for a published package asset.
+func PublicAssetURLPath(kind, slug, contentHash, relAsset string) string {
+	base := "/" + PublicAssetRelPrefix(kind, slug, contentHash)
+	clean := strings.TrimLeft(strings.ReplaceAll(strings.TrimSpace(relAsset), `\`, "/"), "/")
+	if clean == "" {
+		return base
+	}
+	return base + "/" + clean
+}
 
 var validSlugRe = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,63}$`)
 
@@ -394,7 +426,15 @@ func BuildRuntimeZip(kind, slug, version string, sourceBytes []byte, runtimeFile
 	if err := writeEntry(RuntimeManifestFilename, manifestBytes); err != nil {
 		return nil, nil, "", errors.Join(err, zw.Close())
 	}
+	totalUncompressed := int64(len(manifestBytes))
 	for _, k := range rtKeys {
+		totalUncompressed += int64(len(runtimeFiles[k]))
+		if totalUncompressed > MaxRuntimeExtractedBytes {
+			return nil, nil, "", errors.Join(
+				fmt.Errorf("runtime bundle uncompressed size exceeds %d bytes limit; move large static assets under assets/", MaxRuntimeExtractedBytes),
+				zw.Close(),
+			)
+		}
 		if err := writeEntry(k, runtimeFiles[k]); err != nil {
 			return nil, nil, "", errors.Join(err, zw.Close())
 		}
@@ -477,18 +517,22 @@ func ExtractRuntimeZipToDir(runtimeZip []byte, destDir string) (*RuntimeManifest
 		if err := os.MkdirAll(filepath.Dir(dest), 0o700); err != nil {
 			return nil, err
 		}
+		remaining := MaxRuntimeExtractedBytes - totalBytes
+		if remaining < 0 {
+			return nil, fmt.Errorf("runtime.zip uncompressed size exceeds safety limit (%d bytes)", MaxRuntimeExtractedBytes)
+		}
 		rc, openErr := f.Open()
 		if openErr != nil {
 			return nil, openErr
 		}
-		data, readErr := io.ReadAll(io.LimitReader(rc, MaxRuntimeZipBytes-totalBytes+1))
+		data, readErr := io.ReadAll(io.LimitReader(rc, remaining+1))
 		closeErr := rc.Close()
 		if readErr != nil || closeErr != nil {
 			return nil, errors.Join(readErr, closeErr)
 		}
 		totalBytes += int64(len(data))
-		if totalBytes > MaxRuntimeZipBytes*4 {
-			return nil, errors.New("runtime.zip uncompressed size exceeds safety limit")
+		if totalBytes > MaxRuntimeExtractedBytes {
+			return nil, fmt.Errorf("runtime.zip uncompressed size exceeds safety limit (%d bytes)", MaxRuntimeExtractedBytes)
 		}
 		if err := os.WriteFile(dest, data, 0o600); err != nil {
 			return nil, err

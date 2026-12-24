@@ -254,3 +254,43 @@ func TestMigrateLegacyPluginTablesFailsOnReadErrorAndRetries(t *testing.T) {
 		t.Fatalf("unexpected migrated rule payload: %s", ruleRaw)
 	}
 }
+
+func TestMigration38MetadataInspectionAndPinnedLockSingleConn(t *testing.T) {
+	cfg := core.DefaultConfig(t.TempDir())
+	cfg.DBSQLitePath = ":memory:"
+	cfg.DBMaxOpenConns = 1
+
+	d, err := Open(cfg)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+
+	res, err := d.MigrateWithLock()
+	if err != nil {
+		t.Fatalf("MigrateWithLock with max_open_conns=1 failed: %v", err)
+	}
+	if len(res.Applied) != 37 {
+		t.Fatalf("applied = %d, want 37", len(res.Applied))
+	}
+
+	cols, err := listTableColumns(d, "media")
+	if err != nil {
+		t.Fatalf("listTableColumns(media): %v", err)
+	}
+	if !cols["storage_driver"] || !cols["storage_key"] {
+		t.Fatalf("expected storage_driver and storage_key columns, got %v", cols)
+	}
+
+	// Simulate upgrade re-running migration 38 idempotently without SELECT *.
+	if _, err := d.Exec(`DELETE FROM migrations WHERE version = '20240001000038'`); err != nil {
+		t.Fatalf("delete migration 38 record: %v", err)
+	}
+	res2, err := d.MigrateWithLock()
+	if err != nil {
+		t.Fatalf("re-run migration 38 failed: %v", err)
+	}
+	if len(res2.Applied) != 1 || !strings.HasPrefix(res2.Applied[0], "20240001000038_") {
+		t.Fatalf("re-run applied = %v, want [20240001000038_*]", res2.Applied)
+	}
+}

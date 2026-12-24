@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -353,6 +354,7 @@ func buildApp(
 		}
 		mediaSvc.ConfigureStateless(storageDrv, filepath.Join(cfg.EffectiveWorkDir(), "tmp"), cfg.MediaBaseURL)
 		pStore = pkgstore.NewStore(database, storageDrv, cfg.EffectiveWorkDir())
+		pStore.SyncGenFunc = func() string { return siteSvc.SyncGen("packages") }
 	} else if cfg.MediaBaseURL != "" {
 		mediaSvc.SetMediaBaseURL(cfg.MediaBaseURL)
 	}
@@ -428,6 +430,9 @@ func buildApp(
 	pluginMgr.PkgStore = pStore
 	if cfg.Stateless {
 		pluginMgr.Cache.SetMaxTTL(5 * time.Minute)
+		if statelessSyncIntervalOverride > 0 {
+			pluginMgr.SyncInterval = statelessSyncIntervalOverride
+		}
 	}
 	postSvc.OnLifecycle = pluginMgr.HandlePostLifecycle
 	pluginMgr.BindMailProvider(mailSvc)
@@ -485,6 +490,16 @@ func buildApp(
 	seoSvc := seo.NewService(cfg, siteSvc, postSvc, catSvc, tagSvc)
 	seoSvc.External = extSvc
 
+	syncPackages := func(force bool) {
+		if pluginMgr.SyncPackagesIfNeeded(force) {
+			if pStore != nil {
+				pStore.InvalidateMetaCache()
+			}
+			themeLoader.InvalidateCache()
+			embedLoader.InvalidateCache()
+		}
+	}
+
 	searchSvc = search.NewService(postSvc, catSvc, tagSvc, siteSvc, extSvc, pluginMgr, cacheStore)
 	frontendHandler := &frontend.Handler{
 		Config:     cfg,
@@ -496,12 +511,6 @@ func buildApp(
 		Users:      authSvc,
 		Media:      mediaSvc,
 		PkgStore:   pStore,
-		SyncPackages: func(force bool) {
-			if pluginMgr.SyncPackagesIfNeeded(force) {
-				themeLoader.InvalidateCache()
-				embedLoader.InvalidateCache()
-			}
-		},
 		Engine:     themeEngine,
 		Components: compRenderer,
 		SEO:        seoSvc,
@@ -538,7 +547,7 @@ func buildApp(
 				writeReady(http.StatusServiceUnavailable, `{"status":"not_ready","reason":"schema_not_ready"}`)
 				return
 			}
-			if _, err := themeLoader.Active(); err != nil {
+			if _, err := themeLoader.LoadActiveStrict(); err != nil {
 				writeReady(http.StatusServiceUnavailable, `{"status":"not_ready","reason":"active_theme_unavailable"}`)
 				return
 			}
@@ -586,6 +595,9 @@ func buildApp(
 		handler = queueSvc.PiggybackMiddleware(60 * time.Second)(handler)
 	}
 	handler = pluginMgr.RedirectMiddleware()(handler)
+	if cfg.Stateless {
+		handler = statelessPackageSyncMiddleware(syncPackages)(handler)
+	}
 	handler = core.GzipMiddleware()(handler)
 	handler = core.SecurityHeadersMiddleware()(handler)
 	handler = frontendHandler.LocaleMiddleware(handler)
@@ -937,7 +949,37 @@ func resolveRootDir(explicit string) string {
 	return "."
 }
 
+func statelessPackageSyncMiddleware(syncFn func(force bool)) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		if syncFn == nil {
+			return next
+		}
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			p := r.URL.Path
+			if !skipStatelessPackageSyncPath(p) {
+				force := r.URL.Query().Get("preview") == "1" ||
+					strings.HasPrefix(p, "/admin/") || p == "/admin"
+				syncFn(force)
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
+}
+
+func skipStatelessPackageSyncPath(p string) bool {
+	if p == "/healthz" || p == "/readyz" || p == "/favicon.ico" {
+		return true
+	}
+	for _, prefix := range []string{"/assets/", "/uploads/", "/themes/", "/admin/assets/", "/admin/dist/"} {
+		if strings.HasPrefix(p, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
 var (
-	externalHTTPClientOverride *http.Client
-	statelessStorageOverride   media.KeyedStorageDriver
+	externalHTTPClientOverride    *http.Client
+	statelessStorageOverride      media.KeyedStorageDriver
+	statelessSyncIntervalOverride time.Duration
 )

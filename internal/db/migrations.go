@@ -1,6 +1,7 @@
 package db
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -93,36 +94,64 @@ func (d *DB) MigrationStatus() (*MigrationStatusReport, error) {
 	return rep, nil
 }
 
-// MigrateWithLock acquires a database-level advisory lock when supported (MySQL/PostgreSQL)
-// before running Migrate to prevent concurrent migration jobs from colliding.
-func (d *DB) MigrateWithLock() (*MigrationResult, error) {
+// MigrateWithLock acquires a session-scoped database advisory lock on a dedicated
+// pinned *sql.Conn (for MySQL/PostgreSQL) and runs all migrations on that exact connection,
+// ensuring lock continuity and compatibility even when DB_MAX_OPEN_CONNS=1.
+func (d *DB) MigrateWithLock() (res *MigrationResult, err error) {
+	if d.Driver != "mysql" && d.Driver != "postgres" {
+		return d.Migrate()
+	}
+
+	ctx := context.Background()
+	conn, err := d.sqlDB.Conn(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("acquire dedicated migration connection: %w", err)
+	}
+	defer func() {
+		err = errors.Join(err, conn.Close())
+	}()
+
+	pinned := &DB{
+		sqlDB:      d.sqlDB,
+		pinnedConn: conn,
+		Driver:     d.Driver,
+	}
+
 	switch d.Driver {
 	case "mysql":
 		var got sql.NullInt64
-		if err := d.QueryRow(`SELECT GET_LOCK('typedock_migrate', 30)`).Scan(&got); err != nil {
-			return nil, fmt.Errorf("acquire mysql migration lock: %w", err)
+		if lockErr := pinned.QueryRowContext(ctx, `SELECT GET_LOCK('typedock_migrate', 30)`).Scan(&got); lockErr != nil {
+			return nil, fmt.Errorf("acquire mysql migration lock: %w", lockErr)
 		}
 		if !got.Valid || got.Int64 != 1 {
 			return nil, fmt.Errorf("another migration process holds the database migration lock")
 		}
 		defer func() {
 			var released sql.NullInt64
-			if err := d.QueryRow(`SELECT RELEASE_LOCK('typedock_migrate')`).Scan(&released); err != nil {
-				slog.Warn("release mysql migration lock failed", "err", err)
+			relErr := pinned.QueryRowContext(ctx, `SELECT RELEASE_LOCK('typedock_migrate')`).Scan(&released)
+			if relErr != nil {
+				err = errors.Join(err, fmt.Errorf("release mysql migration lock: %w", relErr))
+			} else if !released.Valid || released.Int64 != 1 {
+				err = errors.Join(err, fmt.Errorf("mysql migration lock was not held on release (result=%v)", released))
 			}
 		}()
 	case "postgres":
 		const pgMigrateLockKey int64 = 0x74697065646f636b // "typedock"
-		if _, err := d.Exec(`SELECT pg_advisory_lock(?)`, pgMigrateLockKey); err != nil {
-			return nil, fmt.Errorf("acquire postgres migration lock: %w", err)
+		if _, lockErr := pinned.ExecContext(ctx, `SELECT pg_advisory_lock(?)`, pgMigrateLockKey); lockErr != nil {
+			return nil, fmt.Errorf("acquire postgres migration lock: %w", lockErr)
 		}
 		defer func() {
-			if _, err := d.Exec(`SELECT pg_advisory_unlock(?)`, pgMigrateLockKey); err != nil {
-				slog.Warn("release postgres migration lock failed", "err", err)
+			var unlocked bool
+			relErr := pinned.QueryRowContext(ctx, `SELECT pg_advisory_unlock(?)`, pgMigrateLockKey).Scan(&unlocked)
+			if relErr != nil {
+				err = errors.Join(err, fmt.Errorf("release postgres migration lock: %w", relErr))
+			} else if !unlocked {
+				err = errors.Join(err, fmt.Errorf("postgres migration advisory lock was not held on unlock"))
 			}
 		}()
 	}
-	return d.Migrate()
+
+	return pinned.Migrate()
 }
 
 // Migrate runs all unapplied TypeDock-compatible migrations in version order.
@@ -827,11 +856,19 @@ func allMigrations() []Migration {
 }
 
 func migrateStatelessPackagesAndMediaStorage(d *DB) error {
-	if err := ensureColumn(d, "media", "storage_driver", `ALTER TABLE media ADD COLUMN storage_driver VARCHAR(32) NOT NULL DEFAULT 'local'`); err != nil {
-		return err
+	cols, err := listTableColumns(d, "media")
+	if err != nil {
+		return fmt.Errorf("inspect media columns: %w", err)
 	}
-	if err := ensureColumn(d, "media", "storage_key", `ALTER TABLE media ADD COLUMN storage_key VARCHAR(1024) NOT NULL DEFAULT ''`); err != nil {
-		return err
+	if !cols["storage_driver"] {
+		if _, err := d.Exec(`ALTER TABLE media ADD COLUMN storage_driver VARCHAR(32) NOT NULL DEFAULT 'local'`); err != nil {
+			return err
+		}
+	}
+	if !cols["storage_key"] {
+		if _, err := d.Exec(`ALTER TABLE media ADD COLUMN storage_key VARCHAR(1024) NOT NULL DEFAULT ''`); err != nil {
+			return err
+		}
 	}
 	if err := ensureNamedIndex(d, "package_releases", "ix_package_releases_kind_slug_status", `CREATE INDEX ix_package_releases_kind_slug_status ON package_releases (kind, slug, status)`); err != nil {
 		return err
@@ -839,23 +876,47 @@ func migrateStatelessPackagesAndMediaStorage(d *DB) error {
 	return ensureNamedIndex(d, "package_releases", "ux_package_releases_kind_slug_hash", `CREATE UNIQUE INDEX ux_package_releases_kind_slug_hash ON package_releases (kind, slug, content_hash)`)
 }
 
-func ensureColumn(d *DB, table, col, alterSQL string) error {
-	rows, err := d.Query("SELECT * FROM " + table + " WHERE 1 = 0")
-	if err != nil {
-		return err
-	}
-	columns, colsErr := rows.Columns()
-	closeErr := rows.Close()
-	if err := errors.Join(colsErr, closeErr); err != nil {
-		return err
-	}
-	for _, c := range columns {
-		if strings.EqualFold(c, col) {
-			return nil
+// listTableColumns inspects existing columns using driver-native metadata queries with stable result shapes
+// (avoiding PostgreSQL "cached plan must not change result type" errors from repeated SELECT * queries).
+func listTableColumns(d *DB, table string) (map[string]bool, error) {
+	cols := make(map[string]bool)
+	if d.Driver == "postgres" || d.Driver == "mysql" {
+		query := `SELECT column_name FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = ?`
+		if d.Driver == "postgres" {
+			query = `SELECT column_name FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = ?`
 		}
+		rows, err := d.Query(query, table)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var name string
+			if scanErr := rows.Scan(&name); scanErr != nil {
+				return nil, errors.Join(scanErr, rows.Close())
+			}
+			cols[strings.ToLower(name)] = true
+		}
+		return cols, errors.Join(rows.Err(), rows.Close())
 	}
-	_, err = d.Exec(alterSQL)
-	return err
+	rows, err := d.Query("PRAGMA table_info(" + table + ")")
+	if err != nil {
+		return nil, err
+	}
+	for rows.Next() {
+		var (
+			cid       int
+			name      string
+			colType   string
+			notNull   int
+			dfltValue sql.NullString
+			pk        int
+		)
+		if scanErr := rows.Scan(&cid, &name, &colType, &notNull, &dfltValue, &pk); scanErr != nil {
+			return nil, errors.Join(scanErr, rows.Close())
+		}
+		cols[strings.ToLower(name)] = true
+	}
+	return cols, errors.Join(rows.Err(), rows.Close())
 }
 
 func migrateUserAdminLocale(d *DB) error {

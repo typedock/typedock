@@ -174,7 +174,7 @@ func (l *Loader) Load(slug string) (*Manifest, error) {
 	if rel != nil && rel.Manifest != nil && rel.Manifest.PreviewAsset != "" {
 		m.HasPreview = true
 		m.PreviewFile = rel.Manifest.PreviewAsset
-		m.PreviewURL = core.MediaPublicURL(l.MediaBaseURL, "", "/assets/themes/"+slug+"/"+rel.ContentHash+"/"+strings.TrimLeft(rel.Manifest.PreviewAsset, "/"))
+		m.PreviewURL = core.MediaPublicURL(l.MediaBaseURL, "", pkgstore.PublicAssetURLPath(pkgstore.KindTheme, slug, rel.ContentHash, rel.Manifest.PreviewAsset))
 	} else {
 		for _, candidate := range []string{"assets/screenshot.svg", "assets/screenshot.png", "screenshot.png", "screenshot.svg"} {
 			if _, err := os.Stat(filepath.Join(dir, candidate)); err == nil {
@@ -400,6 +400,18 @@ func (l *Loader) RestoreBundled(slug string) (*Manifest, error) {
 	l.InvalidateCache()
 	if l.Site != nil {
 		l.Site.BumpSyncGen("packages")
+	}
+	return l.Load(slug)
+}
+
+// LoadActiveStrict loads the configured active theme without falling back to "default".
+// Stateless readiness checks use this so missing or broken configured themes return 503.
+func (l *Loader) LoadActiveStrict() (*Manifest, error) {
+	slug := "default"
+	if l.Site != nil {
+		if s := strings.TrimSpace(l.Site.Info().ActiveTheme); s != "" {
+			slug = s
+		}
 	}
 	return l.Load(slug)
 }

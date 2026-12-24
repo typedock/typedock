@@ -16,6 +16,7 @@ import (
 	"github.com/typedock/typedock/internal/content"
 	"github.com/typedock/typedock/internal/core"
 	"github.com/typedock/typedock/internal/i18n"
+	"github.com/typedock/typedock/internal/pkgstore"
 )
 
 func init() {
@@ -392,7 +393,7 @@ func (e *Engine) RenderLayout(layoutName string, data map[string]any, compRender
 		"asset": func(p string) string {
 			rel := strings.TrimPrefix(p, "/")
 			if m.IsOverride && m.ContentHash != "" {
-				return core.MediaPublicURL(e.MediaBaseURL, rc.BasePath, "/assets/themes/"+m.Slug+"/"+m.ContentHash+"/"+rel)
+				return core.MediaPublicURL(e.MediaBaseURL, rc.BasePath, pkgstore.PublicAssetURLPath(pkgstore.KindTheme, m.Slug, m.ContentHash, rel))
 			}
 			u := rc.URL("/themes/" + m.Slug + "/assets/" + rel)
 			assetsRoot := ""

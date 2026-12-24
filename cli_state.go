@@ -34,6 +34,12 @@ func buildStateEngine(cfg *core.Config, database *db.DB) *state.Engine {
 		if drv, err := buildStatelessStorage(cfg); err == nil && drv != nil {
 			mediaSvc.ConfigureStateless(drv, filepath.Join(cfg.EffectiveWorkDir(), "tmp"), cfg.MediaBaseURL)
 			pStore = pkgstore.NewStore(database, drv, cfg.EffectiveWorkDir())
+			pStore.SyncGenFunc = func() string { return siteSvc.SyncGen("packages") }
+		}
+	}
+	postSvc.OnChange = func() {
+		if cfg != nil && cfg.Stateless {
+			siteSvc.BumpSyncGen("content")
 		}
 	}
 

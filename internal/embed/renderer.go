@@ -19,6 +19,7 @@ import (
 	"github.com/typedock/typedock/internal/cache"
 	"github.com/typedock/typedock/internal/content"
 	"github.com/typedock/typedock/internal/core"
+	"github.com/typedock/typedock/internal/pkgstore"
 	"github.com/typedock/typedock/internal/theme"
 )
 
@@ -445,7 +446,7 @@ html, body {
 	// Layer 1: Embed template style.css
 	if tplCSS := SanitizeCustomCSS(r.Loader.ReadStyleCSS(manifest.Slug)); tplCSS != "" {
 		if manifest != nil && manifest.IsOverride && manifest.ContentHash != "" {
-			assetBase := core.MediaPublicURL(r.MediaBaseURL, basePath, "/assets/embeds/"+manifest.Slug+"/"+manifest.ContentHash)
+			assetBase := core.MediaPublicURL(r.MediaBaseURL, basePath, pkgstore.PublicAssetURLPath(pkgstore.KindEmbed, manifest.Slug, manifest.ContentHash, ""))
 			tplCSS = rewriteInlineCSSAssetURLs(tplCSS, assetBase)
 		}
 		b.WriteString("\n/* Embed template stylesheet */\n")
@@ -488,7 +489,7 @@ html, body {
 
 		if themeEmbedCSS := readThemeEmbedsCSS(activeTheme); themeEmbedCSS != "" {
 			if activeTheme.IsOverride && activeTheme.ContentHash != "" {
-				assetBase := core.MediaPublicURL(r.MediaBaseURL, basePath, "/assets/themes/"+activeTheme.Slug+"/"+activeTheme.ContentHash)
+				assetBase := core.MediaPublicURL(r.MediaBaseURL, basePath, pkgstore.PublicAssetURLPath(pkgstore.KindTheme, activeTheme.Slug, activeTheme.ContentHash, ""))
 				themeEmbedCSS = rewriteInlineCSSAssetURLs(themeEmbedCSS, assetBase)
 			}
 			b.WriteString("\n/* Theme embeds.css */\n")

@@ -39,6 +39,7 @@ type Item struct {
 	ID               string   `json:"id"`
 	Path             string   `json:"path"`
 	URL              string   `json:"url"`
+	CanonicalURL     string   `json:"canonical_url,omitempty"`
 	ThumbnailURL     string   `json:"thumbnail_url"`
 	OriginalFilename string   `json:"original_filename"`
 	MimeType         string   `json:"mime_type"`
@@ -285,6 +286,7 @@ func (s *Service) Upload(origFilename string, r io.Reader, uploadedBy string, ba
 	dbPath := relPath
 	storageDriverName := "local"
 	storageKey := ""
+	canonicalURL := core.MediaPublicURL("", basePath, "/uploads/"+relPath)
 	publicURL := core.MediaPublicURL(mediaBaseURL, basePath, "/uploads/"+relPath)
 	offloaded := false
 
@@ -308,6 +310,7 @@ func (s *Service) Upload(origFilename string, r io.Reader, uploadedBy string, ba
 		if remoteURL != "" {
 			dbPath = remoteURL
 			publicURL = remoteURL
+			canonicalURL = remoteURL
 			storageDriverName = "remote_url"
 			offloaded = true
 			_ = os.Remove(fullPath)
@@ -351,6 +354,7 @@ func (s *Service) Upload(origFilename string, r io.Reader, uploadedBy string, ba
 		ID:               id,
 		Path:             dbPath,
 		URL:              publicURL,
+		CanonicalURL:     canonicalURL,
 		ThumbnailURL:     publicURL,
 		OriginalFilename: cleanOrig,
 		MimeType:         mimeType,
@@ -442,11 +446,28 @@ func (s *Service) GetByID(id, basePath string) (*Item, error) {
 	return it, nil
 }
 
-// FindByRelPath looks up a registered media record by its relative upload path (e.g. "2026/12/id.webp").
+// FindByRelPath looks up a registered media record by its relative upload path (e.g. "2026/12/<id>.webp").
+// It extracts the media ID from the filename and performs an indexed primary-key lookup first
+// (avoiding full table scans on media.path across SQLite, MySQL, PostgreSQL, and libSQL),
+// verifying the stored path matches before returning.
 func (s *Service) FindByRelPath(relPath, basePath string) (*Item, error) {
 	clean := strings.TrimLeft(strings.ReplaceAll(strings.TrimSpace(relPath), `\`, "/"), "/")
 	if clean == "" || strings.Contains(clean, "..") {
 		return nil, nil
+	}
+	base := filepath.Base(clean)
+	if candidateID := strings.TrimSuffix(base, filepath.Ext(base)); candidateID != "" && candidateID != "." {
+		row := s.db.QueryRow(`
+			SELECT id, path, original_filename, mime_type, file_size, width, height, alt_text, caption, folder, uploaded_by, storage_driver, storage_key, created_at
+			FROM media WHERE id = ? LIMIT 1
+		`, candidateID)
+		it, err := s.scanMedia(row, basePath)
+		if err == nil && it != nil && strings.TrimLeft(it.Path, "/") == clean {
+			return it, nil
+		}
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return nil, err
+		}
 	}
 	row := s.db.QueryRow(`
 		SELECT id, path, original_filename, mime_type, file_size, width, height, alt_text, caption, folder, uploaded_by, storage_driver, storage_key, created_at
@@ -543,8 +564,10 @@ func (s *Service) scanMedia(scanner interface{ Scan(dest ...any) error }, basePa
 	it.StorageKey = storKey.String
 	if strings.HasPrefix(it.Path, "http://") || strings.HasPrefix(it.Path, "https://") {
 		it.URL = it.Path
+		it.CanonicalURL = it.Path
 	} else {
 		rel := "/uploads/" + strings.TrimPrefix(it.Path, "/")
+		it.CanonicalURL = core.MediaPublicURL("", basePath, rel)
 		it.URL = core.MediaPublicURL(s.MediaBaseURL(), basePath, rel)
 	}
 	it.ThumbnailURL = it.URL
