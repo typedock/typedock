@@ -5,6 +5,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -13,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/typedock/typedock/internal/core"
 	"github.com/typedock/typedock/internal/db"
@@ -102,6 +104,15 @@ func Restore(ctx context.Context, cfg *core.Config, database *db.DB, zipPath str
 		RestoredRows:       map[string]int{},
 	}
 
+	// Before a forced overwrite on file-backed SQLite, save a consistent pre-restore snapshot.
+	if opts.Force && database.Driver == "sqlite" && cfg.DBSQLitePath != "" && cfg.DBSQLitePath != ":memory:" && !strings.HasPrefix(cfg.DBSQLitePath, "file:") {
+		snapPath := filepath.Join(cfg.BackupsDir(), fmt.Sprintf("pre-restore-%s.db", time.Now().UTC().Format("20060102-150405")))
+		if sErr := db.SnapshotSQLite(database, snapPath); sErr != nil {
+			return nil, fmt.Errorf("create pre-restore safety snapshot: %w", sErr)
+		}
+		result.Warnings = append(result.Warnings, "Saved pre-restore database snapshot to "+snapPath)
+	}
+
 	// Load source APP_KEY if secrets are included and selected.
 	var sourceAppKey string
 	if want[ComponentSecrets] {
@@ -144,21 +155,36 @@ func Restore(ctx context.Context, cfg *core.Config, database *db.DB, zipPath str
 		result.RestoredFiles += count
 	}
 
+	// Wrap all DB mutations in a single transaction so any mid-restore failure leaves
+	// the existing database intact instead of empty or half-restored.
+	tx, err := database.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, fmt.Errorf("begin restore transaction: %w", err)
+	}
+	txCommitted := false
+	defer func() {
+		if !txCommitted {
+			if rbErr := tx.Rollback(); rbErr != nil && !errors.Is(rbErr, sql.ErrTxDone) {
+				err = errors.Join(err, rbErr)
+			}
+		}
+	}()
+
 	// Tables referenced by unselected components must be updated in place (upsert + delete only stale IDs)
 	// so ON DELETE CASCADE / ON DELETE SET NULL foreign keys never destroy unselected component data.
 	preserveTables := preserveFKTables(want)
 
 	// Clear destination tables belonging to selected components (excluding preserveTables) in reverse FK order.
-	if err := clearSelectedTables(ctx, database, want, preserveTables); err != nil {
+	if err := clearSelectedTables(ctx, tx, want, preserveTables); err != nil {
 		return nil, err
 	}
 
 	// Track known user IDs and media IDs for FK-safe remapping on partial restores.
-	knownUsers, err := loadExistingIDs(ctx, database, "users")
+	knownUsers, err := loadExistingIDs(ctx, tx, "users")
 	if err != nil {
 		return nil, err
 	}
-	knownMedia, err := loadExistingIDs(ctx, database, "media")
+	knownMedia, err := loadExistingIDs(ctx, tx, "media")
 	if err != nil {
 		return nil, err
 	}
@@ -249,9 +275,9 @@ func Restore(ctx context.Context, cfg *core.Config, database *db.DB, zipPath str
 		var n int
 		var rErr error
 		if preserveTables[spec.Name] {
-			n, rErr = restoreTablePreserveFK(ctx, database, zf, spec, transform)
+			n, rErr = restoreTablePreserveFK(ctx, tx, zf, spec, transform)
 		} else {
-			n, rErr = restoreTableFromZip(ctx, database, zf, spec, transform)
+			n, rErr = restoreTableFromZip(ctx, tx, zf, spec, transform)
 		}
 		if rErr != nil {
 			return nil, fmt.Errorf("restore table %s: %w", spec.Name, rErr)
@@ -263,7 +289,7 @@ func Restore(ctx context.Context, cfg *core.Config, database *db.DB, zipPath str
 	if want[ComponentSettings] || want[ComponentMail] || want[ComponentSecrets] {
 		if zf, ok := byPath["db/site_options.jsonl"]; ok {
 			mailPassCleared := false
-			n, rErr := restoreSiteOptionsFromZip(ctx, database, zf, want, sourceAppKey, cfg.AppKey, oldURL, newURL, doRewriteURL, &mailPassCleared)
+			n, rErr := restoreSiteOptionsFromZip(ctx, tx, zf, want, sourceAppKey, cfg.AppKey, oldURL, newURL, doRewriteURL, &mailPassCleared)
 			if rErr != nil {
 				return nil, fmt.Errorf("restore site_options: %w", rErr)
 			}
@@ -273,6 +299,11 @@ func Restore(ctx context.Context, cfg *core.Config, database *db.DB, zipPath str
 			}
 		}
 	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("commit restore transaction: %w", err)
+	}
+	txCommitted = true
 
 	if totpResetCount > 0 {
 		result.Warnings = append(result.Warnings, fmt.Sprintf("Reset 2FA (TOTP) on %d restored user account(s) because Secrets were not restored; users can re-enable 2FA after login.", totpResetCount))
@@ -400,7 +431,12 @@ func ensureSafeNonForcedRestore(ctx context.Context, database *db.DB, want map[C
 	return nil
 }
 
-func clearSelectedTables(ctx context.Context, database *db.DB, want map[Component]bool, preserveTables map[string]bool) error {
+type restoreDB interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+}
+
+func clearSelectedTables(ctx context.Context, database restoreDB, want map[Component]bool, preserveTables map[string]bool) error {
 	// Delete in reverse FK order so child tables clear before parents.
 	for i := len(orderedTables) - 1; i >= 0; i-- {
 		spec := orderedTables[i]
@@ -420,7 +456,7 @@ func clearSelectedTables(ctx context.Context, database *db.DB, want map[Componen
 	return nil
 }
 
-func loadExistingIDs(ctx context.Context, database *db.DB, table string) (ids map[string]bool, err error) {
+func loadExistingIDs(ctx context.Context, database restoreDB, table string) (ids map[string]bool, err error) {
 	ids = map[string]bool{}
 	rows, err := database.QueryContext(ctx, "SELECT id FROM "+table)
 	if err != nil {
@@ -439,7 +475,7 @@ func loadExistingIDs(ctx context.Context, database *db.DB, table string) (ids ma
 	return ids, rows.Err()
 }
 
-func getDestTableColumns(ctx context.Context, database *db.DB, table string) (cols map[string]bool, err error) {
+func getDestTableColumns(ctx context.Context, database restoreDB, table string) (cols map[string]bool, err error) {
 	rows, err := database.QueryContext(ctx, "SELECT * FROM "+table+" WHERE 1 = 0")
 	if err != nil {
 		return nil, err
@@ -463,7 +499,7 @@ func getDestTableColumns(ctx context.Context, database *db.DB, table string) (co
 // against unselected components.
 func restoreTablePreserveFK(
 	ctx context.Context,
-	database *db.DB,
+	database restoreDB,
 	zf *zip.File,
 	spec tableSpec,
 	transform func(cols []string, row []any) ([]any, bool, error),
@@ -629,7 +665,7 @@ func restoreTablePreserveFK(
 
 func restoreTableFromZip(
 	ctx context.Context,
-	database *db.DB,
+	database restoreDB,
 	zf *zip.File,
 	spec tableSpec,
 	transform func(cols []string, row []any) ([]any, bool, error),
@@ -782,7 +818,7 @@ func restoreTableFromZip(
 
 func restoreSiteOptionsFromZip(
 	ctx context.Context,
-	database *db.DB,
+	database restoreDB,
 	zf *zip.File,
 	want map[Component]bool,
 	sourceAppKey string,
