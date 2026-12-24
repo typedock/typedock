@@ -4,10 +4,14 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"strings"
 
 	"golang.org/x/crypto/bcrypt"
 )
+
+// ErrNestedReaderGate is returned when a reader_gate block is nested inside another block (e.g. blockquote or list).
+var ErrNestedReaderGate = errors.New("reader_gate block must be placed at the top level, not nested inside another block")
 
 // ReaderGateComponentType is the canonical componentBlock name for paywall / reader access gates.
 const ReaderGateComponentType = "reader_gate"
@@ -20,13 +24,13 @@ func isReaderGateNode(node map[string]any) bool {
 	return strings.TrimSpace(strVal(attrs["component"])) == ReaderGateComponentType
 }
 
-// HasReaderGate reports whether the Tiptap JSON document contains a top-level reader_gate block.
+// HasReaderGate reports whether the Tiptap JSON document contains a reader_gate block at any depth.
 func HasReaderGate(raw string) bool {
 	_, ok := ExtractReaderGateParams(raw)
 	return ok
 }
 
-// ExtractReaderGateParams returns the params map of the first top-level reader_gate componentBlock.
+// ExtractReaderGateParams returns the params map of the first reader_gate componentBlock in the document tree.
 func ExtractReaderGateParams(raw string) (map[string]any, bool) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
@@ -36,7 +40,11 @@ func ExtractReaderGateParams(raw string) (map[string]any, bool) {
 	if err := json.Unmarshal([]byte(raw), &doc); err != nil || strVal(doc["type"]) != "doc" {
 		return nil, false
 	}
-	for _, n := range sliceVal(doc["content"]) {
+	return findReaderGateParams(sliceVal(doc["content"]))
+}
+
+func findReaderGateParams(nodes []any) (map[string]any, bool) {
+	for _, n := range nodes {
 		m, ok := n.(map[string]any)
 		if !ok {
 			continue
@@ -49,8 +57,31 @@ func ExtractReaderGateParams(raw string) (map[string]any, bool) {
 			}
 			return params, true
 		}
+		if children := sliceVal(m["content"]); len(children) > 0 {
+			if params, ok := findReaderGateParams(children); ok {
+				return params, true
+			}
+		}
 	}
 	return nil, false
+}
+
+func containsNestedReaderGate(nodes []any, depth int) bool {
+	for _, n := range nodes {
+		m, ok := n.(map[string]any)
+		if !ok {
+			continue
+		}
+		if isReaderGateNode(m) && depth > 0 {
+			return true
+		}
+		if children := sliceVal(m["content"]); len(children) > 0 {
+			if containsNestedReaderGate(children, depth+1) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // PrepareBodyForSave hashes any plaintext per-post passcode in reader_gate component blocks,
@@ -68,6 +99,9 @@ func PrepareBodyForSave(rawBody, existingBody string) (string, bool, error) {
 	nodes := sliceVal(doc["content"])
 	if len(nodes) == 0 {
 		return rawBody, false, nil
+	}
+	if containsNestedReaderGate(nodes, 0) {
+		return "", true, ErrNestedReaderGate
 	}
 
 	var existingHash, existingVer string

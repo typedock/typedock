@@ -400,6 +400,7 @@ func (h *Handler) handleContentList(w http.ResponseWriter, r *http.Request, u *a
 		Status:             status,
 		AuthorID:           authorID,
 		Query:              strings.TrimSpace(q.Get("q")),
+		PublicSearch:       !canReadAny,
 		Limit:              limit,
 		Offset:             offset,
 	})

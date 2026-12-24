@@ -79,15 +79,19 @@ func ToPlainText(raw string) string {
 		return ""
 	}
 	var parts []string
-	collectPlainText(sliceVal(doc["content"]), &parts)
+	stopped := false
+	collectPlainText(sliceVal(doc["content"]), &parts, &stopped)
 	return strings.TrimSpace(multiSpaceRe.ReplaceAllString(strings.Join(parts, " "), " "))
 }
 
 // PlainTextFromPost extracts normalized plain text from a post's Tiptap JSON body,
-// falling back to its Markdown body when the JSON body is empty.
+// falling back to its Markdown body when the JSON body is empty and ungated.
 func PlainTextFromPost(body, bodyMarkdown string) string {
 	if s := strings.TrimSpace(ToPlainText(body)); s != "" {
 		return s
+	}
+	if HasReaderGate(body) {
+		return ""
 	}
 	md := strings.TrimSpace(bodyMarkdown)
 	if md == "" {
@@ -176,17 +180,22 @@ func ExtractHeadingsWithOptions(raw string, allowGated bool) []Heading {
 		return nil
 	}
 	var headings []Heading
-	extractHeadingsWalk(sliceVal(doc["content"]), &headings, allowGated)
+	stopped := false
+	extractHeadingsWalk(sliceVal(doc["content"]), &headings, allowGated, &stopped)
 	return headings
 }
 
-func extractHeadingsWalk(nodes []any, out *[]Heading, allowGated bool) {
+func extractHeadingsWalk(nodes []any, out *[]Heading, allowGated bool, stopped *bool) {
 	for _, n := range nodes {
+		if *stopped {
+			return
+		}
 		m, ok := n.(map[string]any)
 		if !ok {
 			continue
 		}
 		if !allowGated && isReaderGateNode(m) {
+			*stopped = true
 			return
 		}
 		if strVal(m["type"]) == "heading" {
@@ -205,18 +214,22 @@ func extractHeadingsWalk(nodes []any, out *[]Heading, allowGated bool) {
 			}
 		}
 		if children := sliceVal(m["content"]); len(children) > 0 {
-			extractHeadingsWalk(children, out, allowGated)
+			extractHeadingsWalk(children, out, allowGated, stopped)
 		}
 	}
 }
 
-func collectPlainText(nodes []any, out *[]string) {
+func collectPlainText(nodes []any, out *[]string, stopped *bool) {
 	for _, n := range nodes {
+		if *stopped {
+			return
+		}
 		m, ok := n.(map[string]any)
 		if !ok {
 			continue
 		}
 		if isReaderGateNode(m) {
+			*stopped = true
 			return
 		}
 		switch strVal(m["type"]) {
@@ -228,7 +241,7 @@ func collectPlainText(nodes []any, out *[]string) {
 			*out = append(*out, "\n")
 		default:
 			if children := sliceVal(m["content"]); len(children) > 0 {
-				collectPlainText(children, out)
+				collectPlainText(children, out, stopped)
 			}
 		}
 	}
@@ -236,7 +249,11 @@ func collectPlainText(nodes []any, out *[]string) {
 
 func (r *TiptapRenderer) renderTopLevelNodes(nodes []any) string {
 	var b strings.Builder
+	stopped := false
 	for i, n := range nodes {
+		if stopped {
+			break
+		}
 		m, ok := n.(map[string]any)
 		if !ok {
 			continue
@@ -246,7 +263,7 @@ func (r *TiptapRenderer) renderTopLevelNodes(nodes []any) string {
 				b.WriteString(r.renderComponentBlock(m))
 				break
 			}
-			protectedHTML := r.renderNodes(nodes[i+1:])
+			protectedHTML := r.renderNodesWithStop(nodes[i+1:], &stopped)
 			if protectedHTML != "" {
 				b.WriteString(`<div class="typedock-paywall-content">`)
 				b.WriteString(protectedHTML)
@@ -254,14 +271,22 @@ func (r *TiptapRenderer) renderTopLevelNodes(nodes []any) string {
 			}
 			break
 		}
-		b.WriteString(r.renderNode(m))
+		b.WriteString(r.renderNodeWithStop(m, &stopped))
 	}
 	return b.String()
 }
 
 func (r *TiptapRenderer) renderNodes(nodes []any) string {
+	stopped := false
+	return r.renderNodesWithStop(nodes, &stopped)
+}
+
+func (r *TiptapRenderer) renderNodesWithStop(nodes []any, stopped *bool) string {
 	var b strings.Builder
 	for _, n := range nodes {
+		if *stopped {
+			break
+		}
 		m, ok := n.(map[string]any)
 		if !ok {
 			continue
@@ -269,16 +294,22 @@ func (r *TiptapRenderer) renderNodes(nodes []any) string {
 		if isReaderGateNode(m) {
 			if !r.AllowGated {
 				b.WriteString(r.renderComponentBlock(m))
+				*stopped = true
 				break
 			}
 			continue
 		}
-		b.WriteString(r.renderNode(m))
+		b.WriteString(r.renderNodeWithStop(m, stopped))
 	}
 	return b.String()
 }
 
 func (r *TiptapRenderer) renderNode(node map[string]any) string {
+	stopped := false
+	return r.renderNodeWithStop(node, &stopped)
+}
+
+func (r *TiptapRenderer) renderNodeWithStop(node map[string]any, stopped *bool) string {
 	switch strVal(node["type"]) {
 	case "heading":
 		return r.renderHeading(node)
@@ -289,13 +320,13 @@ func (r *TiptapRenderer) renderNode(node map[string]any) string {
 		}
 		return "<p>" + inner + "</p>"
 	case "bulletList":
-		return "<ul>" + r.renderNodes(sliceVal(node["content"])) + "</ul>"
+		return "<ul>" + r.renderNodesWithStop(sliceVal(node["content"]), stopped) + "</ul>"
 	case "orderedList":
-		return "<ol>" + r.renderNodes(sliceVal(node["content"])) + "</ol>"
+		return "<ol>" + r.renderNodesWithStop(sliceVal(node["content"]), stopped) + "</ol>"
 	case "listItem":
-		return "<li>" + r.renderNodes(sliceVal(node["content"])) + "</li>"
+		return "<li>" + r.renderNodesWithStop(sliceVal(node["content"]), stopped) + "</li>"
 	case "blockquote":
-		return "<blockquote>" + r.renderNodes(sliceVal(node["content"])) + "</blockquote>"
+		return "<blockquote>" + r.renderNodesWithStop(sliceVal(node["content"]), stopped) + "</blockquote>"
 	case "codeBlock":
 		return r.renderCodeBlock(node)
 	case "horizontalRule":
@@ -311,7 +342,7 @@ func (r *TiptapRenderer) renderNode(node map[string]any) string {
 	case "table":
 		return r.renderTable(node)
 	case "tableRow":
-		return "<tr>" + r.renderNodes(sliceVal(node["content"])) + "</tr>"
+		return "<tr>" + r.renderNodesWithStop(sliceVal(node["content"]), stopped) + "</tr>"
 	case "tableHeader":
 		return r.renderTableCell("th", node)
 	case "tableCell":

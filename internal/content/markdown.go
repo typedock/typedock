@@ -85,30 +85,35 @@ func TiptapToMarkdownWithOptions(raw string, allowGated bool, renderComponent ..
 	if len(renderComponent) > 0 {
 		compFn = renderComponent[0]
 	}
-	return strings.TrimSpace(renderMDNodes(sliceVal(doc["content"]), "", allowGated, compFn))
+	stopped := false
+	return strings.TrimSpace(renderMDNodes(sliceVal(doc["content"]), "", allowGated, compFn, &stopped))
 }
 
-func renderMDNodes(nodes []any, indent string, allowGated bool, renderComponent ComponentMarkdownFunc) string {
+func renderMDNodes(nodes []any, indent string, allowGated bool, renderComponent ComponentMarkdownFunc, stopped *bool) string {
 	var blocks []string
 	for _, n := range nodes {
+		if *stopped {
+			break
+		}
 		m, ok := n.(map[string]any)
 		if !ok {
 			continue
 		}
 		if isReaderGateNode(m) {
 			if !allowGated {
+				*stopped = true
 				break
 			}
 			continue
 		}
-		if s := renderMDNode(m, indent, allowGated, renderComponent); s != "" {
+		if s := renderMDNode(m, indent, allowGated, renderComponent, stopped); s != "" {
 			blocks = append(blocks, s)
 		}
 	}
 	return strings.Join(blocks, "\n\n")
 }
 
-func renderMDNode(node map[string]any, indent string, allowGated bool, renderComponent ComponentMarkdownFunc) string {
+func renderMDNode(node map[string]any, indent string, allowGated bool, renderComponent ComponentMarkdownFunc, stopped *bool) string {
 	switch strVal(node["type"]) {
 	case "heading":
 		level := intVal(mapVal(node["attrs"])["level"], 2)
@@ -121,21 +126,34 @@ func renderMDNode(node map[string]any, indent string, allowGated bool, renderCom
 	case "bulletList":
 		var lines []string
 		for _, item := range sliceVal(node["content"]) {
+			if *stopped {
+				break
+			}
 			if im, ok := item.(map[string]any); ok {
-				lines = append(lines, indent+"- "+strings.TrimSpace(renderMDNodes(sliceVal(im["content"]), indent+"  ", allowGated, renderComponent)))
+				if rendered := strings.TrimSpace(renderMDNodes(sliceVal(im["content"]), indent+"  ", allowGated, renderComponent, stopped)); rendered != "" {
+					lines = append(lines, indent+"- "+rendered)
+				}
 			}
 		}
 		return strings.Join(lines, "\n")
 	case "orderedList":
 		var lines []string
 		for i, item := range sliceVal(node["content"]) {
+			if *stopped {
+				break
+			}
 			if im, ok := item.(map[string]any); ok {
-				lines = append(lines, fmt.Sprintf("%s%d. %s", indent, i+1, strings.TrimSpace(renderMDNodes(sliceVal(im["content"]), indent+"   ", allowGated, renderComponent))))
+				if rendered := strings.TrimSpace(renderMDNodes(sliceVal(im["content"]), indent+"   ", allowGated, renderComponent, stopped)); rendered != "" {
+					lines = append(lines, fmt.Sprintf("%s%d. %s", indent, i+1, rendered))
+				}
 			}
 		}
 		return strings.Join(lines, "\n")
 	case "blockquote":
-		inner := renderMDNodes(sliceVal(node["content"]), "", allowGated, renderComponent)
+		inner := renderMDNodes(sliceVal(node["content"]), "", allowGated, renderComponent, stopped)
+		if strings.TrimSpace(inner) == "" {
+			return ""
+		}
 		var lines []string
 		for _, line := range strings.Split(inner, "\n") {
 			lines = append(lines, "> "+line)
@@ -169,7 +187,7 @@ func renderMDNode(node map[string]any, indent string, allowGated bool, renderCom
 		}
 		return fmt.Sprintf("<%s>", u)
 	case "table":
-		return renderMDTable(node, allowGated, renderComponent)
+		return renderMDTable(node, allowGated, renderComponent, stopped)
 	case "componentBlock":
 		if renderComponent == nil {
 			return ""
@@ -185,11 +203,11 @@ func renderMDNode(node map[string]any, indent string, allowGated bool, renderCom
 		}
 		return strings.TrimSpace(out)
 	default:
-		return renderMDNodes(sliceVal(node["content"]), indent, allowGated, renderComponent)
+		return renderMDNodes(sliceVal(node["content"]), indent, allowGated, renderComponent, stopped)
 	}
 }
 
-func renderMDTable(node map[string]any, allowGated bool, renderComponent ComponentMarkdownFunc) string {
+func renderMDTable(node map[string]any, allowGated bool, renderComponent ComponentMarkdownFunc, stopped *bool) string {
 	rows := sliceVal(node["content"])
 	if len(rows) == 0 {
 		return ""
@@ -197,14 +215,20 @@ func renderMDTable(node map[string]any, allowGated bool, renderComponent Compone
 	var lines []string
 	emittedHeader := false
 	for _, r := range rows {
+		if *stopped {
+			break
+		}
 		rm, ok := r.(map[string]any)
 		if !ok {
 			continue
 		}
 		var cells []string
 		for _, c := range sliceVal(rm["content"]) {
+			if *stopped {
+				break
+			}
 			if cm, ok := c.(map[string]any); ok {
-				txt := strings.TrimSpace(renderMDNodes(sliceVal(cm["content"]), "", allowGated, renderComponent))
+				txt := strings.TrimSpace(renderMDNodes(sliceVal(cm["content"]), "", allowGated, renderComponent, stopped))
 				txt = strings.ReplaceAll(txt, "\n\n", "<br>")
 				txt = strings.ReplaceAll(txt, "  \n", "<br>")
 				txt = strings.ReplaceAll(txt, "\n", " ")
