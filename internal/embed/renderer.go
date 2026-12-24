@@ -274,9 +274,13 @@ func makeAbsoluteURL(origin, basePath, p string) string {
 	return origin + rel
 }
 
-// sandboxedLoader restricts Pongo2 template resolution strictly inside an embed template directory.
+const maxEmbedTemplateLoads = 32
+
+// sandboxedLoader restricts Pongo2 template resolution strictly inside an embed template directory
+// and bounds total template loads to prevent infinite self/mutual include recursion.
 type sandboxedLoader struct {
 	rootDir string
+	loads   int
 }
 
 func (l *sandboxedLoader) Abs(base, name string) string {
@@ -293,6 +297,10 @@ func (l *sandboxedLoader) Abs(base, name string) string {
 }
 
 func (l *sandboxedLoader) Get(path string) (io.Reader, error) {
+	l.loads++
+	if l.loads > maxEmbedTemplateLoads {
+		return nil, fmt.Errorf("embed template include limit exceeded (possible circular include)")
+	}
 	absRoot, err1 := filepath.Abs(l.rootDir)
 	absTarget, err2 := filepath.Abs(path)
 	if err1 != nil || err2 != nil || !strings.HasPrefix(absTarget, absRoot+string(filepath.Separator)) {
@@ -301,6 +309,33 @@ func (l *sandboxedLoader) Get(path string) (io.Reader, error) {
 	raw, err := os.ReadFile(absTarget)
 	if err != nil {
 		return nil, err
+	}
+	return bytes.NewReader(raw), nil
+}
+
+// sandboxedMemLoader validates embed templates directly from an uploaded ZIP map
+// while enforcing the same path and include-depth limits as sandboxedLoader.
+type sandboxedMemLoader struct {
+	files map[string][]byte
+	loads int
+}
+
+func (l *sandboxedMemLoader) Abs(base, name string) string {
+	clean := filepath.ToSlash(filepath.Clean(name))
+	if strings.HasPrefix(clean, "/") || strings.HasPrefix(clean, "..") {
+		return "template.html"
+	}
+	return clean
+}
+
+func (l *sandboxedMemLoader) Get(path string) (io.Reader, error) {
+	l.loads++
+	if l.loads > maxEmbedTemplateLoads {
+		return nil, fmt.Errorf("embed template include limit exceeded (possible circular include)")
+	}
+	raw, ok := l.files[filepath.ToSlash(filepath.Clean(path))]
+	if !ok {
+		return nil, fmt.Errorf("included template %q not found in embed archive", path)
 	}
 	return bytes.NewReader(raw), nil
 }
