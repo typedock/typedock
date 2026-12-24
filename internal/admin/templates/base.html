@@ -144,6 +144,24 @@
         {% endif %}
 
         <main class="{% if current_user and not hide_sidebar %}admin-main{% endif %}">
+            {% if can_manage_updates and not hide_sidebar %}
+            <div id="td-update-banner"
+                 class="alert mb-4"
+                 hidden
+                 role="status"
+                 data-endpoint="{{ url('/admin/api/update/status') }}"
+                 data-update-url="{{ url('/admin/settings/update') }}"
+                 data-current-version="{{ current_version }}"
+                 data-check-now="{% if update_check_on_login %}1{% else %}0{% endif %}"
+                 data-hide-banner="{% if active_nav == 'update' %}1{% else %}0{% endif %}"
+                 data-manual-check="{% if manual_check %}1{% else %}0{% endif %}"
+                 data-label-title="{{ t('update.banner_title') }}"
+                 data-label-detail="{{ t('update.banner_detail') }}"
+                 data-label-action="{{ t('update.banner_action') }}"
+                 data-label-dismiss="{{ t('update.banner_dismiss') }}"
+                 style="display:none;background:#eff6ff;border:1px solid #93c5fd;color:#1e3a8a;padding:12px 16px;border-radius:8px;font-size:13px;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
+            </div>
+            {% endif %}
             {% if flash_success %}
                 <div class="alert alert-success mb-4"><span>{{ flash_success }}</span></div>
             {% endif %}

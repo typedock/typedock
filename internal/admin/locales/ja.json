@@ -697,5 +697,12 @@
   "auth.recovery_success": "{{email}} のリカバリが完了しました（{{actions}}）。.recovery ファイルを削除し、既存セッションを破棄しました。",
   "auth.recovery_cleanup_warning": "{{email}} のリカバリを適用し（{{actions}}）.recovery を削除しましたが、既存セッションの破棄など一部後処理に失敗しました。",
   "auth.recovery_partial_error": ".recovery ファイルは消費されました。{{email}} に対して一部処理が完了しました（{{actions}}）が、他の処理に失敗しました。やり直す場合は新しい .recovery ファイルを配置してください。",
-  "auth.recovery_failed_consumed": ".recovery ファイルは消費されましたが、リカバリの適用に失敗しました。新しい .recovery ファイルを配置してやり直してください。"
+  "auth.recovery_failed_consumed": ".recovery ファイルは消費されましたが、リカバリの適用に失敗しました。新しい .recovery ファイルを配置してやり直してください。",
+  "update.banner_title": "TypeDock {{version}} が利用可能です",
+  "update.banner_detail": "現在のバージョン: {{current}}。「システム & 更新」から変更内容の確認とアップデートを行えます。",
+  "update.banner_action": "更新を確認",
+  "update.banner_dismiss": "アップデート通知を閉じる",
+  "update.last_checked": "最終確認",
+  "update.delay_notice": "公開から48時間以内のリリースです。自動でのアップデート推奨は {{recommended_at}} 以降に表示されます（今すぐ手動で更新することもできます）。",
+  "update.recommended_badge": "アップデート推奨"
 }
