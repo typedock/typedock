@@ -8,9 +8,11 @@ import (
 	"fmt"
 	"log/slog"
 	"net/url"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/typedock/typedock/internal/core"
@@ -154,8 +156,44 @@ func (d *DB) MigrateWithLock() (res *MigrationResult, err error) {
 	return pinned.Migrate()
 }
 
+var (
+	migrateProcessMu sync.Mutex
+	reCreateTable    = regexp.MustCompile(`(?is)^\s*CREATE\s+TABLE\s+`)
+	reCreateTableINE = regexp.MustCompile(`(?is)^\s*CREATE\s+TABLE\s+IF\s+NOT\s+EXISTS\b`)
+	reCreateIndex    = regexp.MustCompile(`(?is)^\s*CREATE\s+(?:UNIQUE\s+)?INDEX\s+(?:IF\s+NOT\s+EXISTS\s+)?([a-zA-Z0-9_]+)\s+ON\s+([a-zA-Z0-9_]+)\b`)
+	reAlterAddCol    = regexp.MustCompile(`(?is)^\s*ALTER\s+TABLE\s+([a-zA-Z0-9_]+)\s+ADD\s+(?:COLUMN\s+)?([a-zA-Z0-9_]+)\b`)
+)
+
+func execMigrationStatement(d *DB, rawStmt string) error {
+	stmt := strings.TrimSpace(rawStmt)
+	if stmt == "" {
+		return nil
+	}
+	if reCreateTable.MatchString(stmt) && !reCreateTableINE.MatchString(stmt) {
+		stmt = reCreateTable.ReplaceAllString(stmt, "CREATE TABLE IF NOT EXISTS ")
+	}
+	translated := TranslateDDL(d.Driver, stmt)
+	if m := reCreateIndex.FindStringSubmatch(translated); len(m) == 3 {
+		return ensureNamedIndex(d, m[2], m[1], translated)
+	}
+	if m := reAlterAddCol.FindStringSubmatch(translated); len(m) == 3 {
+		cols, err := listTableColumns(d, m[1])
+		if err != nil {
+			return fmt.Errorf("inspect columns of %s before alter: %w", m[1], err)
+		}
+		if cols[strings.ToLower(m[2])] {
+			return nil
+		}
+	}
+	_, err := d.Exec(translated)
+	return err
+}
+
 // Migrate runs all unapplied TypeDock-compatible migrations in version order.
 func (d *DB) Migrate() (*MigrationResult, error) {
+	migrateProcessMu.Lock()
+	defer migrateProcessMu.Unlock()
+
 	if _, err := d.Exec(TranslateDDL(d.Driver, `
 		CREATE TABLE IF NOT EXISTS migrations (
 			version VARCHAR(20) PRIMARY KEY,
@@ -174,8 +212,7 @@ func (d *DB) Migrate() (*MigrationResult, error) {
 	for rows.Next() {
 		var v string
 		if err := rows.Scan(&v); err != nil {
-			_ = rows.Close()
-			return nil, err
+			return nil, errors.Join(err, rows.Close())
 		}
 		applied[v] = true
 	}
@@ -192,7 +229,7 @@ func (d *DB) Migrate() (*MigrationResult, error) {
 			if strings.TrimSpace(stmt) == "" {
 				continue
 			}
-			if _, err := d.Exec(TranslateDDL(d.Driver, stmt)); err != nil {
+			if err := execMigrationStatement(d, stmt); err != nil {
 				return res, fmt.Errorf("migration %s (%s) failed: %w", m.Version, m.Name, err)
 			}
 		}
@@ -202,7 +239,7 @@ func (d *DB) Migrate() (*MigrationResult, error) {
 			}
 		}
 		if _, err := d.Exec(
-			`INSERT INTO migrations (version, name, applied_at) VALUES (?, ?, ?)`,
+			`INSERT OR IGNORE INTO migrations (version, name, applied_at) VALUES (?, ?, ?)`,
 			m.Version, m.Name, core.NowUTC(),
 		); err != nil {
 			return res, fmt.Errorf("record migration %s: %w", m.Version, err)
@@ -939,38 +976,49 @@ func migrateUserAdminLocale(d *DB) error {
 func migrateLegacyAfterPostSlot(d *DB) error {
 	rows, err := d.Query(`SELECT id, component_type FROM slot_placements WHERE slot_name = 'after_post'`)
 	if err != nil {
-		return nil
+		return fmt.Errorf("query legacy after_post slots: %w", err)
 	}
 	type legacyRow struct{ id, comp string }
 	var legacy []legacyRow
 	for rows.Next() {
 		var r legacyRow
-		if err := rows.Scan(&r.id, &r.comp); err == nil {
-			legacy = append(legacy, r)
+		if err := rows.Scan(&r.id, &r.comp); err != nil {
+			return errors.Join(fmt.Errorf("scan legacy after_post slot: %w", err), rows.Close())
 		}
+		legacy = append(legacy, r)
 	}
-	_ = rows.Close()
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		return fmt.Errorf("read legacy after_post slots: %w", err)
+	}
 	if len(legacy) == 0 {
 		return nil
 	}
 
 	existing := map[string]bool{}
 	erows, err := d.Query(`SELECT component_type FROM slot_placements WHERE slot_name = 'after_content'`)
-	if err == nil {
-		for erows.Next() {
-			var comp string
-			if err := erows.Scan(&comp); err == nil {
-				existing[comp] = true
-			}
+	if err != nil {
+		return fmt.Errorf("query after_content slots: %w", err)
+	}
+	for erows.Next() {
+		var comp string
+		if err := erows.Scan(&comp); err != nil {
+			return errors.Join(fmt.Errorf("scan after_content slot: %w", err), erows.Close())
 		}
-		_ = erows.Close()
+		existing[comp] = true
+	}
+	if err := errors.Join(erows.Err(), erows.Close()); err != nil {
+		return fmt.Errorf("read after_content slots: %w", err)
 	}
 
 	for _, it := range legacy {
 		if existing[it.comp] {
-			_, _ = d.Exec(`DELETE FROM slot_placements WHERE id = ?`, it.id)
+			if _, err := d.Exec(`DELETE FROM slot_placements WHERE id = ?`, it.id); err != nil {
+				return fmt.Errorf("delete duplicate legacy slot %s: %w", it.id, err)
+			}
 		} else {
-			_, _ = d.Exec(`UPDATE slot_placements SET slot_name = 'after_content' WHERE id = ?`, it.id)
+			if _, err := d.Exec(`UPDATE slot_placements SET slot_name = 'after_content' WHERE id = ?`, it.id); err != nil {
+				return fmt.Errorf("migrate legacy slot %s: %w", it.id, err)
+			}
 			existing[it.comp] = true
 		}
 	}
@@ -981,17 +1029,20 @@ func decodeTermSlugs(d *DB) error {
 	for _, table := range []string{"categories", "tags"} {
 		rows, err := d.Query("SELECT id, slug, locale FROM " + table)
 		if err != nil {
-			continue
+			return fmt.Errorf("query %s slugs: %w", table, err)
 		}
 		type row struct{ id, slug, locale string }
 		var items []row
 		for rows.Next() {
 			var r row
-			if err := rows.Scan(&r.id, &r.slug, &r.locale); err == nil {
-				items = append(items, r)
+			if err := rows.Scan(&r.id, &r.slug, &r.locale); err != nil {
+				return errors.Join(fmt.Errorf("scan %s slug: %w", table, err), rows.Close())
 			}
+			items = append(items, r)
 		}
-		_ = rows.Close()
+		if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+			return fmt.Errorf("read %s slugs: %w", table, err)
+		}
 
 		for _, it := range items {
 			decoded, err := url.PathUnescape(it.slug)
@@ -999,11 +1050,16 @@ func decodeTermSlugs(d *DB) error {
 				continue
 			}
 			var exists int
-			_ = d.QueryRow("SELECT 1 FROM "+table+" WHERE slug = ? AND locale = ? LIMIT 1", decoded, it.locale).Scan(&exists)
-			if exists == 1 {
+			qErr := d.QueryRow("SELECT 1 FROM "+table+" WHERE slug = ? AND locale = ? LIMIT 1", decoded, it.locale).Scan(&exists)
+			if qErr != nil && !errors.Is(qErr, sql.ErrNoRows) {
+				return fmt.Errorf("check %s slug collision: %w", table, qErr)
+			}
+			if qErr == nil && exists == 1 {
 				continue
 			}
-			_, _ = d.Exec("UPDATE "+table+" SET slug = ? WHERE id = ?", decoded, it.id)
+			if _, err := d.Exec("UPDATE "+table+" SET slug = ? WHERE id = ?", decoded, it.id); err != nil {
+				return fmt.Errorf("update %s slug %s: %w", table, it.id, err)
+			}
 		}
 	}
 	return nil
