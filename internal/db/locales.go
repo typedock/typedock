@@ -42,13 +42,7 @@ func (d *DB) readSiteLocale(ctx context.Context) (locale, stored string, err err
 }
 
 func (d *DB) seedPublicLocales(locale string) error {
-	name := locale
-	switch locale {
-	case "en":
-		name = "English"
-	case "ja":
-		name = "日本語"
-	}
+	name := i18n.LocaleDisplayName(locale)
 	_, err := d.Exec(`
 		INSERT INTO locales (code, name, is_default, is_active, sort_order, created_at)
 		VALUES (?, ?, 1, 1, 0, ?) ON CONFLICT(code) DO NOTHING

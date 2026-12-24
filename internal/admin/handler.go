@@ -1884,21 +1884,55 @@ func (h *Handler) handleSettingsGeneralGet(w http.ResponseWriter, r *http.Reques
 		http.Error(w, core.PublicError(h.Config, "Failed to load public languages", err), http.StatusInternalServerError)
 		return
 	}
+	canChangeDefaultLocale, err := h.Site.CanChangeDefaultPublicLocale()
+	if err != nil {
+		http.Error(w, core.PublicError(h.Config, "Failed to check public language state", err), http.StatusInternalServerError)
+		return
+	}
+	defaultLocaleName := i18n.LocaleDisplayName(siteInfo.Language)
+	hasDefaultLocale := false
 	activeLocaleCount := 0
 	for _, locale := range locales {
+		if locale.Code == siteInfo.Language {
+			hasDefaultLocale = true
+			if locale.Name != "" {
+				defaultLocaleName = locale.Name
+			}
+		}
 		if locale.Active {
 			activeLocaleCount++
 		}
 	}
+	if !hasDefaultLocale && siteInfo.Language != "" {
+		locales = append([]content.PublicLocale{{
+			Code:   siteInfo.Language,
+			Name:   defaultLocaleName,
+			Active: true,
+		}}, locales...)
+		activeLocaleCount++
+	}
+	translate := h.locales.translator(h.adminLanguage(r))
+	languagesModeBadge := translate.Text("settings.languages.mode_single", nil)
+	if activeLocaleCount > 1 {
+		languagesModeBadge = translate.Text("settings.languages.mode_multilingual", map[string]any{
+			"count": activeLocaleCount,
+		})
+	}
 	h.render(w, r, "settings_general.html", "settings", map[string]any{
-		"multilingual":             activeLocaleCount > 1,
-		"public_locales":           locales,
-		"missing_translation_mode": h.Site.GetString(content.MissingTranslationModeOption, content.MissingTranslationNotFound),
-		"pages":                    pages,
-		"timezones":                CommonTimezones,
-		"favicon_media_id":         favMediaID,
-		"favicon_preview_url":      favPreviewURL,
-		"default_favicon_url":      defaultFaviconURL,
+		"multilingual":              activeLocaleCount > 1,
+		"active_locale_count":       activeLocaleCount,
+		"can_change_default_locale": canChangeDefaultLocale,
+		"common_public_locales":     i18n.CommonPublicLocales,
+		"default_locale_in_presets": i18n.IsCommonPublicLocale(siteInfo.Language),
+		"default_locale_name":       defaultLocaleName,
+		"languages_mode_badge":      languagesModeBadge,
+		"public_locales":            locales,
+		"missing_translation_mode":  h.Site.GetString(content.MissingTranslationModeOption, content.MissingTranslationNotFound),
+		"pages":                     pages,
+		"timezones":                 CommonTimezones,
+		"favicon_media_id":          favMediaID,
+		"favicon_preview_url":       favPreviewURL,
+		"default_favicon_url":       defaultFaviconURL,
 	})
 }
 
@@ -1968,8 +2002,40 @@ func (h *Handler) handleSettingsGeneralPost(w http.ResponseWriter, r *http.Reque
 		}
 	}
 
-	if err := h.Site.SetMany("general", opts); err != nil {
+	if err := h.Site.ValidateOptions(opts); err != nil {
 		setFlash(w, r, "error", "Failed to save general settings: "+err.Error())
+		http.Redirect(w, r, core.URL(r.Context(), "/admin/settings/general"), http.StatusFound)
+		return
+	}
+
+	localeChanged := false
+	changedLocale := ""
+	if rawSiteLang := strings.TrimSpace(r.PostFormValue("site_language")); rawSiteLang != "" {
+		requestedLang := rawSiteLang
+		requestedName := ""
+		if rawSiteLang == "__custom__" {
+			requestedLang = strings.TrimSpace(r.PostFormValue("site_language_custom"))
+			requestedName = strings.TrimSpace(r.PostFormValue("site_language_custom_name"))
+		}
+		currentLang := h.Site.Info().Language
+		if rawSiteLang == "__custom__" || i18n.Normalize(requestedLang) != currentLang {
+			if err := h.Site.ChangeDefaultPublicLocale(requestedLang, requestedName); err != nil {
+				translate := h.locales.translator(h.adminLanguage(r))
+				setFlash(w, r, "error", translate.Text("settings.general.site_lang_error", map[string]any{"reason": err.Error()}))
+				http.Redirect(w, r, core.URL(r.Context(), "/admin/settings/general"), http.StatusFound)
+				return
+			}
+			localeChanged = true
+			changedLocale = h.Site.Info().Language
+		}
+	}
+
+	if err := h.Site.SetMany("general", opts); err != nil {
+		if localeChanged {
+			setFlash(w, r, "error", fmt.Sprintf("Default public language was updated to %s, but saving the remaining general settings failed: %s", changedLocale, err.Error()))
+		} else {
+			setFlash(w, r, "error", "Failed to save general settings: "+err.Error())
+		}
 		http.Redirect(w, r, core.URL(r.Context(), "/admin/settings/general"), http.StatusFound)
 		return
 	}

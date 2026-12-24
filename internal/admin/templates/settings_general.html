@@ -3,160 +3,322 @@
 {% block page_title %}{{ t('settings.general.title') }}{% endblock %}
 {% block content %}
 {% include "_settings_tabs.html" %}
-<div class="card" style="padding:1.5rem;max-width:640px">
-    <form method="post" action="{{ url('/admin/settings/general') }}">
-        <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
-        <div class="form-group">
-            <label>{{ t('settings.general.site_name') }}</label>
-            <input type="text" name="site_name" value="{{ site.name }}" required>
-        </div>
-        <div class="form-group">
-            <label>{{ t('settings.general.site_desc') }}</label>
-            <textarea name="site_description" rows="2">{{ site.description }}</textarea>
-        </div>
-        <div class="form-group" id="favicon-field" data-default-url="{{ default_favicon_url }}" data-upload-url="{{ url('/admin/api/media/upload') }}" data-browse-url="{{ url('/admin/api/media') }}">
-            <label>{{ t('settings.general.favicon') }}</label>
-            <input type="hidden" name="favicon_media_id" id="favicon-id" value="{{ favicon_media_id }}">
-            <div style="display:flex;align-items:center;gap:1rem;flex-wrap:wrap">
-                <div id="favicon-preview" style="width:48px;height:48px;border-radius:10px;border:1px solid #e2e8f0;background:#f8fafc;display:flex;align-items:center;justify-content:center;overflow:hidden;padding:4px;flex-shrink:0">
-                    {% if favicon_preview_url %}
-                        <img src="{{ favicon_preview_url }}" alt="Favicon" style="width:100%;height:100%;object-fit:contain">
+<div class="settings-stack">
+    <div class="card">
+        <div class="card-body">
+            <form method="post" action="{{ url('/admin/settings/general') }}">
+                <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
+                <div class="form-group">
+                    <label>{{ t('settings.general.site_name') }}</label>
+                    <input type="text" name="site_name" value="{{ site.name }}" required>
+                </div>
+                <div class="form-group">
+                    <label>{{ t('settings.general.site_desc') }}</label>
+                    <textarea name="site_description" rows="2">{{ site.description }}</textarea>
+                </div>
+                <div class="form-group" id="favicon-field" data-default-url="{{ default_favicon_url }}" data-upload-url="{{ url('/admin/api/media/upload') }}" data-browse-url="{{ url('/admin/api/media') }}">
+                    <label>{{ t('settings.general.favicon') }}</label>
+                    <input type="hidden" name="favicon_media_id" id="favicon-id" value="{{ favicon_media_id }}">
+                    <div style="display:flex;align-items:center;gap:1rem;flex-wrap:wrap">
+                        <div id="favicon-preview" style="width:48px;height:48px;border-radius:10px;border:1px solid #e2e8f0;background:#f8fafc;display:flex;align-items:center;justify-content:center;overflow:hidden;padding:4px;flex-shrink:0">
+                            {% if favicon_preview_url %}
+                                <img src="{{ favicon_preview_url }}" alt="Favicon" style="width:100%;height:100%;object-fit:contain">
+                            {% else %}
+                                <img src="{{ default_favicon_url }}" alt="TypeDock" style="width:100%;height:100%;object-fit:contain">
+                            {% endif %}
+                        </div>
+                        <div style="display:flex;flex-direction:column;gap:.4rem">
+                            <div style="display:flex;align-items:center;gap:.5rem;flex-wrap:wrap">
+                                <button type="button" class="btn btn-secondary btn-sm" id="favicon-pick">{{ t('settings.general.favicon_choose') }}</button>
+                                <button type="button" class="btn btn-ghost btn-sm" id="favicon-clear" {% if not favicon_media_id and not favicon_preview_url %}hidden{% endif %}>{{ t('settings.general.favicon_reset') }}</button>
+                            </div>
+                            <span id="favicon-status" style="font-size:.75rem;color:#64748b" {% if favicon_media_id or favicon_preview_url %}hidden{% endif %}>{{ t('settings.general.favicon_default_badge') }}</span>
+                        </div>
+                    </div>
+                    <div class="text-xs text-slate-500 mt-1">{{ t('settings.general.favicon_hint') }}</div>
+                </div>
+                <div class="form-group">
+                    {% if can_change_default_locale %}
+                    <label for="public-language">{{ t('settings.general.default_site_lang') }}</label>
+                    <select id="public-language" name="site_language">
+                        {% for preset in common_public_locales %}
+                        <option value="{{ preset.Code }}" {% if site.locale == preset.Code %}selected{% endif %}>{{ preset.Label }}</option>
+                        {% endfor %}
+                        {% if not default_locale_in_presets %}
+                        <option value="{{ site.locale }}" selected>{{ default_locale_name }} ({{ site.locale }})</option>
+                        {% endif %}
+                        <option value="__custom__">{{ t('settings.general.site_lang_custom_option') }}</option>
+                    </select>
+                    <div id="public-language-custom-fields" class="settings-custom-locale-box settings-grid-2" hidden>
+                        <div class="form-group mb-0">
+                            <label for="public-language-custom">{{ t('settings.general.site_lang_custom_code') }}</label>
+                            <input type="text" id="public-language-custom" name="site_language_custom" maxlength="10" placeholder="ca">
+                            <div class="form-hint">{{ t('settings.languages.code_hint') }}</div>
+                        </div>
+                        <div class="form-group mb-0">
+                            <label for="public-language-custom-name">{{ t('settings.general.site_lang_custom_name') }}</label>
+                            <input type="text" id="public-language-custom-name" name="site_language_custom_name" maxlength="100" placeholder="Català">
+                        </div>
+                    </div>
+                    <div class="form-hint">{{ t('settings.general.site_lang_changeable_hint') }}</div>
                     {% else %}
-                        <img src="{{ default_favicon_url }}" alt="TypeDock" style="width:100%;height:100%;object-fit:contain">
+                    <label id="public-language-label">{{ t('settings.general.default_site_lang') }}</label>
+                    <div class="readonly-field" id="public-language" aria-labelledby="public-language-label" data-default-locale="{{ site.locale }}">
+                        <span class="readonly-field-value">
+                            <strong>{{ default_locale_name }}</strong>
+                            <code>{{ site.locale }}</code>
+                        </span>
+                        <span class="readonly-field-lock">
+                            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+                            <span>{{ t('settings.general.site_lang_locked_badge') }}</span>
+                        </span>
+                    </div>
+                    <div class="form-hint">{{ t('settings.general.site_lang_locked_hint') }}</div>
                     {% endif %}
                 </div>
-                <div style="display:flex;flex-direction:column;gap:.4rem">
-                    <div style="display:flex;align-items:center;gap:.5rem;flex-wrap:wrap">
-                        <button type="button" class="btn btn-secondary btn-sm" id="favicon-pick">{{ t('settings.general.favicon_choose') }}</button>
-                        <button type="button" class="btn btn-ghost btn-sm" id="favicon-clear" {% if not favicon_media_id and not favicon_preview_url %}hidden{% endif %}>{{ t('settings.general.favicon_reset') }}</button>
-                    </div>
-                    <span id="favicon-status" style="font-size:.75rem;color:#64748b" {% if favicon_media_id or favicon_preview_url %}hidden{% endif %}>{{ t('settings.general.favicon_default_badge') }}</span>
+                {% if multilingual %}
+                <div class="form-group">
+                    <label for="missing-translation-mode">{{ t('settings.languages.missing_translation') }}</label>
+                    <select id="missing-translation-mode" name="missing_translation_mode">
+                        <option value="404" {% if missing_translation_mode != "fallback" %}selected{% endif %}>{{ t('settings.languages.missing_translation_404') }}</option>
+                        <option value="fallback" {% if missing_translation_mode == "fallback" %}selected{% endif %}>{{ t('settings.languages.missing_translation_fallback') }}</option>
+                    </select>
+                    <div class="form-hint">{{ t('settings.languages.missing_translation_hint') }}</div>
                 </div>
-            </div>
-            <div class="text-xs text-slate-500 mt-1">{{ t('settings.general.favicon_hint') }}</div>
-        </div>
-        <div class="form-group">
-            <label for="public-language">{{ t('settings.general.site_lang') }}</label>
-            <select id="public-language" name="site_language" disabled>
-                <option value="en" {% if site.locale == "en" %}selected{% endif %}>English (en)</option>
-                <option value="ja" {% if site.locale == "ja" %}selected{% endif %}>日本語 (ja)</option>
-                {% if site.locale != "en" and site.locale != "ja" %}
-                <option value="{{ site.locale }}" selected>{{ site.locale }}</option>
                 {% endif %}
-            </select>
+                <div class="form-group">
+                    <label>{{ t('settings.general.timezone') }}</label>
+                    <select name="site_timezone">
+                        {% for tz in timezones %}
+                            <option value="{{ tz.ID }}" {% if site.timezone == tz.ID %}selected{% endif %}>{{ tz.Label }}</option>
+                        {% endfor %}
+                    </select>
+                </div>
+                <fieldset class="settings-group">
+                    <legend class="settings-group-legend">{{ t('settings.general.homepage_group_title') }}</legend>
+                    <p class="settings-group-desc">{{ t('settings.general.homepage_group_desc') }}</p>
+                    <div class="form-group">
+                        <label for="home-mode">{{ t('settings.general.home_mode') }}</label>
+                        <select id="home-mode" name="home_mode">
+                            <option value="archive" {% if site.home_mode != 'page' %}selected{% endif %}>{{ t('settings.general.home_archive') }}</option>
+                            <option value="page" {% if site.home_mode == 'page' %}selected{% endif %}>{{ t('settings.general.home_page') }}</option>
+                        </select>
+                    </div>
+                    <div class="form-group mb-0">
+                        <label for="home-page-id">{{ t('settings.general.home_page_id') }}</label>
+                        <select id="home-page-id" name="home_page_id">
+                            <option value="">{{ t('settings.general.none') }}</option>
+                            {% for pg in pages %}
+                                <option value="{{ pg.ID }}" {% if pg.ID == site.home_page_id %}selected{% endif %}>{{ pg.Title }} (/{{ pg.Slug }})</option>
+                            {% endfor %}
+                        </select>
+                    </div>
+                </fieldset>
+                <div class="settings-grid-2">
+                    <div class="form-group">
+                        <label>{{ t('settings.general.archive_slug') }}</label>
+                        <input type="text" name="posts_archive_slug" value="{{ site.posts_archive_slug }}" required>
+                    </div>
+                    <div class="form-group">
+                        <label>{{ t('settings.general.archive_label') }}</label>
+                        <input type="text" name="posts_archive_label" value="{{ site.posts_archive_label }}" required>
+                    </div>
+                </div>
+                <div class="form-group">
+                    <label>{{ t('settings.general.permalink_mode') }}</label>
+                    <select name="post_permalink_mode">
+                        <option value="archive" {% if site.post_permalink_mode != 'category' %}selected{% endif %}>{{ t('settings.general.permalink_archive') }}</option>
+                        <option value="category" {% if site.post_permalink_mode == 'category' %}selected{% endif %}>{{ t('settings.general.permalink_category') }}</option>
+                    </select>
+                    <div class="text-xs text-slate-500 mt-1">{{ t('settings.general.permalink_hint') }}</div>
+                </div>
+                <div class="form-group">
+                    <label>{{ t('settings.general.per_page') }}</label>
+                    <input type="number" name="posts_per_page" value="{{ site.posts_per_page }}" min="1" max="100">
+                </div>
+                <div class="form-group">
+                    <label>{{ t('settings.general.embed_hosts') }}</label>
+                    <textarea name="embed_allowed_hosts" rows="3" placeholder="www.docswell.com&#10;speakerdeck.com">{{ site.embed_allowed_hosts }}</textarea>
+                    <div class="text-xs text-slate-500 mt-1">{{ t('settings.general.embed_hosts_hint') }}</div>
+                </div>
+                <button type="submit" class="btn btn-primary">{{ t('settings.general.save') }}</button>
+            </form>
         </div>
-        {% if multilingual %}
-        <div class="form-group">
-            <label for="missing-translation-mode">{{ t('settings.languages.missing_translation') }}</label>
-            <select id="missing-translation-mode" name="missing_translation_mode">
-                <option value="404" {% if missing_translation_mode != "fallback" %}selected{% endif %}>{{ t('settings.languages.missing_translation_404') }}</option>
-                <option value="fallback" {% if missing_translation_mode == "fallback" %}selected{% endif %}>{{ t('settings.languages.missing_translation_fallback') }}</option>
-            </select>
-        </div>
-        {% endif %}
-        <div class="form-group">
-            <label>{{ t('settings.general.timezone') }}</label>
-            <select name="site_timezone">
-                {% for tz in timezones %}
-                    <option value="{{ tz.ID }}" {% if site.timezone == tz.ID %}selected{% endif %}>{{ tz.Label }}</option>
-                {% endfor %}
-            </select>
-        </div>
-        <div class="form-group">
-            <label>{{ t('settings.general.home_mode') }}</label>
-            <select name="home_mode">
-                <option value="archive" {% if site.home_mode != 'page' %}selected{% endif %}>{{ t('settings.general.home_archive') }}</option>
-                <option value="page" {% if site.home_mode == 'page' %}selected{% endif %}>{{ t('settings.general.home_page') }}</option>
-            </select>
-        </div>
-        <div class="form-group">
-            <label>{{ t('settings.general.home_page_id') }}</label>
-            <select name="home_page_id">
-                <option value="">{{ t('settings.general.none') }}</option>
-                {% for pg in pages %}
-                    <option value="{{ pg.ID }}" {% if pg.ID == site.home_page_id %}selected{% endif %}>{{ pg.Title }} (/{{ pg.Slug }})</option>
-                {% endfor %}
-            </select>
-        </div>
-        <div style="display:grid;grid-template-columns:1fr 1fr;gap:1rem">
-            <div class="form-group">
-                <label>{{ t('settings.general.archive_slug') }}</label>
-                <input type="text" name="posts_archive_slug" value="{{ site.posts_archive_slug }}" required>
+    </div>
+
+    <section class="card" id="public-languages-section" aria-labelledby="public-languages-heading">
+        <div class="card-header">
+            <div class="settings-card-heading">
+                <h2 id="public-languages-heading" class="text-base font-semibold">{{ t('settings.languages.title') }}</h2>
+                <p class="settings-card-desc">{{ t('settings.languages.desc') }}</p>
             </div>
-            <div class="form-group">
-                <label>{{ t('settings.general.archive_label') }}</label>
-                <input type="text" name="posts_archive_label" value="{{ site.posts_archive_label }}" required>
-            </div>
-        </div>
-        <div class="form-group">
-            <label>{{ t('settings.general.permalink_mode') }}</label>
-            <select name="post_permalink_mode">
-                <option value="archive" {% if site.post_permalink_mode != 'category' %}selected{% endif %}>{{ t('settings.general.permalink_archive') }}</option>
-                <option value="category" {% if site.post_permalink_mode == 'category' %}selected{% endif %}>{{ t('settings.general.permalink_category') }}</option>
-            </select>
-            <div class="text-xs text-slate-500 mt-1">{{ t('settings.general.permalink_hint') }}</div>
-        </div>
-        <div class="form-group">
-            <label>{{ t('settings.general.per_page') }}</label>
-            <input type="number" name="posts_per_page" value="{{ site.posts_per_page }}" min="1" max="100">
-        </div>
-        <div class="form-group">
-            <label>{{ t('settings.general.embed_hosts') }}</label>
-            <textarea name="embed_allowed_hosts" rows="3" placeholder="www.docswell.com&#10;speakerdeck.com">{{ site.embed_allowed_hosts }}</textarea>
-            <div class="text-xs text-slate-500 mt-1">{{ t('settings.general.embed_hosts_hint') }}</div>
-        </div>
-        <button type="submit" class="btn btn-primary">{{ t('settings.general.save') }}</button>
-    </form>
-    <section class="card mt-4">
-        <h2>{{ t('settings.languages.title') }}</h2>
-        {% for language in public_locales %}
-        {% if language.Code != site.locale %}
-        <form method="post" action="{{ url('/admin/settings/languages') }}">
-            <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
-            <input type="hidden" name="locale" value="{{ language.Code }}">
-            <input type="hidden" name="name" value="{{ language.Name }}">
-            <span>{{ language.Name }} ({{ language.Code }})</span>
-            {% if language.Active %}
-            <button type="submit" class="btn btn-sm" name="action" value="disable">{{ t('settings.languages.disable') }}</button>
+            {% if multilingual %}
+            <span class="badge badge-published">{{ languages_mode_badge }}</span>
             {% else %}
-            <button type="submit" class="btn btn-sm" name="action" value="enable">{{ t('settings.languages.enable') }}</button>
+            <span class="badge badge-muted">{{ languages_mode_badge }}</span>
             {% endif %}
-        </form>
-        {% endif %}
-        {% endfor %}
-        <form method="post" action="{{ url('/admin/settings/languages') }}">
-            <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
-            <div class="form-group">
-                <label for="public-language-code">{{ t('admin.translations.language') }}</label>
-                <input id="public-language-code" name="locale" required maxlength="10" placeholder="en">
+        </div>
+        <div class="card-body">
+            <div class="lang-list" role="list">
+                {% for language in public_locales %}
+                <div class="lang-row {% if not language.Active %}is-inactive{% endif %}" role="listitem">
+                    <div class="lang-row-main">
+                        <div class="lang-row-title">
+                            <span class="lang-row-name">{{ language.Name }}</span>
+                            <code>{{ language.Code }}</code>
+                        </div>
+                        {% if language.Code == site.locale or language.Active %}
+                        <div class="lang-row-meta">
+                            {% if language.Code == site.locale %}
+                            <span>URL: <code>/</code></span>
+                            {% else %}
+                            <span>URL: <code>/{{ language.Code }}/</code></span>
+                            {% endif %}
+                        </div>
+                        {% endif %}
+                    </div>
+                    <div class="lang-row-actions">
+                        {% if language.Code == site.locale %}
+                        <span class="badge badge-info">{{ t('settings.languages.status_default') }}</span>
+                        <span class="badge badge-published">{{ t('settings.languages.status_active') }}</span>
+                        {% else %}
+                        {% if language.Active %}
+                        <span class="badge badge-published">{{ t('settings.languages.status_active') }}</span>
+                        {% else %}
+                        <span class="badge badge-muted">{{ t('settings.languages.status_inactive') }}</span>
+                        {% endif %}
+                        <form method="post" action="{{ url('/admin/settings/languages') }}">
+                            <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
+                            <input type="hidden" name="locale" value="{{ language.Code }}">
+                            <input type="hidden" name="name" value="{{ language.Name }}">
+                            {% if language.Active %}
+                            <button type="submit" class="btn btn-secondary btn-sm" name="action" value="disable">{{ t('settings.languages.disable') }}</button>
+                            {% else %}
+                            <button type="submit" class="btn btn-secondary btn-sm" name="action" value="enable">{{ t('settings.languages.enable') }}</button>
+                            {% endif %}
+                        </form>
+                        {% endif %}
+                    </div>
+                </div>
+                {% endfor %}
             </div>
-            <div class="form-group">
-                <label for="public-language-name">{{ t('settings.languages.name') }}</label>
-                <input id="public-language-name" name="name" maxlength="100">
+
+            <div class="settings-subsection">
+                <h3 class="settings-subsection-title">{{ t('settings.languages.add_title') }}</h3>
+                <form method="post" action="{{ url('/admin/settings/languages') }}">
+                    <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
+                    <div class="form-group">
+                        <label for="public-language-preset">{{ t('settings.languages.preset_label') }}</label>
+                        <select id="public-language-preset">
+                            <option value="">{{ t('settings.languages.preset_placeholder') }}</option>
+                            {% for preset in common_public_locales %}
+                            {% if preset.Code != site.locale %}
+                            <option value="{{ preset.Code }}" data-name="{{ preset.Name }}">{{ preset.Label }}</option>
+                            {% endif %}
+                            {% endfor %}
+                        </select>
+                    </div>
+                    <div class="settings-grid-2">
+                        <div class="form-group">
+                            <label for="public-language-code">{{ t('admin.translations.language') }}</label>
+                            <input type="text" id="public-language-code" name="locale" required maxlength="10" placeholder="{% if site.locale == 'ja' %}en{% else %}ja{% endif %}">
+                            <div class="form-hint">{{ t('settings.languages.code_hint') }}</div>
+                        </div>
+                        <div class="form-group">
+                            <label for="public-language-name">{{ t('settings.languages.name') }}</label>
+                            <input type="text" id="public-language-name" name="name" maxlength="100" placeholder="{% if site.locale == 'ja' %}English{% else %}日本語{% endif %}">
+                            <div class="form-hint">{{ t('settings.languages.name_hint') }}</div>
+                        </div>
+                    </div>
+                    <button type="submit" class="btn btn-primary" name="action" value="enable">{{ t('settings.languages.add_submit') }}</button>
+                </form>
             </div>
-            <button type="submit" class="btn btn-primary" name="action" value="enable">{{ t('settings.languages.enable') }}</button>
-        </form>
-    </section>
-    <section class="card mt-4">
-        <h2>{{ t('admin.translations.title') }}</h2>
-        <p><a href="{{ url('/admin/settings/translations') }}">{{ t('admin.translations.download') }}</a></p>
-        <form method="post" enctype="multipart/form-data" action="{{ url('/admin/settings/translations') }}">
-            <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
-            <div class="form-group">
-                <label for="translation-code">{{ t('admin.translations.language') }}</label>
-                <input id="translation-code" name="locale" required maxlength="63" placeholder="fr">
-            </div>
-            <div class="form-group">
-                <label for="translation-file">{{ t('admin.translations.file') }}</label>
-                <input id="translation-file" name="dictionary" type="file" accept=".json,application/json" required>
-            </div>
-            <button type="submit" class="btn btn-primary">{{ t('admin.translations.upload') }}</button>
-        </form>
+        </div>
     </section>
 
+    <details class="card settings-collapsible" id="admin-translations-section">
+        <summary class="card-header settings-collapsible-summary" aria-labelledby="admin-translations-heading">
+            <div class="settings-card-heading">
+                <h2 id="admin-translations-heading" class="text-base font-semibold">{{ t('admin.translations.title') }}</h2>
+                <p class="settings-card-desc">{{ t('admin.translations.desc') }}</p>
+            </div>
+            <span class="settings-collapsible-chevron" aria-hidden="true">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>
+            </span>
+        </summary>
+        <div class="card-body">
+            {% if supported_admin_locales %}
+            <div class="settings-locale-chips">
+                <span class="settings-locale-chips-label">{{ t('admin.translations.available') }}</span>
+                <div class="cluster-sm">
+                    {% for locale in supported_admin_locales %}
+                    <span class="badge badge-muted">{{ locale.Label }}</span>
+                    {% endfor %}
+                </div>
+            </div>
+            {% endif %}
+
+            <div class="settings-action-box">
+                <p class="settings-action-box-desc">{{ t('admin.translations.download_hint') }}</p>
+                <a href="{{ url('/admin/settings/translations') }}" class="btn btn-secondary btn-sm">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+                    <span>{{ t('admin.translations.download') }}</span>
+                </a>
+            </div>
+
+            <div class="settings-subsection">
+                <h3 class="settings-subsection-title">{{ t('admin.translations.import_title') }}</h3>
+                <form method="post" enctype="multipart/form-data" action="{{ url('/admin/settings/translations') }}">
+                    <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
+                    <div class="form-group">
+                        <label for="translation-code">{{ t('admin.translations.language') }}</label>
+                        <input type="text" id="translation-code" name="locale" required maxlength="63" placeholder="fr">
+                        <div class="form-hint">{{ t('admin.translations.code_hint') }}</div>
+                    </div>
+                    <div class="form-group">
+                        <label for="translation-file">{{ t('admin.translations.file') }}</label>
+                        <input type="file" id="translation-file" name="dictionary" accept=".json,application/json" required class="file-input">
+                        <div class="form-hint">{{ t('admin.translations.file_hint') }}</div>
+                    </div>
+                    <button type="submit" class="btn btn-primary">{{ t('admin.translations.upload') }}</button>
+                </form>
+            </div>
+        </div>
+    </details>
 </div>
 {% endblock %}
 {% block scripts %}
 <script src="{{ asset('/admin/assets/js/media-picker.js') }}"></script>
 <script src="{{ asset('/admin/assets/js/favicon-picker.js') }}"></script>
+<script>
+(function() {
+  var defaultSelect = document.getElementById('public-language');
+  var customBox = document.getElementById('public-language-custom-fields');
+  var customCode = document.getElementById('public-language-custom');
+  function syncCustomDefaultLang() {
+    if (!defaultSelect || defaultSelect.tagName !== 'SELECT' || !customBox) return;
+    var isCustom = defaultSelect.value === '__custom__';
+    customBox.hidden = !isCustom;
+    if (customCode) {
+      customCode.required = isCustom;
+    }
+  }
+  if (defaultSelect && defaultSelect.tagName === 'SELECT') {
+    defaultSelect.addEventListener('change', syncCustomDefaultLang);
+    syncCustomDefaultLang();
+  }
+
+  var presetSelect = document.getElementById('public-language-preset');
+  var addCode = document.getElementById('public-language-code');
+  var addName = document.getElementById('public-language-name');
+  if (presetSelect && addCode && addName) {
+    presetSelect.addEventListener('change', function() {
+      var opt = presetSelect.options[presetSelect.selectedIndex];
+      if (!opt || !opt.value) return;
+      addCode.value = opt.value;
+      addName.value = opt.getAttribute('data-name') || '';
+    });
+  }
+})();
+</script>
 {% endblock %}
