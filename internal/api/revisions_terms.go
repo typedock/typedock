@@ -228,6 +228,10 @@ func (h *Handler) handleContentRevisionRestore(w http.ResponseWriter, r *http.Re
 		writeForbiddenScope(w, "cannot edit this "+postType, reqScope)
 		return
 	}
+	if !auth.CanModifyPublishedContent(u, k, postType, existing.Status, existing.Status) {
+		writeForbiddenScope(w, "cannot restore revision on live "+postType, postType+"s:publish")
+		return
+	}
 
 	rev, err := h.Posts.GetRevision(id, revID)
 	if err != nil {

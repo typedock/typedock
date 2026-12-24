@@ -860,10 +860,6 @@ func (h *Handler) applyContentUpdate(w http.ResponseWriter, r *http.Request, u *
 	status := existing.Status
 	if payload.Status != nil {
 		nextStatus := strings.TrimSpace(*payload.Status)
-		if (nextStatus == "published" || nextStatus == "scheduled") && (!auth.CanPublishContent(u, postType) || !k.Allows(postType+"s:publish")) {
-			writeForbiddenScope(w, "cannot publish "+postType, postType+"s:publish")
-			return
-		}
 		if nextStatus == "trash" && existing.Status != "trash" {
 			delPerm := postType + "s:delete_any"
 			if existing.AuthorID == u.ID && postType == "post" {
@@ -875,6 +871,10 @@ func (h *Handler) applyContentUpdate(w http.ResponseWriter, r *http.Request, u *
 			}
 		}
 		status = nextStatus
+	}
+	if !auth.CanModifyPublishedContent(u, k, postType, existing.Status, status) {
+		writeForbiddenScope(w, "cannot publish or modify live "+postType, postType+"s:publish")
+		return
 	}
 
 	catIDs := payload.CategoryIDs

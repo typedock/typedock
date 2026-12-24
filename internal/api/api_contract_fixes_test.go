@@ -158,3 +158,50 @@ func TestAPIExternalIDConflictAcrossLocalesAndPatchPersistence(t *testing.T) {
 		t.Fatalf("GetByExternalID after patch: got %+v, err=%v", found, err)
 	}
 }
+
+func TestContributorCannotMutateLivePostViaAPIUpdateOrRevisionRestore(t *testing.T) {
+	h, router, authSvc, _, _ := setupAPITestWithHandler(t)
+	contrib, err := authSvc.CreateUser("contrib@example.com", "StrongPass123!", "Contributor", "Contributor", "contributor")
+	if err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+	contribToken, _, err := authSvc.CreateAPIKey(contrib.ID, "contrib-key", []string{"posts:edit_own", "posts:read"}, "")
+	if err != nil {
+		t.Fatalf("CreateAPIKey: %v", err)
+	}
+
+	origBody := `{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"approved live text"}]}]}`
+	post, err := h.Posts.Create(content.PostInput{
+		Title:        "Live Post",
+		Body:         origBody,
+		Status:       "published",
+		AuthorID:     contrib.ID,
+		SaveRevision: true,
+	})
+	if err != nil {
+		t.Fatalf("Create post: %v", err)
+	}
+	revs, err := h.Posts.ListRevisions(post.ID, 5)
+	if err != nil || len(revs) == 0 {
+		t.Fatalf("ListRevisions: %v, len=%d", err, len(revs))
+	}
+
+	// 1. Status-less PATCH on published post must be 403
+	patchRec := apiReq(t, router, http.MethodPatch, "/api/v1/posts/"+post.ID, contribToken, map[string]any{
+		"title": "Hijacked Live Title",
+	})
+	if patchRec.Code != http.StatusForbidden {
+		t.Fatalf("contributor PATCH on live post status = %d, want 403; body=%s", patchRec.Code, patchRec.Body.String())
+	}
+
+	// 2. Revision restore on published post must be 403
+	revRec := apiReq(t, router, http.MethodPost, "/api/v1/posts/"+post.ID+"/revisions/"+revs[0].ID+"/restore", contribToken, nil)
+	if revRec.Code != http.StatusForbidden {
+		t.Fatalf("contributor revision restore on live post status = %d, want 403; body=%s", revRec.Code, revRec.Body.String())
+	}
+
+	got, err := h.Posts.GetByID(post.ID)
+	if err != nil || got == nil || got.Title != "Live Post" || got.Body != origBody {
+		t.Fatalf("live post was modified by contributor: %+v", got)
+	}
+}

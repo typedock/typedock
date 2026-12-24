@@ -95,8 +95,8 @@ func TestAPIUpdatePreservesPageFieldsAndSupportsScopedKeys(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Write-only scoped API key (no pages:read!) should still be allowed to PATCH.
-	editOnlyKey, _, err := authSvc.CreateAPIKey(adminUser.ID, "Edit Pages Only", []string{"pages:edit_any"}, "")
+	// Write-only scoped API key (no pages:read!) should still be allowed to PATCH live pages when granted pages:publish.
+	editOnlyKey, _, err := authSvc.CreateAPIKey(adminUser.ID, "Edit Pages Only", []string{"pages:edit_any", "pages:publish"}, "")
 	if err != nil {
 		t.Fatal(err)
 	}

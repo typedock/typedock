@@ -72,6 +72,22 @@ var permissions = map[string][]string{
 	"role:contributor": {"admin", "editor", "author", "contributor"},
 }
 
+// CanModifyPublishedContent reports whether (u, k) may mutate a post/page whose
+// current or target status is live ("published" or "scheduled").
+func CanModifyPublishedContent(u *User, k *APIKey, postType, currentStatus, nextStatus string) bool {
+	isLive := func(s string) bool { return s == "published" || s == "scheduled" }
+	if !isLive(currentStatus) && !isLive(nextStatus) {
+		return true
+	}
+	if !CanPublishContent(u, postType) {
+		return false
+	}
+	if k != nil && !k.Allows(postType+"s:publish") {
+		return false
+	}
+	return true
+}
+
 // ValidScopes returns all supported API key permission scopes sorted alphabetically
 // (excluding internal "role:*" shortcuts).
 func ValidScopes() []string {

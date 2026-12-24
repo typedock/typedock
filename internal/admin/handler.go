@@ -741,6 +741,11 @@ func (h *Handler) handlePostUpdate(w http.ResponseWriter, r *http.Request) {
 	}
 	id := existing.ID
 
+	if !auth.CanModifyPublishedContent(u, nil, existing.PostType, existing.Status, existing.Status) {
+		http.Error(w, "403 Forbidden", http.StatusForbidden)
+		return
+	}
+
 	in, removed := h.parsePostForm(r, u, existing.PostType, existing.Locale)
 	if in.Status == "trash" && existing.Status != "trash" && !auth.CanDeleteContent(u, existing.PostType, existing.AuthorID) {
 		http.Error(w, "403 Forbidden", http.StatusForbidden)
@@ -881,6 +886,10 @@ func (h *Handler) handlePostRevisionRestore(w http.ResponseWriter, r *http.Reque
 	revID := r.PathValue("rev_id")
 	p, u := h.loadPostFor(w, r, postActionEdit)
 	if p == nil {
+		return
+	}
+	if !auth.CanModifyPublishedContent(u, nil, p.PostType, p.Status, p.Status) {
+		http.Error(w, "403 Forbidden", http.StatusForbidden)
 		return
 	}
 	id := p.ID
