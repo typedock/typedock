@@ -2,6 +2,7 @@ package content
 
 import (
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -145,7 +146,7 @@ func (s *SiteService) SetPublicLocale(code, name string, active bool) error {
 		flag = 1
 	}
 	if name == "" {
-		name = code
+		name = i18n.LocaleDisplayName(code)
 	}
 	if _, err := s.db.Exec(`
 		INSERT INTO locales (code, name, is_active, is_default, sort_order, created_at)
@@ -155,6 +156,153 @@ func (s *SiteService) SetPublicLocale(code, name string, active bool) error {
 		return err
 	}
 	s.db.BumpSiteOptionsGen()
+	return nil
+}
+
+// ErrDefaultLocaleLocked is returned when changing the default public language
+// would conflict with additional enabled languages or multilingual content.
+var ErrDefaultLocaleLocked = errors.New("the default public language can only be changed while the site has a single language and no content in other languages")
+
+var publicContentLocaleTables = []string{"posts", "categories", "tags", "menus"}
+
+type rowQuerier interface {
+	QueryRow(query string, args ...any) *sql.Row
+}
+
+func canChangeDefaultPublicLocale(q rowQuerier, current string) (bool, error) {
+	var found int
+	err := q.QueryRow(`SELECT 1 FROM locales WHERE is_active = 1 AND code <> ? LIMIT 1`, current).Scan(&found)
+	if err == nil {
+		return false, nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return false, fmt.Errorf("check active public languages: %w", err)
+	}
+	for _, table := range publicContentLocaleTables {
+		err = q.QueryRow(`SELECT 1 FROM `+table+` WHERE locale <> ? LIMIT 1`, current).Scan(&found)
+		if err == nil {
+			return false, nil
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			return false, fmt.Errorf("check %s languages: %w", table, err)
+		}
+	}
+	return true, nil
+}
+
+// CanChangeDefaultPublicLocale reports whether the site is strictly in
+// single-language mode (no other active language and no content rows in other
+// languages), making it safe to switch the default public language without
+// altering public URLs.
+func (s *SiteService) CanChangeDefaultPublicLocale() (bool, error) {
+	return canChangeDefaultPublicLocale(s.db, s.Info().Language)
+}
+
+// ChangeDefaultPublicLocale updates the default public language and migrates
+// all existing single-language content rows (posts, categories, tags, menus,
+// and auto-locale media tags) to the new language. It returns
+// ErrDefaultLocaleLocked if any other language is active or has content.
+func (s *SiteService) ChangeDefaultPublicLocale(code, name string) (err error) {
+	code = i18n.Normalize(code)
+	name = strings.TrimSpace(name)
+	if !ValidPublicLocale(code) || len([]rune(name)) > 100 {
+		return errors.New("invalid public language code or name")
+	}
+
+	current := s.Info().Language
+	now := core.NowUTC()
+
+	if code == current {
+		if name == "" {
+			return nil
+		}
+		if _, err := s.db.Exec(`
+			INSERT INTO locales (code, name, is_active, is_default, sort_order, created_at)
+			VALUES (?, ?, 1, 1, 0, ?)
+			ON CONFLICT(code) DO UPDATE SET name = excluded.name
+		`, code, name, now); err != nil {
+			return fmt.Errorf("update default public language name: %w", err)
+		}
+		s.db.BumpSiteOptionsGen()
+		s.InvalidateCache()
+		return nil
+	}
+
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if err != nil {
+			err = errors.Join(err, tx.Rollback())
+		}
+	}()
+
+	allowed, err := canChangeDefaultPublicLocale(tx, current)
+	if err != nil {
+		return err
+	}
+	if !allowed {
+		return ErrDefaultLocaleLocked
+	}
+
+	if name == "" {
+		var existingName string
+		lookupErr := tx.QueryRow(`SELECT name FROM locales WHERE code = ?`, code).Scan(&existingName)
+		if lookupErr != nil && !errors.Is(lookupErr, sql.ErrNoRows) {
+			return fmt.Errorf("read existing locale name: %w", lookupErr)
+		}
+		existingName = strings.TrimSpace(existingName)
+		if existingName != "" && existingName != code {
+			name = existingName
+		} else {
+			name = i18n.LocaleDisplayName(code)
+		}
+	}
+
+	for _, table := range publicContentLocaleTables {
+		if _, err = tx.Exec(`UPDATE `+table+` SET locale = ? WHERE locale = ?`, code, current); err != nil {
+			return fmt.Errorf("update %s language: %w", table, err)
+		}
+	}
+
+	oldMediaTag := "lang:" + current
+	newMediaTag := "lang:" + code
+	if _, err = tx.Exec(`
+		DELETE FROM media_tags
+		WHERE source = 'auto_locale' AND tag = ?
+		  AND media_id IN (SELECT media_id FROM (SELECT media_id FROM media_tags WHERE tag = ?) AS existing_mt)
+	`, oldMediaTag, newMediaTag); err != nil {
+		return fmt.Errorf("deduplicate auto media language tags: %w", err)
+	}
+	if _, err = tx.Exec(`UPDATE media_tags SET tag = ? WHERE source = 'auto_locale' AND tag = ?`, newMediaTag, oldMediaTag); err != nil {
+		return fmt.Errorf("update auto media language tags: %w", err)
+	}
+
+	if _, err = tx.Exec(`
+		INSERT INTO locales (code, name, is_active, is_default, sort_order, created_at)
+		VALUES (?, ?, 1, 1, 0, ?)
+		ON CONFLICT(code) DO UPDATE SET name = excluded.name, is_active = excluded.is_active, is_default = excluded.is_default, sort_order = excluded.sort_order
+	`, code, name, now); err != nil {
+		return fmt.Errorf("activate new default public language: %w", err)
+	}
+	if _, err = tx.Exec(`DELETE FROM locales WHERE code = ?`, current); err != nil {
+		return fmt.Errorf("remove previous default public language: %w", err)
+	}
+
+	rawLang, err := json.Marshal(code)
+	if err != nil {
+		return fmt.Errorf("encode site.language: %w", err)
+	}
+	if _, err = tx.Exec(upsertSiteOptionSQL, "site.language", string(rawLang), "general", now); err != nil {
+		return fmt.Errorf("save site.language: %w", err)
+	}
+
+	if err = tx.Commit(); err != nil {
+		return err
+	}
+	s.db.BumpSiteOptionsGen()
+	s.InvalidateCache()
 	return nil
 }
 

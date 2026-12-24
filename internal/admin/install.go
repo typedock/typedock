@@ -21,6 +21,7 @@ import (
 	"github.com/typedock/typedock/internal/content"
 	"github.com/typedock/typedock/internal/core"
 	"github.com/typedock/typedock/internal/db"
+	"github.com/typedock/typedock/internal/i18n"
 	"github.com/typedock/typedock/internal/theme"
 )
 
@@ -113,30 +114,32 @@ func (h *Handler) buildInstallViewData(r *http.Request, overrides map[string]any
 	themes, _ := h.ThemeLoader.List()
 
 	data := map[string]any{
-		"hide_sidebar":       true,
-		"checks":             checks,
-		"themes":             themes,
-		"local_data_dir":     localDataDir,
-		"local_under_public": underPublic,
-		"suggested_ext_dir":  suggestedExt,
-		"ext_dir_writable":   extWritable,
-		"root_writable":      rootWritable,
-		"storage_mode":       "local",
-		"external_data_dir":  suggestedExt,
-		"db_driver":          h.Config.DBDriver,
-		"db_host":            h.Config.DBHost,
-		"db_port":            h.Config.DBPort,
-		"db_database":        h.Config.DBDatabase,
-		"db_username":        h.Config.DBUsername,
-		"db_url":             h.Config.DBURL,
-		"site_name":          "My TypeDock Site",
-		"site_description":   "Fast, declarative CMS powered by Go",
-		"selected_theme":     "kinari",
-		"admin_name":         "Admin",
-		"admin_email":        "",
-		"with_demo":          true,
-		"install_mode":       "new",
-		"server_backups":     h.listInstallServerBackups(),
+		"hide_sidebar":          true,
+		"checks":                checks,
+		"themes":                themes,
+		"local_data_dir":        localDataDir,
+		"local_under_public":    underPublic,
+		"suggested_ext_dir":     suggestedExt,
+		"ext_dir_writable":      extWritable,
+		"root_writable":         rootWritable,
+		"storage_mode":          "local",
+		"external_data_dir":     suggestedExt,
+		"db_driver":             h.Config.DBDriver,
+		"db_host":               h.Config.DBHost,
+		"db_port":               h.Config.DBPort,
+		"db_database":           h.Config.DBDatabase,
+		"db_username":           h.Config.DBUsername,
+		"db_url":                h.Config.DBURL,
+		"site_name":             "My TypeDock Site",
+		"site_description":      "Fast, declarative CMS powered by Go",
+		"site_language":         "en",
+		"common_public_locales": i18n.CommonPublicLocales,
+		"selected_theme":        "kinari",
+		"admin_name":            "Admin",
+		"admin_email":           "",
+		"with_demo":             true,
+		"install_mode":          "new",
+		"server_backups":        h.listInstallServerBackups(),
 	}
 	for k, v := range overrides {
 		data[k] = v
@@ -355,8 +358,13 @@ func (h *Handler) handleInstallPost(w http.ResponseWriter, r *http.Request) {
 
 	siteName := strings.TrimSpace(r.FormValue("site_name"))
 	siteDesc := strings.TrimSpace(r.FormValue("site_description"))
-	siteLanguage := strings.TrimSpace(r.PostFormValue("site_language"))
-	if siteLanguage == "" {
+	rawSiteLanguage := strings.TrimSpace(r.PostFormValue("site_language"))
+	siteLanguageCustom := strings.TrimSpace(r.PostFormValue("site_language_custom"))
+	siteLanguage := rawSiteLanguage
+	if rawSiteLanguage == "__custom__" {
+		siteLanguage = siteLanguageCustom
+	}
+	if siteLanguage == "" && rawSiteLanguage != "__custom__" {
 		siteLanguage = "en"
 	}
 	themeSlug := strings.TrimSpace(r.FormValue("theme"))
@@ -367,21 +375,22 @@ func (h *Handler) handleInstallPost(w http.ResponseWriter, r *http.Request) {
 	withDemo := r.FormValue("with_demo") == "1"
 
 	formOverrides := map[string]any{
-		"site_name":         siteName,
-		"site_description":  siteDesc,
-		"site_language":     siteLanguage,
-		"selected_theme":    themeSlug,
-		"admin_name":        adminName,
-		"admin_email":       adminEmail,
-		"with_demo":         withDemo,
-		"storage_mode":      r.FormValue("storage_mode"),
-		"external_data_dir": r.FormValue("external_data_dir"),
-		"db_driver":         r.FormValue("db_driver"),
-		"db_host":           r.FormValue("db_host"),
-		"db_port":           r.FormValue("db_port"),
-		"db_database":       r.FormValue("db_database"),
-		"db_username":       r.FormValue("db_username"),
-		"db_url":            r.FormValue("db_url"),
+		"site_name":            siteName,
+		"site_description":     siteDesc,
+		"site_language":        rawSiteLanguage,
+		"site_language_custom": siteLanguageCustom,
+		"selected_theme":       themeSlug,
+		"admin_name":           adminName,
+		"admin_email":          adminEmail,
+		"with_demo":            withDemo,
+		"storage_mode":         r.FormValue("storage_mode"),
+		"external_data_dir":    r.FormValue("external_data_dir"),
+		"db_driver":            r.FormValue("db_driver"),
+		"db_host":              r.FormValue("db_host"),
+		"db_port":              r.FormValue("db_port"),
+		"db_database":          r.FormValue("db_database"),
+		"db_username":          r.FormValue("db_username"),
+		"db_url":               r.FormValue("db_url"),
 	}
 
 	renderErr := func(msg string) {
@@ -393,6 +402,11 @@ func (h *Handler) handleInstallPost(w http.ResponseWriter, r *http.Request) {
 		renderErr("Site name, valid email, and password (min 8 chars) are required.")
 		return
 	}
+	if !content.ValidPublicLocale(i18n.Normalize(siteLanguage)) {
+		renderErr("Enter a valid public site language code (BCP 47, up to 10 characters, e.g. en, ja, fr, zh-tw).")
+		return
+	}
+	siteLanguage = i18n.Normalize(siteLanguage)
 	if adminPassConfirm != "" && adminPass != adminPassConfirm {
 		renderErr("Password confirmation does not match.")
 		return

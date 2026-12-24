@@ -197,9 +197,15 @@
             <div class="form-group">
                 <label for="site_language">{{ t('settings.general.site_lang') }}</label>
                 <select id="site_language" name="site_language">
-                    <option value="en" {% if site_language != 'ja' %}selected{% endif %}>English (en)</option>
-                    <option value="ja" {% if site_language == 'ja' %}selected{% endif %}>日本語 (ja)</option>
+                    {% for preset in common_public_locales %}
+                    <option value="{{ preset.Code }}" {% if site_language == preset.Code %}selected{% endif %}>{{ preset.Label }}</option>
+                    {% endfor %}
+                    <option value="__custom__" {% if site_language == '__custom__' %}selected{% endif %}>{{ t('settings.general.site_lang_custom_option') }}</option>
                 </select>
+                <div id="install-site-language-custom-box" style="margin-top:.6rem" {% if site_language != '__custom__' %}hidden{% endif %}>
+                    <input type="text" id="site_language_custom" name="site_language_custom" maxlength="10" value="{{ site_language_custom }}" placeholder="ca">
+                    <small style="color:#64748b;font-size:.76rem;display:block;margin-top:4px">{{ t('settings.languages.code_hint') }}</small>
+                </div>
             </div>
 
             <h2 style="font-size:.95rem;font-weight:700;margin:1rem 0 .6rem;color:#0f172a">{{ t('install.theme_heading') }}</h2>
@@ -622,6 +628,20 @@
       out.textContent = '✕ ' + i18n.testRequestFailed + e.message;
     }
   });
+
+  const installLangSelect = document.getElementById('site_language');
+  const installLangCustomBox = document.getElementById('install-site-language-custom-box');
+  const installLangCustomInput = document.getElementById('site_language_custom');
+  function syncInstallLangUI() {
+    if (!installLangSelect || !installLangCustomBox) return;
+    const isCustom = installLangSelect.value === '__custom__';
+    installLangCustomBox.hidden = !isCustom;
+    if (installLangCustomInput) installLangCustomInput.required = isCustom;
+  }
+  if (installLangSelect) {
+    installLangSelect.addEventListener('change', syncInstallLangUI);
+    syncInstallLangUI();
+  }
 
   syncStorageUI();
   syncDBUI();
