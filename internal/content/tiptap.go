@@ -304,11 +304,6 @@ func (r *TiptapRenderer) renderNodesWithStop(nodes []any, stopped *bool) string 
 	return b.String()
 }
 
-func (r *TiptapRenderer) renderNode(node map[string]any) string {
-	stopped := false
-	return r.renderNodeWithStop(node, &stopped)
-}
-
 func (r *TiptapRenderer) renderNodeWithStop(node map[string]any, stopped *bool) string {
 	switch strVal(node["type"]) {
 	case "heading":

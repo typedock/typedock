@@ -1450,7 +1450,10 @@ func (h *Handler) handleMenuUpdate(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, core.URL(r.Context(), "/admin/menus/"+id+"/edit"), http.StatusFound)
 		return
 	}
-	existingMenu, _ := h.Menus.GetByID(id)
+	existingMenu, menuErr := h.Menus.GetByID(id)
+	if menuErr != nil {
+		slog.Warn("admin: failed to load existing menu before update", "menu_id", id, "err", menuErr)
+	}
 	existingByID := map[string]*content.MenuItem{}
 	if existingMenu != nil {
 		for _, it := range existingMenu.Items {

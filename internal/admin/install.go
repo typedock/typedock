@@ -58,14 +58,16 @@ func (h *Handler) checkAlreadyInstalled() (installed bool, dbErr error) {
 			return true, err
 		}
 		// Also check if another worker wrote a split config pointing to a different storage/DB.
-		if reloaded, err := core.LoadConfig(h.Config.RootDir, ""); err == nil && reloaded != nil {
-			if reloaded.DataDir != h.Config.DataDir || reloaded.DBDriver != h.Config.DBDriver || reloaded.DBSQLitePath != h.Config.DBSQLitePath {
-				if h.OnConfigReload != nil {
-					if _, rErr := h.OnConfigReload(); rErr != nil {
-						slog.Warn("install check config reload failed", "err", rErr)
+		if _, cfgStatErr := os.Stat(filepath.Join(h.Config.RootDir, "config.json")); cfgStatErr == nil {
+			if reloaded, err := core.LoadConfig(h.Config.RootDir, ""); err == nil && reloaded != nil {
+				if reloaded.DataDir != h.Config.DataDir || reloaded.DBDriver != h.Config.DBDriver || reloaded.DBSQLitePath != h.Config.DBSQLitePath {
+					if h.OnConfigReload != nil {
+						if _, rErr := h.OnConfigReload(); rErr != nil {
+							slog.Warn("install check config reload failed", "err", rErr)
+						}
 					}
+					return true, nil
 				}
-				return true, nil
 			}
 		}
 	}
