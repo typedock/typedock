@@ -199,3 +199,32 @@ func TestAdminAutosaveRejectsNonDraftPosts(t *testing.T) {
 		t.Fatalf("published post was modified by autosave: title=%q body=%q", got.Title, got.Body)
 	}
 }
+
+func TestAdminEditConvertsMarkdownOnlyPostToTiptap(t *testing.T) {
+	h, user, _ := setupTagPickerAdminHandler(t)
+	p, err := h.Posts.Create(content.PostInput{
+		Title:        "MD Only",
+		BodyMarkdown: "## Hello\n\nThis is **bold** text.",
+		Status:       "draft",
+		AuthorID:     user.ID,
+	})
+	if err != nil {
+		t.Fatalf("create markdown-only post: %v", err)
+	}
+	if p.Body != "" {
+		t.Fatalf("expected empty initial Body, got %q", p.Body)
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/admin/posts/"+p.ID+"/edit", nil)
+	req.SetPathValue("id", p.ID)
+	req = req.WithContext(auth.WithUser(req.Context(), user))
+	rec := httptest.NewRecorder()
+	h.handlePostEdit(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("handlePostEdit status = %d", rec.Code)
+	}
+	htmlBody := rec.Body.String()
+	if !strings.Contains(htmlBody, "This is ") || !strings.Contains(htmlBody, "bold") {
+		t.Fatalf("expected converted markdown content in editor form, got:\n%s", htmlBody)
+	}
+}

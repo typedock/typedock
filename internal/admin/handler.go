@@ -453,6 +453,11 @@ func (h *Handler) renderPostEditor(w http.ResponseWriter, r *http.Request, p *co
 
 func (h *Handler) renderPostEditorWithLocale(w http.ResponseWriter, r *http.Request, p *content.Post, postType string, missingParent bool, parentTranslationURL string) {
 	siteInfo := h.Site.Info()
+	if p != nil && strings.TrimSpace(p.Body) == "" && strings.TrimSpace(p.BodyMarkdown) != "" {
+		cloned := *p
+		cloned.Body = content.MarkdownToTiptapJSON(p.BodyMarkdown)
+		p = &cloned
+	}
 	locale := p.Locale
 	if locale == "" {
 		locale = siteInfo.Language

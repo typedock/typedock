@@ -435,6 +435,7 @@
   let timer = null;
   function scheduleAutosave() {
     if (postStatus !== 'draft') return;
+    if (document.getElementById('editor')?.dataset?.editorBlocked === '1') return;
     clearTimeout(timer);
     timer = setTimeout(async () => {
       try {
