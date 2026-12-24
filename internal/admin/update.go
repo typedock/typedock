@@ -209,6 +209,9 @@ func (h *Handler) checkUpdateCached(ctx context.Context, manifestURL string, for
 	upd.Now = h.updateNow
 	upd.RecommendDelay = h.effectiveUpdateRecommendDelay()
 	upd.AllowInsecureHTTP = h.updateAllowInsecureHTTP
+	if h.updateHTTPClient != nil {
+		upd.HTTPClient = h.updateHTTPClient
+	}
 
 	resolvedURL := upd.ResolveManifestURL(manifestURL)
 	validatedURL, err := update.ValidateManifestURL(resolvedURL, h.updateAllowInsecureHTTP)
@@ -238,7 +241,7 @@ func (h *Handler) checkUpdateCached(ctx context.Context, manifestURL string, for
 	}
 
 	fetcher := h.updateHTTPFetcher()
-	res, fetchErr := fetcher.Get(ctx, cache.FetchOptions{
+	fetchOpts := cache.FetchOptions{
 		Namespace:       updateCheckHTTPNamespace,
 		URL:             validatedURL,
 		Accept:          accept,
@@ -247,7 +250,8 @@ func (h *Handler) checkUpdateCached(ctx context.Context, manifestURL string, for
 		StaleGrace:      updateCheckStaleGrace,
 		MaxBytes:        updateCheckManifestMaxBytes,
 		ForceRevalidate: forceRevalidate,
-	})
+	}
+	res, fetchErr := fetcher.Get(ctx, fetchOpts)
 	if fetchErr != nil {
 		if !forceRevalidate {
 			h.setUpdateErrorCooldown(validatedURL, now)
@@ -261,6 +265,9 @@ func (h *Handler) checkUpdateCached(ctx context.Context, manifestURL string, for
 		}
 		parsed, parseErr := upd.ParseManifest(res.Body, validatedURL)
 		if parseErr != nil {
+			if invErr := fetcher.Invalidate(fetchOpts); invErr != nil {
+				slog.Debug("invalidate invalid stale update manifest failed", "err", invErr)
+			}
 			return nil, "", true, parseErr
 		}
 		prevCheckedAt := ""
@@ -272,6 +279,9 @@ func (h *Handler) checkUpdateCached(ctx context.Context, manifestURL string, for
 
 	parsed, parseErr := upd.ParseManifest(res.Body, validatedURL)
 	if parseErr != nil {
+		if invErr := fetcher.Invalidate(fetchOpts); invErr != nil {
+			slog.Debug("invalidate invalid update manifest failed", "err", invErr)
+		}
 		if !forceRevalidate {
 			h.setUpdateErrorCooldown(validatedURL, now)
 		}
@@ -465,6 +475,12 @@ func (h *Handler) handleSettingsUpdateApply(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	upd := update.NewUpdater(h.Config)
+	upd.Now = h.updateNow
+	upd.RecommendDelay = h.effectiveUpdateRecommendDelay()
+	upd.AllowInsecureHTTP = h.updateAllowInsecureHTTP
+	if h.updateHTTPClient != nil {
+		upd.HTTPClient = h.updateHTTPClient
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), 120*time.Second)
 	defer cancel()
 	check, err := upd.CheckLatest(ctx, manifestURL)
@@ -475,6 +491,20 @@ func (h *Handler) handleSettingsUpdateApply(w http.ResponseWriter, r *http.Reque
 	}
 	if !check.UpdateAvailable {
 		setFlash(w, r, "info", fmt.Sprintf("Already up to date (%s).", check.CurrentVersion))
+		http.Redirect(w, r, core.URL(r.Context(), "/admin/settings/update"), http.StatusFound)
+		return
+	}
+	expectedVersion := strings.TrimSpace(r.PostFormValue("expected_version"))
+	if expectedVersion == "" || check.LatestVersion != expectedVersion {
+		resolvedURL := upd.ResolveManifestURL(manifestURL)
+		if validatedURL, vErr := update.ValidateManifestURL(resolvedURL, h.updateAllowInsecureHTTP); vErr == nil {
+			h.saveCachedUpdateCheck(validatedURL, check, h.updateNow())
+		}
+		if expectedVersion == "" {
+			setFlash(w, r, "error", fmt.Sprintf("Please review release %s below and confirm before applying.", check.LatestVersion))
+		} else {
+			setFlash(w, r, "error", fmt.Sprintf("Latest release changed from %s to %s. Review the updated release details below and confirm again before applying.", expectedVersion, check.LatestVersion))
+		}
 		http.Redirect(w, r, core.URL(r.Context(), "/admin/settings/update"), http.StatusFound)
 		return
 	}

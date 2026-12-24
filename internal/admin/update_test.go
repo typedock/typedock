@@ -396,3 +396,154 @@ func TestUpdateStatusErrorCooldownProtectsGitHub(t *testing.T) {
 		t.Fatalf("expected error cooldown to cap upstream hits at 1, got %d", hits.Load())
 	}
 }
+
+func TestUpdateInvalidManifestInvalidatesHTTPCacheAfterCooldown(t *testing.T) {
+	var hits atomic.Int32
+	publishedAt := time.Date(2026, 12, 20, 0, 0, 0, 0, time.UTC)
+	validBody := testGitHubReleaseJSON("v9.9.9", publishedAt)
+
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := hits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		if n == 1 {
+			_, _ = w.Write([]byte(`{"not_a_manifest": true}`))
+			return
+		}
+		_, _ = w.Write([]byte(validBody))
+	}))
+	defer srv.Close()
+
+	currentNow := time.Now().UTC().Truncate(time.Second)
+	store := cache.NewStore(t.TempDir())
+	fetcher := cache.NewHTTPFetcher(store, srv.Client(), nil)
+	env := newUpdateTestEnv(t, "", fetcher, srv.URL+"/releases/latest")
+	env.handler.updateNowFunc = func() time.Time { return currentNow }
+
+	adminCookies, _ := env.login("admin@example.test", "password123")
+
+	// First request hits upstream and receives an HTTP 200 invalid manifest.
+	res1 := env.send(httptest.NewRequest(http.MethodGet, "/admin/api/update/status", nil), adminCookies)
+	if res1.Code != http.StatusOK {
+		t.Fatalf("first status = %d", res1.Code)
+	}
+	var payload1 struct {
+		OK      bool `json:"ok"`
+		Checked bool `json:"checked"`
+	}
+	if err := json.Unmarshal(res1.Body.Bytes(), &payload1); err != nil {
+		t.Fatalf("decode payload1: %v", err)
+	}
+	if !payload1.OK || payload1.Checked {
+		t.Fatalf("expected invalid manifest not to mark checked, got %+v", payload1)
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("expected 1 upstream hit, got %d", hits.Load())
+	}
+
+	// Simulate the 1-hour error cooldown expiring while well within the 12-hour HTTP TTL.
+	// Because the invalid HTTP 200 entry was invalidated on parse failure, the next
+	// automatic check must contact upstream and succeed immediately.
+	if err := store.Delete(updateCheckCacheNamespace, "error-cooldown:"+srv.URL+"/releases/latest"); err != nil {
+		t.Fatalf("clear error cooldown: %v", err)
+	}
+	res2 := env.send(httptest.NewRequest(http.MethodGet, "/admin/api/update/status", nil), adminCookies)
+	if res2.Code != http.StatusOK {
+		t.Fatalf("second status = %d", res2.Code)
+	}
+	var payload2 struct {
+		OK              bool   `json:"ok"`
+		Checked         bool   `json:"checked"`
+		UpdateAvailable bool   `json:"update_available"`
+		LatestVersion   string `json:"latest_version"`
+	}
+	if err := json.Unmarshal(res2.Body.Bytes(), &payload2); err != nil {
+		t.Fatalf("decode payload2: %v", err)
+	}
+	if !payload2.OK || !payload2.Checked || !payload2.UpdateAvailable || payload2.LatestVersion != "v9.9.9" {
+		t.Fatalf("expected recovery after cooldown expires, got %+v", payload2)
+	}
+	if hits.Load() != 2 {
+		t.Fatalf("expected 2 upstream hits after invalid manifest cache invalidation, got %d", hits.Load())
+	}
+}
+
+func TestUpdateApplyRejectsVersionChangeAndRefreshesCache(t *testing.T) {
+	versionAPublished := time.Date(2026, 12, 18, 0, 0, 0, 0, time.UTC)
+	versionBPublished := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
+	currentNow := versionBPublished.Add(10 * time.Minute)
+
+	var serveVersionB atomic.Bool
+	var artifactHits atomic.Int32
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/artifact") {
+			artifactHits.Add(1)
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if serveVersionB.Load() {
+			_, _ = w.Write([]byte(testGitHubReleaseJSON("v9.2.0", versionBPublished)))
+			return
+		}
+		_, _ = w.Write([]byte(testGitHubReleaseJSON("v9.1.0", versionAPublished)))
+	}))
+	defer srv.Close()
+
+	store := cache.NewStore(t.TempDir())
+	fetcher := cache.NewHTTPFetcher(store, srv.Client(), nil)
+	env := newUpdateTestEnv(t, "", fetcher, srv.URL+"/releases/latest")
+	env.handler.updateNowFunc = func() time.Time { return currentNow }
+	env.handler.updateHTTPClient = srv.Client()
+
+	adminCookies, _ := env.login("admin@example.test", "password123")
+
+	// 1. Cache version A (v9.1.0, already past 48h delay) and confirm Apply form includes expected_version=v9.1.0.
+	statusRes := env.send(httptest.NewRequest(http.MethodGet, "/admin/api/update/status", nil), adminCookies)
+	if statusRes.Code != http.StatusOK {
+		t.Fatalf("status = %d", statusRes.Code)
+	}
+	pageRes := env.send(httptest.NewRequest(http.MethodGet, "/admin/settings/update", nil), adminCookies)
+	if pageRes.Code != http.StatusOK {
+		t.Fatalf("GET /admin/settings/update status = %d", pageRes.Code)
+	}
+	if !strings.Contains(pageRes.Body.String(), `name="expected_version" value="v9.1.0"`) {
+		t.Fatalf("expected apply form to carry expected_version=v9.1.0")
+	}
+
+	// 2. Upstream publishes version B (v9.2.0, only 10 minutes old).
+	serveVersionB.Store(true)
+
+	// 3. Admin submits Apply for reviewed v9.1.0: handler must NOT download or apply v9.2.0;
+	// instead it refreshes cached details to v9.2.0 and redirects for re-confirmation.
+	csrf := cookieValue(adminCookies, auth.CSRFCookieName)
+	applyForm := url.Values{
+		"_csrf_token":      {csrf},
+		"expected_version": {"v9.1.0"},
+	}
+	applyReq := httptest.NewRequest(http.MethodPost, "/admin/settings/update/apply", strings.NewReader(applyForm.Encode()))
+	applyReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	applyRes := env.send(applyReq, adminCookies)
+	if applyRes.Code != http.StatusFound {
+		t.Fatalf("POST /admin/settings/update/apply status = %d", applyRes.Code)
+	}
+	if artifactHits.Load() != 0 {
+		t.Fatalf("expected apply mismatch not to download artifact, got %d hits", artifactHits.Load())
+	}
+	adminCookies = mergeCookies(adminCookies, applyRes.Result().Cookies())
+
+	// 4. Reloading Updates page displays the refreshed v9.2.0 details, delay notice, and error banner.
+	afterRes := env.send(httptest.NewRequest(http.MethodGet, "/admin/settings/update", nil), adminCookies)
+	if afterRes.Code != http.StatusOK {
+		t.Fatalf("GET /admin/settings/update after mismatch status = %d", afterRes.Code)
+	}
+	body := afterRes.Body.String()
+	for _, want := range []string{
+		`Latest release changed from v9.1.0 to v9.2.0`,
+		`name="expected_version" value="v9.2.0"`,
+		`Released less than 48 hours ago.`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("expected post-mismatch Updates page to contain %q", want)
+		}
+	}
+}

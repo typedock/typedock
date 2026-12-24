@@ -64,6 +64,7 @@ type Handler struct {
 	updateNowFunc           func() time.Time
 	updateRecommendDelay    time.Duration
 	updateAllowInsecureHTTP bool
+	updateHTTPClient        *http.Client
 }
 
 var authLimiterInitMu sync.Mutex

@@ -172,6 +172,14 @@ func (f *HTTPFetcher) Do(ctx context.Context, opts FetchOptions) (*FetchResult, 
 	return f.Get(ctx, opts)
 }
 
+// Invalidate removes the cached HTTP response for opts from L1 and L2.
+func (f *HTTPFetcher) Invalidate(opts FetchOptions) error {
+	if f == nil || f.Store == nil {
+		return nil
+	}
+	return f.Store.Delete(sanitizeNamespace(opts.Namespace), buildCacheKey(opts))
+}
+
 // Get retrieves the target URL with L1+L2 caching, singleflight coalescing, ETag/Last-Modified
 // conditional requests (304 Not Modified), and stale-if-error fallback.
 func (f *HTTPFetcher) Get(ctx context.Context, opts FetchOptions) (*FetchResult, error) {
