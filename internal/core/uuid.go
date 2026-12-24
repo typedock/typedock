@@ -35,7 +35,7 @@ func ParseTime(s string) (time.Time, error) {
 	if t, err := time.Parse(SQLDateTimeFormat, s); err == nil {
 		return t.UTC(), nil
 	}
-	if t, err := time.Parse(time.RFC3339, s); err == nil {
+	if t, err := time.Parse(time.RFC3339Nano, s); err == nil {
 		return t.UTC(), nil
 	}
 	if t, err := time.Parse("2006-01-02T15:04:05", s); err == nil {
@@ -45,6 +45,19 @@ func ParseTime(s string) (time.Time, error) {
 		return t.UTC(), nil
 	}
 	return time.Parse("2006-01-02", s)
+}
+
+// NormalizeUTCTimestamp converts any supported timestamp (including RFC3339 with timezone offsets)
+// into TypeDock's canonical UTC SQLDateTimeFormat so chronological string comparisons are consistent.
+func NormalizeUTCTimestamp(s string) string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return ""
+	}
+	if t, err := ParseTime(s); err == nil {
+		return FormatTime(t)
+	}
+	return s
 }
 
 // LoadLocation returns the IANA *time.Location for tzName, falling back to time.UTC.

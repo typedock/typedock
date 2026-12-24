@@ -511,6 +511,14 @@ func (h *Handler) handleContentCreate(w http.ResponseWriter, r *http.Request, u 
 				writeJSONError(w, http.StatusConflict, "external_id already belongs to a "+existing.PostType)
 				return
 			}
+			reqLocale, ok := h.resolveContentLocale(w, strVal(payload.Locale))
+			if !ok {
+				return
+			}
+			if existing.Locale != "" && reqLocale != "" && existing.Locale != reqLocale {
+				writeJSONError(w, http.StatusConflict, "external_id already belongs to locale "+existing.Locale)
+				return
+			}
 			h.applyContentUpdate(w, r, u, k, postType, existing, &payload, true, 0)
 			return
 		}
@@ -535,9 +543,26 @@ func (h *Handler) handleContentCreate(w http.ResponseWriter, r *http.Request, u 
 		status = "draft"
 	}
 
+	bodyFormats := 0
+	if payload.Body != nil && strings.TrimSpace(*payload.Body) != "" {
+		bodyFormats++
+	}
+	if payload.BodyHTML != nil && strings.TrimSpace(*payload.BodyHTML) != "" {
+		bodyFormats++
+	}
+	if payload.BodyMarkdown != nil && strings.TrimSpace(*payload.BodyMarkdown) != "" {
+		bodyFormats++
+	}
+	if bodyFormats > 1 {
+		writeJSONError(w, http.StatusUnprocessableEntity, "specify only one of body, body_html, or body_markdown")
+		return
+	}
+
 	body := strVal(payload.Body)
 	if strings.TrimSpace(body) == "" && payload.BodyHTML != nil && strings.TrimSpace(*payload.BodyHTML) != "" {
 		body = content.HTMLToTiptapJSON(*payload.BodyHTML)
+	} else if strings.TrimSpace(body) == "" && payload.BodyMarkdown != nil && strings.TrimSpace(*payload.BodyMarkdown) != "" {
+		body = content.MarkdownToTiptapJSON(*payload.BodyMarkdown)
 	}
 	body = h.filterBodyForUser(u, k, body)
 
@@ -606,8 +631,8 @@ func (h *Handler) handleContentCreate(w http.ResponseWriter, r *http.Request, u 
 		Layout:             strings.TrimSpace(strVal(payload.Layout)),
 		Status:             status,
 		AuthorID:           u.ID,
-		PublishedAt:        strVal(payload.PublishedAt),
-		ScheduledAt:        strVal(payload.ScheduledAt),
+		PublishedAt:        core.NormalizeUTCTimestamp(strVal(payload.PublishedAt)),
+		ScheduledAt:        core.NormalizeUTCTimestamp(strVal(payload.ScheduledAt)),
 		CategoryIDs:        payload.CategoryIDs,
 		TagIDs:             payload.TagIDs,
 		OGImageID:          strVal(payload.OGImageID),
@@ -764,18 +789,32 @@ func (h *Handler) applyContentUpdate(w http.ResponseWriter, r *http.Request, u *
 	if payload.Slug != nil {
 		slug = strings.TrimSpace(*payload.Slug)
 	}
+	bodyFormats := 0
+	if payload.Body != nil && strings.TrimSpace(*payload.Body) != "" {
+		bodyFormats++
+	}
+	if payload.BodyHTML != nil && strings.TrimSpace(*payload.BodyHTML) != "" {
+		bodyFormats++
+	}
+	if payload.BodyMarkdown != nil && strings.TrimSpace(*payload.BodyMarkdown) != "" {
+		bodyFormats++
+	}
+	if bodyFormats > 1 {
+		writeJSONError(w, http.StatusUnprocessableEntity, "specify only one of body, body_html, or body_markdown")
+		return
+	}
+
 	body := existing.Body
+	bodyMarkdown := existing.BodyMarkdown
 	if payload.Body != nil {
 		body = *payload.Body
 	} else if payload.BodyHTML != nil {
 		body = content.HTMLToTiptapJSON(*payload.BodyHTML)
+	} else if payload.BodyMarkdown != nil {
+		bodyMarkdown = *payload.BodyMarkdown
+		body = content.MarkdownToTiptapJSON(*payload.BodyMarkdown)
 	}
 	body = h.filterBodyForUser(u, k, body)
-
-	bodyMarkdown := existing.BodyMarkdown
-	if payload.BodyMarkdown != nil {
-		bodyMarkdown = *payload.BodyMarkdown
-	}
 	excerpt := existing.Excerpt
 	if payload.Excerpt != nil {
 		excerpt = *payload.Excerpt
@@ -851,8 +890,12 @@ func (h *Handler) applyContentUpdate(w http.ResponseWriter, r *http.Request, u *
 		}
 	}
 
-	publishedAt := coalescePtr(payload.PublishedAt, existing.PublishedAt)
-	scheduledAt := coalescePtr(payload.ScheduledAt, existing.ScheduledAt)
+	extSrc := strings.TrimSpace(strVal(payload.ExternalSource))
+	extID := strings.TrimSpace(strVal(payload.ExternalID))
+	extURL := core.SanitizeLinkURL(strVal(payload.ExternalURL))
+
+	publishedAt := core.NormalizeUTCTimestamp(coalescePtr(payload.PublishedAt, existing.PublishedAt))
+	scheduledAt := core.NormalizeUTCTimestamp(coalescePtr(payload.ScheduledAt, existing.ScheduledAt))
 
 	valCode, valErr := h.validateContentInput(
 		postType, existing.ID, status, parentID, locale,
@@ -908,6 +951,9 @@ func (h *Handler) applyContentUpdate(w http.ResponseWriter, r *http.Request, u *
 		MetaDescription:    coalescePtr(payload.MetaDescription, existing.MetaDescription),
 		CanonicalURL:       canonicalURL,
 		Robots:             robots,
+		ExternalSource:     extSrc,
+		ExternalID:         extID,
+		ExternalURL:        extURL,
 		SaveRevision:       true,
 		ExpectedVersion:    expectedVersion,
 	})

@@ -607,7 +607,8 @@ func (s *PostService) CreateContext(ctx context.Context, in PostInput) (*Post, e
 	}
 
 	now := core.NowUTC()
-	publishedAt := in.PublishedAt
+	publishedAt := core.NormalizeUTCTimestamp(in.PublishedAt)
+	scheduledAt := core.NormalizeUTCTimestamp(in.ScheduledAt)
 	if status == "published" && publishedAt == "" {
 		publishedAt = now
 	}
@@ -654,7 +655,7 @@ func (s *PostService) CreateContext(ctx context.Context, in PostInput) (*Post, e
 		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`, id, slug, strings.TrimSpace(in.Title), core.NullIfBlank(in.Body), core.NullIfBlank(in.BodyMarkdown), core.NullIfBlank(excerpt),
 		postType, status, core.NullIfBlank(in.AuthorID), core.NullIfBlank(parentID), in.SortOrder, core.NullIfBlank(in.Template), core.NullIfBlank(in.Layout),
-		locale, groupID, core.NullIfBlank(publishedAt), core.NullIfBlank(in.ScheduledAt), now, now,
+		locale, groupID, core.NullIfBlank(publishedAt), core.NullIfBlank(scheduledAt), now, now,
 		extSrcVal, extIDVal, core.NullIfBlank(extURL),
 		hasGateInt, core.NullIfBlank(publicText))
 	if err != nil {
@@ -755,13 +756,17 @@ func (s *PostService) updatePost(ctx context.Context, id string, in PostInput) (
 	}
 
 	now := core.NowUTC()
-	publishedAt := in.PublishedAt
+	publishedAt := core.NormalizeUTCTimestamp(in.PublishedAt)
 	if publishedAt == "" {
-		publishedAt = existing.PublishedAt
+		publishedAt = core.NormalizeUTCTimestamp(existing.PublishedAt)
 	}
 	if status == "published" && publishedAt == "" {
 		publishedAt = now
 	}
+	scheduledAt := core.NormalizeUTCTimestamp(in.ScheduledAt)
+	extSrc := strings.TrimSpace(in.ExternalSource)
+	extID := strings.TrimSpace(in.ExternalID)
+	extURL := strings.TrimSpace(in.ExternalURL)
 
 	preparedBody, hasGate, err := PrepareBodyForSave(in.Body, existing.Body)
 	if err != nil {
@@ -777,7 +782,8 @@ func (s *PostService) updatePost(ctx context.Context, id string, in PostInput) (
 	updateArgs := []any{
 		slug, title, core.NullIfBlank(in.Body), core.NullIfBlank(in.BodyMarkdown), core.NullIfBlank(strings.TrimSpace(in.Excerpt)),
 		postType, status, locale, groupID, core.NullIfBlank(parentID), in.SortOrder, core.NullIfBlank(in.Template), core.NullIfBlank(in.Layout),
-		core.NullIfBlank(publishedAt), core.NullIfBlank(in.ScheduledAt), now,
+		core.NullIfBlank(publishedAt), core.NullIfBlank(scheduledAt), now,
+		core.NullIfBlank(extSrc), core.NullIfBlank(extID), core.NullIfBlank(extURL),
 		hasGateInt, core.NullIfBlank(publicText), id,
 	}
 	updateSQL := `
@@ -785,6 +791,7 @@ func (s *PostService) updatePost(ctx context.Context, id string, in PostInput) (
 			slug = ?, title = ?, body = ?, body_markdown = ?, excerpt = ?,
 			post_type = ?, status = ?, locale = ?, translation_group_id = ?, parent_id = ?, sort_order = ?, template = ?, layout = ?,
 			published_at = ?, scheduled_at = ?, updated_at = ?,
+			external_source = COALESCE(?, external_source), external_id = COALESCE(?, external_id), external_url = COALESCE(?, external_url),
 			has_reader_gate = ?, public_text = ?, version = COALESCE(version, 1) + 1
 		WHERE id = ?`
 	version := in.ExpectedVersion

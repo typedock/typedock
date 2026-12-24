@@ -1151,6 +1151,9 @@ func (e *Engine) reconcileContent(
 		}
 		if bodyMD != nil && *bodyMD != existing.BodyMarkdown {
 			in.BodyMarkdown = *bodyMD
+			if item.Body == nil {
+				in.Body = content.MarkdownToTiptapJSON(*bodyMD)
+			}
 			diff["body_markdown"] = map[string]any{"changed": true}
 		}
 		if item.Excerpt != nil && strings.TrimSpace(*item.Excerpt) != existing.Excerpt {
@@ -1180,13 +1183,19 @@ func (e *Engine) reconcileContent(
 			in.Layout = strings.TrimSpace(*item.Layout)
 			diff["layout"] = map[string]any{"from": existing.Layout, "to": in.Layout}
 		}
-		if item.PublishedAt != nil && strings.TrimSpace(*item.PublishedAt) != existing.PublishedAt {
-			in.PublishedAt = strings.TrimSpace(*item.PublishedAt)
-			diff["published_at"] = map[string]any{"from": existing.PublishedAt, "to": in.PublishedAt}
+		if item.PublishedAt != nil {
+			normPub := core.NormalizeUTCTimestamp(*item.PublishedAt)
+			if normPub != core.NormalizeUTCTimestamp(existing.PublishedAt) {
+				in.PublishedAt = normPub
+				diff["published_at"] = map[string]any{"from": existing.PublishedAt, "to": in.PublishedAt}
+			}
 		}
-		if item.ScheduledAt != nil && strings.TrimSpace(*item.ScheduledAt) != existing.ScheduledAt {
-			in.ScheduledAt = strings.TrimSpace(*item.ScheduledAt)
-			diff["scheduled_at"] = map[string]any{"from": existing.ScheduledAt, "to": in.ScheduledAt}
+		if item.ScheduledAt != nil {
+			normSched := core.NormalizeUTCTimestamp(*item.ScheduledAt)
+			if normSched != core.NormalizeUTCTimestamp(existing.ScheduledAt) {
+				in.ScheduledAt = normSched
+				diff["scheduled_at"] = map[string]any{"from": existing.ScheduledAt, "to": in.ScheduledAt}
+			}
 		}
 		if item.SEOTitle != nil && strings.TrimSpace(*item.SEOTitle) != existing.SEOTitle {
 			in.SEOTitle = strings.TrimSpace(*item.SEOTitle)
