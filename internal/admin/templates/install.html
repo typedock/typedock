@@ -404,6 +404,7 @@
     if (siteNameEl) siteNameEl.required = !isRestore;
     const submitBtn = document.getElementById('btn-submit-install');
     if (submitBtn) submitBtn.textContent = isRestore ? i18n.btnSubmitRestore : i18n.btnSubmitNew;
+    syncInstallLangUI();
     syncAdminRequiredUI();
   }
 
@@ -629,18 +630,22 @@
     }
   });
 
-  const installLangSelect = document.getElementById('site_language');
-  const installLangCustomBox = document.getElementById('install-site-language-custom-box');
-  const installLangCustomInput = document.getElementById('site_language_custom');
   function syncInstallLangUI() {
-    if (!installLangSelect || !installLangCustomBox) return;
-    const isCustom = installLangSelect.value === '__custom__';
-    installLangCustomBox.hidden = !isCustom;
-    if (installLangCustomInput) installLangCustomInput.required = isCustom;
+    const sel = document.getElementById('site_language');
+    const customBox = document.getElementById('install-site-language-custom-box');
+    const customInput = document.getElementById('site_language_custom');
+    if (!sel || !customBox) return;
+    const isRestore = (form.querySelector('input[name="install_mode"]:checked')?.value || 'new') === 'restore';
+    const isCustom = sel.value === '__custom__';
+    customBox.hidden = !isCustom;
+    if (customInput) {
+      customInput.disabled = isRestore || !isCustom;
+      customInput.required = !isRestore && isCustom;
+    }
   }
+  const installLangSelect = document.getElementById('site_language');
   if (installLangSelect) {
     installLangSelect.addEventListener('change', syncInstallLangUI);
-    syncInstallLangUI();
   }
 
   syncStorageUI();

@@ -2002,6 +2002,14 @@ func (h *Handler) handleSettingsGeneralPost(w http.ResponseWriter, r *http.Reque
 		}
 	}
 
+	if err := h.Site.ValidateOptions(opts); err != nil {
+		setFlash(w, r, "error", "Failed to save general settings: "+err.Error())
+		http.Redirect(w, r, core.URL(r.Context(), "/admin/settings/general"), http.StatusFound)
+		return
+	}
+
+	localeChanged := false
+	changedLocale := ""
 	if rawSiteLang := strings.TrimSpace(r.PostFormValue("site_language")); rawSiteLang != "" {
 		requestedLang := rawSiteLang
 		requestedName := ""
@@ -2017,11 +2025,17 @@ func (h *Handler) handleSettingsGeneralPost(w http.ResponseWriter, r *http.Reque
 				http.Redirect(w, r, core.URL(r.Context(), "/admin/settings/general"), http.StatusFound)
 				return
 			}
+			localeChanged = true
+			changedLocale = h.Site.Info().Language
 		}
 	}
 
 	if err := h.Site.SetMany("general", opts); err != nil {
-		setFlash(w, r, "error", "Failed to save general settings: "+err.Error())
+		if localeChanged {
+			setFlash(w, r, "error", fmt.Sprintf("Default public language was updated to %s, but saving the remaining general settings failed: %s", changedLocale, err.Error()))
+		} else {
+			setFlash(w, r, "error", "Failed to save general settings: "+err.Error())
+		}
 		http.Redirect(w, r, core.URL(r.Context(), "/admin/settings/general"), http.StatusFound)
 		return
 	}

@@ -309,6 +309,40 @@ func TestGeneralSettingsLanguageUI(t *testing.T) {
 		}
 	}
 
+	// Attempting to change language alongside an unpublished homepage must fail
+	// validation BEFORE migrating the default public language or existing posts.
+	draftPage, err := postSvc.Create(content.PostInput{
+		PostType: "page", Status: "draft", Title: "Draft Home", Slug: "draft-home",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	invalidForm := url.Values{
+		"_csrf_token":         {csrf},
+		"site_name":           {"My Site"},
+		"site_description":    {"Desc"},
+		"site_language":       {"ja"},
+		"site_timezone":       {"UTC"},
+		"home_mode":           {"page"},
+		"home_page_id":        {draftPage.ID},
+		"posts_archive_slug":  {"posts"},
+		"posts_archive_label": {"Posts"},
+		"post_permalink_mode": {"archive"},
+		"posts_per_page":      {"10"},
+	}
+	postReq := httptest.NewRequest(http.MethodPost, "/admin/settings/general", strings.NewReader(invalidForm.Encode()))
+	postReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	if postRes := send(postReq); postRes.Code != http.StatusFound {
+		t.Fatalf("POST /admin/settings/general (invalid homepage) status = %d", postRes.Code)
+	}
+	if got := h.Site.Info().Language; got != "en" {
+		t.Fatalf("default public language changed despite invalid homepage: got %q, want en", got)
+	}
+	unchangedArticle, err := postSvc.GetByID(article.ID)
+	if err != nil || unchangedArticle == nil || unchangedArticle.Locale != "en" {
+		t.Fatalf("article locale changed despite invalid homepage: %+v, err = %v", unchangedArticle, err)
+	}
+
 	// Switch default public language from en -> ja via General Settings while single-language.
 	generalForm := url.Values{
 		"_csrf_token":         {csrf},
@@ -322,7 +356,7 @@ func TestGeneralSettingsLanguageUI(t *testing.T) {
 		"post_permalink_mode": {"archive"},
 		"posts_per_page":      {"10"},
 	}
-	postReq := httptest.NewRequest(http.MethodPost, "/admin/settings/general", strings.NewReader(generalForm.Encode()))
+	postReq = httptest.NewRequest(http.MethodPost, "/admin/settings/general", strings.NewReader(generalForm.Encode()))
 	postReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	if postRes := send(postReq); postRes.Code != http.StatusFound {
 		t.Fatalf("POST /admin/settings/general (switch to ja) status = %d", postRes.Code)

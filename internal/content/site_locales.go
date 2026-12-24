@@ -135,6 +135,11 @@ func (s *SiteService) SetPublicLocale(code, name string, active bool) error {
 		return errors.New("invalid public language code or name")
 	}
 	info := s.Info()
+	if pending, err := readPendingDefaultLocaleMigration(s.db); err != nil {
+		return err
+	} else if pending != nil && pending.From == info.Language {
+		return fmt.Errorf("finish the interrupted default language switch to %q before changing other public languages", pending.To)
+	}
 	if code == info.Language {
 		return errors.New("the default public language cannot be changed here")
 	}
@@ -163,45 +168,105 @@ func (s *SiteService) SetPublicLocale(code, name string, active bool) error {
 // would conflict with additional enabled languages or multilingual content.
 var ErrDefaultLocaleLocked = errors.New("the default public language can only be changed while the site has a single language and no content in other languages")
 
+const defaultLocaleMigrationOption = "i18n.default_locale_migration"
+
+type pendingDefaultLocaleMigration struct {
+	From string `json:"from"`
+	To   string `json:"to"`
+	Name string `json:"name,omitempty"`
+}
+
 var publicContentLocaleTables = []string{"posts", "categories", "tags", "menus"}
 
 type rowQuerier interface {
 	QueryRow(query string, args ...any) *sql.Row
 }
 
-func canChangeDefaultPublicLocale(q rowQuerier, current string) (bool, error) {
+func readPendingDefaultLocaleMigration(q rowQuerier) (*pendingDefaultLocaleMigration, error) {
+	var raw string
+	err := q.QueryRow(`SELECT value FROM site_options WHERE key_name = ?`, defaultLocaleMigrationOption).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read pending default language migration: %w", err)
+	}
+	var m pendingDefaultLocaleMigration
+	if err := json.Unmarshal([]byte(raw), &m); err != nil {
+		return nil, fmt.Errorf("decode pending default language migration: %w", err)
+	}
+	m.From = i18n.Normalize(m.From)
+	m.To = i18n.Normalize(m.To)
+	m.Name = strings.TrimSpace(m.Name)
+	if m.From == "" || m.To == "" || m.From == m.To {
+		return nil, nil
+	}
+	return &m, nil
+}
+
+func hasOtherLocales(q rowQuerier, allowed ...string) (bool, error) {
+	var where string
+	args := make([]any, len(allowed))
+	for i, loc := range allowed {
+		args[i] = loc
+	}
+	if len(allowed) == 1 {
+		where = `<> ?`
+	} else {
+		where = `NOT IN (` + strings.TrimRight(strings.Repeat("?,", len(allowed)), ",") + `)`
+	}
 	var found int
-	err := q.QueryRow(`SELECT 1 FROM locales WHERE is_active = 1 AND code <> ? LIMIT 1`, current).Scan(&found)
+	err := q.QueryRow(`SELECT 1 FROM locales WHERE is_active = 1 AND code `+where+` LIMIT 1`, args...).Scan(&found)
 	if err == nil {
-		return false, nil
+		return true, nil
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
 		return false, fmt.Errorf("check active public languages: %w", err)
 	}
 	for _, table := range publicContentLocaleTables {
-		err = q.QueryRow(`SELECT 1 FROM `+table+` WHERE locale <> ? LIMIT 1`, current).Scan(&found)
+		err = q.QueryRow(`SELECT 1 FROM `+table+` WHERE locale `+where+` LIMIT 1`, args...).Scan(&found)
 		if err == nil {
-			return false, nil
+			return true, nil
 		}
 		if !errors.Is(err, sql.ErrNoRows) {
 			return false, fmt.Errorf("check %s languages: %w", table, err)
 		}
 	}
-	return true, nil
+	return false, nil
+}
+
+func canChangeDefaultPublicLocale(q rowQuerier, current string) (bool, error) {
+	pending, err := readPendingDefaultLocaleMigration(q)
+	if err != nil {
+		return false, err
+	}
+	if pending != nil && pending.From == current {
+		other, err := hasOtherLocales(q, pending.From, pending.To)
+		return !other, err
+	}
+	other, err := hasOtherLocales(q, current)
+	return !other, err
 }
 
 // CanChangeDefaultPublicLocale reports whether the site is strictly in
 // single-language mode (no other active language and no content rows in other
-// languages), making it safe to switch the default public language without
-// altering public URLs.
+// languages), or resuming an interrupted switch on a stateless DB adapter,
+// making it safe to switch the default public language without altering public URLs.
 func (s *SiteService) CanChangeDefaultPublicLocale() (bool, error) {
 	return canChangeDefaultPublicLocale(s.db, s.Info().Language)
+}
+
+// ValidateOptions validates general site routing options before writing.
+func (s *SiteService) ValidateOptions(opts []Option) error {
+	return s.validatePublicRouting(opts)
 }
 
 // ChangeDefaultPublicLocale updates the default public language and migrates
 // all existing single-language content rows (posts, categories, tags, menus,
 // and auto-locale media tags) to the new language. It returns
 // ErrDefaultLocaleLocked if any other language is active or has content.
+// On stateless adapters without interactive transactions, a migration marker
+// is written before content updates so an interrupted switch can be resumed.
 func (s *SiteService) ChangeDefaultPublicLocale(code, name string) (err error) {
 	code = i18n.Normalize(code)
 	name = strings.TrimSpace(name)
@@ -238,12 +303,32 @@ func (s *SiteService) ChangeDefaultPublicLocale(code, name string) (err error) {
 		}
 	}()
 
-	allowed, err := canChangeDefaultPublicLocale(tx, current)
+	pending, err := readPendingDefaultLocaleMigration(tx)
 	if err != nil {
 		return err
 	}
-	if !allowed {
-		return ErrDefaultLocaleLocked
+	if pending != nil && pending.From == current {
+		if code != pending.To {
+			return fmt.Errorf("a previous default language switch to %q was interrupted; retry switching to %q first", pending.To, pending.To)
+		}
+		other, checkErr := hasOtherLocales(tx, pending.From, pending.To)
+		if checkErr != nil {
+			return checkErr
+		}
+		if other {
+			return ErrDefaultLocaleLocked
+		}
+		if name == "" && pending.Name != "" {
+			name = pending.Name
+		}
+	} else {
+		other, checkErr := hasOtherLocales(tx, current)
+		if checkErr != nil {
+			return checkErr
+		}
+		if other {
+			return ErrDefaultLocaleLocked
+		}
 	}
 
 	if name == "" {
@@ -258,6 +343,14 @@ func (s *SiteService) ChangeDefaultPublicLocale(code, name string) (err error) {
 		} else {
 			name = i18n.LocaleDisplayName(code)
 		}
+	}
+
+	markerRaw, err := json.Marshal(pendingDefaultLocaleMigration{From: current, To: code, Name: name})
+	if err != nil {
+		return fmt.Errorf("encode pending default language migration: %w", err)
+	}
+	if _, err = tx.Exec(upsertSiteOptionSQL, defaultLocaleMigrationOption, string(markerRaw), "general", now); err != nil {
+		return fmt.Errorf("record pending default language migration: %w", err)
 	}
 
 	for _, table := range publicContentLocaleTables {
@@ -296,6 +389,9 @@ func (s *SiteService) ChangeDefaultPublicLocale(code, name string) (err error) {
 	}
 	if _, err = tx.Exec(upsertSiteOptionSQL, "site.language", string(rawLang), "general", now); err != nil {
 		return fmt.Errorf("save site.language: %w", err)
+	}
+	if _, err = tx.Exec(`DELETE FROM site_options WHERE key_name = ?`, defaultLocaleMigrationOption); err != nil {
+		return fmt.Errorf("clear pending default language migration: %w", err)
 	}
 
 	if err = tx.Commit(); err != nil {
@@ -368,7 +464,14 @@ func (s *SiteService) validatePublicRouting(opts []Option) error {
 				continue
 			}
 			var valid int
-			err := s.db.QueryRow(`SELECT 1 FROM posts WHERE id = ? AND post_type = 'page' AND status = 'published' AND locale = ?`, id, info.Language).Scan(&valid)
+			var err error
+			if pending, pErr := readPendingDefaultLocaleMigration(s.db); pErr != nil {
+				return pErr
+			} else if pending != nil && pending.From == info.Language {
+				err = s.db.QueryRow(`SELECT 1 FROM posts WHERE id = ? AND post_type = 'page' AND status = 'published' AND locale IN (?, ?)`, id, pending.From, pending.To).Scan(&valid)
+			} else {
+				err = s.db.QueryRow(`SELECT 1 FROM posts WHERE id = ? AND post_type = 'page' AND status = 'published' AND locale = ?`, id, info.Language).Scan(&valid)
+			}
 			if errors.Is(err, sql.ErrNoRows) {
 				return errors.New("the homepage must be a published page in the default language")
 			}

@@ -196,3 +196,66 @@ func TestChangeDefaultPublicLocaleBlockedWhenMultilingual(t *testing.T) {
 		t.Fatalf("site.Info().Language = %q, want ja", got)
 	}
 }
+
+func TestChangeDefaultPublicLocaleResumesInterruptedStatelessMigration(t *testing.T) {
+	database := setupContentDB(t)
+	site := NewSiteService(database)
+	posts := NewPostService(database)
+	cats := NewCategoryService(database)
+
+	post, err := posts.Create(PostInput{PostType: "post", Status: "published", Title: "Hello", Slug: "hello"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cat, err := cats.Create("News", "news", "", "", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate a stateless Hrana HTTP failure midway through switching en -> ja:
+	// the migration marker and posts update persisted, while categories and site.language remain en.
+	if _, err := database.Exec(
+		upsertSiteOptionSQL,
+		defaultLocaleMigrationOption,
+		`{"from":"en","to":"ja","name":"日本語"}`,
+		"general",
+		"2026-01-01T00:00:00Z",
+	); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.Exec(`UPDATE posts SET locale = 'ja' WHERE id = ?`, post.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	// Must remain unlocked so the admin can resume, while blocking unrelated target locales and second languages.
+	canChange, err := site.CanChangeDefaultPublicLocale()
+	if err != nil || !canChange {
+		t.Fatalf("CanChangeDefaultPublicLocale() during interrupted migration = %v, %v; want true, nil", canChange, err)
+	}
+	if err := site.SetPublicLocale("fr", "Français", true); err == nil {
+		t.Fatal("expected SetPublicLocale to fail while a default language migration is pending")
+	}
+	if err := site.ChangeDefaultPublicLocale("fr", ""); err == nil {
+		t.Fatal("expected switching to a different target locale while interrupted migration is pending to fail")
+	}
+
+	// Retrying the original target finishes migrating remaining tables and clears the marker.
+	if err := site.ChangeDefaultPublicLocale("ja", ""); err != nil {
+		t.Fatalf("resume ChangeDefaultPublicLocale(ja): %v", err)
+	}
+	if got := site.Info().Language; got != "ja" {
+		t.Fatalf("site.Info().Language = %q, want ja", got)
+	}
+	gotPost, err := posts.GetByID(post.ID)
+	if err != nil || gotPost == nil || gotPost.Locale != "ja" {
+		t.Fatalf("resumed post = %+v, err = %v", gotPost, err)
+	}
+	gotCat, err := cats.GetBySlugInLocale("ja", cat.Slug)
+	if err != nil || gotCat == nil || gotCat.ID != cat.ID {
+		t.Fatalf("resumed category = %+v, err = %v", gotCat, err)
+	}
+	pending, err := readPendingDefaultLocaleMigration(database)
+	if err != nil || pending != nil {
+		t.Fatalf("pending migration marker = %+v, err = %v; want nil, nil", pending, err)
+	}
+}
