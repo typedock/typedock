@@ -448,10 +448,14 @@ func (h *Handler) handlePostEdit(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) renderPostEditor(w http.ResponseWriter, r *http.Request, p *content.Post, postType string) {
-	h.renderPostEditorWithLocale(w, r, p, postType, false, "")
+	h.renderPostEditorWithOptions(w, r, p, postType, false, "", http.StatusOK, "")
 }
 
 func (h *Handler) renderPostEditorWithLocale(w http.ResponseWriter, r *http.Request, p *content.Post, postType string, missingParent bool, parentTranslationURL string) {
+	h.renderPostEditorWithOptions(w, r, p, postType, missingParent, parentTranslationURL, http.StatusOK, "")
+}
+
+func (h *Handler) renderPostEditorWithOptions(w http.ResponseWriter, r *http.Request, p *content.Post, postType string, missingParent bool, parentTranslationURL string, status int, errMsg string) {
 	siteInfo := h.Site.Info()
 	if p != nil && strings.TrimSpace(p.Body) == "" && strings.TrimSpace(p.BodyMarkdown) != "" {
 		cloned := *p
@@ -624,7 +628,7 @@ func (h *Handler) renderPostEditorWithLocale(w http.ResponseWriter, r *http.Requ
 	}
 	compJSONSafe := safeScriptJSON(compCatalog)
 
-	h.render(w, r, "posts_edit.html", nav, map[string]any{
+	tplData := map[string]any{
 		"post":                       p,
 		"editor_locale":              locale,
 		"editor_languages":           links,
@@ -654,7 +658,52 @@ func (h *Handler) renderPostEditorWithLocale(w http.ResponseWriter, r *http.Requ
 		"revisions":                  revisions,
 		"component_defs_json":        compJSONSafe,
 		"ai_writing_enabled":         h.Plugins != nil && h.Plugins.IsEnabled("simple-ai-writing"),
-	})
+	}
+	if errMsg != "" {
+		tplData["flash_error"] = errMsg
+	}
+	h.renderStatus(w, r, status, "posts_edit.html", nav, tplData)
+}
+
+func postFromInput(base *content.Post, in content.PostInput) *content.Post {
+	p := &content.Post{}
+	if base != nil {
+		*p = *base
+	}
+	p.Locale = in.Locale
+	if p.Locale == "" && base != nil {
+		p.Locale = base.Locale
+	}
+	p.TranslationGroupID = in.TranslationGroupID
+	if p.TranslationGroupID == "" && base != nil {
+		p.TranslationGroupID = base.TranslationGroupID
+	}
+	p.Title = in.Title
+	p.Slug = in.Slug
+	p.Body = in.Body
+	p.Excerpt = in.Excerpt
+	p.PostType = in.PostType
+	p.ParentID = in.ParentID
+	p.SortOrder = in.SortOrder
+	p.Template = in.Template
+	p.Layout = in.Layout
+	p.Status = in.Status
+	p.PublishedAt = in.PublishedAt
+	p.ScheduledAt = in.ScheduledAt
+	p.OGImageID = in.OGImageID
+	p.SEOTitle = in.SEOTitle
+	p.MetaDescription = in.MetaDescription
+	p.CanonicalURL = in.CanonicalURL
+	p.Robots = in.Robots
+	p.Categories = make([]*content.Category, 0, len(in.CategoryIDs))
+	for _, cid := range in.CategoryIDs {
+		p.Categories = append(p.Categories, &content.Category{ID: cid})
+	}
+	p.Tags = make([]*content.Tag, 0, len(in.TagIDs))
+	for _, tid := range in.TagIDs {
+		p.Tags = append(p.Tags, &content.Tag{ID: tid})
+	}
+	return p
 }
 
 func (h *Handler) handlePostCreate(w http.ResponseWriter, r *http.Request) {
@@ -668,17 +717,13 @@ func (h *Handler) handlePostCreate(w http.ResponseWriter, r *http.Request) {
 
 	p, err := h.Posts.CreateContext(content.WithPostEventSource(r.Context(), content.PostSourceAdmin), in)
 	if err != nil {
-		setFlash(w, r, "error", err.Error())
 		var partial *content.PartialPostSaveError
 		if errors.As(err, &partial) {
+			setFlash(w, r, "error", err.Error())
 			http.Redirect(w, r, core.URL(r.Context(), "/admin/posts/"+partial.PostID+"/edit"), http.StatusFound)
 			return
 		}
-		newPath := "/admin/posts/new"
-		if in.PostType == "page" {
-			newPath = "/admin/pages/new"
-		}
-		http.Redirect(w, r, core.URL(r.Context(), newPath), http.StatusFound)
+		h.renderPostEditorWithOptions(w, r, postFromInput(nil, in), in.PostType, false, "", http.StatusUnprocessableEntity, err.Error())
 		return
 	}
 	msg := "Saved successfully."
@@ -720,8 +765,7 @@ func (h *Handler) handlePostUpdate(w http.ResponseWriter, r *http.Request) {
 	in.SaveRevision = true
 
 	if _, err := h.Posts.UpdateContext(content.WithPostEventSource(r.Context(), content.PostSourceAdmin), id, in); err != nil {
-		setFlash(w, r, "error", err.Error())
-		http.Redirect(w, r, core.URL(r.Context(), "/admin/posts/"+id+"/edit"), http.StatusFound)
+		h.renderPostEditorWithOptions(w, r, postFromInput(existing, in), existing.PostType, false, "", http.StatusUnprocessableEntity, err.Error())
 		return
 	}
 	msg := "Updated successfully."
@@ -1979,6 +2023,10 @@ func (h *Handler) handleSlotDelete(w http.ResponseWriter, r *http.Request) {
 // --- General Settings ---
 
 func (h *Handler) handleSettingsGeneralGet(w http.ResponseWriter, r *http.Request) {
+	h.renderSettingsGeneral(w, r, http.StatusOK, "", nil)
+}
+
+func (h *Handler) renderSettingsGeneral(w http.ResponseWriter, r *http.Request, status int, errMsg string, siteOverride map[string]any) {
 	siteInfo := h.Site.Info()
 	pages, _, err := h.Posts.List(content.PostFilter{PostType: "page", Status: "published", Locale: siteInfo.Language, Limit: 100})
 	if err != nil {
@@ -2069,7 +2117,7 @@ func (h *Handler) handleSettingsGeneralGet(w http.ResponseWriter, r *http.Reques
 			Label: siteInfo.Timezone + " (Current)",
 		}}, timezones...)
 	}
-	h.render(w, r, "settings_general.html", "settings", map[string]any{
+	tplData := map[string]any{
 		"multilingual":              activeLocaleCount > 1,
 		"active_locale_count":       activeLocaleCount,
 		"can_change_default_locale": canChangeDefaultLocale,
@@ -2084,7 +2132,36 @@ func (h *Handler) handleSettingsGeneralGet(w http.ResponseWriter, r *http.Reques
 		"favicon_media_id":          favMediaID,
 		"favicon_preview_url":       favPreviewURL,
 		"default_favicon_url":       defaultFaviconURL,
-	})
+	}
+	if errMsg != "" {
+		tplData["flash_error"] = errMsg
+	}
+	if siteOverride != nil {
+		tplData["site"] = siteOverride
+	}
+	h.renderStatus(w, r, status, "settings_general.html", "settings", tplData)
+}
+
+func generalSettingsOverride(siteInfo content.SiteInfo, r *http.Request, archiveSlug, permalinkMode string, ppp int) map[string]any {
+	tz := strings.TrimSpace(r.FormValue("site_timezone"))
+	if tz == "" {
+		tz = siteInfo.Timezone
+	}
+	return map[string]any{
+		"name":                strings.TrimSpace(r.FormValue("site_name")),
+		"description":         strings.TrimSpace(r.FormValue("site_description")),
+		"locale":              siteInfo.Language,
+		"timezone":            tz,
+		"home_mode":           strings.TrimSpace(r.FormValue("home_mode")),
+		"home_page_id":        strings.TrimSpace(r.FormValue("home_page_id")),
+		"posts_archive_slug":  archiveSlug,
+		"posts_archive_label": strings.TrimSpace(r.FormValue("posts_archive_label")),
+		"post_permalink_mode": permalinkMode,
+		"posts_per_page":      ppp,
+		"favicon_media_id":    strings.TrimSpace(r.FormValue("favicon_media_id")),
+		"favicon_url":         siteInfo.FaviconURL,
+		"embed_allowed_hosts": r.FormValue("embed_allowed_hosts"),
+	}
 }
 
 func (h *Handler) handleSettingsGeneralPost(w http.ResponseWriter, r *http.Request) {
@@ -2104,12 +2181,11 @@ func (h *Handler) handleSettingsGeneralPost(w http.ResponseWriter, r *http.Reque
 	}
 	homeMode := strings.TrimSpace(r.FormValue("home_mode"))
 	homePageID := strings.TrimSpace(r.FormValue("home_page_id"))
+	permalinkMode := content.NormalizePermalinkMode(r.FormValue("post_permalink_mode"))
 	if homeMode == "page" && homePageID == "" {
-		setFlash(w, r, "error", "Select a published homepage in the default language.")
-		http.Redirect(w, r, core.URL(r.Context(), "/admin/settings/general"), http.StatusFound)
+		h.renderSettingsGeneral(w, r, http.StatusUnprocessableEntity, "Select a published homepage in the default language.", generalSettingsOverride(h.Site.Info(), r, archiveSlug, permalinkMode, ppp))
 		return
 	}
-	permalinkMode := content.NormalizePermalinkMode(r.FormValue("post_permalink_mode"))
 	opts = append(opts,
 		content.Option{Key: "site.home_mode", Value: homeMode},
 		content.Option{Key: "site.home_page_id", Value: homePageID},
@@ -2154,8 +2230,7 @@ func (h *Handler) handleSettingsGeneralPost(w http.ResponseWriter, r *http.Reque
 	}
 
 	if err := h.Site.ValidateOptions(opts); err != nil {
-		setFlash(w, r, "error", "Failed to save general settings: "+err.Error())
-		http.Redirect(w, r, core.URL(r.Context(), "/admin/settings/general"), http.StatusFound)
+		h.renderSettingsGeneral(w, r, http.StatusUnprocessableEntity, "Failed to save general settings: "+err.Error(), generalSettingsOverride(h.Site.Info(), r, archiveSlug, permalinkMode, ppp))
 		return
 	}
 

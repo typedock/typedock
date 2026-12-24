@@ -167,3 +167,51 @@ func TestAdminMenuUpdatePreservesCSSClassIconAndThirdLevel(t *testing.T) {
 		t.Fatalf("item-3 lost parent or metadata: %+v", byID["item-3"])
 	}
 }
+
+func TestAdminPostCreatePreservesInputOnValidationError(t *testing.T) {
+	h, user, _ := setupTagPickerAdminHandler(t)
+	body := `{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"important unsaved draft"}]}]}`
+	form := url.Values{
+		"post_type": {"page"},
+		"title":     {"Reserved Slug Draft"},
+		"slug":      {"admin"},
+		"body":      {body},
+		"status":    {"draft"},
+	}
+	req := httptest.NewRequest(http.MethodPost, "/admin/posts", strings.NewReader(form.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req = req.WithContext(auth.WithUser(req.Context(), user))
+	rec := httptest.NewRecorder()
+	h.handlePostCreate(rec, req)
+	if rec.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("status = %d, want %d", rec.Code, http.StatusUnprocessableEntity)
+	}
+	respHTML := rec.Body.String()
+	if !strings.Contains(respHTML, "Reserved Slug Draft") || !strings.Contains(respHTML, "important unsaved draft") {
+		t.Fatalf("expected submitted title and body to remain in rendered form on validation error")
+	}
+}
+
+func TestAdminSettingsGeneralPreservesInputOnValidationError(t *testing.T) {
+	h, user, _ := setupTagPickerAdminHandler(t)
+	form := url.Values{
+		"site_name":          {"My Unsaved Site Name"},
+		"site_description":   {"My Unsaved Description"},
+		"home_mode":          {"page"},
+		"home_page_id":       {""},
+		"posts_archive_slug": {"posts"},
+		"posts_per_page":     {"10"},
+	}
+	req := httptest.NewRequest(http.MethodPost, "/admin/settings/general", strings.NewReader(form.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req = req.WithContext(auth.WithUser(req.Context(), user))
+	rec := httptest.NewRecorder()
+	h.handleSettingsGeneralPost(rec, req)
+	if rec.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("status = %d, want %d", rec.Code, http.StatusUnprocessableEntity)
+	}
+	respHTML := rec.Body.String()
+	if !strings.Contains(respHTML, "My Unsaved Site Name") || !strings.Contains(respHTML, "My Unsaved Description") {
+		t.Fatalf("expected submitted site name and description to remain in rendered form")
+	}
+}
