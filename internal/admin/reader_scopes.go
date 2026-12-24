@@ -97,6 +97,17 @@ func (h *Handler) handleReaderScopeUpdate(w http.ResponseWriter, r *http.Request
 	}
 	id := r.PathValue("id")
 	in := parseReaderScopeInput(r)
+	if strings.TrimSpace(r.FormValue("ttl_seconds")) == "" {
+		if existing, gerr := h.Reader.Scopes.GetByID(id); gerr == nil && existing != nil && existing.TTLSeconds > 0 {
+			displayedDays := existing.TTLSeconds / 86400
+			if displayedDays < 1 {
+				displayedDays = 1
+			}
+			if in.TTLSeconds == displayedDays*86400 {
+				in.TTLSeconds = existing.TTLSeconds
+			}
+		}
+	}
 	if _, err := h.Reader.Scopes.Update(id, in); err != nil {
 		setFlash(w, r, "error", err.Error())
 		http.Redirect(w, r, core.URL(r.Context(), "/admin/reader-scopes?edit="+id), http.StatusFound)

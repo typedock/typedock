@@ -103,11 +103,14 @@ func (c *adminCatalog) translator(locale string) i18n.Translator {
 	return translator
 }
 
-// CommonTimezones lists curated IANA timezones for the General Settings dropdown.
-var CommonTimezones = []struct {
+// TimezoneOption represents a selectable IANA timezone option.
+type TimezoneOption struct {
 	ID    string
 	Label string
-}{
+}
+
+// CommonTimezones lists curated IANA timezones for the General Settings dropdown.
+var CommonTimezones = []TimezoneOption{
 	{"UTC", "UTC (Coordinated Universal Time)"},
 	{"Asia/Tokyo", "Asia/Tokyo (JST, UTC+9)"},
 	{"Asia/Seoul", "Asia/Seoul (KST, UTC+9)"},

@@ -536,12 +536,14 @@ func (h *Handler) renderPostEditorWithLocale(w http.ResponseWriter, r *http.Requ
 		if p.ID != "" {
 			excluded[p.ID] = true
 		}
+		foundCurrentParent := p.ParentID == ""
 		for _, pg := range allPages {
 			if excluded[pg.ID] {
 				continue
 			}
 			if pg.ID == p.ParentID {
 				parentPrefix = pg.Slug + "/"
+				foundCurrentParent = true
 			}
 			parentPages = append(parentPages, map[string]any{
 				"ID":                     pg.ID,
@@ -550,6 +552,31 @@ func (h *Handler) renderPostEditorWithLocale(w http.ResponseWriter, r *http.Requ
 				"EffectiveTemplateLabel": effectiveTplLabels[pg.ID],
 				"Selected":               pg.ID == p.ParentID,
 			})
+		}
+		if !foundCurrentParent && p.ParentID != "" {
+			if curParent, perr := h.Posts.GetByID(p.ParentID); perr == nil && curParent != nil {
+				parentPrefix = curParent.Slug + "/"
+				title := curParent.Title
+				if curParent.Status == "trash" {
+					title += " (Trash)"
+				} else if curParent.Status != "published" {
+					title += " (" + curParent.Status + ")"
+				}
+				parentPages = append([]map[string]any{{
+					"ID":                     curParent.ID,
+					"Title":                  title,
+					"Slug":                   curParent.Slug,
+					"EffectiveTemplateLabel": effectiveTplLabels[curParent.ID],
+					"Selected":               true,
+				}}, parentPages...)
+			} else {
+				parentPages = append([]map[string]any{{
+					"ID":       p.ParentID,
+					"Title":    p.ParentID + " (Current)",
+					"Slug":     "",
+					"Selected": true,
+				}}, parentPages...)
+			}
 		}
 		if p.ParentID != "" && parentPrefix != "" && strings.HasPrefix(p.Slug, parentPrefix) {
 			slugInputValue = strings.TrimPrefix(p.Slug, parentPrefix)
@@ -678,6 +705,16 @@ func (h *Handler) handlePostUpdate(w http.ResponseWriter, r *http.Request) {
 		if _, hasSortOrder := r.PostForm["sort_order"]; !hasSortOrder {
 			in.SortOrder = existing.SortOrder
 		}
+	}
+	if _, hasLayout := r.PostForm["layout"]; !hasLayout {
+		in.Layout = existing.Layout
+	}
+	// Preserve custom robots directives (e.g. "noindex, nofollow" or "noarchive")
+	// when the noindex toggle state has not changed.
+	wasNoindex := strings.Contains(strings.ToLower(existing.Robots), "noindex")
+	wantNoindex := strings.Contains(strings.ToLower(in.Robots), "noindex")
+	if wasNoindex == wantNoindex {
+		in.Robots = existing.Robots
 	}
 	in.AuthorID = u.ID
 	in.SaveRevision = true
@@ -1360,6 +1397,15 @@ func (h *Handler) handleMenuUpdate(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, core.URL(r.Context(), "/admin/menus/"+id+"/edit"), http.StatusFound)
 		return
 	}
+	existingMenu, _ := h.Menus.GetByID(id)
+	existingByID := map[string]*content.MenuItem{}
+	if existingMenu != nil {
+		for _, it := range existingMenu.Items {
+			existingByID[it.ID] = it
+		}
+	}
+
+	submittedIDs := r.Form["item_id[]"]
 	labels := r.Form["item_label[]"]
 	urls := r.Form["item_url[]"]
 	targetTypes := r.Form["item_target_type[]"]
@@ -1367,6 +1413,7 @@ func (h *Handler) handleMenuUpdate(w http.ResponseWriter, r *http.Request) {
 	depths := r.Form["item_depth[]"]
 
 	var items []*content.MenuItem
+	seenSubmittedID := map[string]bool{}
 	lastRootID := ""
 	for i, lbl := range labels {
 		lbl = strings.TrimSpace(lbl)
@@ -1401,21 +1448,46 @@ func (h *Handler) handleMenuUpdate(w http.ResponseWriter, r *http.Request) {
 		if i < len(depths) && strings.TrimSpace(depths[i]) == "1" {
 			depth = 1
 		}
-		itemID := core.NewID()
+		var prev *content.MenuItem
+		itemID := ""
+		if i < len(submittedIDs) {
+			cand := strings.TrimSpace(submittedIDs[i])
+			if cand != "" && !seenSubmittedID[cand] {
+				if ex, ok := existingByID[cand]; ok {
+					prev = ex
+					itemID = ex.ID
+				}
+			}
+		}
+		if itemID == "" {
+			itemID = core.NewID()
+		}
+		seenSubmittedID[itemID] = true
+
 		parentID := ""
 		if depth > 0 && lastRootID != "" {
 			parentID = lastRootID
+			// Preserve 3rd+ level nesting when the existing parent is still present
+			// earlier in this submission (i.e. saved without changing hierarchy).
+			if prev != nil && prev.ParentID != "" && prev.ParentID != lastRootID && seenSubmittedID[prev.ParentID] {
+				parentID = prev.ParentID
+			}
 		} else {
 			lastRootID = itemID
 		}
-		items = append(items, &content.MenuItem{
+		mi := &content.MenuItem{
 			ID:         itemID,
 			ParentID:   parentID,
 			Label:      lbl,
 			URL:        u,
 			TargetType: tType,
 			TargetID:   tID,
-		})
+		}
+		if prev != nil {
+			mi.CSSClass = prev.CSSClass
+			mi.Icon = prev.Icon
+		}
+		items = append(items, mi)
 	}
 	if err := h.Menus.ReplaceItems(id, items); err != nil {
 		setFlash(w, r, "error", err.Error())
@@ -1722,6 +1794,25 @@ func (h *Handler) handleSlotsIndex(w http.ResponseWriter, r *http.Request) {
 			"paramsHint":  strings.Join(paramHints, " / "),
 		}
 	}
+	if editPlacement != nil && editPlacement.ComponentType != "" {
+		foundComp := false
+		for _, c := range comps {
+			if c.Type == editPlacement.ComponentType {
+				foundComp = true
+				break
+			}
+		}
+		if !foundComp {
+			lbl := compLabelByType[editPlacement.ComponentType]
+			if lbl == "" {
+				lbl = editPlacement.ComponentType + " (Current)"
+			}
+			comps = append([]*component.Definition{{
+				Type:  editPlacement.ComponentType,
+				Label: lbl,
+			}}, comps...)
+		}
+	}
 	compMetaSafe := safeScriptJSON(compMeta)
 
 	customCountBySlot := map[string]int{}
@@ -1759,6 +1850,25 @@ func (h *Handler) handleSlotsIndex(w http.ResponseWriter, r *http.Request) {
 				"DefaultsSummary": strings.Join(defParts, ", "),
 				"CustomCount":     customCountBySlot[k],
 			})
+		}
+	}
+
+	if editPlacement != nil && editPlacement.SlotName != "" {
+		foundSlot := false
+		for _, sn := range slotNames {
+			if k, _ := sn["Key"].(string); k == editPlacement.SlotName {
+				foundSlot = true
+				break
+			}
+		}
+		if !foundSlot {
+			slotNames = append([]map[string]any{{
+				"Key":             editPlacement.SlotName,
+				"Label":           editPlacement.SlotName + " (Current)",
+				"ContextText":     "",
+				"DefaultsSummary": "",
+				"CustomCount":     customCountBySlot[editPlacement.SlotName],
+			}}, slotNames...)
 		}
 	}
 
@@ -1945,6 +2055,20 @@ func (h *Handler) handleSettingsGeneralGet(w http.ResponseWriter, r *http.Reques
 			"count": activeLocaleCount,
 		})
 	}
+	timezones := make([]TimezoneOption, 0, len(CommonTimezones)+1)
+	tzFound := false
+	for _, tz := range CommonTimezones {
+		if tz.ID == siteInfo.Timezone {
+			tzFound = true
+		}
+		timezones = append(timezones, tz)
+	}
+	if !tzFound && siteInfo.Timezone != "" {
+		timezones = append([]TimezoneOption{{
+			ID:    siteInfo.Timezone,
+			Label: siteInfo.Timezone + " (Current)",
+		}}, timezones...)
+	}
 	h.render(w, r, "settings_general.html", "settings", map[string]any{
 		"multilingual":              activeLocaleCount > 1,
 		"active_locale_count":       activeLocaleCount,
@@ -1956,7 +2080,7 @@ func (h *Handler) handleSettingsGeneralGet(w http.ResponseWriter, r *http.Reques
 		"public_locales":            locales,
 		"missing_translation_mode":  h.Site.GetString(content.MissingTranslationModeOption, content.MissingTranslationNotFound),
 		"pages":                     pages,
-		"timezones":                 CommonTimezones,
+		"timezones":                 timezones,
 		"favicon_media_id":          favMediaID,
 		"favicon_preview_url":       favPreviewURL,
 		"default_favicon_url":       defaultFaviconURL,

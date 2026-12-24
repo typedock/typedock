@@ -144,6 +144,73 @@ func (h *Handler) renderEmbedForm(w http.ResponseWriter, r *http.Request, e *emb
 		})
 	}
 
+	if !isNew && e != nil {
+		if e.Template != "" {
+			found := false
+			for _, tpl := range templates {
+				if tpl.Slug == e.Template {
+					found = true
+					break
+				}
+			}
+			if !found {
+				templates = append([]*embed.Manifest{{
+					Slug: e.Template,
+					Name: e.Template + " (Current)",
+				}}, templates...)
+			}
+		}
+		if e.SourceConfig.CategorySlug != "" {
+			found := false
+			for _, cat := range categories {
+				if cat.Slug == e.SourceConfig.CategorySlug {
+					found = true
+					break
+				}
+			}
+			if !found {
+				categories = append([]*content.Category{{
+					Slug: e.SourceConfig.CategorySlug,
+					Name: e.SourceConfig.CategorySlug + " (Current)",
+				}}, categories...)
+			}
+		}
+		if e.SourceConfig.TagSlug != "" {
+			found := false
+			for _, tg := range tags {
+				if tg.Slug == e.SourceConfig.TagSlug {
+					found = true
+					break
+				}
+			}
+			if !found {
+				tags = append([]*content.Tag{{
+					Slug: e.SourceConfig.TagSlug,
+					Name: e.SourceConfig.TagSlug + " (Current)",
+				}}, tags...)
+			}
+		}
+		if e.SourceConfig.ParentID != "" {
+			found := false
+			for _, pg := range pages {
+				if pg.ID == e.SourceConfig.ParentID {
+					found = true
+					break
+				}
+			}
+			if !found {
+				if curParent, perr := h.Posts.GetByID(e.SourceConfig.ParentID); perr == nil && curParent != nil {
+					pages = append([]*content.Post{curParent}, pages...)
+				} else {
+					pages = append([]*content.Post{{
+						ID:    e.SourceConfig.ParentID,
+						Title: e.SourceConfig.ParentID + " (Current)",
+					}}, pages...)
+				}
+			}
+		}
+	}
+
 	snippet, scriptURL, iframeURL := "", "", ""
 	previewURL := ""
 	if !isNew && e != nil && e.Slug != "" {

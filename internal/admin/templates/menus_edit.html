@@ -215,6 +215,12 @@
     var row = document.createElement('div');
     row.className = 'menu-row';
 
+    var idInput = document.createElement('input');
+    idInput.type = 'hidden';
+    idInput.name = 'item_id[]';
+    idInput.value = item.ID || '';
+    row.appendChild(idInput);
+
     var depthInput = document.createElement('input');
     depthInput.type = 'hidden';
     depthInput.name = 'item_depth[]';
