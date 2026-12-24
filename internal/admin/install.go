@@ -41,14 +41,69 @@ type envCheck struct {
 	Status string // "ok" | "warn" | "error"
 }
 
-// checkAlreadyInstalled checks if users already exist, failing CLOSED on DB errors
-// so transient DB outages (e.g. SQLITE_BUSY or network DB timeout) can NEVER reopen /admin/install.
+// checkAlreadyInstalled checks if users already exist or another worker already
+// completed installation in the shared RootDir, failing CLOSED on errors so
+// transient outages or stale worker state can NEVER reopen /admin/install.
 func (h *Handler) checkAlreadyInstalled() (installed bool, dbErr error) {
+	if h.Config != nil && h.Config.RootDir != "" {
+		markerPath := filepath.Join(h.Config.RootDir, ".installed")
+		if _, err := os.Stat(markerPath); err == nil {
+			if h.OnConfigReload != nil {
+				if _, rErr := h.OnConfigReload(); rErr != nil {
+					slog.Warn("install check reload failed", "err", rErr)
+				}
+			}
+			return true, nil
+		} else if !os.IsNotExist(err) {
+			return true, err
+		}
+		// Also check if another worker wrote a split config pointing to a different storage/DB.
+		if reloaded, err := core.LoadConfig(h.Config.RootDir, ""); err == nil && reloaded != nil {
+			if reloaded.DataDir != h.Config.DataDir || reloaded.DBDriver != h.Config.DBDriver || reloaded.DBSQLitePath != h.Config.DBSQLitePath {
+				if h.OnConfigReload != nil {
+					if _, rErr := h.OnConfigReload(); rErr != nil {
+						slog.Warn("install check config reload failed", "err", rErr)
+					}
+				}
+				return true, nil
+			}
+		}
+	}
 	has, err := h.DB.HasUsers()
 	if err != nil {
 		return true, err
 	}
 	return has, nil
+}
+
+func writeInstallMarker(rootDir string) error {
+	if strings.TrimSpace(rootDir) == "" {
+		return nil
+	}
+	markerPath := filepath.Join(rootDir, ".installed")
+	return os.WriteFile(markerPath, []byte(core.NowUTC()+"\n"), 0o600)
+}
+
+func acquireInstallLock(rootDir string) (func(), error) {
+	if strings.TrimSpace(rootDir) == "" {
+		return func() {}, nil
+	}
+	lockPath := filepath.Join(rootDir, ".install.lock")
+	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	if closeErr := f.Close(); closeErr != nil {
+		if rmErr := os.Remove(lockPath); rmErr != nil && !os.IsNotExist(rmErr) {
+			return nil, errors.Join(closeErr, rmErr)
+		}
+		return nil, closeErr
+	}
+	return func() {
+		if rmErr := os.Remove(lockPath); rmErr != nil && !os.IsNotExist(rmErr) {
+			slog.Warn("failed to remove install lock file", "path", lockPath, "err", rmErr)
+		}
+	}, nil
 }
 
 func isForbiddenExternalDataDir(p string) bool {
@@ -352,6 +407,17 @@ func (h *Handler) handleInstallPost(w http.ResponseWriter, r *http.Request) {
 	installSubmitMu.Lock()
 	defer installSubmitMu.Unlock()
 
+	var releaseLock func()
+	if h.Config != nil && h.Config.RootDir != "" {
+		var lockErr error
+		releaseLock, lockErr = acquireInstallLock(h.Config.RootDir)
+		if lockErr != nil {
+			http.Error(w, "Installation is already in progress in another worker.", http.StatusConflict)
+			return
+		}
+		defer releaseLock()
+	}
+
 	installed, dbErr := h.checkAlreadyInstalled()
 	if dbErr != nil {
 		slog.Error("install post check failed (database unavailable)", "err", dbErr)
@@ -513,6 +579,9 @@ func (h *Handler) handleInstallPost(w http.ResponseWriter, r *http.Request) {
 		slog.Error("install write config failed", "err", err)
 		renderErr(core.PublicError(h.Config, "Installed database, but failed to write configuration.", err))
 		return
+	}
+	if err := writeInstallMarker(h.Config.RootDir); err != nil {
+		slog.Warn("install write marker failed", "err", err)
 	}
 	_ = newDB.Close()
 
@@ -925,6 +994,9 @@ func (h *Handler) handleInstallRestorePost(w http.ResponseWriter, r *http.Reques
 			closeInstallDB(targetDB)
 			renderErr(core.PublicError(h.Config, "Backup restored, but failed to write configuration.", err))
 			return
+		}
+		if err := writeInstallMarker(h.Config.RootDir); err != nil {
+			slog.Warn("install restore write marker failed", "err", err)
 		}
 		closeInstallDB(targetDB)
 
