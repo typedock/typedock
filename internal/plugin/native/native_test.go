@@ -406,6 +406,45 @@ func TestWordPressHTMLToTiptapTable(t *testing.T) {
 	}
 }
 
+func TestWordPressImportPasswordProtectedPostImportedAsDraft(t *testing.T) {
+	mgr, _, _, _, _ := setupNativeTestEnv(t)
+	imp := NewWordPressImportPlugin()
+	mgr.RegisterNative(imp)
+	if err := mgr.Enable("import-wordpress"); err != nil {
+		t.Fatalf("enable plugin: %v", err)
+	}
+
+	wxr := `<?xml version="1.0" encoding="UTF-8" ?>
+<rss version="2.0" xmlns:content="http://purl.org/rss/1.0/modules/content/" xmlns:wp="http://wordpress.org/export/1.2/">
+<channel>
+  <item>
+    <title>Secret WP Post</title>
+    <wp:post_id>101</wp:post_id>
+    <wp:post_name>secret-wp-post</wp:post_name>
+    <wp:post_type>post</wp:post_type>
+    <wp:status>publish</wp:status>
+    <wp:post_password>top-secret-pw</wp:post_password>
+    <content:encoded><![CDATA[<p>Protected content</p>]]></content:encoded>
+  </item>
+</channel>
+</rss>`
+
+	report, err := imp.ImportWXR(strings.NewReader(wxr), "")
+	if err != nil {
+		t.Fatalf("ImportWXR: %v", err)
+	}
+	if len(report.Warnings) == 0 {
+		t.Fatalf("expected warning for password-protected post, got none")
+	}
+	list, _, err := mgr.Posts.List(content.PostFilter{Limit: 10})
+	if err != nil || len(list) != 1 {
+		t.Fatalf("list posts: len=%d err=%v", len(list), err)
+	}
+	if list[0].Status != "draft" {
+		t.Fatalf("imported status = %q, want draft", list[0].Status)
+	}
+}
+
 func TestImageOptimizerPluginResizeAndAutoHook(t *testing.T) {
 	mgr, _, _, _, med := setupNativeTestEnv(t)
 	opt := NewImageOptimizerPlugin()

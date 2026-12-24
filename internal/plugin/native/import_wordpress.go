@@ -84,6 +84,7 @@ type wxrItem struct {
 	ParentID             string
 	PostType             string
 	Status               string
+	PostPassword         string
 	MenuOrder            int
 	PublishedAt          string
 	ContentHTML          string
@@ -284,6 +285,11 @@ func (p *WordPressImportPlugin) ImportWXRWithOptions(r io.Reader, authorID strin
 		}
 
 		status := mapWPStatus(item.Status)
+		if strings.TrimSpace(item.PostPassword) != "" && status != "trash" {
+			status = "draft"
+			report.Warnings = append(report.Warnings,
+				fmt.Sprintf("%s %q had a WordPress password and was imported as draft to prevent accidental publication", item.PostType, item.Title))
+		}
 		bodyJSON := content.HTMLToTiptapJSON(item.ContentHTML)
 		if opts.FilterUnsafeBlocks {
 			var extraHosts []string
@@ -613,6 +619,8 @@ func decodeWXRItem(dec *xml.Decoder) (*wxrItem, error) {
 				item.PostType = text
 			case local == "status":
 				item.Status = text
+			case local == "post_password":
+				item.PostPassword = text
 			case local == "post_date_gmt":
 				item.PublishedAt = text
 			case local == "attachment_url":
