@@ -58,6 +58,12 @@ func ConfigureTrustedProxies(entries []string) {
 			trustedProxyMode = "*"
 			return
 		}
+		if strings.EqualFold(e, "private") {
+			trustedProxyMode = ""
+			trustedProxyNets = nil
+			trustedProxySingle = nil
+			return
+		}
 		if strings.Contains(e, "/") {
 			if _, ipNet, err := net.ParseCIDR(e); err == nil {
 				trustedProxyNets = append(trustedProxyNets, ipNet)

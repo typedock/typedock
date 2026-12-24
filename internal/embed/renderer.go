@@ -18,6 +18,7 @@ import (
 
 	"github.com/typedock/typedock/internal/cache"
 	"github.com/typedock/typedock/internal/content"
+	"github.com/typedock/typedock/internal/core"
 	"github.com/typedock/typedock/internal/theme"
 )
 
@@ -48,6 +49,7 @@ type Renderer struct {
 	Tags          *content.TagService
 	ThemeLoader   *theme.Loader
 	ThemeSettings *theme.SettingsService
+	MediaBaseURL  string
 }
 
 // Render builds (or returns from cache) the complete standalone iframe HTML for embed e.
@@ -61,10 +63,12 @@ func (r *Renderer) Render(e *Embed, opts RenderOptions) (*RenderResult, error) {
 
 	var activeTheme *theme.Manifest
 	activeThemeSlug := ""
+	activeThemeHash := ""
 	if r.ThemeLoader != nil {
 		if m, err := r.ThemeLoader.Active(); err == nil && m != nil {
 			activeTheme = m
 			activeThemeSlug = m.Slug
+			activeThemeHash = m.ContentHash
 		}
 	}
 
@@ -72,11 +76,19 @@ func (r *Renderer) Render(e *Embed, opts RenderOptions) (*RenderResult, error) {
 		Name:             "TypeDock",
 		PostsArchiveSlug: "posts",
 	}
+	contentGen := ""
 	if r.Site != nil {
 		siteInfo = r.Site.Info()
+		contentGen = r.Site.SyncGen("content")
 	}
 
-	cacheKey := fmt.Sprintf("v2|%s|%s|%s|%s|%s|%s", e.Slug, e.UpdatedAt, origin, basePath, activeThemeSlug, siteInfo.Language)
+	manifest, err := r.Loader.Load(e.Template)
+	if err != nil {
+		return nil, fmt.Errorf("load embed template %q: %w", e.Template, err)
+	}
+
+	cacheKey := fmt.Sprintf("v3|%s|%s|%s|%s|%s|%s|%s|%s|%s",
+		e.Slug, e.UpdatedAt, origin, basePath, activeThemeSlug, activeThemeHash, manifest.ContentHash, siteInfo.Language, contentGen)
 	if !opts.BypassCache && r.Cache != nil && e.CacheTTLSeconds > 0 {
 		if ent, state := r.Cache.Get(CacheNamespace, cacheKey); state == cache.LookupFresh && ent != nil && len(ent.Body) > 0 {
 			return &RenderResult{
@@ -89,11 +101,6 @@ func (r *Renderer) Render(e *Embed, opts RenderOptions) (*RenderResult, error) {
 		}
 	}
 
-	manifest, err := r.Loader.Load(e.Template)
-	if err != nil {
-		return nil, fmt.Errorf("load embed template %q: %w", e.Template, err)
-	}
-
 	items, err := r.loadItems(e, siteInfo, origin, basePath)
 	if err != nil {
 		return nil, fmt.Errorf("load embed items: %w", err)
@@ -104,7 +111,7 @@ func (r *Renderer) Render(e *Embed, opts RenderOptions) (*RenderResult, error) {
 		return nil, fmt.Errorf("render embed template %q: %w", manifest.Slug, err)
 	}
 
-	cssBlock := r.buildCompositeCSS(manifest, e, activeTheme)
+	cssBlock := r.buildCompositeCSS(manifest, e, activeTheme, basePath)
 	fullHTML := r.wrapIframeDocument(e, siteInfo, cssBlock, bodyHTML)
 
 	sum := sha256.Sum256(fullHTML)
@@ -385,7 +392,31 @@ func readThemeEmbedsCSS(m *theme.Manifest) string {
 //  2. Optional active theme inheritance (--td-* vars + optional themes/<slug>/assets/embeds.css)
 //  3. Per-embed style settings overrides (StyleConfig)
 //  4. Per-embed custom CSS (SanitizeCustomCSS)
-func (r *Renderer) buildCompositeCSS(manifest *Manifest, e *Embed, activeTheme *theme.Manifest) string {
+var cssRelativeURLRe = regexp.MustCompile(`url\(\s*(['"]?)([^)'"]+)['"]?\s*\)`)
+
+func rewriteInlineCSSAssetURLs(css, assetBaseURL string) string {
+	if css == "" || assetBaseURL == "" || !strings.Contains(css, "url(") {
+		return css
+	}
+	base := strings.TrimRight(assetBaseURL, "/")
+	return cssRelativeURLRe.ReplaceAllStringFunc(css, func(match string) string {
+		m := cssRelativeURLRe.FindStringSubmatch(match)
+		if len(m) < 3 {
+			return match
+		}
+		quote, target := m[1], strings.TrimSpace(m[2])
+		lower := strings.ToLower(target)
+		if target == "" || strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") ||
+			strings.HasPrefix(lower, "data:") || strings.HasPrefix(target, "/") || strings.HasPrefix(target, "#") {
+			return match
+		}
+		rel := strings.TrimPrefix(target, "./")
+		rel = strings.TrimPrefix(rel, "assets/")
+		return "url(" + quote + base + "/" + rel + quote + ")"
+	})
+}
+
+func (r *Renderer) buildCompositeCSS(manifest *Manifest, e *Embed, activeTheme *theme.Manifest, basePath string) string {
 	var b strings.Builder
 
 	// Base iframe document reset + sensible default design tokens
@@ -413,6 +444,10 @@ html, body {
 
 	// Layer 1: Embed template style.css
 	if tplCSS := SanitizeCustomCSS(r.Loader.ReadStyleCSS(manifest.Slug)); tplCSS != "" {
+		if manifest != nil && manifest.IsOverride && manifest.ContentHash != "" {
+			assetBase := core.MediaPublicURL(r.MediaBaseURL, basePath, "/assets/embeds/"+manifest.Slug+"/"+manifest.ContentHash)
+			tplCSS = rewriteInlineCSSAssetURLs(tplCSS, assetBase)
+		}
 		b.WriteString("\n/* Embed template stylesheet */\n")
 		b.WriteString(tplCSS)
 		b.WriteString("\n")
@@ -452,6 +487,10 @@ html, body {
 		}
 
 		if themeEmbedCSS := readThemeEmbedsCSS(activeTheme); themeEmbedCSS != "" {
+			if activeTheme.IsOverride && activeTheme.ContentHash != "" {
+				assetBase := core.MediaPublicURL(r.MediaBaseURL, basePath, "/assets/themes/"+activeTheme.Slug+"/"+activeTheme.ContentHash)
+				themeEmbedCSS = rewriteInlineCSSAssetURLs(themeEmbedCSS, assetBase)
+			}
 			b.WriteString("\n/* Theme embeds.css */\n")
 			b.WriteString(themeEmbedCSS)
 			b.WriteString("\n")

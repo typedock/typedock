@@ -704,6 +704,9 @@ func (s *Service) cacheKey(p Params, provider string) string {
 	}
 	if s.Site != nil {
 		fmt.Fprintf(&b, "|sogen=%d", s.Site.Generation())
+		if cg := s.Site.SyncGen("content"); cg != "" {
+			b.WriteString("|scgen=" + cg)
+		}
 	}
 	if slug := p.SourceSlug(); slug != "" && s.External != nil {
 		b.WriteString("|sgen=" + s.External.CacheGeneration(slug))

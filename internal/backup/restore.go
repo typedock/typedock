@@ -281,7 +281,10 @@ func Restore(ctx context.Context, cfg *core.Config, database *db.DB, zipPath str
 		result.Warnings = append(result.Warnings, fmt.Sprintf("Skipped %d external source credential record(s) because they could not be decrypted with the backup key.", extCredSkipped))
 	}
 
-	// Bump in-process DB cache generation counters so caches refresh immediately.
+	// Bump in-process DB cache generation counters and reset cross-instance sync keys so caches refresh immediately.
+	if _, delErr := database.ExecContext(ctx, `DELETE FROM site_options WHERE key_name IN ('sync.content_gen', 'sync.packages_gen', 'sync.external_gen')`); delErr != nil {
+		result.Warnings = append(result.Warnings, "Could not clear cross-instance sync keys after restore: "+delErr.Error())
+	}
 	database.BumpSiteOptionsGen()
 	database.BumpContentGen()
 	database.BumpTaxonomyGen()

@@ -18,6 +18,8 @@ import (
 	"github.com/typedock/typedock/internal/db"
 	"github.com/typedock/typedock/internal/external"
 	"github.com/typedock/typedock/internal/i18n"
+	"github.com/typedock/typedock/internal/media"
+	"github.com/typedock/typedock/internal/pkgstore"
 	"github.com/typedock/typedock/internal/reader"
 	"github.com/typedock/typedock/internal/search"
 	"github.com/typedock/typedock/internal/seo"
@@ -26,19 +28,22 @@ import (
 
 // Handler serves all public frontend routes and safe static assets.
 type Handler struct {
-	Config     *core.Config
-	DB         *db.DB
-	Site       *content.SiteService
-	Posts      *content.PostService
-	Categories *content.CategoryService
-	Tags       *content.TagService
-	Users      *auth.Service
-	Engine     *theme.Engine
-	Components *component.Renderer
-	SEO        *seo.Service
-	External   *external.Service
-	Reader     *reader.Service
-	Search     *search.Service
+	Config       *core.Config
+	DB           *db.DB
+	Site         *content.SiteService
+	Posts        *content.PostService
+	Categories   *content.CategoryService
+	Tags         *content.TagService
+	Users        *auth.Service
+	Media        *media.Service
+	PkgStore     *pkgstore.Store
+	SyncPackages func(force bool)
+	Engine       *theme.Engine
+	Components   *component.Renderer
+	SEO          *seo.Service
+	External     *external.Service
+	Reader       *reader.Service
+	Search       *search.Service
 }
 
 // Register mounts static asset routes and public site routes on mux.
@@ -46,6 +51,9 @@ func (h *Handler) Register(mux *http.ServeMux) {
 	// Static assets
 	mux.HandleFunc("GET /themes/", h.serveThemeAsset)
 	mux.HandleFunc("GET /uploads/", h.serveUpload)
+	mux.HandleFunc("HEAD /uploads/", h.serveUpload)
+	mux.HandleFunc("GET /assets/", h.servePackageAsset)
+	mux.HandleFunc("HEAD /assets/", h.servePackageAsset)
 	mux.HandleFunc("GET /admin/dist/", h.serveAdminStatic)
 	mux.HandleFunc("GET /admin/assets/", h.serveAdminStatic)
 	mux.HandleFunc("GET /favicon.ico", h.serveFavicon)
@@ -646,10 +654,21 @@ func (h *Handler) renderLayout(w http.ResponseWriter, r *http.Request, layout st
 		data["seo"] = meta
 		data["seo_head"] = h.SEO.RenderHeadHTML(meta)
 	}
+	if h.SyncPackages != nil {
+		isPreviewReq := r != nil && r.URL != nil && r.URL.Query().Get("preview") == "1"
+		h.SyncPackages(isPreviewReq)
+	}
 	out, err := h.Engine.RenderLayout(layout, data, h.Components, rc)
 	if err != nil {
 		http.Error(w, core.PublicError(h.Config, "Failed to render page", err), http.StatusInternalServerError)
 		return
+	}
+	if h.Config != nil && h.Config.MediaBaseURL != "" {
+		bp := ""
+		if rc != nil {
+			bp = rc.BasePath
+		}
+		out = content.RewriteMediaURLs(out, h.Config.MediaBaseURL, bp)
 	}
 	if isPreview, _ := data["preview_mode"].(bool); isPreview && rc != nil && rc.Post != nil {
 		w.Header().Set("X-Robots-Tag", "noindex, nofollow")
@@ -848,14 +867,43 @@ func (h *Handler) serveThemeAsset(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
+	if h.PkgStore != nil {
+		if h.PkgStore.ServeActiveAsset(w, r, pkgstore.KindTheme, slug, assetRel) {
+			return
+		}
+	}
 	full := filepath.Join(h.Config.ThemesDir, slug, "assets", filepath.FromSlash(assetRel))
 	serveSafeFile(w, r, filepath.Join(h.Config.ThemesDir, slug, "assets"), full)
+}
+
+func (h *Handler) servePackageAsset(w http.ResponseWriter, r *http.Request) {
+	// Expected path: /assets/{themes|plugins|embeds}/{slug}/{hash}/{rest...}
+	if h.PkgStore == nil {
+		http.NotFound(w, r)
+		return
+	}
+	rel := strings.TrimPrefix(r.URL.Path, "/assets/")
+	parts := strings.SplitN(rel, "/", 4)
+	if len(parts) < 4 {
+		http.NotFound(w, r)
+		return
+	}
+	kindPlural, slug, contentHash, assetRel := parts[0], parts[1], parts[2], parts[3]
+	if strings.Contains(slug, "..") || strings.Contains(contentHash, "..") || strings.Contains(assetRel, "..") {
+		http.NotFound(w, r)
+		return
+	}
+	h.PkgStore.ServePublicAsset(w, r, kindPlural, slug, contentHash, assetRel)
 }
 
 func (h *Handler) serveUpload(w http.ResponseWriter, r *http.Request) {
 	rel := strings.TrimPrefix(r.URL.Path, "/uploads/")
 	if rel == "" || strings.Contains(rel, "..") {
 		http.NotFound(w, r)
+		return
+	}
+	if h.Config != nil && h.Config.Stateless && h.Media != nil {
+		h.Media.ServeUploadProxy(w, r, rel)
 		return
 	}
 	base := h.Config.UploadsDir()

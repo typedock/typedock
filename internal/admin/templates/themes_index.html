@@ -6,16 +6,30 @@
     {% for th in themes %}
     <div class="card" style="padding:1.25rem;display:flex;flex-direction:column;gap:.75rem;{% if th.Slug == active_theme %}border:2px solid #2563eb{% endif %}">
         {% if th.HasPreview %}
-            <img src="{{ url('/themes/' + th.Slug + '/' + th.PreviewFile) }}" alt="{{ th.Name }}" style="width:100%;height:160px;object-fit:cover;border-radius:6px;background:#f8fafc">
+            {% if th.PreviewURL %}
+                <img src="{{ url(th.PreviewURL) }}" alt="{{ th.Name }}" style="width:100%;height:160px;object-fit:cover;border-radius:6px;background:#f8fafc">
+            {% else %}
+                <img src="{{ url('/themes/' + th.Slug + '/' + th.PreviewFile) }}" alt="{{ th.Name }}" style="width:100%;height:160px;object-fit:cover;border-radius:6px;background:#f8fafc">
+            {% endif %}
         {% else %}
             <div style="width:100%;height:160px;border-radius:6px;background:linear-gradient(135deg,#f1f5f9,#e2e8f0);display:flex;align-items:center;justify-content:center;color:#475569;font-weight:600">{{ th.Name }}</div>
         {% endif %}
-        <div style="display:flex;justify-content:space-between;align-items:center">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:.5rem;flex-wrap:wrap">
             <h2 style="font-size:1.1rem;font-weight:700;margin:0">{{ th.Name }}</h2>
-            <span class="badge">v{{ th.Version }}</span>
+            <div style="display:flex;gap:.35rem;align-items:center">
+                {% if stateless %}
+                    {% if th.IsOverride %}
+                        <span class="badge" style="background:#fef3c7;color:#92400e">{{ t('packages.badge_custom') }}</span>
+                    {% else %}
+                        <span class="badge">{{ t('packages.badge_bundled') }}</span>
+                    {% endif %}
+                {% endif %}
+                <span class="badge">v{{ th.Version }}</span>
+            </div>
         </div>
         <p style="font-size:.875rem;color:#64748b;margin:0;flex:1">{{ th.Description }}</p>
-        <div style="display:flex;justify-content:space-between;align-items:center;margin-top:.5rem">
+        <div style="font-size:.75rem;color:#94a3b8"><code>{{ th.Slug }}</code></div>
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-top:.5rem;gap:.5rem;flex-wrap:wrap">
             {% if th.Slug == active_theme %}
                 <span class="badge" style="background:#dbeafe;color:#1d4ed8">{{ t('themes.active') }}</span>
                 <a href="{{ url('/admin/theme-settings') }}" class="btn btn-secondary btn-sm">{{ t('themes.customize') }}</a>
@@ -26,7 +40,54 @@
                 </form>
             {% endif %}
         </div>
+        {% if can_upload %}
+        <details style="margin-top:.25rem;border-top:1px solid #e2e8f0;padding-top:.5rem">
+            <summary style="font-size:.8rem;color:#475569;cursor:pointer">{{ t('packages.replace_or_restore') }}</summary>
+            <form method="post" action="{{ url('/admin/themes/' + th.Slug + '/replace') }}" enctype="multipart/form-data" style="display:flex;flex-direction:column;gap:.5rem;margin-top:.5rem">
+                <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
+                <input type="file" name="theme_zip" accept=".zip" required class="form-input" style="font-size:.8rem">
+                <button type="submit" class="btn btn-secondary btn-sm">{{ t('packages.replace_btn') }}</button>
+            </form>
+            {% if stateless %}
+            <div style="display:flex;gap:.5rem;margin-top:.5rem;flex-wrap:wrap">
+                {% if th.HasPrevious %}
+                <form method="post" action="{{ url('/admin/themes/' + th.Slug + '/rollback') }}">
+                    <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
+                    <button type="submit" class="btn btn-ghost btn-sm">{{ t('packages.rollback_btn') }}</button>
+                </form>
+                {% endif %}
+                {% if th.IsOverride and th.HasBundled %}
+                <form method="post" action="{{ url('/admin/themes/' + th.Slug + '/restore-bundled') }}">
+                    <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
+                    <button type="submit" class="btn btn-ghost btn-sm">{{ t('packages.restore_bundled_btn') }}</button>
+                </form>
+                {% endif %}
+            </div>
+            {% endif %}
+        </details>
+        {% endif %}
     </div>
     {% endfor %}
+</div>
+
+<div class="card" style="margin-top:1.5rem">
+    <div class="card-header">
+        <div>
+            <h2 class="text-base font-semibold">{{ t('themes.upload_title') }}</h2>
+            <p class="text-xs text-slate-500 mt-1">{{ t('themes.upload_desc') }}</p>
+        </div>
+    </div>
+    <div class="card-body">
+        {% if can_upload %}
+        <form method="post" action="{{ url('/admin/themes/upload') }}" enctype="multipart/form-data" style="display:flex;flex-wrap:wrap;gap:.75rem;align-items:center">
+            <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
+            <input type="file" name="theme_zip" accept=".zip" required class="form-input" style="max-width:320px">
+            <input type="text" name="slug" placeholder="{{ t('packages.slug_optional_placeholder') }}" class="form-input" style="max-width:220px">
+            <button type="submit" class="btn btn-primary btn-sm">{{ t('themes.upload_btn') }}</button>
+        </form>
+        {% else %}
+        <p class="text-sm text-slate-500" style="margin:0">{{ t('packages.dir_not_writable') }}</p>
+        {% endif %}
+    </div>
 </div>
 {% endblock %}

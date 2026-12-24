@@ -1,11 +1,9 @@
 package admin
 
 import (
-	"bytes"
-	"io"
 	"net/http"
-	"strings"
 
+	"github.com/typedock/typedock/internal/backup"
 	"github.com/typedock/typedock/internal/core"
 	"github.com/typedock/typedock/internal/i18n"
 	"github.com/typedock/typedock/internal/plugin"
@@ -17,6 +15,8 @@ func (h *Handler) registerPluginRoutes(
 ) {
 	mux.Handle("GET /admin/plugins", requirePerm("modules:manage", h.handlePluginsIndex))
 	mux.Handle("POST /admin/plugins/upload", requirePerm("modules:manage", h.handlePluginUpload))
+	mux.Handle("POST /admin/plugins/{slug}/rollback", requirePerm("modules:manage", h.handlePluginRollback))
+	mux.Handle("POST /admin/plugins/{slug}/restore-bundled", requirePerm("modules:manage", h.handlePluginRestoreBundled))
 	mux.Handle("POST /admin/plugins/{slug}/enable", requirePerm("modules:manage", h.handlePluginEnable))
 	mux.Handle("POST /admin/plugins/{slug}/disable", requirePerm("modules:manage", h.handlePluginDisable))
 	mux.Handle("GET /admin/plugins/{slug}", requirePerm("modules:manage", h.handlePluginShell))
@@ -40,10 +40,20 @@ func (h *Handler) handlePluginsIndex(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	stateless := h.isStateless()
+	hasMigratedBackupSchedule := false
+	if stateless && h.Site != nil {
+		rs := backup.LoadRemoteSettings(h.Site)
+		if rs.Schedule != "" && rs.Schedule != "off" {
+			hasMigratedBackupSchedule = true
+		}
+	}
 	h.render(w, r, "plugins_index.html", "plugins", map[string]any{
-		"plugins":         all,
-		"builtin_modules": modules,
-		"dropin_plugins":  dropins,
+		"plugins":                      all,
+		"builtin_modules":              modules,
+		"dropin_plugins":               dropins,
+		"stateless":                    stateless,
+		"has_migrated_backup_schedule": hasMigratedBackupSchedule,
 	})
 }
 
@@ -88,38 +98,14 @@ func (h *Handler) handlePluginUpload(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	const maxUpload = 20 << 20
-	r.Body = http.MaxBytesReader(w, r.Body, maxUpload+(1<<20))
-	if err := r.ParseMultipartForm(8 << 20); err != nil {
-		setFlash(w, r, "error", "Failed to parse upload: "+err.Error())
-		http.Redirect(w, r, core.URL(r.Context(), "/admin/plugins"), http.StatusFound)
-		return
-	}
-	if r.MultipartForm != nil {
-		defer func() { _ = r.MultipartForm.RemoveAll() }()
-	}
-	f, hdr, err := r.FormFile("plugin_zip")
+	raw, err := h.readUploadedZip(w, r, "plugin_zip")
 	if err != nil {
-		setFlash(w, r, "error", "Please select a plugin .zip archive.")
-		http.Redirect(w, r, core.URL(r.Context(), "/admin/plugins"), http.StatusFound)
-		return
-	}
-	defer f.Close()
-
-	if !strings.HasSuffix(strings.ToLower(hdr.Filename), ".zip") {
-		setFlash(w, r, "error", "Only .zip plugin archives are supported.")
+		setFlash(w, r, "error", err.Error())
 		http.Redirect(w, r, core.URL(r.Context(), "/admin/plugins"), http.StatusFound)
 		return
 	}
 
-	raw, err := io.ReadAll(io.LimitReader(f, maxUpload+1))
-	if err != nil || int64(len(raw)) > maxUpload {
-		setFlash(w, r, "error", "Plugin archive exceeds 20 MB limit.")
-		http.Redirect(w, r, core.URL(r.Context(), "/admin/plugins"), http.StatusFound)
-		return
-	}
-
-	man, err := h.Plugins.InstallZip(bytes.NewReader(raw), int64(len(raw)))
+	man, err := h.Plugins.InstallZipBytes(raw, currentUserID(r))
 	if err != nil {
 		setFlash(w, r, "error", "Plugin install failed: "+err.Error())
 	} else {

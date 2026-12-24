@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"database/sql"
 	"flag"
 	"fmt"
@@ -15,6 +16,9 @@ import (
 	"github.com/typedock/typedock/internal/content"
 	"github.com/typedock/typedock/internal/core"
 	"github.com/typedock/typedock/internal/db"
+	"github.com/typedock/typedock/internal/media"
+	"github.com/typedock/typedock/internal/pkgstore"
+	"github.com/typedock/typedock/internal/s3client"
 	"github.com/typedock/typedock/internal/theme"
 )
 
@@ -140,34 +144,94 @@ func RunDoctor(args []string, cfg *core.Config, database *db.DB, authSvc *auth.S
 
 	// 2. Migrations table & applied count
 	if database != nil {
-		var appliedCount int
-		err := database.QueryRow(`SELECT COUNT(*) FROM migrations`).Scan(&appliedCount)
-		if err != nil {
+		if st, err := database.MigrationStatus(); err != nil {
 			rep.add(CheckItem{
 				ID:      "db.migrations",
 				Status:  StatusWarn,
 				Message: fmt.Sprintf("Migrations table not initialized or unreadable: %v", err),
 				FixHint: "Run `./typedock -cli migrate` to initialize and apply pending migrations.",
 			})
-		} else if appliedCount == 0 {
+		} else if !st.TableExists || st.AppliedCount == 0 {
 			rep.add(CheckItem{
 				ID:      "db.migrations",
 				Status:  StatusWarn,
 				Message: "No migrations applied yet",
 				FixHint: "Run `./typedock -cli migrate`.",
 			})
+		} else if st.PendingCount > 0 {
+			rep.add(CheckItem{
+				ID:      "db.migrations",
+				Status:  StatusWarn,
+				Message: fmt.Sprintf("%d migrations recorded, %d pending", st.AppliedCount, st.PendingCount),
+				FixHint: "Run `./typedock -cli migrate` before starting new web revisions.",
+			})
 		} else {
 			rep.add(CheckItem{
 				ID:      "db.migrations",
 				Status:  StatusOK,
-				Message: fmt.Sprintf("%d migrations recorded", appliedCount),
+				Message: fmt.Sprintf("%d migrations recorded (up to date)", st.AppliedCount),
 			})
 		}
 	}
 
-	// 3. Writable runtime directories
-	checkWritableDir(rep, "storage.data_dir", cfg.DataDir)
-	checkWritableDir(rep, "storage.uploads_dir", cfg.UploadsDir())
+	// 3. Writable runtime directories (distinguish stateless ephemeral work_dir vs traditional persistent dirs)
+	var doctorPkgStore *pkgstore.Store
+	if cfg != nil && cfg.Stateless {
+		checkWritableDir(rep, "storage.work_dir", cfg.EffectiveWorkDir())
+		if valErr := cfg.ValidateStateless(core.StatelessValidateWeb); valErr != nil {
+			rep.add(CheckItem{
+				ID:      "stateless.config",
+				Status:  StatusError,
+				Message: valErr.Error(),
+				FixHint: "Set required stateless environment variables (DB_DRIVER, APP_KEY, SESSION_SECRET, TYPEDOCK_MEDIA_URI, S3_AUTH).",
+			})
+		} else {
+			rep.add(CheckItem{
+				ID:      "stateless.config",
+				Status:  StatusOK,
+				Message: "Stateless runtime configuration valid",
+			})
+			if client, drvName, err := s3client.NewFromCoreConfig(cfg); err != nil {
+				rep.add(CheckItem{
+					ID:      "storage.object_storage",
+					Status:  StatusError,
+					Message: fmt.Sprintf("Object storage configuration error: %v", err),
+				})
+			} else {
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				connErr := client.TestConnectionContext(ctx)
+				cancel()
+				if connErr != nil {
+					rep.add(CheckItem{
+						ID:      "storage.object_storage",
+						Status:  StatusError,
+						Message: fmt.Sprintf("Object storage (%s) check failed: %v", drvName, connErr),
+						FixHint: "Verify IAM role permissions, bucket name, and network connectivity.",
+					})
+				} else {
+					rep.add(CheckItem{
+						ID:      "storage.object_storage",
+						Status:  StatusOK,
+						Message: fmt.Sprintf("Object storage reachable (driver=%s, auth=%s)", drvName, client.Cfg.AuthMode),
+					})
+				}
+				if database != nil {
+					doctorPkgStore = pkgstore.NewStore(database, media.NewS3KeyedStorage(client, drvName), cfg.EffectiveWorkDir())
+				}
+			}
+		}
+		if strings.TrimSpace(os.Getenv("TYPEDOCK_ADMIN_PASSWORD")) != "" {
+			rep.add(CheckItem{
+				ID:      "security.init_password",
+				Status:  StatusWarn,
+				Message: "TYPEDOCK_ADMIN_PASSWORD is set in environment",
+				FixHint: "Supply TYPEDOCK_ADMIN_PASSWORD only to the one-shot `-cli seed` job and remove it from web service configuration.",
+			})
+		}
+	} else {
+		checkWritableDir(rep, "storage.data_dir", cfg.DataDir)
+		checkWritableDir(rep, "storage.uploads_dir", cfg.UploadsDir())
+	}
 
 	// 4. Secret strength checks
 	if len(strings.TrimSpace(cfg.AppKey)) < 32 || len(strings.TrimSpace(cfg.SessionSecret)) < 32 {
@@ -223,6 +287,10 @@ func RunDoctor(args []string, cfg *core.Config, database *db.DB, authSvc *auth.S
 		siteSvc := content.NewSiteService(database)
 		slotSvc := component.NewSlotService(database)
 		loader := theme.NewLoader(cfg.ThemesDir, siteSvc, slotSvc)
+		if doctorPkgStore != nil {
+			loader.PkgStore = doctorPkgStore
+			loader.MediaBaseURL = cfg.MediaBaseURL
+		}
 		activeSlug := siteSvc.Info().ActiveTheme
 		if m, err := loader.Load(activeSlug); err != nil {
 			rep.add(CheckItem{

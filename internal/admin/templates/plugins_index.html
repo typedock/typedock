@@ -3,6 +3,11 @@
 {% block page_title %}{{ t('plugins.page_title') }}{% endblock %}
 
 {% block content %}
+{% if stateless %}
+<div class="alert mb-4" style="background:#eff6ff;border:1px solid #bfdbfe;color:#1e3a8a;padding:12px 16px;border-radius:8px;font-size:13px">
+    {{ t('stateless.backup_operator_notice') }}{% if has_migrated_backup_schedule %} {{ t('stateless.backup_schedule_paused') }}{% endif %}
+</div>
+{% endif %}
 <div class="card mb-6">
     <div class="card-header">
         <div>
@@ -35,6 +40,9 @@
                         {% if item.LoadError %}
                         <div class="alert alert-error mt-2" style="padding:6px 10px;font-size:12px">{{ item.LoadError }}</div>
                         {% endif %}
+                        {% if item.StatelessDisabledReason %}
+                        <div class="text-xs text-slate-500 mt-1">{{ item.StatelessDisabledReason }}</div>
+                        {% endif %}
                     </td>
                     <td>
                         {% if item.Manifest.Provides or item.Manifest.ReaderScopes %}
@@ -59,7 +67,9 @@
                         {% if item.AdminEntry %}
                         <a href="{{ url(item.AdminEntry) }}" class="btn btn-ghost btn-sm">{{ t('plugins.btn.configure') }}</a>
                         {% endif %}
-                        {% if item.Enabled %}
+                        {% if stateless and item.Manifest.Slug == "backup" %}
+                        <span class="badge">{{ t('stateless.env_managed') }}</span>
+                        {% elif item.Enabled %}
                         <form method="post" action="{{ url('/admin/plugins/' + item.Manifest.Slug + '/disable') }}" style="display:inline">
                             <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
                             <button type="submit" class="btn btn-sm">{{ t('plugins.btn.disable') }}</button>
@@ -113,6 +123,9 @@
                         {% if item.LoadError %}
                         <div class="alert alert-error mt-2" style="padding:6px 10px;font-size:12px">{{ item.LoadError }}</div>
                         {% endif %}
+                        {% if item.StatelessDisabledReason %}
+                        <div class="text-xs text-slate-500 mt-1">{{ item.StatelessDisabledReason }}</div>
+                        {% endif %}
                     </td>
                     <td>
                         {% if item.Manifest.Provides or item.Manifest.ReaderScopes %}
@@ -134,6 +147,20 @@
                         {% endif %}
                     </td>
                     <td style="text-align:right;white-space:nowrap">
+                        {% if stateless %}
+                            {% if item.Manifest.HasPrevious %}
+                            <form method="post" action="{{ url('/admin/plugins/' + item.Manifest.Slug + '/rollback') }}" style="display:inline">
+                                <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
+                                <button type="submit" class="btn btn-ghost btn-sm">{{ t('packages.rollback_btn') }}</button>
+                            </form>
+                            {% endif %}
+                            {% if item.Manifest.IsOverride and item.Manifest.HasBundled %}
+                            <form method="post" action="{{ url('/admin/plugins/' + item.Manifest.Slug + '/restore-bundled') }}" style="display:inline">
+                                <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
+                                <button type="submit" class="btn btn-ghost btn-sm">{{ t('packages.restore_bundled_btn') }}</button>
+                            </form>
+                            {% endif %}
+                        {% endif %}
                         {% if item.AdminEntry %}
                         <a href="{{ url(item.AdminEntry) }}" class="btn btn-ghost btn-sm">{{ t('plugins.btn.configure') }}</a>
                         {% endif %}

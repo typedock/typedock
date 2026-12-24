@@ -194,6 +194,10 @@ func (h *Handler) Register(mux *http.ServeMux) {
 
 	// Themes, Theme Settings & Slots
 	mux.Handle("GET /admin/themes", requirePerm("themes:manage", h.handleThemesIndex))
+	mux.Handle("POST /admin/themes/upload", requirePerm("themes:manage", h.handleThemeUpload))
+	mux.Handle("POST /admin/themes/{slug}/replace", requirePerm("themes:manage", h.handleThemeReplace))
+	mux.Handle("POST /admin/themes/{slug}/rollback", requirePerm("themes:manage", h.handleThemeRollback))
+	mux.Handle("POST /admin/themes/{slug}/restore-bundled", requirePerm("themes:manage", h.handleThemeRestoreBundled))
 	mux.Handle("POST /admin/themes/{slug}/activate", requirePerm("themes:manage", h.handleThemeActivate))
 	mux.Handle("GET /admin/theme-settings", requirePerm("themes:manage", h.handleThemeSettingsGet))
 	mux.Handle("POST /admin/theme-settings", requirePerm("themes:manage", h.handleThemeSettingsPost))
@@ -1528,9 +1532,16 @@ func (h *Handler) handleUserDelete(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) handleThemesIndex(w http.ResponseWriter, r *http.Request) {
 	themes, _ := h.ThemeLoader.List()
+	stateless := h.isStateless()
+	canUpload := stateless
+	if !stateless && h.Config != nil {
+		canUpload = core.CheckDirWritable(h.Config.ThemesDir)
+	}
 	h.render(w, r, "themes_index.html", "themes", map[string]any{
 		"themes":       themes,
 		"active_theme": h.Site.Info().ActiveTheme,
+		"stateless":    stateless,
+		"can_upload":   canUpload,
 	})
 }
 
@@ -1539,6 +1550,9 @@ func (h *Handler) handleThemeActivate(w http.ResponseWriter, r *http.Request) {
 	if _, err := h.ThemeLoader.Activate(slug, false); err != nil {
 		setFlash(w, r, "error", err.Error())
 	} else {
+		if h.Site != nil && h.isStateless() {
+			h.Site.BumpSyncGen("packages")
+		}
 		if h.Embeds != nil {
 			h.Embeds.ClearCache()
 		}

@@ -33,6 +33,20 @@ type Config struct {
 	DBPassword        string   `json:"db_password,omitempty"`
 	DBURL             string   `json:"db_url,omitempty"`
 	DBAuthToken       string   `json:"db_auth_token,omitempty"`
+	DBSocket          string   `json:"db_socket,omitempty"`
+	DBTLS             string   `json:"db_tls,omitempty"`
+	DBMaxOpenConns    int      `json:"db_max_open_conns,omitempty"`
+	DBMaxIdleConns    int      `json:"db_max_idle_conns,omitempty"`
+	Stateless         bool     `json:"stateless,omitempty"`
+	MediaURI          string   `json:"media_uri,omitempty"`
+	MediaBaseURL      string   `json:"media_base_url,omitempty"`
+	S3Auth            string   `json:"s3_auth,omitempty"`
+	S3Endpoint        string   `json:"s3_endpoint,omitempty"`
+	S3Region          string   `json:"s3_region,omitempty"`
+	S3AccessKey       string   `json:"s3_access_key,omitempty"`
+	S3SecretKey       string   `json:"s3_secret_key,omitempty"`
+	S3PathStyle       bool     `json:"s3_path_style,omitempty"`
+	WorkDir           string   `json:"work_dir,omitempty"`
 	UpdateManifestURL string   `json:"update_manifest_url,omitempty"`
 	UpdatePublicKey   string   `json:"update_public_key,omitempty"`
 	UpdatePublicKeys  []string `json:"update_public_keys,omitempty"`
@@ -208,6 +222,52 @@ func LoadConfig(rootDir, dataDirOverride string) (*Config, error) {
 	if v := os.Getenv("DB_AUTH_TOKEN"); v != "" {
 		cfg.DBAuthToken = v
 	}
+	if v := strings.TrimSpace(os.Getenv("DB_SOCKET")); v != "" {
+		cfg.DBSocket = v
+	}
+	if v := strings.TrimSpace(os.Getenv("DB_TLS")); v != "" {
+		cfg.DBTLS = v
+	}
+	if v := strings.TrimSpace(os.Getenv("DB_MAX_OPEN_CONNS")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			cfg.DBMaxOpenConns = n
+		}
+	}
+	if v := strings.TrimSpace(os.Getenv("DB_MAX_IDLE_CONNS")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n >= 0 {
+			cfg.DBMaxIdleConns = n
+		}
+	}
+	if v := strings.TrimSpace(os.Getenv("TYPEDOCK_STATELESS")); v != "" {
+		cfg.Stateless = v == "1" || strings.EqualFold(v, "true") || strings.EqualFold(v, "yes")
+	}
+	if v := strings.TrimSpace(os.Getenv("TYPEDOCK_MEDIA_URI")); v != "" {
+		cfg.MediaURI = v
+	}
+	if v, ok := os.LookupEnv("TYPEDOCK_MEDIA_BASE_URL"); ok {
+		cfg.MediaBaseURL = strings.TrimSpace(v)
+	}
+	if v := strings.TrimSpace(os.Getenv("S3_AUTH")); v != "" {
+		cfg.S3Auth = strings.ToLower(v)
+	}
+	if v := strings.TrimSpace(os.Getenv("S3_ENDPOINT")); v != "" {
+		cfg.S3Endpoint = v
+	}
+	if v := strings.TrimSpace(os.Getenv("S3_REGION")); v != "" {
+		cfg.S3Region = v
+	}
+	if v := os.Getenv("S3_ACCESS_KEY"); v != "" {
+		cfg.S3AccessKey = v
+	}
+	if v := os.Getenv("S3_SECRET_KEY"); v != "" {
+		cfg.S3SecretKey = v
+	}
+	if v := strings.TrimSpace(os.Getenv("S3_PATH_STYLE")); v != "" {
+		cfg.S3PathStyle = v == "1" || strings.EqualFold(v, "true") || strings.EqualFold(v, "yes")
+	}
+	if v := strings.TrimSpace(os.Getenv("TYPEDOCK_WORK_DIR")); v != "" {
+		cfg.WorkDir = v
+	}
 	if v := os.Getenv("UPDATE_MANIFEST_URL"); v != "" {
 		cfg.UpdateManifestURL = v
 	}
@@ -266,13 +326,124 @@ func LoadConfig(rootDir, dataDirOverride string) (*Config, error) {
 		cfg.DBSQLitePath = filepath.Join(cfg.RootDir, cfg.DBSQLitePath)
 	}
 
-	if cfg.AppKey == "" || cfg.SessionSecret == "" {
-		loadOrPersistSecrets(cfg)
+	if cfg.Stateless {
+		if cfg.WorkDir == "" {
+			cfg.WorkDir = filepath.Join(os.TempDir(), "typedock")
+		} else if !filepath.IsAbs(cfg.WorkDir) {
+			cfg.WorkDir = filepath.Join(cfg.RootDir, cfg.WorkDir)
+		}
+		if cfg.MediaBaseURL != "" {
+			norm, err := NormalizeMediaBaseURL(cfg.MediaBaseURL, cfg.AppEnv)
+			if err != nil {
+				return nil, err
+			}
+			cfg.MediaBaseURL = norm
+		}
+	} else {
+		if cfg.AppKey == "" || cfg.SessionSecret == "" {
+			loadOrPersistSecrets(cfg)
+		}
 	}
 
 	ConfigureTrustedProxies(cfg.TrustedProxies)
 
 	return cfg, nil
+}
+
+// EffectiveWorkDir returns the ephemeral working directory for caches, temporary uploads,
+// and extracted runtime bundles in stateless mode, or DataDir in traditional mode.
+func (c *Config) EffectiveWorkDir() string {
+	if c != nil && c.Stateless {
+		if strings.TrimSpace(c.WorkDir) != "" {
+			return c.WorkDir
+		}
+		return filepath.Join(os.TempDir(), "typedock")
+	}
+	if c == nil {
+		return ""
+	}
+	return c.DataDir
+}
+
+// EnsureWorkDirs creates ephemeral working directories needed in stateless mode without
+// touching the application root or public/uploads (supporting read-only root filesystems).
+func (c *Config) EnsureWorkDirs() error {
+	base := c.EffectiveWorkDir()
+	dirs := []string{
+		base,
+		filepath.Join(base, "cache"),
+		filepath.Join(base, "tmp"),
+		filepath.Join(base, "themes"),
+		filepath.Join(base, "plugins"),
+		filepath.Join(base, "embeds"),
+	}
+	for _, d := range dirs {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// ValidateStateless verifies required settings before performing side effects in stateless mode.
+// Error messages never include secret values.
+func (c *Config) ValidateStateless(mode StatelessValidationMode) error {
+	if c == nil || !c.Stateless {
+		return nil
+	}
+	driver := strings.ToLower(strings.TrimSpace(c.DBDriver))
+	if driver == "" || driver == "sqlite" || driver == "sqlite3" {
+		return fmt.Errorf("stateless mode requires an external database driver (mysql, postgres, or libsql); sqlite is not supported")
+	}
+	if strings.TrimSpace(c.DBURL) != "" && strings.TrimSpace(c.DBSocket) != "" {
+		return fmt.Errorf("DB_URL and DB_SOCKET cannot be used together")
+	}
+	if strings.TrimSpace(c.DBURL) == "" && strings.TrimSpace(c.DBSocket) == "" && strings.TrimSpace(c.DBHost) == "" {
+		return fmt.Errorf("database connection settings (DB_URL, DB_SOCKET, or DB_HOST) are required in stateless mode")
+	}
+	if mode == StatelessValidateInitCLI {
+		return nil
+	}
+	if strings.TrimSpace(c.AppKey) == "" {
+		return fmt.Errorf("APP_KEY is required in stateless mode")
+	}
+	if strings.TrimSpace(c.SessionSecret) == "" {
+		return fmt.Errorf("SESSION_SECRET is required in stateless mode")
+	}
+	scheme, _, _, err := ParseMediaURI(c.MediaURI)
+	if err != nil {
+		return err
+	}
+	authMode := strings.ToLower(strings.TrimSpace(c.S3Auth))
+	if authMode == "" {
+		if scheme == "gs" {
+			authMode = "gcp-metadata"
+		} else {
+			authMode = "sigv4"
+		}
+	}
+	switch authMode {
+	case "sigv4":
+		if strings.TrimSpace(c.S3AccessKey) == "" || strings.TrimSpace(c.S3SecretKey) == "" {
+			return fmt.Errorf("S3_ACCESS_KEY and S3_SECRET_KEY are required when S3_AUTH=sigv4")
+		}
+	case "gcp-metadata":
+		if scheme != "gs" {
+			return fmt.Errorf("S3_AUTH=gcp-metadata requires a gs:// TYPEDOCK_MEDIA_URI")
+		}
+	case "aws-ecs":
+		if scheme != "s3" {
+			return fmt.Errorf("S3_AUTH=aws-ecs requires an s3:// TYPEDOCK_MEDIA_URI")
+		}
+	default:
+		return fmt.Errorf("unsupported S3_AUTH %q (supported: sigv4, gcp-metadata, aws-ecs)", c.S3Auth)
+	}
+	if c.MediaBaseURL != "" {
+		if _, err := NormalizeMediaBaseURL(c.MediaBaseURL, c.AppEnv); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func jsonHasNonEmptyString(raw []byte, key string) bool {

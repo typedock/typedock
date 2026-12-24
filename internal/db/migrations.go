@@ -28,6 +28,103 @@ type MigrationResult struct {
 	Applied []string
 }
 
+// MigrationStatusEntry reports whether a single known migration is applied.
+type MigrationStatusEntry struct {
+	Version string `json:"version"`
+	Name    string `json:"name"`
+	Applied bool   `json:"applied"`
+}
+
+// MigrationStatusReport summarizes schema migration state without modifying the database.
+type MigrationStatusReport struct {
+	Driver       string                 `json:"driver"`
+	TableExists  bool                   `json:"table_exists"`
+	AppliedCount int                    `json:"applied_count"`
+	PendingCount int                    `json:"pending_count"`
+	UpToDate     bool                   `json:"up_to_date"`
+	Pending      []string               `json:"pending,omitempty"`
+	Migrations   []MigrationStatusEntry `json:"migrations"`
+}
+
+// MigrationStatus inspects the database migration state without mutating schema.
+func (d *DB) MigrationStatus() (*MigrationStatusReport, error) {
+	all := allMigrations()
+	rep := &MigrationStatusReport{
+		Driver:     d.Driver,
+		Migrations: make([]MigrationStatusEntry, 0, len(all)),
+	}
+	exists, err := legacyTableExists(d, "migrations")
+	if err != nil {
+		return nil, fmt.Errorf("check migrations table: %w", err)
+	}
+	rep.TableExists = exists
+	applied := make(map[string]bool)
+	if exists {
+		rows, err := d.Query(`SELECT version FROM migrations`)
+		if err != nil {
+			return nil, fmt.Errorf("query applied migrations: %w", err)
+		}
+		for rows.Next() {
+			var v string
+			if scanErr := rows.Scan(&v); scanErr != nil {
+				return nil, errors.Join(scanErr, rows.Close())
+			}
+			applied[v] = true
+		}
+		if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+			return nil, fmt.Errorf("read applied migrations: %w", err)
+		}
+	}
+	for _, m := range all {
+		isApplied := applied[m.Version]
+		rep.Migrations = append(rep.Migrations, MigrationStatusEntry{
+			Version: m.Version,
+			Name:    m.Name,
+			Applied: isApplied,
+		})
+		if isApplied {
+			rep.AppliedCount++
+		} else {
+			rep.PendingCount++
+			rep.Pending = append(rep.Pending, m.Version+"_"+m.Name)
+		}
+	}
+	rep.UpToDate = rep.TableExists && rep.PendingCount == 0
+	return rep, nil
+}
+
+// MigrateWithLock acquires a database-level advisory lock when supported (MySQL/PostgreSQL)
+// before running Migrate to prevent concurrent migration jobs from colliding.
+func (d *DB) MigrateWithLock() (*MigrationResult, error) {
+	switch d.Driver {
+	case "mysql":
+		var got sql.NullInt64
+		if err := d.QueryRow(`SELECT GET_LOCK('typedock_migrate', 30)`).Scan(&got); err != nil {
+			return nil, fmt.Errorf("acquire mysql migration lock: %w", err)
+		}
+		if !got.Valid || got.Int64 != 1 {
+			return nil, fmt.Errorf("another migration process holds the database migration lock")
+		}
+		defer func() {
+			var released sql.NullInt64
+			if err := d.QueryRow(`SELECT RELEASE_LOCK('typedock_migrate')`).Scan(&released); err != nil {
+				slog.Warn("release mysql migration lock failed", "err", err)
+			}
+		}()
+	case "postgres":
+		const pgMigrateLockKey int64 = 0x74697065646f636b // "typedock"
+		if _, err := d.Exec(`SELECT pg_advisory_lock(?)`, pgMigrateLockKey); err != nil {
+			return nil, fmt.Errorf("acquire postgres migration lock: %w", err)
+		}
+		defer func() {
+			if _, err := d.Exec(`SELECT pg_advisory_unlock(?)`, pgMigrateLockKey); err != nil {
+				slog.Warn("release postgres migration lock failed", "err", err)
+			}
+		}()
+	}
+	return d.Migrate()
+}
+
 // Migrate runs all unapplied TypeDock-compatible migrations in version order.
 func (d *DB) Migrate() (*MigrationResult, error) {
 	if _, err := d.Exec(TranslateDDL(d.Driver, `
@@ -702,7 +799,63 @@ func allMigrations() []Migration {
 				return ensureNamedIndex(d, "password_resets", "ix_password_resets_token_hash", `CREATE INDEX ix_password_resets_token_hash ON password_resets (token_hash)`)
 			},
 		},
+		{
+			Version: "20240001000038",
+			Name:    "AddStatelessPackagesAndMediaStorage",
+			SQL: []string{
+				`CREATE TABLE IF NOT EXISTS package_releases (
+					id VARCHAR(36) PRIMARY KEY,
+					kind VARCHAR(20) NOT NULL,
+					slug VARCHAR(120) NOT NULL,
+					version VARCHAR(64) NOT NULL DEFAULT '',
+					content_hash VARCHAR(64) NOT NULL,
+					source_sha256 VARCHAR(64) NOT NULL,
+					runtime_format_version INTEGER NOT NULL DEFAULT 1,
+					runtime_manifest_json MEDIUMTEXT NOT NULL,
+					runtime_zip BLOB NOT NULL,
+					source_key VARCHAR(1024) NOT NULL DEFAULT '',
+					assets_prefix VARCHAR(1024) NOT NULL DEFAULT '',
+					status VARCHAR(32) NOT NULL DEFAULT 'inactive',
+					created_by VARCHAR(36) NULL,
+					created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+					updated_at DATETIME NOT NULL
+				)`,
+			},
+			Fn: migrateStatelessPackagesAndMediaStorage,
+		},
 	}
+}
+
+func migrateStatelessPackagesAndMediaStorage(d *DB) error {
+	if err := ensureColumn(d, "media", "storage_driver", `ALTER TABLE media ADD COLUMN storage_driver VARCHAR(32) NOT NULL DEFAULT 'local'`); err != nil {
+		return err
+	}
+	if err := ensureColumn(d, "media", "storage_key", `ALTER TABLE media ADD COLUMN storage_key VARCHAR(1024) NOT NULL DEFAULT ''`); err != nil {
+		return err
+	}
+	if err := ensureNamedIndex(d, "package_releases", "ix_package_releases_kind_slug_status", `CREATE INDEX ix_package_releases_kind_slug_status ON package_releases (kind, slug, status)`); err != nil {
+		return err
+	}
+	return ensureNamedIndex(d, "package_releases", "ux_package_releases_kind_slug_hash", `CREATE UNIQUE INDEX ux_package_releases_kind_slug_hash ON package_releases (kind, slug, content_hash)`)
+}
+
+func ensureColumn(d *DB, table, col, alterSQL string) error {
+	rows, err := d.Query("SELECT * FROM " + table + " WHERE 1 = 0")
+	if err != nil {
+		return err
+	}
+	columns, colsErr := rows.Columns()
+	closeErr := rows.Close()
+	if err := errors.Join(colsErr, closeErr); err != nil {
+		return err
+	}
+	for _, c := range columns {
+		if strings.EqualFold(c, col) {
+			return nil
+		}
+	}
+	_, err = d.Exec(alterSQL)
+	return err
 }
 
 func migrateUserAdminLocale(d *DB) error {

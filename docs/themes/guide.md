@@ -119,6 +119,13 @@ Other built-in Pongo2 filters: `short_date` (`YYYY-MM-DD`) and `slug_path` (segm
 
 Themes can also call `GET /api/public/search` (same-origin by default, `X-Robots-Tag: noindex, nofollow`) for live search UI or Bento-style layouts.
 
-## Installing a Theme
+## Installing & Updating a Theme
 
-Place your theme folder directly inside `themes/<slug>/` (or mount it at `/app/themes/<slug>` in Docker), then activate it under **Admin → Appearance → Themes**.
+You can install or update themes in two ways:
+
+1. **Direct placement (Traditional / FastCGI / Docker volumes)**: Place your theme folder under `themes/<slug>/` (or mount it at `/app/themes/<slug>` in Docker), then activate it under **Admin → Appearance → Themes**.
+2. **ZIP upload from the Admin UI (FastCGI & Stateless)**: Under **Admin → Appearance → Themes**, upload a `.zip` archive containing `theme.json` at the root or inside a single top-level directory (`themes:manage` permission required).
+   - Use **Replace with ZIP** on an existing theme to validate template syntax and update it atomically while preserving `theme.settings.<slug>`.
+   - In **Stateless mode (`TYPEDOCK_STATELESS=true`)**, TypeDock stores the unmodified `source.zip` and public `assets/` in object storage (GCS/S3) and extracts only the lightweight `runtime.zip` (templates, manifests, locales) to container `/tmp` for fast cold starts, with one-click **Revert to Previous** and **Restore Bundled** controls.
+   - Always reference theme CSS, JS, images, and fonts through the `{{ asset('css/style.css') }}` helper so URLs automatically resolve to immutable hashed asset URLs (and `TYPEDOCK_MEDIA_BASE_URL` when a CDN is configured).
+   - **Upload size limit**: Browser ZIP uploads are capped at 32 MiB (matching Cloud Run's HTTP/1 request body limit). If a theme requires large videos or very heavy image libraries, host those files externally on your CDN and reference them directly.

@@ -704,5 +704,22 @@
   "update.banner_dismiss": "Dismiss update notice",
   "update.last_checked": "Last checked",
   "update.delay_notice": "Released less than 48 hours ago. Automatic update recommendations begin after {{recommended_at}}, or you can install it manually now.",
-  "update.recommended_badge": "Update recommended"
+  "update.recommended_badge": "Update recommended",
+  "themes.upload_title": "Add Theme from ZIP",
+  "themes.upload_desc": "Upload a theme .zip containing theme.json (at archive root or inside a single top-level directory). Max 32 MB.",
+  "themes.upload_btn": "Install Theme ZIP",
+  "embeds.upload_title": "Add Embed Template from ZIP",
+  "embeds.upload_desc": "Upload an embed template .zip containing embed.json and template.html (style.css optional).",
+  "embeds.upload_btn": "Install Embed Template ZIP",
+  "packages.badge_bundled": "Bundled",
+  "packages.badge_custom": "Custom",
+  "packages.replace_or_restore": "Replace ZIP / Restore",
+  "packages.replace_btn": "Replace with ZIP",
+  "packages.rollback_btn": "Revert to Previous",
+  "packages.restore_bundled_btn": "Restore Bundled",
+  "packages.slug_optional_placeholder": "Slug (optional if ZIP has folder)",
+  "packages.dir_not_writable": "Directory is not writable by the web server; upload via ZIP is unavailable.",
+  "stateless.env_managed": "Managed by Environment",
+  "stateless.backup_operator_notice": "Backups and disaster recovery for this environment are managed by your infrastructure administrator.",
+  "stateless.backup_schedule_paused": "Previously configured automatic backups are paused in stateless mode."
 }
