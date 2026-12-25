@@ -26,8 +26,12 @@
                 <input id="name" name="name" type="text" required placeholder="e.g. Static Site Builder" class="form-input" style="width:240px">
             </div>
             <div>
-                <label class="form-label" for="permissions">Permissions (optional, comma-separated or *)</label>
-                <input id="permissions" name="permissions" type="text" placeholder="* (all role permissions)" class="form-input" style="width:280px">
+                <label class="form-label" for="permissions">Permission Scopes (required, comma-separated)</label>
+                <input id="permissions" name="permissions" type="text" required placeholder="e.g. posts:read,posts:create,posts:edit_own" class="form-input" style="width:320px">
+            </div>
+            <div>
+                <label class="form-label" for="expires_at">Expiry (optional)</label>
+                <input id="expires_at" name="expires_at" type="text" placeholder="e.g. 90d or 2027-12-31" class="form-input" style="width:180px">
             </div>
             <button type="submit" class="btn btn-primary">Generate Key</button>
         </form>
@@ -53,7 +57,12 @@
             <tbody>
                 {% for k in api_keys %}
                 <tr>
-                    <td class="font-medium">{{ k.Name }}</td>
+                    <td class="font-medium">
+                        {{ k.Name }}
+                        {% if not k.Permissions %}
+                        <span class="badge" style="background:#fef3c7;color:#92400e;margin-left:.35rem" title="Legacy key with unrestricted role permissions; consider replacing with a scoped key.">Unrestricted (legacy)</span>
+                        {% endif %}
+                    </td>
                     <td><code>{{ k.KeyPrefix }}...</code></td>
                     <td class="text-sm text-slate-500">{{ k.LastUsedAt|default:"Never" }}</td>
                     <td class="text-sm text-slate-500">{{ k.CreatedAt }}</td>

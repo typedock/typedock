@@ -52,7 +52,7 @@ func TestRESTAPIv1CategoryAndTagPatch(t *testing.T) {
 		t.Fatalf("PATCH category: %d %s", rec.Code, rec.Body.String())
 	}
 	var updatedCat struct {
-		Data content.Category `json:"data"`
+		Data CategoryDTO `json:"data"`
 	}
 	if err := json.Unmarshal(rec.Body.Bytes(), &updatedCat); err != nil {
 		t.Fatalf("decode updated category: %v", err)

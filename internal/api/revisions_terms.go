@@ -116,7 +116,7 @@ func (h *Handler) handleCategoryPatch(w http.ResponseWriter, r *http.Request, u 
 		return
 	}
 	h.recordAudit(u, k, "category", id, "update", map[string]any{"name": name, "slug": slug})
-	writeJSON(w, http.StatusOK, map[string]any{"data": updated})
+	writeJSON(w, http.StatusOK, map[string]any{"data": toCategoryDTO(updated)})
 }
 
 func (h *Handler) handleTagPatch(w http.ResponseWriter, r *http.Request, u *auth.User, k *auth.APIKey) {
@@ -164,7 +164,7 @@ func (h *Handler) handleTagPatch(w http.ResponseWriter, r *http.Request, u *auth
 		return
 	}
 	h.recordAudit(u, k, "tag", id, "update", map[string]any{"name": name, "slug": slug})
-	writeJSON(w, http.StatusOK, map[string]any{"data": updated})
+	writeJSON(w, http.StatusOK, map[string]any{"data": toTagDTO(updated)})
 }
 
 func (h *Handler) handleContentRevisionsList(w http.ResponseWriter, r *http.Request, u *auth.User, k *auth.APIKey, postType string) {
@@ -205,7 +205,10 @@ func (h *Handler) handleContentRevisionsList(w http.ResponseWriter, r *http.Requ
 		}
 		filtered = append(filtered, rev)
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"data": filtered})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"data": toRevisionDTOs(filtered),
+		"meta": map[string]any{"total": len(filtered), "page": 1, "limit": len(filtered)},
+	})
 }
 
 func (h *Handler) handleContentRevisionRestore(w http.ResponseWriter, r *http.Request, u *auth.User, k *auth.APIKey, postType string) {
@@ -259,7 +262,7 @@ func (h *Handler) handleContentRevisionRestore(w http.ResponseWriter, r *http.Re
 		w.Header().Set("ETag", formatPostETag(restored.Version))
 		h.recordAudit(u, k, postType, id, "restore_revision", map[string]any{"revision_id": revID, "version": restored.Version})
 	}
-	result := map[string]any{"data": restored, "restored_revision_id": revID}
+	result := map[string]any{"data": toPostDTO(restored), "restored_revision_id": revID}
 	if partial != nil {
 		result["saved_id"] = partial.PostID
 		result["warnings"] = []string{core.PublicError(h.Config, "revision restored with a partial save or reload warning", partial)}

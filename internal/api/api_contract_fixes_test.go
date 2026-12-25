@@ -306,3 +306,63 @@ func TestRevisionRestoreRejectsStaleExpectedVersion(t *testing.T) {
 		t.Fatalf("published post was clobbered by stale revision restore: %+v", stillLive)
 	}
 }
+
+func TestRESTv1ResponsesUseSnakeCaseAndOmitInternalFields(t *testing.T) {
+	_, router, _, _, token := setupAPITestWithHandler(t)
+
+	rec := apiReq(t, router, http.MethodPost, "/api/v1/posts", token, map[string]any{
+		"title":  "Snake Case Check",
+		"status": "published",
+	})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create post status = %d, body=%s", rec.Code, rec.Body.String())
+	}
+	var postEnv struct {
+		Data map[string]any `json:"data"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &postEnv); err != nil {
+		t.Fatalf("decode post envelope: %v", err)
+	}
+	for _, wantKey := range []string{"id", "slug", "title", "post_type", "status", "author_id", "locale", "translation_group_id", "created_at", "updated_at", "has_reader_gate", "version"} {
+		if _, ok := postEnv.Data[wantKey]; !ok {
+			t.Errorf("post response missing snake_case key %q; keys=%v", wantKey, postEnv.Data)
+		}
+	}
+	for _, forbiddenKey := range []string{"ID", "TranslationGroupID", "AuthorID", "PostType", "public_text", "PublicText"} {
+		if _, ok := postEnv.Data[forbiddenKey]; ok {
+			t.Errorf("post response leaked internal or PascalCase key %q", forbiddenKey)
+		}
+	}
+
+	// Categories list must include unified meta and snake_case keys.
+	catCreate := apiReq(t, router, http.MethodPost, "/api/v1/categories", token, map[string]any{
+		"name": "News",
+	})
+	if catCreate.Code != http.StatusCreated {
+		t.Fatalf("create category status = %d, body=%s", catCreate.Code, catCreate.Body.String())
+	}
+	catList := apiReq(t, router, http.MethodGet, "/api/v1/categories", token, nil)
+	if catList.Code != http.StatusOK {
+		t.Fatalf("list categories status = %d", catList.Code)
+	}
+	var catListEnv struct {
+		Data []map[string]any `json:"data"`
+		Meta map[string]any   `json:"meta"`
+	}
+	if err := json.Unmarshal(catList.Body.Bytes(), &catListEnv); err != nil {
+		t.Fatalf("decode category list: %v", err)
+	}
+	if catListEnv.Meta == nil || catListEnv.Meta["total"] == nil {
+		t.Fatalf("category list missing meta envelope: %s", catList.Body.String())
+	}
+	if len(catListEnv.Data) == 0 || catListEnv.Data[0]["id"] == nil || catListEnv.Data[0]["created_at"] == nil {
+		t.Fatalf("category item missing snake_case keys: %+v", catListEnv.Data)
+	}
+	if _, leaked := catListEnv.Data[0]["ID"]; leaked {
+		t.Fatalf("category item leaked PascalCase key ID")
+	}
+
+	if len(KnownErrorCodes()) < 15 {
+		t.Fatalf("expected canonical error code catalog, got %d codes", len(KnownErrorCodes()))
+	}
+}

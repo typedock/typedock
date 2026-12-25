@@ -414,8 +414,8 @@ func TestRESTAPIv1MigrationTaxonomiesUpsertBodyHTMLMediaImportAndManifest(t *tes
 		t.Fatalf("create child page failed: %d %s", rec.Code, rec.Body.String())
 	}
 	var childResp struct {
-		Data     content.Post `json:"data"`
-		Upserted bool         `json:"upserted"`
+		Data     PostDTO `json:"data"`
+		Upserted bool    `json:"upserted"`
 	}
 	_ = json.Unmarshal(rec.Body.Bytes(), &childResp)
 	if childResp.Data.Slug != "docs/upload" || childResp.Data.ParentID != parentResp.Data.ID || childResp.Data.SortOrder != 10 {
@@ -436,8 +436,8 @@ func TestRESTAPIv1MigrationTaxonomiesUpsertBodyHTMLMediaImportAndManifest(t *tes
 		t.Fatalf("upsert page failed: %d %s", rec.Code, rec.Body.String())
 	}
 	var upsertedResp struct {
-		Data     content.Post `json:"data"`
-		Upserted bool         `json:"upserted"`
+		Data     PostDTO `json:"data"`
+		Upserted bool    `json:"upserted"`
 	}
 	_ = json.Unmarshal(rec.Body.Bytes(), &upsertedResp)
 	if !upsertedResp.Upserted || upsertedResp.Data.ID != childResp.Data.ID || upsertedResp.Data.Title != "資料アップロード v2" || upsertedResp.Data.SortOrder != 20 || upsertedResp.Data.ParentID != parentResp.Data.ID {
@@ -595,9 +595,11 @@ func TestRESTV1TranslationLocaleAndConflict(t *testing.T) {
 		}
 		return res
 	}
-	readPost := func(res *httptest.ResponseRecorder) content.Post {
+	readPost := func(res *httptest.ResponseRecorder) PostDTO {
 		t.Helper()
-		var decoded struct{ Data content.Post }
+		var decoded struct {
+			Data PostDTO `json:"data"`
+		}
 		if err := json.Unmarshal(res.Body.Bytes(), &decoded); err != nil {
 			t.Fatal(err)
 		}
