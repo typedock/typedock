@@ -421,8 +421,8 @@ func ensureSafeNonForcedRestore(ctx context.Context, database *db.DB, want map[C
 				return err
 			}
 		}
-		// Migration seeds the single default "site.language" = "en" option; any other setting counts as existing data.
-		if err := checkCount("site_options", `SELECT COUNT(*) FROM site_options WHERE key_name NOT LIKE 'mail.%' AND NOT (key_name = 'site.language' AND (value = '"en"' OR value = 'en'))`); err != nil {
+		// Migration seeds the default "site.language" = "en" and "db.min_compatible_version" options; any other setting counts as existing data.
+		if err := checkCount("site_options", `SELECT COUNT(*) FROM site_options WHERE key_name NOT LIKE 'mail.%' AND key_name <> 'db.min_compatible_version' AND NOT (key_name = 'site.language' AND (value = '"en"' OR value = 'en'))`); err != nil {
 			return err
 		}
 	}
