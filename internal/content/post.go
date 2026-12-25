@@ -1060,6 +1060,15 @@ func (s *PostService) ListRevisions(postID string, limit int) ([]*PostRevision, 
 	return out, rows.Err()
 }
 
+// CountRevisions returns the total number of saved revisions for postID.
+func (s *PostService) CountRevisions(postID string) (int, error) {
+	var total int
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM post_revisions WHERE post_id = ?`, postID).Scan(&total); err != nil {
+		return 0, err
+	}
+	return total, nil
+}
+
 // GetRevision returns a single revision belonging to postID, or nil if not found.
 func (s *PostService) GetRevision(postID, revID string) (*PostRevision, error) {
 	var r PostRevision

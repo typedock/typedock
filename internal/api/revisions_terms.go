@@ -190,29 +190,51 @@ func (h *Handler) handleContentRevisionsList(w http.ResponseWriter, r *http.Requ
 	if limit > 100 {
 		limit = 100
 	}
-	revs, err := h.Posts.ListRevisions(id, limit+1)
-	if err != nil {
-		h.writeInternalError(w, http.StatusInternalServerError, "failed to list revisions", err)
-		return
-	}
-	hasMore := false
-	if len(revs) > limit {
-		hasMore = true
-		revs = revs[:limit]
-	}
 	// Defense-in-depth: never leak historical revisions containing a reader_gate block
 	// to callers who lack edit authority over the content.
 	canInspectGated := (existing.AuthorID != "" && u != nil && existing.AuthorID == u.ID) || canEditWithKey(u, k, postType, existing.AuthorID)
-	filtered := make([]*content.PostRevision, 0, len(revs))
-	for _, rev := range revs {
-		if !canInspectGated && content.HasReaderGate(rev.Body) {
-			continue
+	var filtered []*content.PostRevision
+	var total int
+	var hasMore bool
+	if canInspectGated {
+		var cErr error
+		total, cErr = h.Posts.CountRevisions(id)
+		if cErr != nil {
+			h.writeInternalError(w, http.StatusInternalServerError, "failed to count revisions", cErr)
+			return
 		}
-		filtered = append(filtered, rev)
+		revs, err := h.Posts.ListRevisions(id, limit+1)
+		if err != nil {
+			h.writeInternalError(w, http.StatusInternalServerError, "failed to list revisions", err)
+			return
+		}
+		if len(revs) > limit {
+			hasMore = true
+			revs = revs[:limit]
+		}
+		filtered = revs
+	} else {
+		allRevs, err := h.Posts.ListRevisions(id, 500)
+		if err != nil {
+			h.writeInternalError(w, http.StatusInternalServerError, "failed to list revisions", err)
+			return
+		}
+		filtered = make([]*content.PostRevision, 0, len(allRevs))
+		for _, rev := range allRevs {
+			if content.HasReaderGate(rev.Body) {
+				continue
+			}
+			filtered = append(filtered, rev)
+		}
+		total = len(filtered)
+		if len(filtered) > limit {
+			hasMore = true
+			filtered = filtered[:limit]
+		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"data": toRevisionDTOs(filtered),
-		"meta": map[string]any{"total": len(filtered), "page": 1, "limit": limit, "has_more": hasMore},
+		"meta": map[string]any{"total": total, "page": 1, "limit": limit, "has_more": hasMore},
 	})
 }
 
