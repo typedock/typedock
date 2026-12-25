@@ -51,6 +51,7 @@ type CreateResult struct {
 	Path      string
 	SizeBytes int64
 	Manifest  *Manifest
+	Warnings  []string
 }
 
 type tableHeader struct {
@@ -145,9 +146,13 @@ func Create(ctx context.Context, cfg *core.Config, database *db.DB, opts CreateO
 
 	// For file-backed SQLite, take a consistent snapshot via VACUUM INTO so we never hold
 	// read locks against the live database while streaming JSONL.
-	readDB, cleanupSnap, err := openConsistentReadDB(cfg, database)
+	readDB, cleanupSnap, snapWarn, err := openConsistentReadDB(cfg, database)
 	if err != nil {
 		return nil, err
+	}
+	var warnings []string
+	if snapWarn != "" {
+		warnings = append(warnings, snapWarn)
 	}
 	defer func() {
 		err = errors.Join(err, cleanupSnap())
@@ -328,6 +333,7 @@ func Create(ctx context.Context, cfg *core.Config, database *db.DB, opts CreateO
 		Path:      outPath,
 		SizeBytes: fi.Size(),
 		Manifest:  manifest,
+		Warnings:  warnings,
 	}, nil
 }
 
@@ -335,39 +341,44 @@ func closeArchiveOnErr(zw *zip.Writer, zf *os.File, cause error) error {
 	return errors.Join(cause, zw.Close(), zf.Close())
 }
 
-func openConsistentReadDB(cfg *core.Config, liveDB *db.DB) (*db.DB, func() error, error) {
+func openConsistentReadDB(cfg *core.Config, liveDB *db.DB) (*db.DB, func() error, string, error) {
 	noop := func() error { return nil }
 	if liveDB.Driver != "sqlite" {
-		return liveDB, noop, nil
+		return liveDB, noop, "", nil
 	}
 	sqlitePath := strings.TrimSpace(cfg.DBSQLitePath)
 	if sqlitePath == "" || sqlitePath == ":memory:" || strings.HasPrefix(sqlitePath, "file:") {
-		return liveDB, noop, nil
+		return liveDB, noop, "", nil
 	}
 
 	snapDir := cfg.BackupsDir()
 	if err := os.MkdirAll(snapDir, 0o700); err != nil {
-		return liveDB, noop, nil
+		return liveDB, noop, fmt.Sprintf("consistent SQLite snapshot skipped (create dir failed: %v); backed up live DB directly", err), nil
 	}
 	snapTok, err := randomHex(8)
 	if err != nil {
-		return liveDB, noop, nil
+		return liveDB, noop, fmt.Sprintf("consistent SQLite snapshot skipped (%v); backed up live DB directly", err), nil
 	}
 	snapPath := filepath.Join(snapDir, ".snap-"+snapTok+".db")
 	escapedSnap := strings.ReplaceAll(snapPath, "'", "''")
 	if _, err := liveDB.Exec(fmt.Sprintf("VACUUM INTO '%s'", escapedSnap)); err != nil {
-		return liveDB, noop, nil
+		return liveDB, noop, fmt.Sprintf("consistent SQLite snapshot failed (%v); backed up live DB directly", err), nil
+	}
+	if chmodErr := os.Chmod(snapPath, 0o600); chmodErr != nil {
+		if rmErr := os.Remove(snapPath); rmErr != nil && !os.IsNotExist(rmErr) {
+			return liveDB, noop, fmt.Sprintf("consistent SQLite snapshot chmod failed (%v; cleanup: %v); backed up live DB directly", chmodErr, rmErr), nil
+		}
+		return liveDB, noop, fmt.Sprintf("consistent SQLite snapshot chmod failed (%v); backed up live DB directly", chmodErr), nil
 	}
 	snapCfg := *cfg
 	snapCfg.DBDriver = "sqlite"
 	snapCfg.DBSQLitePath = snapPath
 	snapDB, err := db.Open(&snapCfg)
 	if err != nil {
-		rmErr := os.Remove(snapPath)
-		if rmErr != nil && !os.IsNotExist(rmErr) {
-			return liveDB, noop, nil
+		if rmErr := os.Remove(snapPath); rmErr != nil && !os.IsNotExist(rmErr) {
+			return liveDB, noop, fmt.Sprintf("consistent SQLite snapshot could not be opened (%v; cleanup: %v); backed up live DB directly", err, rmErr), nil
 		}
-		return liveDB, noop, nil
+		return liveDB, noop, fmt.Sprintf("consistent SQLite snapshot could not be opened (%v); backed up live DB directly", err), nil
 	}
 	cleanup := func() error {
 		closeErr := snapDB.Close()
@@ -377,7 +388,7 @@ func openConsistentReadDB(cfg *core.Config, liveDB *db.DB) (*db.DB, func() error
 		}
 		return errors.Join(closeErr, rmErr)
 	}
-	return snapDB, cleanup, nil
+	return snapDB, cleanup, "", nil
 }
 
 func queryLatestSchemaVersion(ctx context.Context, database *db.DB) string {

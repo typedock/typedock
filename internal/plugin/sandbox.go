@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -1435,9 +1436,11 @@ func (rt *JSRuntime) wrapPayloadCallable(fn goja.Callable) contextPayloadHandler
 			if callErr != nil {
 				return callErr
 			}
-			if val != nil && !goja.IsUndefined(val) && !goja.IsNull(val) {
-				result = val.Export()
+			exported, expErr := exportSafeJSValue(val)
+			if expErr != nil {
+				return expErr
 			}
+			result = exported
 			return nil
 		})
 		return result, err
@@ -1472,11 +1475,15 @@ func (rt *JSRuntime) wrapHTTPCallable(fn goja.Callable, isAdmin bool) RouteHandl
 		reqMap["t"] = func(key string, vars ...map[string]any) string {
 			return translate.Text(key, translationVars(vars))
 		}
-		var outVal goja.Value
+		var exported any
 		err := rt.withBudgetsContext(callCtx, rt.timeout, rt.maxWall, func() error {
-			var callErr error
-			outVal, callErr = fn(goja.Undefined(), rt.vm.ToValue(reqMap))
-			return callErr
+			outVal, callErr := fn(goja.Undefined(), rt.vm.ToValue(reqMap))
+			if callErr != nil {
+				return callErr
+			}
+			var expErr error
+			exported, expErr = exportSafeJSValue(outVal)
+			return expErr
 		})
 		if err != nil {
 			if rt.logger != nil {
@@ -1497,7 +1504,7 @@ func (rt *JSRuntime) wrapHTTPCallable(fn goja.Callable, isAdmin bool) RouteHandl
 			}
 			w.Header().Set("Content-Security-Policy", csp)
 		}
-		writeJSResponse(w, r, outVal)
+		writeJSResponse(w, r, exported)
 	}
 }
 
@@ -1592,12 +1599,88 @@ func buildJSRequest(w http.ResponseWriter, r *http.Request) map[string]any {
 	}
 }
 
-func writeJSResponse(w http.ResponseWriter, r *http.Request, val goja.Value) {
+const maxJSExportDepth = 64
+
+// exportSafeJSValue extracts a Go-owned deep copy of a goja.Value while the VM lock
+// is held, rejecting functions and overly nested/cyclic structures so callers never
+// read shared VM memory outside the lock.
+func exportSafeJSValue(val goja.Value) (any, error) {
 	if val == nil || goja.IsUndefined(val) || goja.IsNull(val) {
+		return nil, nil
+	}
+	if _, isFn := goja.AssertFunction(val); isFn {
+		return nil, errors.New("plugin return value must not contain functions")
+	}
+	return cloneSafeValue(val.Export(), 0)
+}
+
+func cloneSafeValue(v any, depth int) (any, error) {
+	if depth > maxJSExportDepth {
+		return nil, errors.New("plugin return value exceeds maximum nesting depth")
+	}
+	if v == nil {
+		return nil, nil
+	}
+	switch x := v.(type) {
+	case bool, string, int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64, float32, float64:
+		return x, nil
+	case map[string]any:
+		out := make(map[string]any, len(x))
+		for k, mv := range x {
+			cloned, err := cloneSafeValue(mv, depth+1)
+			if err != nil {
+				return nil, err
+			}
+			out[k] = cloned
+		}
+		return out, nil
+	case []any:
+		out := make([]any, len(x))
+		for i, sv := range x {
+			cloned, err := cloneSafeValue(sv, depth+1)
+			if err != nil {
+				return nil, err
+			}
+			out[i] = cloned
+		}
+		return out, nil
+	default:
+		rv := reflect.ValueOf(v)
+		if rv.Kind() == reflect.Func {
+			return nil, errors.New("plugin return value must not contain functions")
+		}
+		if rv.Kind() == reflect.Map {
+			out := make(map[string]any, rv.Len())
+			iter := rv.MapRange()
+			for iter.Next() {
+				cloned, err := cloneSafeValue(iter.Value().Interface(), depth+1)
+				if err != nil {
+					return nil, err
+				}
+				out[fmt.Sprint(iter.Key().Interface())] = cloned
+			}
+			return out, nil
+		}
+		if rv.Kind() == reflect.Slice || rv.Kind() == reflect.Array {
+			out := make([]any, rv.Len())
+			for i := 0; i < rv.Len(); i++ {
+				cloned, err := cloneSafeValue(rv.Index(i).Interface(), depth+1)
+				if err != nil {
+					return nil, err
+				}
+				out[i] = cloned
+			}
+			return out, nil
+		}
+		return v, nil
+	}
+}
+
+func writeJSResponse(w http.ResponseWriter, r *http.Request, exported any) {
+	if exported == nil {
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
-	exported := val.Export()
 	if s, ok := exported.(string); ok {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.WriteHeader(http.StatusOK)

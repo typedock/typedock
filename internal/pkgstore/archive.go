@@ -235,6 +235,9 @@ func ExtractSafeZip(r io.ReaderAt, size int64, requiredManifest string) (map[str
 		if filepath.Base(clean) == ".DS_Store" {
 			continue
 		}
+		if err := validatePackageEntryPath(clean); err != nil {
+			return nil, "", err
+		}
 		if _, dup := files[clean]; dup {
 			return nil, "", fmt.Errorf("duplicate file entry in zip: %q", clean)
 		}
@@ -261,6 +264,35 @@ func ExtractSafeZip(r io.ReaderAt, size int64, requiredManifest string) (map[str
 	}
 
 	return files, suggestedSlug, nil
+}
+
+var allowedPackageExtensions = map[string]bool{
+	".html": true, ".htm": true,
+	".css": true, ".js": true, ".mjs": true, ".map": true,
+	".json": true, ".xml": true, ".txt": true, ".md": true,
+	".svg": true, ".png": true, ".jpg": true, ".jpeg": true, ".gif": true, ".webp": true, ".avif": true, ".ico": true,
+	".woff": true, ".woff2": true, ".ttf": true, ".otf": true, ".eot": true,
+}
+
+func validatePackageEntryPath(clean string) error {
+	for _, seg := range strings.Split(clean, "/") {
+		if strings.HasPrefix(seg, ".") {
+			return fmt.Errorf("hidden or dotfile entry is not allowed in package zip: %q", clean)
+		}
+	}
+	base := path.Base(clean)
+	ext := strings.ToLower(path.Ext(base))
+	if ext == "" {
+		upper := strings.ToUpper(base)
+		if upper == "LICENSE" || upper == "README" || upper == "NOTICE" {
+			return nil
+		}
+		return fmt.Errorf("file without an allowed extension is not permitted in package zip: %q", clean)
+	}
+	if !allowedPackageExtensions[ext] {
+		return fmt.Errorf("file extension %q is not allowed in package zip: %q", ext, clean)
+	}
+	return nil
 }
 
 // AssetContentType returns the safe Content-Type for a publishable static asset path, or ("", false) if not publishable.

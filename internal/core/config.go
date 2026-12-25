@@ -1,10 +1,12 @@
 package core
 
 import (
+	"bytes"
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -341,7 +343,9 @@ func LoadConfig(rootDir, dataDirOverride string) (*Config, error) {
 		}
 	} else {
 		if cfg.AppKey == "" || cfg.SessionSecret == "" {
-			loadOrPersistSecrets(cfg)
+			if err := loadOrPersistSecrets(cfg); err != nil {
+				return nil, err
+			}
 		}
 	}
 
@@ -526,12 +530,40 @@ type persistedSecrets struct {
 
 // loadOrPersistSecrets ensures FastCGI worker restarts and concurrent workers
 // share stable AppKey & SessionSecret without requiring manual config.json edits.
-func loadOrPersistSecrets(cfg *Config) {
+// It never overwrites an unreadable or corrupted .secrets.json file, and uses
+// exclusive creation so concurrent first-boot workers converge on the same keys.
+func loadOrPersistSecrets(cfg *Config) error {
+	if cfg.DataDir == "" {
+		if cfg.AppKey == "" {
+			cfg.AppKey = GenerateKey()
+		}
+		if cfg.SessionSecret == "" {
+			cfg.SessionSecret = GenerateKey()
+		}
+		return nil
+	}
 	secPath := filepath.Join(cfg.DataDir, ".secrets.json")
 	var stored persistedSecrets
-	if raw, err := os.ReadFile(secPath); err == nil {
-		_ = json.Unmarshal(raw, &stored)
+	raw, err := os.ReadFile(secPath)
+	fileExisted := false
+	switch {
+	case err == nil:
+		fileExisted = true
+		if len(bytes.TrimSpace(raw)) == 0 {
+			return fmt.Errorf("secrets file %s is empty; restore it from backup or remove it intentionally before restarting", secPath)
+		}
+		if uErr := json.Unmarshal(raw, &stored); uErr != nil {
+			return fmt.Errorf("cannot parse secrets file %s: %w (fix permissions or restore from backup; refusing to overwrite existing keys)", secPath, uErr)
+		}
+		if stored.AppKey == "" && stored.SessionSecret == "" {
+			return fmt.Errorf("secrets file %s contains no keys; restore it from backup or remove it intentionally before restarting", secPath)
+		}
+	case os.IsNotExist(err):
+		// First boot: will generate and create exclusively below.
+	default:
+		return fmt.Errorf("cannot read secrets file %s: %w (check file permissions; refusing to overwrite existing keys)", secPath, err)
 	}
+
 	changed := false
 	if cfg.AppKey == "" {
 		if stored.AppKey != "" {
@@ -551,15 +583,99 @@ func loadOrPersistSecrets(cfg *Config) {
 			changed = true
 		}
 	}
-	if changed && cfg.DataDir != "" {
-		if err := os.MkdirAll(cfg.DataDir, 0o700); err != nil {
-			slog.Warn("failed to create data dir for secrets", "dir", cfg.DataDir, "err", err)
-		} else if b, err := json.MarshalIndent(stored, "", "  "); err == nil {
-			if err := writeFileAtomic(secPath, b, 0o600); err != nil {
-				slog.Warn("failed to persist secrets file", "path", secPath, "err", err)
-			}
-		}
+	if !changed {
+		return nil
 	}
+
+	if err := os.MkdirAll(cfg.DataDir, 0o700); err != nil {
+		return fmt.Errorf("create data dir for secrets %s: %w", cfg.DataDir, err)
+	}
+	b, err := json.MarshalIndent(stored, "", "  ")
+	if err != nil {
+		return fmt.Errorf("marshal secrets: %w", err)
+	}
+	if fileExisted {
+		// One key was already valid and the other was missing; persist atomically.
+		if err := writeFileAtomic(secPath, b, 0o600); err != nil {
+			return fmt.Errorf("persist secrets file %s: %w", secPath, err)
+		}
+		return nil
+	}
+
+	// Exclusive atomic creation so concurrent first-boot workers never diverge.
+	created, err := createFileExclusiveAtomic(secPath, b, 0o600)
+	if err != nil {
+		return fmt.Errorf("create secrets file %s: %w", secPath, err)
+	}
+	if created {
+		return nil
+	}
+
+	// Another worker won the race; reload the winning secrets file.
+	winnerRaw, rErr := os.ReadFile(secPath)
+	if rErr != nil {
+		return fmt.Errorf("read secrets file created by peer worker %s: %w", secPath, rErr)
+	}
+	var winner persistedSecrets
+	if uErr := json.Unmarshal(winnerRaw, &winner); uErr != nil {
+		return fmt.Errorf("parse secrets file created by peer worker %s: %w", secPath, uErr)
+	}
+	if winner.AppKey == "" || winner.SessionSecret == "" {
+		return fmt.Errorf("secrets file %s created by peer worker is incomplete", secPath)
+	}
+	cfg.AppKey = winner.AppKey
+	cfg.SessionSecret = winner.SessionSecret
+	return nil
+}
+
+// createFileExclusiveAtomic writes data to a private temp file and links it to path
+// without overwriting an existing file. Returns (true, nil) if this call created path,
+// or (false, nil) if another process created path first.
+func createFileExclusiveAtomic(path string, data []byte, perm os.FileMode) (bool, error) {
+	dir := filepath.Dir(path)
+	f, err := os.CreateTemp(dir, ".secrets-tmp-*")
+	if err != nil {
+		return false, err
+	}
+	tmp := f.Name()
+	defer func() {
+		if rmErr := os.Remove(tmp); rmErr != nil && !os.IsNotExist(rmErr) {
+			slog.Debug("remove temp secrets file failed", "path", tmp, "err", rmErr)
+		}
+	}()
+	if err := f.Chmod(perm); err != nil {
+		return false, errors.Join(err, f.Close())
+	}
+	if _, err := f.Write(data); err != nil {
+		return false, errors.Join(err, f.Close())
+	}
+	if err := f.Sync(); err != nil {
+		return false, errors.Join(err, f.Close())
+	}
+	if err := f.Close(); err != nil {
+		return false, err
+	}
+	if err := os.Link(tmp, path); err != nil {
+		if os.IsExist(err) {
+			return false, nil
+		}
+		// Fallback for filesystems that do not support hard links.
+		ef, oErr := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, perm)
+		if oErr != nil {
+			if os.IsExist(oErr) {
+				return false, nil
+			}
+			return false, oErr
+		}
+		_, wErr := ef.Write(data)
+		sErr := ef.Sync()
+		cErr := ef.Close()
+		if err := errors.Join(wErr, sErr, cErr); err != nil {
+			return false, err
+		}
+		return true, nil
+	}
+	return true, nil
 }
 
 func writeFileAtomic(path string, data []byte, perm os.FileMode) error {

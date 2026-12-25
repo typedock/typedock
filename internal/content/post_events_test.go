@@ -71,7 +71,6 @@ func TestPostLifecycleEvents(t *testing.T) {
 		source                 PostEventSource
 	}{
 		{PostSaved, "", "draft", 1, PostSourceAdmin},
-		{PostSaved, "draft", "draft", 2, PostSourceAdmin},
 		{PostSaved, "draft", "published", 3, PostSourceAPI},
 		{PostPublished, "draft", "published", 3, PostSourceAPI},
 		{PostSaved, "published", "published", 4, PostSourceAPI},

@@ -14,6 +14,15 @@ var (
 	cssWidthRe  = regexp.MustCompile(`(?i)(?:^|;)\s*width\s*:\s*(\d+)\s*px`)
 )
 
+// MarkdownToTiptapJSON converts Markdown content into a clean Tiptap 3 JSON document.
+func MarkdownToTiptapJSON(md string) string {
+	md = strings.TrimSpace(md)
+	if md == "" {
+		return ""
+	}
+	return HTMLToTiptapJSON(renderMarkdownFallback(md))
+}
+
 // HTMLToTiptapJSON converts WordPress / HTML content into a clean Tiptap 3 JSON document.
 // Supported features include headings, paragraphs, lists, blockquotes, code blocks (with language),
 // tables (with colspan/rowspan), images (with align/width/caption), Gutenberg embeds,

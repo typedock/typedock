@@ -29,6 +29,14 @@
 
     <textarea name="body" id="body-field" hidden>{{ post.Body }}</textarea>
 
+    <div id="local-draft-banner" hidden style="display:none;align-items:center;justify-content:space-between;gap:.75rem;padding:.65rem .9rem;margin-bottom:.75rem;border-radius:8px;border:1px solid #f59e0b;background:#fffbeb;color:#92400e;font-size:.85rem">
+        <span>Unsaved local draft found in this browser.</span>
+        <span style="display:flex;gap:.5rem">
+            <button type="button" id="local-draft-restore" class="btn btn-primary btn-sm">Restore</button>
+            <button type="button" id="local-draft-dismiss" class="btn btn-ghost btn-sm">Dismiss</button>
+        </span>
+    </div>
+
     <div class="editor-publishbar">
         <label class="pb-field">
             <span>{{ t('editor.status') }}</span>
@@ -431,8 +439,11 @@
   });
 
   const statusEl = document.getElementById('autosave-status');
+  const postStatus = '{{ post.Status }}';
   let timer = null;
   function scheduleAutosave() {
+    if (postStatus !== 'draft') return;
+    if (document.getElementById('editor')?.dataset?.editorBlocked === '1') return;
     clearTimeout(timer);
     timer = setTimeout(async () => {
       try {
@@ -451,8 +462,139 @@
       } catch (_) {}
     }, 30000);
   }
-  document.getElementById('post-form')?.addEventListener('input', scheduleAutosave);
+  if (postStatus === 'draft') {
+    document.getElementById('post-form')?.addEventListener('input', scheduleAutosave);
+  }
 })();
 </script>
 {% endif %}
+<script>
+(function() {
+  var form = document.getElementById('post-form');
+  if (!form || !window.localStorage) return;
+  var postID = '{{ post.ID }}';
+  var userScope = '{{ current_user.ID }}' || 'anon';
+  var newDraftKey = 'typedock:draft:' + userScope + ':new-{{ post_type }}';
+  var submittingNewKey = 'typedock:draft:' + userScope + ':submitting-new-{{ post_type }}';
+  var draftKey = postID ? ('typedock:draft:' + userScope + ':' + postID) : newDraftKey;
+  var hasSuccessFlash = !!document.querySelector('.alert-success, .flash-success');
+  if (hasSuccessFlash) {
+    try {
+      localStorage.removeItem(draftKey);
+      var wasSubmittingNew = !postID || (window.sessionStorage && sessionStorage.getItem(submittingNewKey) === '1');
+      if (wasSubmittingNew) {
+        localStorage.removeItem(newDraftKey);
+      }
+      if (window.sessionStorage) {
+        sessionStorage.removeItem(submittingNewKey);
+      }
+    } catch (_) {}
+  }
+
+  function stripSensitiveNodes(node) {
+    if (!node || typeof node !== 'object') return node;
+    if (Array.isArray(node)) return node.map(stripSensitiveNodes);
+    var copy = Object.assign({}, node);
+    if (copy.type === 'componentBlock' && copy.attrs && copy.attrs.component === 'reader_gate' && copy.attrs.params) {
+      var cleanParams = Object.assign({}, copy.attrs.params);
+      delete cleanParams.passcode;
+      delete cleanParams.passcode_hash;
+      copy.attrs = Object.assign({}, copy.attrs, { params: cleanParams });
+    }
+    if (Array.isArray(copy.content)) {
+      copy.content = copy.content.map(stripSensitiveNodes);
+    }
+    return copy;
+  }
+
+  function sanitizeDraftBody(rawBody) {
+    if (!rawBody) return '';
+    try {
+      var parsed = JSON.parse(rawBody);
+      if (parsed && parsed.type === 'doc') {
+        return JSON.stringify(stripSensitiveNodes(parsed));
+      }
+    } catch (_) {}
+    return rawBody;
+  }
+
+  function readFields() {
+    return {
+      title: document.getElementById('post-title')?.value || '',
+      slug: document.getElementById('post-slug')?.value || '',
+      excerpt: document.getElementById('post-excerpt')?.value || '',
+      body: sanitizeDraftBody(document.getElementById('body-field')?.value || '')
+    };
+  }
+
+  function saveLocalDraft() {
+    if (document.getElementById('editor')?.dataset?.editorBlocked === '1') return;
+    try {
+      var data = readFields();
+      data.savedAt = Date.now();
+      localStorage.setItem(draftKey, JSON.stringify(data));
+    } catch (_) {}
+  }
+
+  var banner = document.getElementById('local-draft-banner');
+  if (!hasSuccessFlash && banner) {
+    try {
+      var raw = localStorage.getItem(draftKey);
+      if (raw) {
+        var saved = JSON.parse(raw);
+        var cur = readFields();
+        var differs = saved && (
+          (saved.title && saved.title !== cur.title) ||
+          (saved.body && saved.body !== cur.body) ||
+          (saved.excerpt && saved.excerpt !== cur.excerpt)
+        );
+        if (differs) {
+          banner.hidden = false;
+          banner.style.display = 'flex';
+          document.getElementById('local-draft-restore')?.addEventListener('click', function() {
+            var tEl = document.getElementById('post-title');
+            var sEl = document.getElementById('post-slug');
+            var eEl = document.getElementById('post-excerpt');
+            var bEl = document.getElementById('body-field');
+            if (tEl && typeof saved.title === 'string') tEl.value = saved.title;
+            if (sEl && typeof saved.slug === 'string') sEl.value = saved.slug;
+            if (eEl && typeof saved.excerpt === 'string') eEl.value = saved.excerpt;
+            if (bEl && typeof saved.body === 'string') {
+              bEl.value = saved.body;
+              if (window.typedockEditor) {
+                try {
+                  var parsed = JSON.parse(saved.body);
+                  if (parsed && parsed.type === 'doc') {
+                    window.typedockEditor.commands.setContent(parsed, { emitUpdate: true });
+                  }
+                } catch (_) {}
+              }
+            }
+            banner.hidden = true;
+            banner.style.display = 'none';
+          });
+          document.getElementById('local-draft-dismiss')?.addEventListener('click', function() {
+            try { localStorage.removeItem(draftKey); } catch (_) {}
+            banner.hidden = true;
+            banner.style.display = 'none';
+          });
+        }
+      }
+    } catch (_) {}
+  }
+
+  var localTimer = null;
+  function scheduleLocalDraft() {
+    clearTimeout(localTimer);
+    localTimer = setTimeout(saveLocalDraft, 1000);
+  }
+  form.addEventListener('input', scheduleLocalDraft);
+  form.addEventListener('submit', function() {
+    saveLocalDraft();
+    if (!postID && window.sessionStorage) {
+      try { sessionStorage.setItem(submittingNewKey, '1'); } catch (_) {}
+    }
+  });
+})();
+</script>
 {% endblock %}

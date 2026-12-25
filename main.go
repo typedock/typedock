@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"log/slog"
@@ -112,9 +113,12 @@ func (ra *reloadableApp) Reload() (*auth.Service, error) {
 		return nil, fmt.Errorf("open db: %w", err)
 	}
 	if !cfg.Stateless && !cfg.SkipStartupInit {
-		if _, err := database.Migrate(); err != nil {
+		if _, err := database.MigrateWithLock(); err != nil {
 			_ = database.Close()
 			return nil, fmt.Errorf("migrate db: %w", err)
+		}
+		if err := content.RecomputeReaderGateMetadata(context.Background(), database); err != nil {
+			return nil, fmt.Errorf("recompute reader_gate metadata: %w", errors.Join(err, database.Close()))
 		}
 		if _, err := bootstrapFromEnv(database, ra.logger); err != nil {
 			_ = database.Close()
@@ -618,7 +622,7 @@ func ensureSchemaForCLI(cfg *core.Config, database *db.DB) error {
 		}
 		return nil
 	}
-	_, err := database.Migrate()
+	_, err := database.MigrateWithLock()
 	return err
 }
 

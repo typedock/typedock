@@ -228,6 +228,10 @@ func (h *Handler) handleContentRevisionRestore(w http.ResponseWriter, r *http.Re
 		writeForbiddenScope(w, "cannot edit this "+postType, reqScope)
 		return
 	}
+	if !auth.CanModifyPublishedContent(u, k, postType, existing.Status, existing.Status) {
+		writeForbiddenScope(w, "cannot restore revision on live "+postType, postType+"s:publish")
+		return
+	}
 
 	rev, err := h.Posts.GetRevision(id, revID)
 	if err != nil {
@@ -239,11 +243,15 @@ func (h *Handler) handleContentRevisionRestore(w http.ResponseWriter, r *http.Re
 		return
 	}
 
-	restored, err := h.Posts.RestoreRevisionContext(content.WithPostEventSource(r.Context(), content.PostSourceAPI), id, revID, u.ID, func(rawBody string) string {
+	restored, err := h.Posts.RestoreRevisionExpectedVersionContext(content.WithPostEventSource(r.Context(), content.PostSourceAPI), id, revID, u.ID, existing.Version, func(rawBody string) string {
 		return h.filterBodyForUser(u, k, rawBody)
 	})
 	var partial *content.PartialPostSaveError
 	if err != nil && !errors.As(err, &partial) {
+		if errors.Is(err, content.ErrVersionConflict) {
+			writeJSONError(w, http.StatusConflict, "content was modified concurrently; please retry")
+			return
+		}
 		h.writeInternalError(w, http.StatusBadRequest, "failed to restore revision", err)
 		return
 	}

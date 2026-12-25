@@ -279,8 +279,9 @@ func (l *Loader) InstallZip(rawZip []byte, explicitSlug string, replaceOnly bool
 		}
 	}
 
-	if _, err := pongo2.FromString(string(files["template.html"])); err != nil {
-		return nil, fmt.Errorf("template.html syntax error: %w", err)
+	memSet := pongo2.NewSet("validate-"+slug, &sandboxedMemLoader{files: files})
+	if _, err := memSet.FromFile("template.html"); err != nil {
+		return nil, fmt.Errorf("template.html syntax or include error: %w", err)
 	}
 
 	var incompatible []string

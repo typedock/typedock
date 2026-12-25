@@ -332,7 +332,7 @@ func TestGeneralSettingsLanguageUI(t *testing.T) {
 	}
 	postReq := httptest.NewRequest(http.MethodPost, "/admin/settings/general", strings.NewReader(invalidForm.Encode()))
 	postReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	if postRes := send(postReq); postRes.Code != http.StatusFound {
+	if postRes := send(postReq); postRes.Code != http.StatusUnprocessableEntity {
 		t.Fatalf("POST /admin/settings/general (invalid homepage) status = %d", postRes.Code)
 	}
 	if got := h.Site.Info().Language; got != "en" {

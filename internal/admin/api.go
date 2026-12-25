@@ -107,6 +107,10 @@ func (h *Handler) handleAPIAutosave(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusForbidden, map[string]any{"ok": false, "error": "forbidden"})
 		return
 	}
+	if post.Status != "draft" {
+		writeJSON(w, http.StatusConflict, map[string]any{"ok": false, "error": "autosave is only allowed for draft posts"})
+		return
+	}
 
 	var payload struct {
 		Title   string `json:"title"`
@@ -125,6 +129,10 @@ func (h *Handler) handleAPIAutosave(w http.ResponseWriter, r *http.Request) {
 		payload.Title = post.Title
 	}
 	if err := h.Posts.AutosaveContext(content.WithPostEventSource(r.Context(), content.PostSourceAdmin), id, payload.Title, filteredBody, payload.Excerpt, u.ID); err != nil {
+		if errors.Is(err, content.ErrAutosaveRequiresDraft) {
+			writeJSON(w, http.StatusConflict, map[string]any{"ok": false, "error": "autosave is only allowed for draft posts"})
+			return
+		}
 		message := "Autosave failed"
 		var partial *content.PartialPostSaveError
 		if errors.As(err, &partial) {

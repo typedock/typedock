@@ -38,6 +38,7 @@ type DB struct {
 	sqlDB          *sql.DB
 	pinnedConn     *sql.Conn
 	Driver         string
+	sqlitePath     string
 	siteOptionsGen atomic.Uint64
 	contentGen     atomic.Uint64
 	taxonomyGen    atomic.Uint64
@@ -482,7 +483,11 @@ func openSQLite(path string) (*DB, error) {
 		}
 	}
 
-	return &DB{sqlDB: sqlDB, Driver: "sqlite"}, nil
+	sqlitePath := ""
+	if !isMemory {
+		sqlitePath = path
+	}
+	return &DB{sqlDB: sqlDB, Driver: "sqlite", sqlitePath: sqlitePath}, nil
 }
 
 func applyPoolConfig(sqlDB *sql.DB, cfg *core.Config, defOpen, defIdle int) {

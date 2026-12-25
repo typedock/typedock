@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"github.com/typedock/typedock/internal/core"
+	"github.com/typedock/typedock/internal/db"
 )
 
 // DefaultManifestURL points to the official TypeDock GitHub Releases API endpoint.
@@ -681,15 +682,14 @@ func (u *Updater) Apply(ctx context.Context, check *CheckResult, pubKey, targetB
 		}
 	}
 
-	// 7. Back up SQLite database before replacing live files.
+	// 7. Back up SQLite database before replacing live files (VACUUM INTO captures WAL state).
 	var dbBackupPath string
 	if u.Config != nil && u.Config.DBDriver == "sqlite" && u.Config.DBSQLitePath != "" && u.Config.DBSQLitePath != ":memory:" {
 		if _, err := os.Stat(u.Config.DBSQLitePath); err == nil {
-			_ = os.MkdirAll(u.Config.BackupsDir(), 0o755)
 			ts := time.Now().UTC().Format("20060102-150405")
 			safeVer := strings.ReplaceAll(check.LatestVersion, "/", "_")
 			dbBackupPath = filepath.Join(u.Config.BackupsDir(), fmt.Sprintf("pre-update-%s-%s.db", safeVer, ts))
-			if err := copyFile(u.Config.DBSQLitePath, dbBackupPath, 0o644); err != nil {
+			if err := db.SnapshotSQLitePath(u.Config.DBSQLitePath, dbBackupPath); err != nil {
 				return nil, fmt.Errorf("backup database before update: %w", err)
 			}
 		}

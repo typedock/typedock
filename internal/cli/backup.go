@@ -176,6 +176,9 @@ func runBackupCreate(args []string, cfg *core.Config, database *db.DB, stdout, s
 			"includes_secrets": res.Manifest.IncludesSecrets,
 			"s3_key":           s3Key,
 		}
+		if len(res.Warnings) > 0 {
+			payload["warnings"] = res.Warnings
+		}
 		return WriteJSON(stdout, payload)
 	}
 	if _, err := fmt.Fprintf(stdout, "Created backup: %s (%d bytes)\n", res.Path, res.SizeBytes); err != nil {
@@ -183,6 +186,11 @@ func runBackupCreate(args []string, cfg *core.Config, database *db.DB, stdout, s
 	}
 	if s3Key != "" {
 		if _, err := fmt.Fprintf(stdout, "Uploaded to S3: %s\n", s3Key); err != nil {
+			return err
+		}
+	}
+	for _, w := range res.Warnings {
+		if _, err := fmt.Fprintf(stderr, "Warning: %s\n", w); err != nil {
 			return err
 		}
 	}

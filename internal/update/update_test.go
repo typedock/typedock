@@ -20,7 +20,25 @@ import (
 	"time"
 
 	"github.com/typedock/typedock/internal/core"
+	"github.com/typedock/typedock/internal/db"
 )
+
+func createTestSQLiteDB(t *testing.T, path string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatalf("mkdir db dir: %v", err)
+	}
+	d, err := db.Open(&core.Config{DBDriver: "sqlite", DBSQLitePath: path})
+	if err != nil {
+		t.Fatalf("open test sqlite db: %v", err)
+	}
+	if _, err := d.Exec(`CREATE TABLE t (id INTEGER PRIMARY KEY)`); err != nil {
+		t.Fatalf("create test table: %v", err)
+	}
+	if err := d.Close(); err != nil {
+		t.Fatalf("close test sqlite db: %v", err)
+	}
+}
 
 func TestHybridSignAndVerifyBothAlgorithmsRequired(t *testing.T) {
 	priv, pub, err := GenerateHybridKeyPair()
@@ -229,12 +247,7 @@ func TestUpdaterCheckApplyAndRollback(t *testing.T) {
 
 	tmp := t.TempDir()
 	dbPath := filepath.Join(tmp, "storage", "cms.db")
-	if err := os.MkdirAll(filepath.Dir(dbPath), 0o755); err != nil {
-		t.Fatalf("mkdir storage: %v", err)
-	}
-	if err := os.WriteFile(dbPath, []byte("SQLITE-DUMMY-DB"), 0o644); err != nil {
-		t.Fatalf("write db: %v", err)
-	}
+	createTestSQLiteDB(t, dbPath)
 
 	binPath := filepath.Join(tmp, "app.fcgi")
 	oldBinary := []byte("ELF-FAKE-TYPEDOCK-OLD-BINARY-v0.4.0")
@@ -578,9 +591,7 @@ func TestUpdaterGitHubReleaseTarGzSHA256FallbackAndFullRollback(t *testing.T) {
 		t.Fatalf("write user cfg: %v", err)
 	}
 	dbPath := filepath.Join(tmp, "storage", "cms.db")
-	if err := os.WriteFile(dbPath, []byte("SQLITE-DB"), 0o644); err != nil {
-		t.Fatalf("write db: %v", err)
-	}
+	createTestSQLiteDB(t, dbPath)
 
 	binPath := filepath.Join(tmp, "app.cgi")
 	oldBinary := []byte("ELF-FAKE-TYPEDOCK-v0.2.2")
