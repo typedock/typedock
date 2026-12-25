@@ -148,13 +148,13 @@ func TestLegacyReaderGateDBRowIsProtectedAndRecomputed(t *testing.T) {
 		t.Fatalf("scanPost leaked gated text in PublicText: %q", p.PublicText)
 	}
 
-	// PublicSearch must never match the leaked gated keyword even before backfill.
-	found, _, err := svc.List(PostFilter{Status: "published", Query: "LEGACY_SECRET_BODY", PublicSearch: true})
+	// PublicSearch must never match the leaked gated keyword (neither items nor total) even before backfill.
+	found, total, err := svc.List(PostFilter{Status: "published", Query: "LEGACY_SECRET_BODY", PublicSearch: true})
 	if err != nil {
 		t.Fatalf("List PublicSearch: %v", err)
 	}
-	if len(found) != 0 {
-		t.Fatalf("PublicSearch matched legacy gated secret: got %d posts", len(found))
+	if len(found) != 0 || total != 0 {
+		t.Fatalf("PublicSearch matched legacy gated secret: got len=%d total=%d, want 0/0", len(found), total)
 	}
 
 	// RecomputeReaderGateMetadata fixes the DB columns permanently.

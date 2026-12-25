@@ -159,6 +159,18 @@ func TestAPIExternalIDConflictAcrossLocalesAndPatchPersistence(t *testing.T) {
 	if err != nil || found == nil || found.ID != created.Data.ID {
 		t.Fatalf("GetByExternalID after patch: got %+v, err=%v", found, err)
 	}
+
+	// Partial PATCH of external_url alone must preserve external_source and external_id.
+	urlPatch := apiReq(t, router, http.MethodPatch, "/api/v1/posts/"+created.Data.ID, token, map[string]any{
+		"external_url": "https://notion.so/updated-page",
+	})
+	if urlPatch.Code != http.StatusOK {
+		t.Fatalf("patch external_url status = %d, body=%s", urlPatch.Code, urlPatch.Body.String())
+	}
+	afterURLPatch, err := h.Posts.GetByExternalID("notion", "ext-2")
+	if err != nil || afterURLPatch == nil || afterURLPatch.ID != created.Data.ID {
+		t.Fatalf("external_source/external_id lost after external_url-only PATCH: got %+v, err=%v", afterURLPatch, err)
+	}
 }
 
 func TestContributorCannotMutateLivePostViaAPIUpdateOrRevisionRestore(t *testing.T) {

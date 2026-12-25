@@ -472,14 +472,22 @@
 (function() {
   var form = document.getElementById('post-form');
   if (!form || !window.localStorage) return;
-  var userScope = '{{ user.ID }}' || 'anon';
+  var postID = '{{ post.ID }}';
+  var userScope = '{{ current_user.ID }}' || 'anon';
   var newDraftKey = 'typedock:draft:' + userScope + ':new-{{ post_type }}';
-  var draftKey = '{{ post.ID }}' ? ('typedock:draft:' + userScope + ':{{ post.ID }}') : newDraftKey;
+  var submittingNewKey = 'typedock:draft:' + userScope + ':submitting-new-{{ post_type }}';
+  var draftKey = postID ? ('typedock:draft:' + userScope + ':' + postID) : newDraftKey;
   var hasSuccessFlash = !!document.querySelector('.alert-success, .flash-success');
   if (hasSuccessFlash) {
     try {
       localStorage.removeItem(draftKey);
-      localStorage.removeItem(newDraftKey);
+      var wasSubmittingNew = !postID || (window.sessionStorage && sessionStorage.getItem(submittingNewKey) === '1');
+      if (wasSubmittingNew) {
+        localStorage.removeItem(newDraftKey);
+      }
+      if (window.sessionStorage) {
+        sessionStorage.removeItem(submittingNewKey);
+      }
     } catch (_) {}
   }
 
@@ -581,7 +589,12 @@
     localTimer = setTimeout(saveLocalDraft, 1000);
   }
   form.addEventListener('input', scheduleLocalDraft);
-  form.addEventListener('submit', saveLocalDraft);
+  form.addEventListener('submit', function() {
+    saveLocalDraft();
+    if (!postID && window.sessionStorage) {
+      try { sessionStorage.setItem(submittingNewKey, '1'); } catch (_) {}
+    }
+  });
 })();
 </script>
 {% endblock %}

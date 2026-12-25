@@ -275,7 +275,23 @@ func acquireSQLiteMigrationLock(sqlitePath string) (func() error, error) {
 				}
 				return nil, err
 			}
+			done := make(chan struct{})
+			go func() {
+				ticker := time.NewTicker(15 * time.Second)
+				defer ticker.Stop()
+				for {
+					select {
+					case <-done:
+						return
+					case now := <-ticker.C:
+						if err := os.Chtimes(lockPath, now, now); err != nil {
+							slog.Debug("refresh sqlite migration lock mtime failed", "path", lockPath, "err", err)
+						}
+					}
+				}
+			}()
 			return func() error {
+				close(done)
 				if rmErr := os.Remove(lockPath); rmErr != nil && !os.IsNotExist(rmErr) {
 					return rmErr
 				}

@@ -42,11 +42,12 @@ func TestRestoreRollbackPreservesExistingDataOnMidwayFailure(t *testing.T) {
 		t.Fatalf("rewriteZipWithCorruptPosts: %v", err)
 	}
 
-	if _, err := Restore(ctx, dstCfg, dstDB, corruptZipPath, RestoreOptions{
+	_, err = Restore(ctx, dstCfg, dstDB, corruptZipPath, RestoreOptions{
 		Components: []Component{ComponentContent},
 		Force:      true,
-	}); err == nil {
-		t.Fatalf("expected Restore to fail on corrupt posts.jsonl")
+	})
+	if err == nil || !strings.Contains(err.Error(), "restore table posts") {
+		t.Fatalf("expected Restore to fail mid-way at restore table posts, got: %v", err)
 	}
 
 	var count int
@@ -86,11 +87,12 @@ func TestRestoreRollbackRevertsOverwrittenAndNewFilesOnFailure(t *testing.T) {
 		t.Fatalf("rewriteZipWithCorruptPosts: %v", err)
 	}
 
-	if _, err := Restore(ctx, dstCfg, dstDB, corruptZipPath, RestoreOptions{
+	_, err = Restore(ctx, dstCfg, dstDB, corruptZipPath, RestoreOptions{
 		Components: []Component{ComponentContent, ComponentUploads},
 		Force:      true,
-	}); err == nil {
-		t.Fatalf("expected Restore to fail on corrupt posts.jsonl")
+	})
+	if err == nil || !strings.Contains(err.Error(), "restore table posts") {
+		t.Fatalf("expected Restore to fail mid-way at restore table posts after extracting uploads, got: %v", err)
 	}
 
 	gotHero, err := os.ReadFile(dstHero)
@@ -195,16 +197,18 @@ func rewriteZipWithCorruptPosts(srcZip, dstZip string) error {
 		}
 		if f.Name == "db/posts.jsonl" {
 			buf = []byte("{\"columns\":[\"id\",\"title\"]}\nnot-valid-json-row\n")
-			sum := sha256.Sum256(buf)
-			for i := range manifest.Files {
-				if manifest.Files[i].Path == f.Name {
-					manifest.Files[i].SHA256 = hex.EncodeToString(sum[:])
-					manifest.Files[i].Size = int64(len(buf))
-				}
-			}
 		}
 		fileContents[f.Name] = buf
 		order = append(order, f.Name)
+	}
+	if corruptBuf, ok := fileContents["db/posts.jsonl"]; ok {
+		sum := sha256.Sum256(corruptBuf)
+		for i := range manifest.Files {
+			if manifest.Files[i].Path == "db/posts.jsonl" {
+				manifest.Files[i].SHA256 = hex.EncodeToString(sum[:])
+				manifest.Files[i].Size = int64(len(corruptBuf))
+			}
+		}
 	}
 	manifestBytes, err := json.MarshalIndent(manifest, "", "  ")
 	if err != nil {

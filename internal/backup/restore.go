@@ -1190,10 +1190,13 @@ func (j *fileRestoreJournal) Rollback() error {
 			errs = errors.Join(errs, err)
 		}
 	}
-	if cErr := j.Cleanup(); cErr != nil {
-		errs = errors.Join(errs, cErr)
+	if errs != nil {
+		if j.backupDir != "" {
+			return fmt.Errorf("rollback failed (backup files preserved in %s): %w", j.backupDir, errs)
+		}
+		return errs
 	}
-	return errs
+	return j.Cleanup()
 }
 
 func (j *fileRestoreJournal) Cleanup() error {

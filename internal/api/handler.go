@@ -924,7 +924,9 @@ func (h *Handler) applyContentUpdate(w http.ResponseWriter, r *http.Request, u *
 		ExternalSource:     extSrc,
 		ExternalID:         extID,
 		ExternalURL:        extURL,
-		UpdateExternalRef:  payload.ExternalSource != nil || payload.ExternalID != nil || payload.ExternalURL != nil,
+		SetExternalSource:  payload.ExternalSource != nil,
+		SetExternalID:      payload.ExternalID != nil,
+		SetExternalURL:     payload.ExternalURL != nil,
 		SaveRevision:       true,
 		ExpectedVersion:    expectedVersion,
 	})

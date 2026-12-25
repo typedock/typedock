@@ -113,7 +113,9 @@ type PostInput struct {
 	ExternalSource     string
 	ExternalID         string
 	ExternalURL        string
-	UpdateExternalRef  bool // When true, replace external_source/id/url directly (allowing explicit clears)
+	SetExternalSource  bool // When true, replace external_source directly (allowing explicit clear)
+	SetExternalID      bool // When true, replace external_id directly (allowing explicit clear)
+	SetExternalURL     bool // When true, replace external_url directly (allowing explicit clear)
 	SaveRevision       bool
 	// ExpectedVersion enforces atomic optimistic locking in Update when > 0.
 	// If the persisted version differs, Update returns ErrVersionConflict without modifying follow-up tables.
@@ -439,9 +441,15 @@ func (s *PostService) List(f PostFilter) ([]*Post, int, error) {
 	if err := s.db.QueryRow(countSQL, args...).Scan(&total); err != nil {
 		return nil, 0, err
 	}
-	posts, err := s.queryPosts(f, where, args)
+	posts, skipped, err := s.queryPosts(f, where, args)
 	if err != nil {
 		return nil, 0, err
+	}
+	if skipped > 0 {
+		total -= skipped
+		if total < len(posts) {
+			total = len(posts)
+		}
 	}
 	return posts, total, nil
 }
@@ -450,10 +458,11 @@ func (s *PostService) List(f PostFilter) ([]*Post, int, error) {
 // It is intended for LIMIT N+1 has_more checks on the public search API.
 func (s *PostService) ListLimit(f PostFilter) ([]*Post, error) {
 	where, args := buildPostWhere(f)
-	return s.queryPosts(f, where, args)
+	posts, _, err := s.queryPosts(f, where, args)
+	return posts, err
 }
 
-func (s *PostService) queryPosts(f PostFilter, where string, args []any) ([]*Post, error) {
+func (s *PostService) queryPosts(f PostFilter, where string, args []any) ([]*Post, int, error) {
 	limit := f.Limit
 	if limit <= 0 {
 		limit = 20
@@ -465,11 +474,12 @@ func (s *PostService) queryPosts(f PostFilter, where string, args []any) ([]*Pos
 	query := postSelectSQL + where + postOrderBy(f) + fmt.Sprintf(" LIMIT %d OFFSET %d", limit, offset)
 	rows, err := s.db.Query(query, args...)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	defer rows.Close()
 
 	var posts []*Post
+	skipped := 0
 	publicQuery := ""
 	if f.PublicSearch {
 		publicQuery = strings.TrimSpace(f.Query)
@@ -477,18 +487,19 @@ func (s *PostService) queryPosts(f PostFilter, where string, args []any) ([]*Pos
 	for rows.Next() {
 		p, err := scanPost(rows)
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		if publicQuery != "" && p.HasReaderGate && !postMatchesPublicQuery(p, publicQuery) {
+			skipped++
 			continue
 		}
 		posts = append(posts, p)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	_ = s.hydrateTaxonomies(posts)
-	return posts, nil
+	return posts, skipped, nil
 }
 
 // ListAll paginates deterministically through all posts matching f without a fixed row cap.
@@ -856,10 +867,19 @@ func (s *PostService) updatePost(ctx context.Context, id string, in PostInput) (
 		core.NullIfBlank(extSrc), core.NullIfBlank(extID), core.NullIfBlank(extURL),
 		hasGateInt, core.NullIfBlank(publicText), id,
 	}
-	extRefSQL := `external_source = COALESCE(?, external_source), external_id = COALESCE(?, external_id), external_url = COALESCE(?, external_url),`
-	if in.UpdateExternalRef {
-		extRefSQL = `external_source = ?, external_id = ?, external_url = ?,`
+	extSrcExpr := `external_source = COALESCE(?, external_source)`
+	if in.SetExternalSource {
+		extSrcExpr = `external_source = ?`
 	}
+	extIDExpr := `external_id = COALESCE(?, external_id)`
+	if in.SetExternalID {
+		extIDExpr = `external_id = ?`
+	}
+	extURLExpr := `external_url = COALESCE(?, external_url)`
+	if in.SetExternalURL {
+		extURLExpr = `external_url = ?`
+	}
+	extRefSQL := extSrcExpr + `, ` + extIDExpr + `, ` + extURLExpr + `,`
 	updateSQL := `
 		UPDATE posts SET
 			slug = ?, title = ?, body = ?, body_markdown = ?, excerpt = ?,
