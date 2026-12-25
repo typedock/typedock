@@ -190,10 +190,15 @@ func (h *Handler) handleContentRevisionsList(w http.ResponseWriter, r *http.Requ
 	if limit > 100 {
 		limit = 100
 	}
-	revs, err := h.Posts.ListRevisions(id, limit)
+	revs, err := h.Posts.ListRevisions(id, limit+1)
 	if err != nil {
 		h.writeInternalError(w, http.StatusInternalServerError, "failed to list revisions", err)
 		return
+	}
+	hasMore := false
+	if len(revs) > limit {
+		hasMore = true
+		revs = revs[:limit]
 	}
 	// Defense-in-depth: never leak historical revisions containing a reader_gate block
 	// to callers who lack edit authority over the content.
@@ -207,7 +212,7 @@ func (h *Handler) handleContentRevisionsList(w http.ResponseWriter, r *http.Requ
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"data": toRevisionDTOs(filtered),
-		"meta": map[string]any{"total": len(filtered), "page": 1, "limit": len(filtered)},
+		"meta": map[string]any{"total": len(filtered), "page": 1, "limit": limit, "has_more": hasMore},
 	})
 }
 

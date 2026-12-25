@@ -48,13 +48,22 @@ type APIKeyCreateOptions struct {
 	ValidateScopes  bool
 }
 
+// IsUnrestricted reports whether the key grants all permissions of its owning user
+// (either empty permissions or containing the legacy "*" wildcard).
+func (k *APIKey) IsUnrestricted() bool {
+	if k == nil {
+		return false
+	}
+	return len(k.Permissions) == 0 || slices.Contains(k.Permissions, "*")
+}
+
 // Allows checks whether the key's permission scope allows perm.
 // Empty permissions or "*" grants all permissions permitted by the owning user's RBAC role.
 func (k *APIKey) Allows(perm string) bool {
 	if k == nil {
 		return false
 	}
-	if len(k.Permissions) == 0 || slices.Contains(k.Permissions, "*") {
+	if k.IsUnrestricted() {
 		return true
 	}
 	return slices.Contains(k.Permissions, perm)
@@ -147,6 +156,9 @@ func (s *Service) CreateAPIKeyWithOptions(opts APIKeyCreateOptions) (string, *AP
 		p = strings.TrimSpace(p)
 		if p == "" {
 			continue
+		}
+		if opts.RequireScopes && p == "*" {
+			return "", nil, errors.New("wildcard scope '*' is not allowed when explicit scopes are required")
 		}
 		if opts.ValidateScopes && !IsValidScope(p) {
 			return "", nil, fmt.Errorf("unknown scope %q", p)

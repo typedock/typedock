@@ -314,3 +314,45 @@ func (tr *trackingReader) Read(p []byte) (int, error) {
 	}
 	return 0, http.ErrBodyReadAfterClose
 }
+
+func TestAPIKeyRequireScopesRejectsWildcardEvenWhenMixed(t *testing.T) {
+	_, svc := setupAuthDB(t)
+	u, err := svc.CreateUser("scope-test@example.com", "Scope Test", "StrongPass123!", "admin", "scope-test")
+	if err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+
+	for _, bad := range [][]string{nil, {}, {"*"}, {"posts:read", "*"}} {
+		if _, _, err := svc.CreateAPIKeyWithOptions(APIKeyCreateOptions{
+			UserID:         u.ID,
+			Name:           "bad-key",
+			Permissions:    bad,
+			RequireScopes:  true,
+			ValidateScopes: true,
+		}); err == nil {
+			t.Fatalf("expected error for RequireScopes with permissions=%v", bad)
+		}
+	}
+
+	_, scopedKey, err := svc.CreateAPIKeyWithOptions(APIKeyCreateOptions{
+		UserID:         u.ID,
+		Name:           "good-key",
+		Permissions:    []string{"posts:read", "pages:read"},
+		RequireScopes:  true,
+		ValidateScopes: true,
+	})
+	if err != nil {
+		t.Fatalf("valid explicit scopes failed: %v", err)
+	}
+	if scopedKey.IsUnrestricted() {
+		t.Fatalf("expected scopedKey.IsUnrestricted() == false")
+	}
+
+	_, legacyWildcard, err := svc.CreateAPIKey(u.ID, "legacy-wild", []string{"*"}, "")
+	if err != nil {
+		t.Fatalf("CreateAPIKey wildcard: %v", err)
+	}
+	if !legacyWildcard.IsUnrestricted() {
+		t.Fatalf("expected legacy wildcard key IsUnrestricted() == true")
+	}
+}

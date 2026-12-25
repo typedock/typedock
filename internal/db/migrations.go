@@ -92,9 +92,17 @@ func (d *DB) MigrationStatus() (*MigrationStatusReport, error) {
 			return nil, fmt.Errorf("read applied migrations: %w", err)
 		}
 	}
-	if optExists, optErr := legacyTableExists(d, "site_options"); optErr == nil && optExists {
+	optExists, optErr := legacyTableExists(d, "site_options")
+	if optErr != nil {
+		return nil, fmt.Errorf("check site_options table: %w", optErr)
+	}
+	if optExists {
 		var raw string
-		if qErr := d.QueryRow(`SELECT value FROM site_options WHERE key_name = 'db.min_compatible_version' LIMIT 1`).Scan(&raw); qErr == nil {
+		qErr := d.QueryRow(`SELECT value FROM site_options WHERE key_name = 'db.min_compatible_version' LIMIT 1`).Scan(&raw)
+		if qErr != nil && !errors.Is(qErr, sql.ErrNoRows) {
+			return nil, fmt.Errorf("read db.min_compatible_version: %w", qErr)
+		}
+		if qErr == nil {
 			var parsed string
 			if json.Unmarshal([]byte(raw), &parsed) == nil && parsed != "" {
 				rep.MinCompatibleVersion = parsed
@@ -117,7 +125,14 @@ func (d *DB) MigrationStatus() (*MigrationStatusReport, error) {
 			rep.Pending = append(rep.Pending, m.Version+"_"+m.Name)
 		}
 	}
-	rep.UpToDate = rep.TableExists && rep.PendingCount == 0 && len(rep.UnknownMigrations) == 0
+	versionCompatible := true
+	if rep.MinCompatibleVersion != "" {
+		ok, err := core.SatisfiesMinVersion(core.Version, rep.MinCompatibleVersion)
+		if err != nil || !ok {
+			versionCompatible = false
+		}
+	}
+	rep.UpToDate = rep.TableExists && rep.PendingCount == 0 && len(rep.UnknownMigrations) == 0 && versionCompatible
 	return rep, nil
 }
 

@@ -59,7 +59,7 @@
                 <tr>
                     <td class="font-medium">
                         {{ k.Name }}
-                        {% if not k.Permissions %}
+                        {% if k.IsUnrestricted %}
                         <span class="badge" style="background:#fef3c7;color:#92400e;margin-left:.35rem" title="Legacy key with unrestricted role permissions; consider replacing with a scoped key.">Unrestricted (legacy)</span>
                         {% endif %}
                     </td>

@@ -144,20 +144,8 @@ func LoadManifest(pluginDir string) (*Manifest, error) {
 	if m.Version == "" {
 		m.Version = "1.0.0"
 	}
-	if m.APIVersion == 0 {
-		m.APIVersion = SupportedPluginAPIVersion
-	}
-	if m.APIVersion != SupportedPluginAPIVersion {
-		return nil, fmt.Errorf("plugin %q requires unsupported api_version %d (supported: %d)", m.Slug, m.APIVersion, SupportedPluginAPIVersion)
-	}
-	if m.RequiresTypeDock != "" {
-		ok, err := core.SatisfiesMinVersion(core.Version, m.RequiresTypeDock)
-		if err != nil {
-			return nil, fmt.Errorf("plugin %q has invalid requires_typedock %q: %w", m.Slug, m.RequiresTypeDock, err)
-		}
-		if !ok {
-			return nil, fmt.Errorf("plugin %q requires TypeDock %s (running %s)", m.Slug, m.RequiresTypeDock, core.Version)
-		}
+	if err := m.ValidateCompatibility(); err != nil {
+		return nil, err
 	}
 	if m.Entry == "" {
 		m.Entry = "plugin.js"
@@ -177,4 +165,28 @@ func LoadManifest(pluginDir string) (*Manifest, error) {
 	}
 	m.Dir = pluginDir
 	return &m, nil
+}
+
+// ValidateCompatibility verifies that the plugin manifest targets a supported API version
+// and is compatible with the running TypeDock binary version.
+func (m *Manifest) ValidateCompatibility() error {
+	if m == nil {
+		return fmt.Errorf("plugin manifest is nil")
+	}
+	if m.APIVersion == 0 {
+		m.APIVersion = SupportedPluginAPIVersion
+	}
+	if m.APIVersion != SupportedPluginAPIVersion {
+		return fmt.Errorf("plugin %q requires unsupported api_version %d (supported: %d)", m.Slug, m.APIVersion, SupportedPluginAPIVersion)
+	}
+	if m.RequiresTypeDock != "" {
+		ok, err := core.SatisfiesMinVersion(core.Version, m.RequiresTypeDock)
+		if err != nil {
+			return fmt.Errorf("plugin %q has invalid requires_typedock %q: %w", m.Slug, m.RequiresTypeDock, err)
+		}
+		if !ok {
+			return fmt.Errorf("plugin %q requires TypeDock %s (running %s)", m.Slug, m.RequiresTypeDock, core.Version)
+		}
+	}
+	return nil
 }
