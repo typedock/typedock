@@ -96,7 +96,7 @@ func DefaultConfig(rootDir string) *Config {
 		DBDriver:       "sqlite",
 		DBSQLitePath:   filepath.Join(dataDir, "cms.db"),
 		DBHost:         "127.0.0.1",
-		DBPort:         3306,
+		DBPort:         0,
 		RootDir:        absRoot,
 		DataDir:        dataDir,
 		PublicDir:      publicDir,
@@ -178,7 +178,7 @@ func LoadConfig(rootDir, dataDirOverride string) (*Config, error) {
 		cfg.AppEnv = v
 	}
 	if v := os.Getenv("APP_DEBUG"); v != "" {
-		cfg.AppDebug = v == "1" || strings.EqualFold(v, "true")
+		cfg.AppDebug = parseEnvBool(v)
 	}
 	if v := os.Getenv("APP_URL"); v != "" {
 		cfg.AppURL = strings.TrimRight(v, "/")
@@ -207,6 +207,14 @@ func LoadConfig(rootDir, dataDirOverride string) (*Config, error) {
 	if v := os.Getenv("DB_PORT"); v != "" {
 		if p, err := strconv.Atoi(v); err == nil && p > 0 {
 			cfg.DBPort = p
+		}
+	}
+	if cfg.DBPort <= 0 {
+		switch strings.ToLower(strings.TrimSpace(cfg.DBDriver)) {
+		case "postgres", "postgresql":
+			cfg.DBPort = 5432
+		default:
+			cfg.DBPort = 3306
 		}
 	}
 	if v := os.Getenv("DB_DATABASE"); v != "" {
@@ -241,7 +249,7 @@ func LoadConfig(rootDir, dataDirOverride string) (*Config, error) {
 		}
 	}
 	if v := strings.TrimSpace(os.Getenv("TYPEDOCK_STATELESS")); v != "" {
-		cfg.Stateless = v == "1" || strings.EqualFold(v, "true") || strings.EqualFold(v, "yes")
+		cfg.Stateless = parseEnvBool(v)
 	}
 	if v := strings.TrimSpace(os.Getenv("TYPEDOCK_MEDIA_URI")); v != "" {
 		cfg.MediaURI = v
@@ -504,6 +512,16 @@ func (c *Config) UploadsDir() string {
 // BackupsDir returns the filesystem path where site backup ZIP archives are stored.
 func (c *Config) BackupsDir() string {
 	return filepath.Join(c.DataDir, "backups")
+}
+
+// parseEnvBool accepts "1", "true", "yes", and "on" (case-insensitive) as true.
+func parseEnvBool(raw string) bool {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "1", "true", "yes", "on":
+		return true
+	default:
+		return false
+	}
 }
 
 // GenerateKey returns a 256-bit random key formatted as "base64:<encoded>".
