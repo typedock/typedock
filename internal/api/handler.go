@@ -353,7 +353,7 @@ func (h *Handler) handleContentList(w http.ResponseWriter, r *http.Request, u *a
 			items = append(items, p)
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
-			"data": items,
+			"data": toPostDTOs(items),
 			"meta": map[string]any{"total": len(items), "page": 1, "limit": limit},
 		})
 		return
@@ -378,7 +378,7 @@ func (h *Handler) handleContentList(w http.ResponseWriter, r *http.Request, u *a
 			items = append(items, p)
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
-			"data": items,
+			"data": toPostDTOs(items),
 			"meta": map[string]any{"total": len(items), "page": 1, "limit": limit},
 		})
 		return
@@ -421,7 +421,7 @@ func (h *Handler) handleContentList(w http.ResponseWriter, r *http.Request, u *a
 		total -= filteredOut
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"data": visible,
+		"data": toPostDTOs(visible),
 		"meta": map[string]any{
 			"total": total,
 			"page":  page,
@@ -442,7 +442,7 @@ func (h *Handler) handleContentGet(w http.ResponseWriter, r *http.Request, u *au
 		return
 	}
 	w.Header().Set("ETag", formatPostETag(p.Version))
-	writeJSON(w, http.StatusOK, map[string]any{"data": p})
+	writeJSON(w, http.StatusOK, map[string]any{"data": toPostDTO(p)})
 }
 
 func (h *Handler) resolvePageParentID(payload *contentPayload, fallback, locale string) (string, int, string) {
@@ -1005,7 +1005,7 @@ func (h *Handler) writePostSaveResponseWithWarnings(w http.ResponseWriter, statu
 	if post != nil {
 		w.Header().Set("ETag", formatPostETag(post.Version))
 	}
-	response := map[string]any{"data": post}
+	response := map[string]any{"data": toPostDTO(post)}
 	if upserted {
 		response["upserted"] = true
 	}
@@ -1077,7 +1077,14 @@ type categoryPayload struct {
 	SortOrder   int    `json:"sort_order"`
 }
 
-func writeTermList[T any](h *Handler, w http.ResponseWriter, r *http.Request, getBySlug func(string, string) (*T, error), listAll func(string) ([]*T, error)) {
+func writeTermList[T any, D any](
+	h *Handler,
+	w http.ResponseWriter,
+	r *http.Request,
+	getBySlug func(string, string) (*T, error),
+	listAll func(string) ([]*T, error),
+	convert func([]*T) []*D,
+) {
 	locale := strings.TrimSpace(r.URL.Query().Get("locale"))
 	slug := strings.TrimSpace(r.URL.Query().Get("slug"))
 	if locale != "" || slug != "" {
@@ -1097,7 +1104,11 @@ func writeTermList[T any](h *Handler, w http.ResponseWriter, r *http.Request, ge
 		if item != nil {
 			items = append(items, item)
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"data": items})
+		dtos := convert(items)
+		writeJSON(w, http.StatusOK, map[string]any{
+			"data": dtos,
+			"meta": map[string]any{"total": len(dtos), "page": 1, "limit": len(dtos)},
+		})
 		return
 	}
 	items, err := listAll(locale)
@@ -1105,10 +1116,11 @@ func writeTermList[T any](h *Handler, w http.ResponseWriter, r *http.Request, ge
 		h.writeInternalError(w, http.StatusInternalServerError, "failed to list terms", err)
 		return
 	}
-	if items == nil {
-		items = []*T{}
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"data": items})
+	dtos := convert(items)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"data": dtos,
+		"meta": map[string]any{"total": len(dtos), "page": 1, "limit": len(dtos)},
+	})
 }
 
 func writeTermDelete[T any](h *Handler, w http.ResponseWriter, r *http.Request, label string, getByID func(string) (*T, error), del func(string) error) {
@@ -1131,10 +1143,13 @@ func writeTermDelete[T any](h *Handler, w http.ResponseWriter, r *http.Request, 
 
 func (h *Handler) handleCategoryList(w http.ResponseWriter, r *http.Request, u *auth.User, k *auth.APIKey) {
 	if h.Categories == nil {
-		writeJSON(w, http.StatusOK, map[string]any{"data": []*content.Category{}})
+		writeJSON(w, http.StatusOK, map[string]any{
+			"data": []*CategoryDTO{},
+			"meta": map[string]any{"total": 0, "page": 1, "limit": 0},
+		})
 		return
 	}
-	writeTermList(h, w, r, h.Categories.GetBySlugInLocale, h.Categories.ListInLocale)
+	writeTermList(h, w, r, h.Categories.GetBySlugInLocale, h.Categories.ListInLocale, toCategoryDTOs)
 }
 
 func (h *Handler) handleCategoryCreate(w http.ResponseWriter, r *http.Request, u *auth.User, k *auth.APIKey) {
@@ -1167,7 +1182,7 @@ func (h *Handler) handleCategoryCreate(w http.ResponseWriter, r *http.Request, u
 		return
 	}
 	if existing != nil {
-		writeJSON(w, http.StatusOK, map[string]any{"data": existing, "existing": true})
+		writeJSON(w, http.StatusOK, map[string]any{"data": toCategoryDTO(existing), "existing": true})
 		return
 	}
 	created, err := h.Categories.CreateInLocale(locale, name, slug, strings.TrimSpace(payload.Description), strings.TrimSpace(payload.ParentID), payload.SortOrder)
@@ -1175,7 +1190,7 @@ func (h *Handler) handleCategoryCreate(w http.ResponseWriter, r *http.Request, u
 		h.writeInternalError(w, http.StatusBadRequest, "failed to create category", err)
 		return
 	}
-	writeJSON(w, http.StatusCreated, map[string]any{"data": created})
+	writeJSON(w, http.StatusCreated, map[string]any{"data": toCategoryDTO(created)})
 }
 
 func (h *Handler) handleCategoryDelete(w http.ResponseWriter, r *http.Request, u *auth.User, k *auth.APIKey) {
@@ -1194,10 +1209,13 @@ type tagPayload struct {
 
 func (h *Handler) handleTagList(w http.ResponseWriter, r *http.Request, u *auth.User, k *auth.APIKey) {
 	if h.Tags == nil {
-		writeJSON(w, http.StatusOK, map[string]any{"data": []*content.Tag{}})
+		writeJSON(w, http.StatusOK, map[string]any{
+			"data": []*TagDTO{},
+			"meta": map[string]any{"total": 0, "page": 1, "limit": 0},
+		})
 		return
 	}
-	writeTermList(h, w, r, h.Tags.GetBySlugInLocale, h.Tags.ListInLocale)
+	writeTermList(h, w, r, h.Tags.GetBySlugInLocale, h.Tags.ListInLocale, toTagDTOs)
 }
 
 func (h *Handler) handleTagCreate(w http.ResponseWriter, r *http.Request, u *auth.User, k *auth.APIKey) {
@@ -1230,7 +1248,7 @@ func (h *Handler) handleTagCreate(w http.ResponseWriter, r *http.Request, u *aut
 		return
 	}
 	if existing != nil {
-		writeJSON(w, http.StatusOK, map[string]any{"data": existing, "existing": true})
+		writeJSON(w, http.StatusOK, map[string]any{"data": toTagDTO(existing), "existing": true})
 		return
 	}
 	created, err := h.Tags.CreateInLocale(locale, name, slug)
@@ -1238,7 +1256,7 @@ func (h *Handler) handleTagCreate(w http.ResponseWriter, r *http.Request, u *aut
 		h.writeInternalError(w, http.StatusBadRequest, "failed to create tag", err)
 		return
 	}
-	writeJSON(w, http.StatusCreated, map[string]any{"data": created})
+	writeJSON(w, http.StatusCreated, map[string]any{"data": toTagDTO(created)})
 }
 
 func (h *Handler) handleTagDelete(w http.ResponseWriter, r *http.Request, u *auth.User, k *auth.APIKey) {
@@ -1268,7 +1286,7 @@ func (h *Handler) handleMediaList(w http.ResponseWriter, r *http.Request, u *aut
 		items = []*media.Item{}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"data": items,
+		"data": toMediaDTOs(items),
 		"meta": map[string]any{"total": total, "page": page, "limit": limit},
 	})
 }
@@ -1283,7 +1301,7 @@ func (h *Handler) handleMediaGet(w http.ResponseWriter, r *http.Request, u *auth
 		writeJSONError(w, http.StatusNotFound, "media not found")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"data": item})
+	writeJSON(w, http.StatusOK, map[string]any{"data": toMediaDTO(item)})
 }
 
 func (h *Handler) handleMediaUpload(w http.ResponseWriter, r *http.Request, u *auth.User, k *auth.APIKey) {
@@ -1314,8 +1332,9 @@ func (h *Handler) handleMediaUpload(w http.ResponseWriter, r *http.Request, u *a
 		h.writeInternalError(w, http.StatusBadRequest, "media upload failed", err)
 		return
 	}
-	response := map[string]any{"data": item}
+	response := map[string]any{}
 	h.attachMediaTags(r, response, item, tags)
+	response["data"] = toMediaDTO(item)
 	writeJSON(w, http.StatusCreated, response)
 }
 
@@ -1363,8 +1382,9 @@ func (h *Handler) handleMediaImport(w http.ResponseWriter, r *http.Request, u *a
 	if res.Deduplicated {
 		status = http.StatusOK
 	}
-	response := map[string]any{"data": res.Item, "deduplicated": res.Deduplicated}
+	response := map[string]any{"deduplicated": res.Deduplicated}
 	h.attachMediaTags(r, response, res.Item, tags)
+	response["data"] = toMediaDTO(res.Item)
 	writeJSON(w, status, response)
 }
 

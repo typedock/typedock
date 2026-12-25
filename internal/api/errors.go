@@ -5,6 +5,58 @@ import (
 	"strings"
 )
 
+// Canonical REST API v1 error codes.
+const (
+	ErrCodeBadRequest         = "request.bad_request"
+	ErrCodeInvalidJSON        = "request.invalid_json"
+	ErrCodeUnauthorized       = "auth.unauthorized"
+	ErrCodeForbidden          = "auth.forbidden"
+	ErrCodeNotFound           = "resource.not_found"
+	ErrCodeConflict           = "resource.conflict"
+	ErrCodePreconditionFailed = "resource.precondition_failed"
+	ErrCodeValidationFailed   = "validation.failed"
+	ErrCodeValidationRequired = "validation.required"
+	ErrCodeInvalidTimestamp   = "validation.invalid_timestamp"
+	ErrCodeInvalidStatus      = "validation.invalid_status"
+	ErrCodePageParentNotFound = "page.parent_not_found"
+	ErrCodeParentNotFound     = "resource.parent_not_found"
+	ErrCodeInvalidParent      = "resource.invalid_parent"
+	ErrCodeCategoryNotFound   = "taxonomy.category_not_found"
+	ErrCodeTagNotFound        = "taxonomy.tag_not_found"
+	ErrCodeExternalIDConflict = "content.external_id_conflict"
+	ErrCodeRateLimitExceeded  = "rate_limit.exceeded"
+	ErrCodeUpstreamError      = "upstream.error"
+	ErrCodeInternalError      = "internal.error"
+	ErrCodeAPIError           = "api.error"
+)
+
+// KnownErrorCodes returns the full list of canonical REST API v1 error codes.
+func KnownErrorCodes() []string {
+	return []string{
+		ErrCodeBadRequest,
+		ErrCodeInvalidJSON,
+		ErrCodeUnauthorized,
+		ErrCodeForbidden,
+		ErrCodeNotFound,
+		ErrCodeConflict,
+		ErrCodePreconditionFailed,
+		ErrCodeValidationFailed,
+		ErrCodeValidationRequired,
+		ErrCodeInvalidTimestamp,
+		ErrCodeInvalidStatus,
+		ErrCodePageParentNotFound,
+		ErrCodeParentNotFound,
+		ErrCodeInvalidParent,
+		ErrCodeCategoryNotFound,
+		ErrCodeTagNotFound,
+		ErrCodeExternalIDConflict,
+		ErrCodeRateLimitExceeded,
+		ErrCodeUpstreamError,
+		ErrCodeInternalError,
+		ErrCodeAPIError,
+	}
+}
+
 // APIError is TypeDock's structured machine-readable error envelope.
 // The top-level "error" string is preserved for backward compatibility.
 type APIError struct {
@@ -17,13 +69,28 @@ type APIError struct {
 	Retryable     bool   `json:"retryable"`
 }
 
+func writeTypedError(w http.ResponseWriter, status int, ae APIError) {
+	if ae.Code == "" {
+		ae.Code = defaultErrorCode(status)
+	}
+	if status == http.StatusTooManyRequests || status >= 500 {
+		ae.Retryable = true
+	}
+	writeJSON(w, status, ae)
+}
+
 func writeForbiddenScope(w http.ResponseWriter, msg, requiredScope string) {
-	ae := classifyAPIError(http.StatusForbidden, msg)
-	ae.RequiredScope = requiredScope
+	ae := APIError{
+		Error:         msg,
+		Code:          ErrCodeForbidden,
+		RequiredScope: requiredScope,
+	}
 	if requiredScope != "" {
 		ae.Hint = "Use an API key granted scope " + requiredScope + "."
+	} else {
+		ae.Hint = "Use an API key with the required permission scope."
 	}
-	writeJSON(w, http.StatusForbidden, ae)
+	writeTypedError(w, http.StatusForbidden, ae)
 }
 
 func classifyAPIError(status int, msg string) APIError {
