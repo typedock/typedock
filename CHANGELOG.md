@@ -6,6 +6,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.8.1] - 2026-12-25
+
+### Added
+- **DB Schema Compatibility Guard & Migration Hardening** (#46, #48, `internal/core/version.go`, `internal/db/migrations.go`): Added startup and migration compatibility checks rejecting unknown future migrations and `db.min_compatible_version` newer than the running binary across normal, stateless, and `SkipStartupInit` modes; added idempotent DDL handling, cross-process SQLite migration locking with heartbeat refresh, and dropped the unused `snapshots` table (`20240001000039_DropUnusedSnapshotsTable`).
+- **REST API v1 Contract Standardization** (#48, `internal/api/dto.go`, `internal/api/errors.go`, `internal/api/revisions_terms.go`, `internal/auth/apikey.go`): Standardized snake_case response DTOs (omitting internal fields), added a canonical error code catalog, computed revision list `total` and `has_more` after visibility filtering, and required explicit non-wildcard API key scopes in the Admin UI and `RequireScopes`.
+- **Plugin & Theme Manifest Compatibility Contracts** (#48, `internal/theme/manifest.go`, `internal/plugin/manifest.go`, `internal/plugin/manager.go`, `internal/seo/seo.go`): Added `api_version` and `requires_typedock` validation before replacing active packages, allowed `seo.*` reads via plugin options, and standardized snake_case `seo` template metadata fields.
+
+### Fixed
+- **Editor & Admin Editing Safety** (#46, `admin/src/editor/`, `internal/admin/`): Restricted autosave to drafts, blocked silent data loss on unparseable Tiptap JSON, added `Subscript`/`Superscript` extensions, preserved existing values on form edits (including deep menu hierarchies and page-2 dropdown targets), re-rendered form state on validation errors with user-scoped `localStorage` draft recovery (stripping `reader_gate` passcodes), and enforced publish RBAC across all post/revision paths with version-conflict checks.
+- **Reader Gate Security & Legacy Data Protection** (#46, `internal/content/`, `internal/backup/restore.go`, `main.go`): Rejected nested `reader_gate` blocks on save, propagated stop state through tables/cells and unknown nodes in HTML/Markdown/plain-text renderers, recomputed `has_reader_gate` and `public_text` on startup and backup restore, and filtered legacy gated rows from public search items and totals.
+- **Backup, Restore, Secrets & Multi-Worker Install Safety** (#46, `internal/db/snapshot.go`, `internal/backup/`, `internal/core/config.go`, `internal/admin/install.go`, `internal/cli/backup.go`): Switched SQLite snapshots to `VACUUM INTO` (`0600`) with CLI warning output on fallback, wrapped DB restore in a transaction with rollback journaling for extracted/overwritten files (preserving rollback backups on error), prevented overwriting existing `.secrets.json` files during startup or external install/restore, and hardened multi-worker install locking.
+- **API, Plugin, Embed, Import & Config Hardening** (#46, #48, `internal/api/`, `internal/plugin/sandbox.go`, `internal/embed/`, `internal/pkgstore/`, `internal/core/config.go`): Rebuilt Tiptap JSON on Markdown updates and rejected ambiguous multi-format payloads, preserved unspecified external reference fields on partial PATCH, normalized scheduled/published timestamps to UTC, enforced locale checks on concurrent external ID upserts, serialized plugin VM execution, added embed include cycle/depth limits, enforced ZIP extension allowlists and admin-only embed template access, imported WordPress password-protected posts as drafts, defaulted PostgreSQL (`postgres`/`postgresql`/`pgsql`) `DB_PORT` to `5432`, and unified environment boolean parsing.
+
 ## [0.8.0] - 2026-12-24
 
 ### Added
