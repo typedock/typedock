@@ -9,8 +9,12 @@ import (
 	"regexp"
 	"strings"
 
+	"github.com/typedock/typedock/internal/core"
 	"github.com/typedock/typedock/internal/reader"
 )
+
+// SupportedPluginAPIVersion is the plugin manifest API version supported by this binary.
+const SupportedPluginAPIVersion = 1
 
 var validSlugRe = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,63}$`)
 
@@ -18,8 +22,10 @@ var validSlugRe = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,63}$`)
 type Manifest struct {
 	Slug         string   `json:"slug"`
 	Name         string   `json:"name"`
-	Version      string   `json:"version"`
-	Description  string   `json:"description"`
+	Version          string   `json:"version"`
+	APIVersion       int      `json:"api_version,omitempty"`
+	RequiresTypeDock string   `json:"requires_typedock,omitempty"`
+	Description      string   `json:"description"`
 	Author       string   `json:"author,omitempty"`
 	Entry        string   `json:"entry,omitempty"` // JS entrypoint, defaults to "plugin.js"
 	Provides     []string `json:"provides,omitempty"`
@@ -137,6 +143,21 @@ func LoadManifest(pluginDir string) (*Manifest, error) {
 	}
 	if m.Version == "" {
 		m.Version = "1.0.0"
+	}
+	if m.APIVersion == 0 {
+		m.APIVersion = SupportedPluginAPIVersion
+	}
+	if m.APIVersion != SupportedPluginAPIVersion {
+		return nil, fmt.Errorf("plugin %q requires unsupported api_version %d (supported: %d)", m.Slug, m.APIVersion, SupportedPluginAPIVersion)
+	}
+	if m.RequiresTypeDock != "" {
+		ok, err := core.SatisfiesMinVersion(core.Version, m.RequiresTypeDock)
+		if err != nil {
+			return nil, fmt.Errorf("plugin %q has invalid requires_typedock %q: %w", m.Slug, m.RequiresTypeDock, err)
+		}
+		if !ok {
+			return nil, fmt.Errorf("plugin %q requires TypeDock %s (running %s)", m.Slug, m.RequiresTypeDock, core.Version)
+		}
 	}
 	if m.Entry == "" {
 		m.Entry = "plugin.js"

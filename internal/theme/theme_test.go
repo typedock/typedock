@@ -257,9 +257,9 @@ func TestExcerptFilterAndKinariLedeBehavior(t *testing.T) {
 	bodyText := "これは本文の冒頭です。リード文が空の記事では単一記事ページに二重表示されず、一覧カードでは自動的に切り詰めて表示されます。"
 	rc := &component.RenderContext{PageType: "post", PostsArchiveSlug: "posts"}
 
-	// Single post without explicit excerpt: no .entry-lede, but <meta name="description"> falls back via seo.Description.
+	// Single post without explicit excerpt: no .entry-lede, but <meta name="description"> falls back via seo.description.
 	singleNoExcerpt, err := engine.RenderLayout("single.html", map[string]any{
-		"seo": map[string]any{"Description": content.TruncatePlainText(bodyText, 160)},
+		"seo": map[string]any{"description": content.TruncatePlainText(bodyText, 160)},
 		"post": map[string]any{
 			"title":         "No Excerpt",
 			"excerpt":       "",

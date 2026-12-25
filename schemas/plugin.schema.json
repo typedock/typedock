@@ -13,6 +13,16 @@
     },
     "name": { "type": "string", "minLength": 1 },
     "version": { "type": "string", "minLength": 1 },
+    "api_version": {
+      "type": "integer",
+      "const": 1,
+      "default": 1,
+      "description": "TypeDock Plugin API contract version (defaults to 1)."
+    },
+    "requires_typedock": {
+      "type": "string",
+      "description": "Optional minimum TypeDock version requirement (e.g. '>=0.9.0')."
+    },
     "description": { "type": "string" },
     "author": { "type": "string" },
     "entry": {
