@@ -20,24 +20,24 @@ var validSlugRe = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,63}$`)
 
 // Manifest represents plugins/<slug>/plugin.json (or a native Go plugin descriptor).
 type Manifest struct {
-	Slug         string   `json:"slug"`
-	Name         string   `json:"name"`
+	Slug             string   `json:"slug"`
+	Name             string   `json:"name"`
 	Version          string   `json:"version"`
 	APIVersion       int      `json:"api_version,omitempty"`
 	RequiresTypeDock string   `json:"requires_typedock,omitempty"`
 	Description      string   `json:"description"`
-	Author       string   `json:"author,omitempty"`
-	Entry        string   `json:"entry,omitempty"` // JS entrypoint, defaults to "plugin.js"
-	Provides     []string `json:"provides,omitempty"`
-	ReaderScopes []string `json:"reader_scopes,omitempty"`
-	AdminCSP     string   `json:"admin_csp,omitempty"`
-	Migrations   []string `json:"migrations,omitempty"`
-	Native       bool     `json:"-"`
-	Dir          string   `json:"-"`
-	ContentHash  string   `json:"-"`
-	IsOverride   bool     `json:"-"`
-	HasBundled   bool     `json:"-"`
-	HasPrevious  bool     `json:"-"`
+	Author           string   `json:"author,omitempty"`
+	Entry            string   `json:"entry,omitempty"` // JS entrypoint, defaults to "plugin.js"
+	Provides         []string `json:"provides,omitempty"`
+	ReaderScopes     []string `json:"reader_scopes,omitempty"`
+	AdminCSP         string   `json:"admin_csp,omitempty"`
+	Migrations       []string `json:"migrations,omitempty"`
+	Native           bool     `json:"-"`
+	Dir              string   `json:"-"`
+	ContentHash      string   `json:"-"`
+	IsOverride       bool     `json:"-"`
+	HasBundled       bool     `json:"-"`
+	HasPrevious      bool     `json:"-"`
 }
 
 // AdminMenuItem describes an entry displayed under "Plugins" in the admin sidebar.

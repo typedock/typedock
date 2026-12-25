@@ -40,11 +40,11 @@ type Manifest struct {
 	APIVersion       int                     `json:"api_version,omitempty"`
 	RequiresTypeDock string                  `json:"requires_typedock,omitempty"`
 	Description      string                  `json:"description"`
-	Author      string                  `json:"author"`
-	Settings    map[string]SettingGroup `json:"settings"`
-	Menus       map[string]MenuDef      `json:"menus"`
-	Slots       map[string]SlotDef      `json:"slots"`
-	Templates   map[string]string       `json:"templates"`
+	Author           string                  `json:"author"`
+	Settings         map[string]SettingGroup `json:"settings"`
+	Menus            map[string]MenuDef      `json:"menus"`
+	Slots            map[string]SlotDef      `json:"slots"`
+	Templates        map[string]string       `json:"templates"`
 }
 
 type SettingGroup struct {
