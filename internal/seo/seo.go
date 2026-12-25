@@ -49,6 +49,27 @@ type Meta struct {
 	Paywall       bool
 }
 
+// TemplateMap returns the stable snake_case map exposed to theme templates as `seo`.
+func (m Meta) TemplateMap() map[string]any {
+	return map[string]any{
+		"page_type":      m.PageType,
+		"title":          m.Title,
+		"description":    m.Description,
+		"canonical":      m.Canonical,
+		"robots":         m.Robots,
+		"og_type":        m.OGType,
+		"og_image":       m.OGImage,
+		"site_name":      m.SiteName,
+		"locale":         m.Locale,
+		"published_at":   m.PublishedAt,
+		"updated_at":     m.UpdatedAt,
+		"author_name":    m.AuthorName,
+		"twitter_handle": m.TwitterHandle,
+		"feed_url":       m.FeedURL,
+		"paywall":        m.Paywall,
+	}
+}
+
 // Service generates SEO tags, XML sitemaps, RSS 2.0 feeds, and robots.txt.
 type Service struct {
 	Config     *core.Config

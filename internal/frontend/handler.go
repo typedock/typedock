@@ -651,7 +651,7 @@ func (h *Handler) renderLayout(w http.ResponseWriter, r *http.Request, layout st
 		if rc != nil && len(rc.JSONLD) > 0 && rc.Post != nil {
 			meta.ExtraGraph = rc.JSONLD
 		}
-		data["seo"] = meta
+		data["seo"] = meta.TemplateMap()
 		data["seo_head"] = h.SEO.RenderHeadHTML(meta)
 	}
 	if h.SyncPackages != nil {
