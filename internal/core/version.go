@@ -8,7 +8,7 @@ import (
 
 // MinCompatibleDBVersion is the oldest TypeDock release that can safely open
 // a database migrated by this binary.
-const MinCompatibleDBVersion = "0.9.0"
+const MinCompatibleDBVersion = "0.8.1"
 
 // ParseSemver parses a "vMAJOR.MINOR.PATCH[-prerelease]" string into numeric parts.
 func ParseSemver(raw string) (major, minor, patch int, ok bool) {

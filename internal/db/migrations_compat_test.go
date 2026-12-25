@@ -56,9 +56,9 @@ func TestCheckSchemaCompatibilityRejectsUnknownMigrationsAndNewerMinVersion(t *t
 	if stOlder.UpToDate {
 		t.Fatalf("expected MigrationStatus.UpToDate=false when core.Version=0.8.0 < min_compatible_version")
 	}
-	core.Version = "0.9.0"
+	core.Version = "0.8.1"
 	if err := d.CheckSchemaCompatibility(); err != nil {
-		t.Fatalf("CheckSchemaCompatibility for v0.9.0 = %v, want nil", err)
+		t.Fatalf("CheckSchemaCompatibility for v0.8.1 = %v, want nil", err)
 	}
 
 	// Unused snapshots table must be dropped by migration 20240001000039.
