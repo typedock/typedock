@@ -1015,6 +1015,13 @@ func allMigrations() []Migration {
 			},
 			Fn: migrateStatelessPackagesAndMediaStorage,
 		},
+		{
+			Version: "20240001000039",
+			Name:    "DropUnusedSnapshotsTable",
+			SQL: []string{
+				`DROP TABLE IF EXISTS snapshots`,
+			},
+		},
 	}
 }
 

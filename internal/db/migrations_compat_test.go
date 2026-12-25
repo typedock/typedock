@@ -53,4 +53,9 @@ func TestCheckSchemaCompatibilityRejectsUnknownMigrationsAndNewerMinVersion(t *t
 	if err := d.CheckSchemaCompatibility(); err != nil {
 		t.Fatalf("CheckSchemaCompatibility for v0.9.0 = %v, want nil", err)
 	}
+
+	// Unused snapshots table must be dropped by migration 20240001000039.
+	if exists, err := legacyTableExists(d, "snapshots"); err != nil || exists {
+		t.Fatalf("snapshots table should not exist after migration: exists=%v err=%v", exists, err)
+	}
 }
