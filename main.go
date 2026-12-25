@@ -613,6 +613,9 @@ func buildApp(
 
 func ensureSchemaForCLI(cfg *core.Config, database *db.DB) error {
 	if cfg != nil && cfg.Stateless {
+		if err := database.CheckSchemaCompatibility(); err != nil {
+			return err
+		}
 		st, err := database.MigrationStatus()
 		if err != nil {
 			return fmt.Errorf("check schema migrations: %w", err)
