@@ -22,9 +22,9 @@ func TestOpenAndMigrate(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Migrate() error: %v", err)
 	}
-	if len(res.Applied) != 37 {
-		// TypeDock migrations skip number 09 (1..8, 10..38 = 37 migrations)
-		t.Fatalf("applied migrations = %d, want 37: %v", len(res.Applied), res.Applied)
+	if len(res.Applied) != 38 {
+		// TypeDock migrations skip number 09 (1..8, 10..39 = 38 migrations)
+		t.Fatalf("applied migrations = %d, want 38: %v", len(res.Applied), res.Applied)
 	}
 
 	// Re-running Migrate must be a no-op
@@ -270,8 +270,8 @@ func TestMigration38MetadataInspectionAndPinnedLockSingleConn(t *testing.T) {
 	if err != nil {
 		t.Fatalf("MigrateWithLock with max_open_conns=1 failed: %v", err)
 	}
-	if len(res.Applied) != 37 {
-		t.Fatalf("applied = %d, want 37", len(res.Applied))
+	if len(res.Applied) != 38 {
+		t.Fatalf("applied = %d, want 38", len(res.Applied))
 	}
 
 	cols, err := listTableColumns(d, "media")

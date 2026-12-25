@@ -21,25 +21,30 @@ import (
 	"github.com/typedock/typedock/internal/pkgstore"
 )
 
+// SupportedThemeAPIVersion is the theme manifest API version supported by this binary.
+const SupportedThemeAPIVersion = 1
+
 // Manifest models TypeDock's themes/<slug>/theme.json.
 type Manifest struct {
-	Slug        string                  `json:"-"`
-	Dir         string                  `json:"-"`
-	HasPreview  bool                    `json:"-"`
-	PreviewFile string                  `json:"-"`
-	PreviewURL  string                  `json:"-"`
-	ContentHash string                  `json:"-"`
-	IsOverride  bool                    `json:"-"`
-	HasBundled  bool                    `json:"-"`
-	HasPrevious bool                    `json:"-"`
-	Name        string                  `json:"name"`
-	Version     string                  `json:"version"`
-	Description string                  `json:"description"`
-	Author      string                  `json:"author"`
-	Settings    map[string]SettingGroup `json:"settings"`
-	Menus       map[string]MenuDef      `json:"menus"`
-	Slots       map[string]SlotDef      `json:"slots"`
-	Templates   map[string]string       `json:"templates"`
+	Slug             string                  `json:"-"`
+	Dir              string                  `json:"-"`
+	HasPreview       bool                    `json:"-"`
+	PreviewFile      string                  `json:"-"`
+	PreviewURL       string                  `json:"-"`
+	ContentHash      string                  `json:"-"`
+	IsOverride       bool                    `json:"-"`
+	HasBundled       bool                    `json:"-"`
+	HasPrevious      bool                    `json:"-"`
+	Name             string                  `json:"name"`
+	Version          string                  `json:"version"`
+	APIVersion       int                     `json:"api_version,omitempty"`
+	RequiresTypeDock string                  `json:"requires_typedock,omitempty"`
+	Description      string                  `json:"description"`
+	Author           string                  `json:"author"`
+	Settings         map[string]SettingGroup `json:"settings"`
+	Menus            map[string]MenuDef      `json:"menus"`
+	Slots            map[string]SlotDef      `json:"slots"`
+	Templates        map[string]string       `json:"templates"`
 }
 
 type SettingGroup struct {
@@ -171,6 +176,9 @@ func (l *Loader) Load(slug string) (*Manifest, error) {
 	if m.Name == "" {
 		m.Name = slug
 	}
+	if err := m.ValidateCompatibility(slug); err != nil {
+		return nil, err
+	}
 	if rel != nil && rel.Manifest != nil && rel.Manifest.PreviewAsset != "" {
 		m.HasPreview = true
 		m.PreviewFile = rel.Manifest.PreviewAsset
@@ -293,6 +301,10 @@ func (l *Loader) InstallZip(rawZip []byte, explicitSlug string, replaceOnly bool
 		}
 	}
 
+	if err := parsed.ValidateCompatibility(slug); err != nil {
+		return nil, nil, err
+	}
+
 	if l.PkgStore != nil {
 		if _, err := l.PkgStore.Publish(context.Background(), pkgstore.PublishInput{
 			Kind:      pkgstore.KindTheme,
@@ -320,6 +332,30 @@ func (l *Loader) InstallZip(rawZip []byte, explicitSlug string, replaceOnly bool
 		return nil, warnings, err
 	}
 	return installed, warnings, nil
+}
+
+// ValidateCompatibility verifies that the theme manifest targets a supported API version
+// and is compatible with the running TypeDock binary version.
+func (m *Manifest) ValidateCompatibility(slug string) error {
+	if m == nil {
+		return fmt.Errorf("theme %q manifest is nil", slug)
+	}
+	if m.APIVersion == 0 {
+		m.APIVersion = SupportedThemeAPIVersion
+	}
+	if m.APIVersion != SupportedThemeAPIVersion {
+		return fmt.Errorf("theme %q requires unsupported api_version %d (supported: %d)", slug, m.APIVersion, SupportedThemeAPIVersion)
+	}
+	if m.RequiresTypeDock != "" {
+		ok, err := core.SatisfiesMinVersion(core.Version, m.RequiresTypeDock)
+		if err != nil {
+			return fmt.Errorf("theme %q has invalid requires_typedock %q: %w", slug, m.RequiresTypeDock, err)
+		}
+		if !ok {
+			return fmt.Errorf("theme %q requires TypeDock %s (running %s)", slug, m.RequiresTypeDock, core.Version)
+		}
+	}
+	return nil
 }
 
 func (l *Loader) validateThemeTemplates(slug string, files map[string][]byte) error {

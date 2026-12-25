@@ -215,3 +215,40 @@ func TestAdminSettingsGeneralPreservesInputOnValidationError(t *testing.T) {
 		t.Fatalf("expected submitted site name and description to remain in rendered form")
 	}
 }
+
+func TestAdminSettingsAPICreateRequiresExplicitScopes(t *testing.T) {
+	h, user, _ := setupTagPickerAdminHandler(t)
+	for _, rawPerm := range []string{"", "*"} {
+		form := url.Values{"name": {"Bad Key"}, "permissions": {rawPerm}}
+		req := httptest.NewRequest(http.MethodPost, "/admin/settings/api/create", strings.NewReader(form.Encode()))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		req = req.WithContext(auth.WithUser(req.Context(), user))
+		rec := httptest.NewRecorder()
+		h.handleSettingsAPICreate(rec, req)
+		if rec.Code != http.StatusFound {
+			t.Fatalf("permissions=%q status = %d, want redirect on error", rawPerm, rec.Code)
+		}
+	}
+	keys, err := h.Auth.ListAPIKeys("")
+	if err != nil {
+		t.Fatalf("ListAPIKeys: %v", err)
+	}
+	if len(keys) != 0 {
+		t.Fatalf("expected 0 API keys created for empty/wildcard scopes, got %d", len(keys))
+	}
+
+	// Valid explicit scopes must succeed
+	okForm := url.Values{"name": {"Good Key"}, "permissions": {"posts:read,posts:create"}, "expires_at": {"30d"}}
+	okReq := httptest.NewRequest(http.MethodPost, "/admin/settings/api/create", strings.NewReader(okForm.Encode()))
+	okReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	okReq = okReq.WithContext(auth.WithUser(okReq.Context(), user))
+	okRec := httptest.NewRecorder()
+	h.handleSettingsAPICreate(okRec, okReq)
+	if okRec.Code != http.StatusOK {
+		t.Fatalf("valid scoped API key status = %d, want 200", okRec.Code)
+	}
+	keys, err = h.Auth.ListAPIKeys("")
+	if err != nil || len(keys) != 1 {
+		t.Fatalf("expected 1 API key created, got %d (err=%v)", len(keys), err)
+	}
+}

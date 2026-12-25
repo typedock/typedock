@@ -39,20 +39,30 @@ type MigrationStatusEntry struct {
 	Applied bool   `json:"applied"`
 }
 
+// ErrIncompatibleSchema is returned when the database was migrated by a newer
+// version of TypeDock than the running binary understands.
+var ErrIncompatibleSchema = errors.New("database schema is newer than this TypeDock binary")
+
 // MigrationStatusReport summarizes schema migration state without modifying the database.
 type MigrationStatusReport struct {
-	Driver       string                 `json:"driver"`
-	TableExists  bool                   `json:"table_exists"`
-	AppliedCount int                    `json:"applied_count"`
-	PendingCount int                    `json:"pending_count"`
-	UpToDate     bool                   `json:"up_to_date"`
-	Pending      []string               `json:"pending,omitempty"`
-	Migrations   []MigrationStatusEntry `json:"migrations"`
+	Driver               string                 `json:"driver"`
+	TableExists          bool                   `json:"table_exists"`
+	AppliedCount         int                    `json:"applied_count"`
+	PendingCount         int                    `json:"pending_count"`
+	UpToDate             bool                   `json:"up_to_date"`
+	Pending              []string               `json:"pending,omitempty"`
+	UnknownMigrations    []string               `json:"unknown_migrations,omitempty"`
+	MinCompatibleVersion string                 `json:"min_compatible_version,omitempty"`
+	Migrations           []MigrationStatusEntry `json:"migrations"`
 }
 
 // MigrationStatus inspects the database migration state without mutating schema.
 func (d *DB) MigrationStatus() (*MigrationStatusReport, error) {
 	all := allMigrations()
+	known := make(map[string]bool, len(all))
+	for _, m := range all {
+		known[m.Version] = true
+	}
 	rep := &MigrationStatusReport{
 		Driver:     d.Driver,
 		Migrations: make([]MigrationStatusEntry, 0, len(all)),
@@ -64,7 +74,7 @@ func (d *DB) MigrationStatus() (*MigrationStatusReport, error) {
 	rep.TableExists = exists
 	applied := make(map[string]bool)
 	if exists {
-		rows, err := d.Query(`SELECT version FROM migrations`)
+		rows, err := d.Query(`SELECT version FROM migrations ORDER BY version ASC`)
 		if err != nil {
 			return nil, fmt.Errorf("query applied migrations: %w", err)
 		}
@@ -74,9 +84,31 @@ func (d *DB) MigrationStatus() (*MigrationStatusReport, error) {
 				return nil, errors.Join(scanErr, rows.Close())
 			}
 			applied[v] = true
+			if !known[v] {
+				rep.UnknownMigrations = append(rep.UnknownMigrations, v)
+			}
 		}
 		if err := errors.Join(rows.Err(), rows.Close()); err != nil {
 			return nil, fmt.Errorf("read applied migrations: %w", err)
+		}
+	}
+	optExists, optErr := legacyTableExists(d, "site_options")
+	if optErr != nil {
+		return nil, fmt.Errorf("check site_options table: %w", optErr)
+	}
+	if optExists {
+		var raw string
+		qErr := d.QueryRow(`SELECT value FROM site_options WHERE key_name = 'db.min_compatible_version' LIMIT 1`).Scan(&raw)
+		if qErr != nil && !errors.Is(qErr, sql.ErrNoRows) {
+			return nil, fmt.Errorf("read db.min_compatible_version: %w", qErr)
+		}
+		if qErr == nil {
+			var parsed string
+			if json.Unmarshal([]byte(raw), &parsed) == nil && parsed != "" {
+				rep.MinCompatibleVersion = parsed
+			} else {
+				rep.MinCompatibleVersion = strings.TrimSpace(raw)
+			}
 		}
 	}
 	for _, m := range all {
@@ -93,8 +125,36 @@ func (d *DB) MigrationStatus() (*MigrationStatusReport, error) {
 			rep.Pending = append(rep.Pending, m.Version+"_"+m.Name)
 		}
 	}
-	rep.UpToDate = rep.TableExists && rep.PendingCount == 0
+	versionCompatible := true
+	if rep.MinCompatibleVersion != "" {
+		ok, err := core.SatisfiesMinVersion(core.Version, rep.MinCompatibleVersion)
+		if err != nil || !ok {
+			versionCompatible = false
+		}
+	}
+	rep.UpToDate = rep.TableExists && rep.PendingCount == 0 && len(rep.UnknownMigrations) == 0 && versionCompatible
 	return rep, nil
+}
+
+// CheckSchemaCompatibility verifies that this binary is not older than the database schema.
+func (d *DB) CheckSchemaCompatibility() error {
+	st, err := d.MigrationStatus()
+	if err != nil {
+		return err
+	}
+	if len(st.UnknownMigrations) > 0 {
+		return fmt.Errorf("%w: unknown applied migrations %v (upgrade TypeDock before starting)", ErrIncompatibleSchema, st.UnknownMigrations)
+	}
+	if st.MinCompatibleVersion != "" {
+		ok, err := core.SatisfiesMinVersion(core.Version, st.MinCompatibleVersion)
+		if err != nil {
+			return fmt.Errorf("%w: %v", ErrIncompatibleSchema, err)
+		}
+		if !ok {
+			return fmt.Errorf("%w: database requires TypeDock >= %s, running %s", ErrIncompatibleSchema, st.MinCompatibleVersion, core.Version)
+		}
+	}
+	return nil
 }
 
 // MigrateWithLock acquires a session-scoped database advisory lock on a dedicated
@@ -205,6 +265,10 @@ func (d *DB) Migrate() (res *MigrationResult, err error) {
 		}()
 	}
 
+	if err := d.CheckSchemaCompatibility(); err != nil {
+		return nil, err
+	}
+
 	if _, err := d.Exec(TranslateDDL(d.Driver, `
 		CREATE TABLE IF NOT EXISTS migrations (
 			version VARCHAR(20) PRIMARY KEY,
@@ -256,6 +320,19 @@ func (d *DB) Migrate() (res *MigrationResult, err error) {
 			return res, fmt.Errorf("record migration %s: %w", m.Version, err)
 		}
 		res.Applied = append(res.Applied, m.Version+"_"+m.Name)
+	}
+
+	if optExists, optErr := legacyTableExists(d, "site_options"); optErr == nil && optExists {
+		encodedVer, mErr := json.Marshal(core.MinCompatibleDBVersion)
+		if mErr != nil {
+			return res, fmt.Errorf("marshal min_compatible_version: %w", mErr)
+		}
+		if _, err := d.Exec(
+			`INSERT INTO site_options (key_name, value, group_name, updated_at) VALUES ('db.min_compatible_version', ?, 'system', ?) ON CONFLICT(key_name) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+			string(encodedVer), core.NowUTC(),
+		); err != nil {
+			return res, fmt.Errorf("record min_compatible_version: %w", err)
+		}
 	}
 
 	return res, nil
@@ -952,6 +1029,13 @@ func allMigrations() []Migration {
 				)`,
 			},
 			Fn: migrateStatelessPackagesAndMediaStorage,
+		},
+		{
+			Version: "20240001000039",
+			Name:    "DropUnusedSnapshotsTable",
+			SQL: []string{
+				`DROP TABLE IF EXISTS snapshots`,
+			},
 		},
 	}
 }

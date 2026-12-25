@@ -52,6 +52,12 @@ var allowedPluginSiteOptions = map[string]bool{
 	"site.post_permalink_mode": true,
 	"site.favicon_url":         true,
 	"site.url":                 true,
+	"seo.default_robots":       true,
+	"seo.default_og_image":     true,
+	"seo.twitter_handle":       true,
+	"seo.robots_disallow_all":  true,
+	"seo.robots_txt":           true,
+	"seo.llms_txt":             true,
 }
 
 func isPluginAllowedSiteOption(slug, key string) bool {

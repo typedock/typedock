@@ -203,15 +203,36 @@ func (h *Handler) handleSettingsAPICreate(w http.ResponseWriter, r *http.Request
 	u := auth.CurrentUser(r.Context())
 	name := strings.TrimSpace(r.FormValue("name"))
 	scopeRaw := strings.TrimSpace(r.FormValue("permissions"))
+	if scopeRaw == "" || scopeRaw == "*" {
+		setFlash(w, r, "error", "At least one explicit permission scope is required (wildcard '*' is not allowed).")
+		http.Redirect(w, r, core.URL(r.Context(), "/admin/settings/api"), http.StatusFound)
+		return
+	}
 	var perms []string
-	if scopeRaw != "" && scopeRaw != "*" {
-		for _, p := range strings.Split(scopeRaw, ",") {
-			if p = strings.TrimSpace(p); p != "" {
-				perms = append(perms, p)
-			}
+	for _, p := range strings.Split(scopeRaw, ",") {
+		if p = strings.TrimSpace(p); p != "" {
+			perms = append(perms, p)
 		}
 	}
-	plainKey, _, err := h.Auth.CreateAPIKey(u.ID, name, perms, "")
+	expiresAt := ""
+	if rawExp := strings.TrimSpace(r.FormValue("expires_at")); rawExp != "" {
+		parsedExp, err := auth.ParseExpiry(rawExp)
+		if err != nil {
+			setFlash(w, r, "error", err.Error())
+			http.Redirect(w, r, core.URL(r.Context(), "/admin/settings/api"), http.StatusFound)
+			return
+		}
+		expiresAt = core.FormatTime(parsedExp)
+	}
+	plainKey, _, err := h.Auth.CreateAPIKeyWithOptions(auth.APIKeyCreateOptions{
+		UserID:         u.ID,
+		Name:           name,
+		Permissions:    perms,
+		ExpiresAt:      expiresAt,
+		CreatedBy:      u.Email,
+		RequireScopes:  true,
+		ValidateScopes: true,
+	})
 	if err != nil {
 		setFlash(w, r, "error", err.Error())
 		http.Redirect(w, r, core.URL(r.Context(), "/admin/settings/api"), http.StatusFound)

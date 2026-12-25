@@ -9,29 +9,35 @@ import (
 	"regexp"
 	"strings"
 
+	"github.com/typedock/typedock/internal/core"
 	"github.com/typedock/typedock/internal/reader"
 )
+
+// SupportedPluginAPIVersion is the plugin manifest API version supported by this binary.
+const SupportedPluginAPIVersion = 1
 
 var validSlugRe = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,63}$`)
 
 // Manifest represents plugins/<slug>/plugin.json (or a native Go plugin descriptor).
 type Manifest struct {
-	Slug         string   `json:"slug"`
-	Name         string   `json:"name"`
-	Version      string   `json:"version"`
-	Description  string   `json:"description"`
-	Author       string   `json:"author,omitempty"`
-	Entry        string   `json:"entry,omitempty"` // JS entrypoint, defaults to "plugin.js"
-	Provides     []string `json:"provides,omitempty"`
-	ReaderScopes []string `json:"reader_scopes,omitempty"`
-	AdminCSP     string   `json:"admin_csp,omitempty"`
-	Migrations   []string `json:"migrations,omitempty"`
-	Native       bool     `json:"-"`
-	Dir          string   `json:"-"`
-	ContentHash  string   `json:"-"`
-	IsOverride   bool     `json:"-"`
-	HasBundled   bool     `json:"-"`
-	HasPrevious  bool     `json:"-"`
+	Slug             string   `json:"slug"`
+	Name             string   `json:"name"`
+	Version          string   `json:"version"`
+	APIVersion       int      `json:"api_version,omitempty"`
+	RequiresTypeDock string   `json:"requires_typedock,omitempty"`
+	Description      string   `json:"description"`
+	Author           string   `json:"author,omitempty"`
+	Entry            string   `json:"entry,omitempty"` // JS entrypoint, defaults to "plugin.js"
+	Provides         []string `json:"provides,omitempty"`
+	ReaderScopes     []string `json:"reader_scopes,omitempty"`
+	AdminCSP         string   `json:"admin_csp,omitempty"`
+	Migrations       []string `json:"migrations,omitempty"`
+	Native           bool     `json:"-"`
+	Dir              string   `json:"-"`
+	ContentHash      string   `json:"-"`
+	IsOverride       bool     `json:"-"`
+	HasBundled       bool     `json:"-"`
+	HasPrevious      bool     `json:"-"`
 }
 
 // AdminMenuItem describes an entry displayed under "Plugins" in the admin sidebar.
@@ -138,6 +144,9 @@ func LoadManifest(pluginDir string) (*Manifest, error) {
 	if m.Version == "" {
 		m.Version = "1.0.0"
 	}
+	if err := m.ValidateCompatibility(); err != nil {
+		return nil, err
+	}
 	if m.Entry == "" {
 		m.Entry = "plugin.js"
 	}
@@ -156,4 +165,28 @@ func LoadManifest(pluginDir string) (*Manifest, error) {
 	}
 	m.Dir = pluginDir
 	return &m, nil
+}
+
+// ValidateCompatibility verifies that the plugin manifest targets a supported API version
+// and is compatible with the running TypeDock binary version.
+func (m *Manifest) ValidateCompatibility() error {
+	if m == nil {
+		return fmt.Errorf("plugin manifest is nil")
+	}
+	if m.APIVersion == 0 {
+		m.APIVersion = SupportedPluginAPIVersion
+	}
+	if m.APIVersion != SupportedPluginAPIVersion {
+		return fmt.Errorf("plugin %q requires unsupported api_version %d (supported: %d)", m.Slug, m.APIVersion, SupportedPluginAPIVersion)
+	}
+	if m.RequiresTypeDock != "" {
+		ok, err := core.SatisfiesMinVersion(core.Version, m.RequiresTypeDock)
+		if err != nil {
+			return fmt.Errorf("plugin %q has invalid requires_typedock %q: %w", m.Slug, m.RequiresTypeDock, err)
+		}
+		if !ok {
+			return fmt.Errorf("plugin %q requires TypeDock %s (running %s)", m.Slug, m.RequiresTypeDock, core.Version)
+		}
+	}
+	return nil
 }

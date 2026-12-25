@@ -83,3 +83,35 @@ func TestLoadConfigConcurrentFirstBootSharesSingleSecretsFile(t *testing.T) {
 		}
 	}
 }
+
+func TestLoadConfigDriverDefaultPortAndBoolParsing(t *testing.T) {
+	root := t.TempDir()
+	dataDir := filepath.Join(root, "storage")
+
+	t.Setenv("DB_DRIVER", "postgres")
+	t.Setenv("DB_PORT", "")
+	t.Setenv("APP_DEBUG", "on")
+	cfg, err := LoadConfig(root, dataDir)
+	if err != nil {
+		t.Fatalf("LoadConfig postgres: %v", err)
+	}
+	if cfg.DBPort != 5432 {
+		t.Fatalf("postgres default DBPort = %d, want 5432", cfg.DBPort)
+	}
+	if !cfg.AppDebug {
+		t.Fatalf("APP_DEBUG=on was not parsed as true")
+	}
+
+	t.Setenv("DB_DRIVER", "mysql")
+	t.Setenv("APP_DEBUG", "yes")
+	cfgMySQL, err := LoadConfig(root, dataDir)
+	if err != nil {
+		t.Fatalf("LoadConfig mysql: %v", err)
+	}
+	if cfgMySQL.DBPort != 3306 {
+		t.Fatalf("mysql default DBPort = %d, want 3306", cfgMySQL.DBPort)
+	}
+	if !cfgMySQL.AppDebug {
+		t.Fatalf("APP_DEBUG=yes was not parsed as true")
+	}
+}

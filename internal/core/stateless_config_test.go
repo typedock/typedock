@@ -126,3 +126,20 @@ func TestStatelessConfigValidationAndNoAutoSecrets(t *testing.T) {
 		t.Fatal("expected DB_URL + DB_SOCKET conflict error")
 	}
 }
+
+func TestPostgresDriverAliasesDefaultToPort5432(t *testing.T) {
+	for _, driver := range []string{"postgres", "postgresql", "pgsql"} {
+		t.Run(driver, func(t *testing.T) {
+			tmp := t.TempDir()
+			t.Setenv("DB_DRIVER", driver)
+			t.Setenv("DB_PORT", "")
+			cfg, err := LoadConfig(tmp, "")
+			if err != nil {
+				t.Fatalf("LoadConfig(%s): %v", driver, err)
+			}
+			if cfg.DBPort != 5432 {
+				t.Fatalf("DB_DRIVER=%s default DBPort = %d, want 5432", driver, cfg.DBPort)
+			}
+		})
+	}
+}

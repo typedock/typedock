@@ -151,7 +151,7 @@ func TestPluginsAPIKeysAndUsersE2E(t *testing.T) {
 	resp, err = client.PostForm(base+"/admin/settings/api/create", url.Values{
 		"_csrf_token": {csrf},
 		"name":        {"E2E Key"},
-		"permissions": {"*"},
+		"permissions": {"posts:read,posts:create,posts:publish"},
 	})
 	if err != nil || resp.StatusCode != 200 {
 		t.Fatalf("create API key: %v %d", err, resp.StatusCode)
