@@ -16,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/typedock/typedock/internal/content"
 	"github.com/typedock/typedock/internal/core"
 	"github.com/typedock/typedock/internal/db"
 )
@@ -131,8 +132,23 @@ func Restore(ctx context.Context, cfg *core.Config, database *db.DB, zipPath str
 		}
 	}
 
-	// Extract selected filesystem trees BEFORE mutating DB tables so filesystem conflicts
-	// fail fast without leaving a partially-mutated database.
+	// Extract selected filesystem trees BEFORE mutating DB tables, recording overwritten
+	// and newly created files in a rollback journal so any subsequent DB or file error
+	// restores the previous filesystem state.
+	journal := newFileRestoreJournal()
+	filesCommitted := false
+	defer func() {
+		if filesCommitted {
+			if cErr := journal.Cleanup(); cErr != nil {
+				err = errors.Join(err, cErr)
+			}
+		} else {
+			if rbErr := journal.Rollback(); rbErr != nil {
+				err = errors.Join(err, rbErr)
+			}
+		}
+	}()
+
 	fileTargets := []struct {
 		comp   Component
 		prefix string
@@ -148,7 +164,7 @@ func Restore(ctx context.Context, cfg *core.Config, database *db.DB, zipPath str
 		if !want[ft.comp] {
 			continue
 		}
-		count, eErr := extractPrefixFromZip(ctx, &zr.Reader, ft.prefix, ft.dir)
+		count, eErr := extractPrefixFromZip(ctx, &zr.Reader, ft.prefix, ft.dir, journal)
 		if eErr != nil {
 			return nil, fmt.Errorf("restore %s files: %w", ft.comp, eErr)
 		}
@@ -282,6 +298,11 @@ func Restore(ctx context.Context, cfg *core.Config, database *db.DB, zipPath str
 		if rErr != nil {
 			return nil, fmt.Errorf("restore table %s: %w", spec.Name, rErr)
 		}
+		if spec.Name == "posts" {
+			if rgErr := content.RecomputeReaderGateMetadata(ctx, tx); rgErr != nil {
+				return nil, fmt.Errorf("recompute restored post reader_gate metadata: %w", rgErr)
+			}
+		}
 		result.RestoredRows[spec.Name] = n
 	}
 
@@ -304,6 +325,7 @@ func Restore(ctx context.Context, cfg *core.Config, database *db.DB, zipPath str
 		return nil, fmt.Errorf("commit restore transaction: %w", err)
 	}
 	txCommitted = true
+	filesCommitted = true
 
 	if totpResetCount > 0 {
 		result.Warnings = append(result.Warnings, fmt.Sprintf("Reset 2FA (TOTP) on %d restored user account(s) because Secrets were not restored; users can re-enable 2FA after login.", totpResetCount))
@@ -1086,7 +1108,147 @@ func readZipFileBytes(zf *zip.File) (data []byte, err error) {
 	return io.ReadAll(io.LimitReader(rc, MaxSingleFileBytes))
 }
 
-func extractPrefixFromZip(ctx context.Context, zr *zip.Reader, prefix, destDir string) (int, error) {
+type fileRestoreEntry struct {
+	targetPath string
+	backupPath string
+	mode       os.FileMode
+}
+
+type fileRestoreJournal struct {
+	backupDir string
+	entries   []fileRestoreEntry
+	seen      map[string]bool
+}
+
+func newFileRestoreJournal() *fileRestoreJournal {
+	return &fileRestoreJournal{seen: make(map[string]bool)}
+}
+
+func (j *fileRestoreJournal) recordBeforeWrite(targetPath string) error {
+	if j == nil || j.seen[targetPath] {
+		return nil
+	}
+	info, err := os.Stat(targetPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			j.seen[targetPath] = true
+			j.entries = append(j.entries, fileRestoreEntry{targetPath: targetPath})
+			return nil
+		}
+		return err
+	}
+	if info.IsDir() {
+		return fmt.Errorf("restore target %q is a directory", targetPath)
+	}
+	if j.backupDir == "" {
+		dir, err := os.MkdirTemp("", "td-restore-rollback-*")
+		if err != nil {
+			return err
+		}
+		j.backupDir = dir
+	}
+	bakFile, err := os.CreateTemp(j.backupDir, "bak-*")
+	if err != nil {
+		return err
+	}
+	bakPath := bakFile.Name()
+	src, err := os.Open(targetPath)
+	if err != nil {
+		return errors.Join(err, bakFile.Close())
+	}
+	_, copyErr := io.Copy(bakFile, src)
+	closeErr := errors.Join(src.Close(), bakFile.Close())
+	if err := errors.Join(copyErr, closeErr); err != nil {
+		if rmErr := os.Remove(bakPath); rmErr != nil && !os.IsNotExist(rmErr) {
+			return errors.Join(err, rmErr)
+		}
+		return err
+	}
+	j.seen[targetPath] = true
+	j.entries = append(j.entries, fileRestoreEntry{
+		targetPath: targetPath,
+		backupPath: bakPath,
+		mode:       info.Mode().Perm(),
+	})
+	return nil
+}
+
+func (j *fileRestoreJournal) Rollback() error {
+	if j == nil {
+		return nil
+	}
+	var errs error
+	for i := len(j.entries) - 1; i >= 0; i-- {
+		e := j.entries[i]
+		if e.backupPath == "" {
+			if rmErr := os.Remove(e.targetPath); rmErr != nil && !os.IsNotExist(rmErr) {
+				errs = errors.Join(errs, rmErr)
+			}
+			continue
+		}
+		if err := copyFileAtomic(e.backupPath, e.targetPath, e.mode); err != nil {
+			errs = errors.Join(errs, err)
+		}
+	}
+	if cErr := j.Cleanup(); cErr != nil {
+		errs = errors.Join(errs, cErr)
+	}
+	return errs
+}
+
+func (j *fileRestoreJournal) Cleanup() error {
+	if j == nil || j.backupDir == "" {
+		return nil
+	}
+	dir := j.backupDir
+	j.backupDir = ""
+	return os.RemoveAll(dir)
+}
+
+func copyFileAtomic(srcPath, dstPath string, mode os.FileMode) (err error) {
+	if err := os.MkdirAll(filepath.Dir(dstPath), 0o755); err != nil {
+		return err
+	}
+	src, err := os.Open(srcPath)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		err = errors.Join(err, src.Close())
+	}()
+	tmp, err := os.CreateTemp(filepath.Dir(dstPath), ".td-rollback-*")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	committed := false
+	defer func() {
+		if !committed {
+			if rmErr := os.Remove(tmpPath); rmErr != nil && !os.IsNotExist(rmErr) {
+				err = errors.Join(err, rmErr)
+			}
+		}
+	}()
+	if _, err := io.Copy(tmp, src); err != nil {
+		return errors.Join(err, tmp.Close())
+	}
+	if mode == 0 {
+		mode = 0o644
+	}
+	if err := tmp.Chmod(mode); err != nil {
+		return errors.Join(err, tmp.Close())
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, dstPath); err != nil {
+		return err
+	}
+	committed = true
+	return nil
+}
+
+func extractPrefixFromZip(ctx context.Context, zr *zip.Reader, prefix, destDir string, journal *fileRestoreJournal) (int, error) {
 	absDest, err := filepath.Abs(destDir)
 	if err != nil {
 		return 0, err
@@ -1107,7 +1269,7 @@ func extractPrefixFromZip(ctx context.Context, zr *zip.Reader, prefix, destDir s
 		if !strings.HasPrefix(target, absDest+string(filepath.Separator)) {
 			return count, fmt.Errorf("archive entry %q escapes destination directory", f.Name)
 		}
-		if err := extractSingleZipFile(f, target); err != nil {
+		if err := extractSingleZipFile(f, target, journal); err != nil {
 			return count, err
 		}
 		count++
@@ -1115,7 +1277,10 @@ func extractPrefixFromZip(ctx context.Context, zr *zip.Reader, prefix, destDir s
 	return count, nil
 }
 
-func extractSingleZipFile(zf *zip.File, targetPath string) (err error) {
+func extractSingleZipFile(zf *zip.File, targetPath string, journal *fileRestoreJournal) (err error) {
+	if err := journal.recordBeforeWrite(targetPath); err != nil {
+		return err
+	}
 	if err := os.MkdirAll(filepath.Dir(targetPath), 0o755); err != nil {
 		return err
 	}

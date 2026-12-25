@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/typedock/typedock/internal/content"
@@ -54,6 +55,99 @@ func TestRestoreRollbackPreservesExistingDataOnMidwayFailure(t *testing.T) {
 	}
 	if count != 3 {
 		t.Fatalf("existing posts were lost after failed restore: got %d, want 3", count)
+	}
+}
+
+func TestRestoreRollbackRevertsOverwrittenAndNewFilesOnFailure(t *testing.T) {
+	ctx := context.Background()
+	srcCfg, srcDB := setupTestInstance(t, "https://src.example.com")
+	dstCfg, dstDB := setupTestInstance(t, "https://dst.example.com")
+
+	// Seed destination uploads with an existing file that must not stay overwritten on failure.
+	dstHero := filepath.Join(dstCfg.UploadsDir(), "hero.png")
+	if err := os.WriteFile(dstHero, []byte("ORIGINAL_HERO"), 0o644); err != nil {
+		t.Fatalf("write dst hero: %v", err)
+	}
+
+	// Seed source uploads with a conflicting filename and a brand-new filename.
+	if err := os.WriteFile(filepath.Join(srcCfg.UploadsDir(), "hero.png"), []byte("BACKUP_HERO"), 0o644); err != nil {
+		t.Fatalf("write src hero: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(srcCfg.UploadsDir(), "new-only.png"), []byte("NEW_ONLY"), 0o644); err != nil {
+		t.Fatalf("write src new-only: %v", err)
+	}
+
+	created, err := Create(ctx, srcCfg, srcDB, CreateOptions{})
+	if err != nil {
+		t.Fatalf("Create backup: %v", err)
+	}
+	corruptZipPath := filepath.Join(t.TempDir(), "corrupt-with-uploads.zip")
+	if err := rewriteZipWithCorruptPosts(created.Path, corruptZipPath); err != nil {
+		t.Fatalf("rewriteZipWithCorruptPosts: %v", err)
+	}
+
+	if _, err := Restore(ctx, dstCfg, dstDB, corruptZipPath, RestoreOptions{
+		Components: []Component{ComponentContent, ComponentUploads},
+		Force:      true,
+	}); err == nil {
+		t.Fatalf("expected Restore to fail on corrupt posts.jsonl")
+	}
+
+	gotHero, err := os.ReadFile(dstHero)
+	if err != nil {
+		t.Fatalf("read dst hero after rollback: %v", err)
+	}
+	if string(gotHero) != "ORIGINAL_HERO" {
+		t.Fatalf("dst hero was not rolled back: got %q, want ORIGINAL_HERO", string(gotHero))
+	}
+	if _, err := os.Stat(filepath.Join(dstCfg.UploadsDir(), "new-only.png")); !os.IsNotExist(err) {
+		t.Fatalf("newly extracted file should be removed on rollback, stat err=%v", err)
+	}
+}
+
+func TestRestoreRecomputesLegacyReaderGateMetadata(t *testing.T) {
+	ctx := context.Background()
+	srcCfg, srcDB := setupTestInstance(t, "https://src.example.com")
+	dstCfg, dstDB := setupTestInstance(t, "https://dst.example.com")
+
+	nested := `{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"PUBLIC_PART"}]},{"type":"blockquote","content":[{"type":"componentBlock","attrs":{"component":"reader_gate","params":{}}},{"type":"paragraph","content":[{"type":"text","text":"BACKUP_SECRET_TEXT"}]}]}]}`
+	srcPosts := content.NewPostService(srcDB)
+	seedPost, err := srcPosts.Create(content.PostInput{
+		Title:  "Legacy Backup",
+		Slug:   "legacy-bak",
+		Status: "published",
+		Locale: "en",
+	})
+	if err != nil {
+		t.Fatalf("create seed post in srcDB: %v", err)
+	}
+	if _, err := srcDB.Exec(`
+		UPDATE posts SET body = ?, body_markdown = 'BACKUP_SECRET_TEXT', has_reader_gate = 0, public_text = 'PUBLIC_PART BACKUP_SECRET_TEXT' WHERE id = ?
+	`, nested, seedPost.ID); err != nil {
+		t.Fatalf("simulate legacy post in srcDB: %v", err)
+	}
+
+	created, err := Create(ctx, srcCfg, srcDB, CreateOptions{Components: []Component{ComponentContent}})
+	if err != nil {
+		t.Fatalf("Create backup: %v", err)
+	}
+	if _, err := Restore(ctx, dstCfg, dstDB, created.Path, RestoreOptions{
+		Components: []Component{ComponentContent},
+		Force:      true,
+	}); err != nil {
+		t.Fatalf("Restore: %v", err)
+	}
+
+	var hasGate int
+	var publicText string
+	if err := dstDB.QueryRow(`SELECT has_reader_gate, COALESCE(public_text, '') FROM posts WHERE id = ?`, seedPost.ID).Scan(&hasGate, &publicText); err != nil {
+		t.Fatalf("query restored post: %v", err)
+	}
+	if hasGate != 1 {
+		t.Fatalf("restored has_reader_gate = %d, want 1", hasGate)
+	}
+	if strings.Contains(publicText, "BACKUP_SECRET_TEXT") {
+		t.Fatalf("restored public_text leaked secret: %q", publicText)
 	}
 }
 

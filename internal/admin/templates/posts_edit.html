@@ -472,10 +472,42 @@
 (function() {
   var form = document.getElementById('post-form');
   if (!form || !window.localStorage) return;
-  var draftKey = 'typedock:draft:' + ('{{ post.ID }}' || ('new-{{ post_type }}'));
+  var userScope = '{{ user.ID }}' || 'anon';
+  var newDraftKey = 'typedock:draft:' + userScope + ':new-{{ post_type }}';
+  var draftKey = '{{ post.ID }}' ? ('typedock:draft:' + userScope + ':{{ post.ID }}') : newDraftKey;
   var hasSuccessFlash = !!document.querySelector('.alert-success, .flash-success');
   if (hasSuccessFlash) {
-    try { localStorage.removeItem(draftKey); } catch (_) {}
+    try {
+      localStorage.removeItem(draftKey);
+      localStorage.removeItem(newDraftKey);
+    } catch (_) {}
+  }
+
+  function stripSensitiveNodes(node) {
+    if (!node || typeof node !== 'object') return node;
+    if (Array.isArray(node)) return node.map(stripSensitiveNodes);
+    var copy = Object.assign({}, node);
+    if (copy.type === 'componentBlock' && copy.attrs && copy.attrs.component === 'reader_gate' && copy.attrs.params) {
+      var cleanParams = Object.assign({}, copy.attrs.params);
+      delete cleanParams.passcode;
+      delete cleanParams.passcode_hash;
+      copy.attrs = Object.assign({}, copy.attrs, { params: cleanParams });
+    }
+    if (Array.isArray(copy.content)) {
+      copy.content = copy.content.map(stripSensitiveNodes);
+    }
+    return copy;
+  }
+
+  function sanitizeDraftBody(rawBody) {
+    if (!rawBody) return '';
+    try {
+      var parsed = JSON.parse(rawBody);
+      if (parsed && parsed.type === 'doc') {
+        return JSON.stringify(stripSensitiveNodes(parsed));
+      }
+    } catch (_) {}
+    return rawBody;
   }
 
   function readFields() {
@@ -483,7 +515,7 @@
       title: document.getElementById('post-title')?.value || '',
       slug: document.getElementById('post-slug')?.value || '',
       excerpt: document.getElementById('post-excerpt')?.value || '',
-      body: document.getElementById('body-field')?.value || ''
+      body: sanitizeDraftBody(document.getElementById('body-field')?.value || '')
     };
   }
 

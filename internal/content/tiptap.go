@@ -276,11 +276,6 @@ func (r *TiptapRenderer) renderTopLevelNodes(nodes []any) string {
 	return b.String()
 }
 
-func (r *TiptapRenderer) renderNodes(nodes []any) string {
-	stopped := false
-	return r.renderNodesWithStop(nodes, &stopped)
-}
-
 func (r *TiptapRenderer) renderNodesWithStop(nodes []any, stopped *bool) string {
 	var b strings.Builder
 	for _, n := range nodes {
@@ -335,17 +330,17 @@ func (r *TiptapRenderer) renderNodeWithStop(node map[string]any, stopped *bool) 
 	case "embed", "oembed":
 		return r.renderEmbed(node)
 	case "table":
-		return r.renderTable(node)
+		return r.renderTable(node, stopped)
 	case "tableRow":
 		return "<tr>" + r.renderNodesWithStop(sliceVal(node["content"]), stopped) + "</tr>"
 	case "tableHeader":
-		return r.renderTableCell("th", node)
+		return r.renderTableCell("th", node, stopped)
 	case "tableCell":
-		return r.renderTableCell("td", node)
+		return r.renderTableCell("td", node, stopped)
 	case "componentBlock":
 		return r.renderComponentBlock(node)
 	default:
-		return r.renderNodes(sliceVal(node["content"]))
+		return r.renderNodesWithStop(sliceVal(node["content"]), stopped)
 	}
 }
 
@@ -617,7 +612,7 @@ func isHeaderOnlyRow(row map[string]any) bool {
 	return true
 }
 
-func (r *TiptapRenderer) renderTable(node map[string]any) string {
+func (r *TiptapRenderer) renderTable(node map[string]any, stopped *bool) string {
 	rows := sliceVal(node["content"])
 	if len(rows) == 0 {
 		return ""
@@ -642,19 +637,19 @@ func (r *TiptapRenderer) renderTable(node map[string]any) string {
 	b.WriteString(`<div class="table-wrapper"><table>`)
 	if len(headRows) > 0 {
 		b.WriteString(`<thead>`)
-		b.WriteString(r.renderNodes(headRows))
+		b.WriteString(r.renderNodesWithStop(headRows, stopped))
 		b.WriteString(`</thead>`)
 	}
-	if len(bodyRows) > 0 {
+	if !*stopped && len(bodyRows) > 0 {
 		b.WriteString(`<tbody>`)
-		b.WriteString(r.renderNodes(bodyRows))
+		b.WriteString(r.renderNodesWithStop(bodyRows, stopped))
 		b.WriteString(`</tbody>`)
 	}
 	b.WriteString(`</table></div>`)
 	return b.String()
 }
 
-func (r *TiptapRenderer) renderTableCell(tag string, node map[string]any) string {
+func (r *TiptapRenderer) renderTableCell(tag string, node map[string]any, stopped *bool) string {
 	attrs := mapVal(node["attrs"])
 	var extra strings.Builder
 	if cs := intVal(attrs["colspan"], 1); cs > 1 {
@@ -663,7 +658,7 @@ func (r *TiptapRenderer) renderTableCell(tag string, node map[string]any) string
 	if rs := intVal(attrs["rowspan"], 1); rs > 1 {
 		fmt.Fprintf(&extra, ` rowspan="%d"`, rs)
 	}
-	return "<" + tag + extra.String() + ">" + r.renderNodes(sliceVal(node["content"])) + "</" + tag + ">"
+	return "<" + tag + extra.String() + ">" + r.renderNodesWithStop(sliceVal(node["content"]), stopped) + "</" + tag + ">"
 }
 
 func (r *TiptapRenderer) renderComponentBlock(node map[string]any) string {

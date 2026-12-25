@@ -1,9 +1,13 @@
 package content
 
 import (
+	"context"
 	"errors"
 	"strings"
 	"testing"
+
+	"github.com/typedock/typedock/internal/core"
+	"github.com/typedock/typedock/internal/db"
 )
 
 func TestReaderGateLeadingBlockDoesNotFallbackToBodyMarkdown(t *testing.T) {
@@ -66,5 +70,106 @@ func TestNestedReaderGateRejectedOnSaveAndTruncatesAllPublicOutputs(t *testing.T
 		if strings.Contains(h.Text, "SECRET_HEADING") {
 			t.Fatalf("ExtractHeadings leaked gated heading: %+v", h)
 		}
+	}
+}
+
+func TestReaderGateInsideTableCellStopsAllSubsequentOutput(t *testing.T) {
+	tableDoc := `{"type":"doc","content":[` +
+		`{"type":"paragraph","content":[{"type":"text","text":"PUBLIC_BEFORE_TABLE"}]},` +
+		`{"type":"table","content":[` +
+		`{"type":"tableRow","content":[` +
+		`{"type":"tableCell","content":[{"type":"paragraph","content":[{"type":"text","text":"PUBLIC_CELL"}]},{"type":"componentBlock","attrs":{"component":"reader_gate","params":{}}},{"type":"paragraph","content":[{"type":"text","text":"SECRET_SAME_CELL"}]}]},` +
+		`{"type":"tableCell","content":[{"type":"paragraph","content":[{"type":"text","text":"SECRET_NEXT_CELL"}]}]}` +
+		`]},` +
+		`{"type":"tableRow","content":[` +
+		`{"type":"tableCell","content":[{"type":"paragraph","content":[{"type":"text","text":"SECRET_NEXT_ROW"}]}]}` +
+		`]}` +
+		`]},` +
+		`{"type":"paragraph","content":[{"type":"text","text":"SECRET_AFTER_TABLE"}]}` +
+		`]}`
+
+	htmlOut := NewTiptapRenderer(nil).Render(tableDoc)
+	if !strings.Contains(htmlOut, "PUBLIC_BEFORE_TABLE") || !strings.Contains(htmlOut, "PUBLIC_CELL") {
+		t.Fatalf("expected public content before gate, got %s", htmlOut)
+	}
+	for _, secret := range []string{"SECRET_SAME_CELL", "SECRET_NEXT_CELL", "SECRET_NEXT_ROW", "SECRET_AFTER_TABLE"} {
+		if strings.Contains(htmlOut, secret) {
+			t.Fatalf("table HTML leaked %s: %s", secret, htmlOut)
+		}
+	}
+}
+
+func TestLegacyReaderGateDBRowIsProtectedAndRecomputed(t *testing.T) {
+	database, err := db.Open(&core.Config{DBDriver: "sqlite", DBSQLitePath: ":memory:"})
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer func() {
+		if cErr := database.Close(); cErr != nil {
+			t.Errorf("close db: %v", cErr)
+		}
+	}()
+	if _, err := database.Migrate(); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+
+	nested := `{"type":"doc","content":[` +
+		`{"type":"paragraph","content":[{"type":"text","text":"PUBLIC_INTRO"}]},` +
+		`{"type":"blockquote","content":[` +
+		`{"type":"componentBlock","attrs":{"component":"reader_gate","params":{}}},` +
+		`{"type":"paragraph","content":[{"type":"text","text":"LEGACY_SECRET_BODY"}]}` +
+		`]}]}`
+
+	svc := NewPostService(database)
+	created, err := svc.Create(PostInput{
+		Title:  "Legacy Gated",
+		Slug:   "legacy-gated",
+		Status: "published",
+		Locale: "en",
+	})
+	if err != nil {
+		t.Fatalf("create seed post: %v", err)
+	}
+	if _, err := database.Exec(`
+		UPDATE posts SET body = ?, body_markdown = ?, has_reader_gate = 0, public_text = ? WHERE id = ?
+	`, nested, "LEGACY_SECRET_BODY", "PUBLIC_INTRO LEGACY_SECRET_BODY", created.ID); err != nil {
+		t.Fatalf("simulate legacy post: %v", err)
+	}
+
+	// Even before backfill runs, loading the post must detect HasReaderGate and sanitize PublicText.
+	p, err := svc.GetByID(created.ID)
+	if err != nil || p == nil {
+		t.Fatalf("GetByID failed: %v", err)
+	}
+	if !p.HasReaderGate {
+		t.Fatalf("expected HasReaderGate=true for legacy nested gate row")
+	}
+	if strings.Contains(p.PublicText, "LEGACY_SECRET_BODY") {
+		t.Fatalf("scanPost leaked gated text in PublicText: %q", p.PublicText)
+	}
+
+	// PublicSearch must never match the leaked gated keyword even before backfill.
+	found, _, err := svc.List(PostFilter{Status: "published", Query: "LEGACY_SECRET_BODY", PublicSearch: true})
+	if err != nil {
+		t.Fatalf("List PublicSearch: %v", err)
+	}
+	if len(found) != 0 {
+		t.Fatalf("PublicSearch matched legacy gated secret: got %d posts", len(found))
+	}
+
+	// RecomputeReaderGateMetadata fixes the DB columns permanently.
+	if err := RecomputeReaderGateMetadata(context.Background(), database); err != nil {
+		t.Fatalf("RecomputeReaderGateMetadata: %v", err)
+	}
+	var dbGate int
+	var dbPublic string
+	if err := database.QueryRow(`SELECT has_reader_gate, COALESCE(public_text, '') FROM posts WHERE id = ?`, created.ID).Scan(&dbGate, &dbPublic); err != nil {
+		t.Fatalf("query recomputed row: %v", err)
+	}
+	if dbGate != 1 {
+		t.Fatalf("db has_reader_gate = %d, want 1", dbGate)
+	}
+	if strings.Contains(dbPublic, "LEGACY_SECRET_BODY") {
+		t.Fatalf("db public_text still leaked secret: %q", dbPublic)
 	}
 }

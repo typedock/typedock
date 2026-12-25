@@ -901,8 +901,12 @@ func (h *Handler) handlePostRevisionRestore(w http.ResponseWriter, r *http.Reque
 		removed = rem
 		return filtered
 	}
-	if _, err := h.Posts.RestoreRevisionContext(content.WithPostEventSource(r.Context(), content.PostSourceAdmin), id, revID, u.ID, filterFn); err != nil {
-		setFlash(w, r, "error", err.Error())
+	if _, err := h.Posts.RestoreRevisionExpectedVersionContext(content.WithPostEventSource(r.Context(), content.PostSourceAdmin), id, revID, u.ID, p.Version, filterFn); err != nil {
+		if errors.Is(err, content.ErrVersionConflict) {
+			setFlash(w, r, "error", "This post was modified concurrently. Please reload and try again.")
+		} else {
+			setFlash(w, r, "error", err.Error())
+		}
 	} else {
 		msg := "Revision restored (previous version saved to history)."
 		if len(removed) > 0 {
@@ -1470,6 +1474,7 @@ func (h *Handler) handleMenuUpdate(w http.ResponseWriter, r *http.Request) {
 
 	var items []*content.MenuItem
 	seenSubmittedID := map[string]bool{}
+	itemRoot := make(map[string]string, len(labels))
 	lastRootID := ""
 	for i, lbl := range labels {
 		lbl = strings.TrimSpace(lbl)
@@ -1523,13 +1528,15 @@ func (h *Handler) handleMenuUpdate(w http.ResponseWriter, r *http.Request) {
 		parentID := ""
 		if depth > 0 && lastRootID != "" {
 			parentID = lastRootID
-			// Preserve 3rd+ level nesting when the existing parent is still present
-			// earlier in this submission (i.e. saved without changing hierarchy).
-			if prev != nil && prev.ParentID != "" && prev.ParentID != lastRootID && seenSubmittedID[prev.ParentID] {
+			// Preserve 3rd+ level nesting only when the existing parent remains
+			// within the same top-level root subtree in this submission.
+			if prev != nil && prev.ParentID != "" && prev.ParentID != lastRootID && seenSubmittedID[prev.ParentID] && itemRoot[prev.ParentID] == lastRootID {
 				parentID = prev.ParentID
 			}
+			itemRoot[itemID] = lastRootID
 		} else {
 			lastRootID = itemID
+			itemRoot[itemID] = itemID
 		}
 		mi := &content.MenuItem{
 			ID:         itemID,

@@ -48,7 +48,7 @@ func (h *Handler) checkAlreadyInstalled() (installed bool, dbErr error) {
 	if h.Config != nil && h.Config.RootDir != "" {
 		markerPath := filepath.Join(h.Config.RootDir, ".installed")
 		if _, err := os.Stat(markerPath); err == nil {
-			if h.OnConfigReload != nil {
+			if h.needsInstallConfigReload() && h.OnConfigReload != nil {
 				if _, rErr := h.OnConfigReload(); rErr != nil {
 					slog.Warn("install check reload failed", "err", rErr)
 				}
@@ -539,12 +539,10 @@ func (h *Handler) handleInstallPost(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Persist stable secrets into the new DataDir as well
-	if secBytes, err := json.MarshalIndent(map[string]string{
-		"app_key":        newCfg.AppKey,
-		"session_secret": newCfg.SessionSecret,
-	}, "", "  "); err == nil {
-		_ = os.WriteFile(filepath.Join(newCfg.DataDir, ".secrets.json"), secBytes, 0o600)
+	if err := checkInstallSecretsCompatibility(newCfg.DataDir, newCfg.AppKey, newCfg.SessionSecret); err != nil {
+		slog.Error("install secrets check failed", "dir", newCfg.DataDir, "err", err)
+		renderErr(core.PublicError(h.Config, "Existing storage directory contains incompatible secrets.", err))
+		return
 	}
 
 	newDB, err := db.Open(newCfg)
@@ -557,6 +555,12 @@ func (h *Handler) handleInstallPost(w http.ResponseWriter, r *http.Request) {
 		_ = newDB.Close()
 		slog.Error("install migrate failed", "err", err)
 		renderErr(core.PublicError(h.Config, "Database migration failed.", err))
+		return
+	}
+	if err := persistInstallSecrets(newCfg.DataDir, newCfg.AppKey, newCfg.SessionSecret); err != nil {
+		closeInstallDB(newDB)
+		slog.Error("install persist secrets failed", "dir", newCfg.DataDir, "err", err)
+		renderErr(core.PublicError(h.Config, "Failed to save storage secrets.", err))
 		return
 	}
 	adminID, err := newDB.SeedInitial(seedOpts)
@@ -895,13 +899,10 @@ func (h *Handler) handleInstallRestorePost(w http.ResponseWriter, r *http.Reques
 				slog.Warn("install restore chmod data dir failed", "dir", newCfg.DataDir, "err", err)
 			}
 		}
-		if secBytes, err := json.MarshalIndent(map[string]string{
-			"app_key":        newCfg.AppKey,
-			"session_secret": newCfg.SessionSecret,
-		}, "", "  "); err == nil {
-			if wErr := os.WriteFile(filepath.Join(newCfg.DataDir, ".secrets.json"), secBytes, 0o600); wErr != nil {
-				slog.Warn("install restore persist secrets failed", "err", wErr)
-			}
+		if err := checkInstallSecretsCompatibility(newCfg.DataDir, newCfg.AppKey, newCfg.SessionSecret); err != nil {
+			slog.Error("install restore secrets check failed", "dir", newCfg.DataDir, "err", err)
+			renderErr(core.PublicError(h.Config, "Existing storage directory contains incompatible secrets.", err))
+			return
 		}
 		opened, err := db.Open(newCfg)
 		if err != nil {
@@ -911,6 +912,12 @@ func (h *Handler) handleInstallRestorePost(w http.ResponseWriter, r *http.Reques
 		if _, err := opened.Migrate(); err != nil {
 			closeInstallDB(opened)
 			renderErr(core.PublicError(h.Config, "Database migration failed.", err))
+			return
+		}
+		if err := persistInstallSecrets(newCfg.DataDir, newCfg.AppKey, newCfg.SessionSecret); err != nil {
+			closeInstallDB(opened)
+			slog.Error("install restore persist secrets failed", "dir", newCfg.DataDir, "err", err)
+			renderErr(core.PublicError(h.Config, "Failed to save storage secrets.", err))
 			return
 		}
 		targetDB = opened
@@ -1045,6 +1052,81 @@ func removeInstallTemp(path string) {
 	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
 		slog.Warn("remove temporary install file failed", "path", path, "err", err)
 	}
+}
+
+func (h *Handler) needsInstallConfigReload() bool {
+	if h.Config == nil || h.Config.RootDir == "" {
+		return false
+	}
+	if _, err := os.Stat(filepath.Join(h.Config.RootDir, "config.json")); err == nil {
+		if reloaded, err := core.LoadConfig(h.Config.RootDir, ""); err == nil && reloaded != nil {
+			if reloaded.DataDir != h.Config.DataDir || reloaded.DBDriver != h.Config.DBDriver || reloaded.DBSQLitePath != h.Config.DBSQLitePath {
+				return true
+			}
+		}
+	}
+	if h.DB != nil {
+		has, err := h.DB.HasUsers()
+		if err == nil && !has {
+			return true
+		}
+	}
+	return false
+}
+
+func checkInstallSecretsCompatibility(dataDir, appKey, sessionSecret string) error {
+	secPath := filepath.Join(dataDir, ".secrets.json")
+	raw, err := os.ReadFile(secPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return fmt.Errorf("read existing secrets file %s: %w", secPath, err)
+	}
+	var existing struct {
+		AppKey        string `json:"app_key"`
+		SessionSecret string `json:"session_secret"`
+	}
+	if err := json.Unmarshal(raw, &existing); err != nil {
+		return fmt.Errorf("parse existing secrets file %s: %w", secPath, err)
+	}
+	if (existing.AppKey != "" && existing.AppKey != appKey) || (existing.SessionSecret != "" && existing.SessionSecret != sessionSecret) {
+		return fmt.Errorf("existing secrets file %s has different keys; refusing to overwrite", secPath)
+	}
+	return nil
+}
+
+func persistInstallSecrets(dataDir, appKey, sessionSecret string) (err error) {
+	if err := checkInstallSecretsCompatibility(dataDir, appKey, sessionSecret); err != nil {
+		return err
+	}
+	secPath := filepath.Join(dataDir, ".secrets.json")
+	if _, statErr := os.Stat(secPath); statErr == nil {
+		return nil
+	} else if !os.IsNotExist(statErr) {
+		return statErr
+	}
+	secBytes, err := json.MarshalIndent(map[string]string{
+		"app_key":        appKey,
+		"session_secret": sessionSecret,
+	}, "", "  ")
+	if err != nil {
+		return err
+	}
+	f, err := os.OpenFile(secPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		if os.IsExist(err) {
+			return checkInstallSecretsCompatibility(dataDir, appKey, sessionSecret)
+		}
+		return err
+	}
+	defer func() {
+		err = errors.Join(err, f.Close())
+	}()
+	if _, err := f.Write(secBytes); err != nil {
+		return err
+	}
+	return nil
 }
 
 func closeInstallDB(d *db.DB) {

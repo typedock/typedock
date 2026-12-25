@@ -113,6 +113,7 @@ type PostInput struct {
 	ExternalSource     string
 	ExternalID         string
 	ExternalURL        string
+	UpdateExternalRef  bool // When true, replace external_source/id/url directly (allowing explicit clears)
 	SaveRevision       bool
 	// ExpectedVersion enforces atomic optimistic locking in Update when > 0.
 	// If the persisted version differs, Update returns ErrVersionConflict without modifying follow-up tables.
@@ -245,9 +246,71 @@ func scanPost(scanner interface{ Scan(dest ...any) error }) (*Post, error) {
 	p.MetaDescription = metaDesc
 	p.CanonicalURL = canonical
 	p.Robots = robots
-	p.HasReaderGate = hasReaderGate != 0
+	p.HasReaderGate = hasReaderGate != 0 || HasReaderGate(p.Body)
 	p.PublicText = publicText
+	if p.HasReaderGate {
+		p.PublicText = PlainTextFromPost(p.Body, p.BodyMarkdown)
+	}
 	return &p, nil
+}
+
+// RecomputeReaderGateMetadata refreshes has_reader_gate and public_text for posts
+// that contain a reader_gate block or have has_reader_gate set.
+func RecomputeReaderGateMetadata(ctx context.Context, q interface {
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+}) error {
+	rows, err := q.QueryContext(ctx,
+		`SELECT id, COALESCE(body, ''), COALESCE(body_markdown, ''), COALESCE(has_reader_gate, 0), COALESCE(public_text, '')
+		 FROM posts
+		 WHERE COALESCE(has_reader_gate, 0) != 0 OR COALESCE(body, '') LIKE '%reader_gate%'`)
+	if err != nil {
+		return err
+	}
+	type candidate struct {
+		id         string
+		hasGate    int
+		publicText string
+	}
+	var updates []candidate
+	for rows.Next() {
+		var id, body, bodyMD, curPublic string
+		var curGate int
+		if err := rows.Scan(&id, &body, &bodyMD, &curGate, &curPublic); err != nil {
+			return errors.Join(err, rows.Close())
+		}
+		wantGate := 0
+		if HasReaderGate(body) {
+			wantGate = 1
+		}
+		wantPublic := PlainTextFromPost(body, bodyMD)
+		if curGate != wantGate || curPublic != wantPublic {
+			updates = append(updates, candidate{id: id, hasGate: wantGate, publicText: wantPublic})
+		}
+	}
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		return err
+	}
+	for _, u := range updates {
+		if _, err := q.ExecContext(ctx,
+			`UPDATE posts SET has_reader_gate = ?, public_text = ? WHERE id = ?`,
+			u.hasGate, u.publicText, u.id,
+		); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func postMatchesPublicQuery(p *Post, q string) bool {
+	ql := strings.ToLower(strings.TrimSpace(q))
+	if ql == "" {
+		return true
+	}
+	return strings.Contains(strings.ToLower(p.Title), ql) ||
+		strings.Contains(strings.ToLower(p.Excerpt), ql) ||
+		strings.Contains(strings.ToLower(p.Slug), ql) ||
+		strings.Contains(strings.ToLower(p.PublicText), ql)
 }
 
 func normalizeMediaURL(p string) string {
@@ -407,10 +470,17 @@ func (s *PostService) queryPosts(f PostFilter, where string, args []any) ([]*Pos
 	defer rows.Close()
 
 	var posts []*Post
+	publicQuery := ""
+	if f.PublicSearch {
+		publicQuery = strings.TrimSpace(f.Query)
+	}
 	for rows.Next() {
 		p, err := scanPost(rows)
 		if err != nil {
 			return nil, err
+		}
+		if publicQuery != "" && p.HasReaderGate && !postMatchesPublicQuery(p, publicQuery) {
+			continue
 		}
 		posts = append(posts, p)
 	}
@@ -786,12 +856,16 @@ func (s *PostService) updatePost(ctx context.Context, id string, in PostInput) (
 		core.NullIfBlank(extSrc), core.NullIfBlank(extID), core.NullIfBlank(extURL),
 		hasGateInt, core.NullIfBlank(publicText), id,
 	}
+	extRefSQL := `external_source = COALESCE(?, external_source), external_id = COALESCE(?, external_id), external_url = COALESCE(?, external_url),`
+	if in.UpdateExternalRef {
+		extRefSQL = `external_source = ?, external_id = ?, external_url = ?,`
+	}
 	updateSQL := `
 		UPDATE posts SET
 			slug = ?, title = ?, body = ?, body_markdown = ?, excerpt = ?,
 			post_type = ?, status = ?, locale = ?, translation_group_id = ?, parent_id = ?, sort_order = ?, template = ?, layout = ?,
 			published_at = ?, scheduled_at = ?, updated_at = ?,
-			external_source = COALESCE(?, external_source), external_id = COALESCE(?, external_id), external_url = COALESCE(?, external_url),
+			` + extRefSQL + `
 			has_reader_gate = ?, public_text = ?, version = COALESCE(version, 1) + 1
 		WHERE id = ?`
 	version := in.ExpectedVersion
@@ -804,6 +878,11 @@ func (s *PostService) updatePost(ctx context.Context, id string, in PostInput) (
 	if err := s.execPostWrite(ctx, version, updateSQL, updateArgs...); err != nil {
 		if errors.Is(err, ErrVersionConflict) {
 			return nil, err
+		}
+		if extSrc != "" && extID != "" {
+			if dup, lookupErr := s.GetByExternalID(extSrc, extID); lookupErr == nil && dup != nil && dup.ID != id {
+				return nil, &DuplicateExternalRefError{Existing: dup, Err: err}
+			}
 		}
 		return nil, s.postWriteConflict(err, id, groupID, postType, locale, slug)
 	}
@@ -992,12 +1071,22 @@ func (s *PostService) RestoreRevisionFiltered(postID, revID, authorID string, fi
 }
 
 func (s *PostService) RestoreRevisionContext(ctx context.Context, postID, revID, authorID string, filterBody func(string) string) (*Post, error) {
+	return s.RestoreRevisionExpectedVersionContext(ctx, postID, revID, authorID, 0, filterBody)
+}
+
+// RestoreRevisionExpectedVersionContext restores revID onto postID, verifying
+// expectedVersion (when > 0) so concurrent status/version changes between
+// authorization and write fail with ErrVersionConflict.
+func (s *PostService) RestoreRevisionExpectedVersionContext(ctx context.Context, postID, revID, authorID string, expectedVersion int, filterBody func(string) string) (*Post, error) {
 	existing, err := s.GetByID(postID)
 	if err != nil {
 		return nil, err
 	}
 	if existing == nil {
 		return nil, errors.New("post not found")
+	}
+	if expectedVersion > 0 && existing.Version != expectedVersion {
+		return nil, ErrVersionConflict
 	}
 	rev, err := s.GetRevision(postID, revID)
 	if err != nil {
@@ -1021,7 +1110,11 @@ func (s *PostService) RestoreRevisionContext(ctx context.Context, postID, revID,
 	}
 	publicText := PlainTextFromPost(preparedBody, rev.BodyMarkdown)
 	now := core.NowUTC()
-	err = s.execPostWrite(ctx, existing.Version, `
+	ver := existing.Version
+	if expectedVersion > 0 {
+		ver = expectedVersion
+	}
+	err = s.execPostWrite(ctx, ver, `
 		UPDATE posts SET title = ?, body = ?, body_markdown = ?, updated_at = ?, has_reader_gate = ?, public_text = ?, version = COALESCE(version, 1) + 1 WHERE id = ?
 	`, rev.Title, core.NullIfBlank(preparedBody), core.NullIfBlank(rev.BodyMarkdown), now, hasGateInt, core.NullIfBlank(publicText), postID)
 	if err != nil {

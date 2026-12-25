@@ -507,19 +507,7 @@ func (h *Handler) handleContentCreate(w http.ResponseWriter, r *http.Request, u 
 			return
 		}
 		if existing != nil {
-			if existing.PostType != postType {
-				writeJSONError(w, http.StatusConflict, "external_id already belongs to a "+existing.PostType)
-				return
-			}
-			reqLocale, ok := h.resolveContentLocale(w, strVal(payload.Locale))
-			if !ok {
-				return
-			}
-			if existing.Locale != "" && reqLocale != "" && existing.Locale != reqLocale {
-				writeJSONError(w, http.StatusConflict, "external_id already belongs to locale "+existing.Locale)
-				return
-			}
-			h.applyContentUpdate(w, r, u, k, postType, existing, &payload, true, 0)
+			h.handleExternalRefUpsert(w, r, u, k, postType, existing, &payload)
 			return
 		}
 	}
@@ -543,25 +531,19 @@ func (h *Handler) handleContentCreate(w http.ResponseWriter, r *http.Request, u 
 		status = "draft"
 	}
 
-	bodyFormats := 0
-	if payload.Body != nil && strings.TrimSpace(*payload.Body) != "" {
-		bodyFormats++
-	}
-	if payload.BodyHTML != nil && strings.TrimSpace(*payload.BodyHTML) != "" {
-		bodyFormats++
-	}
-	if payload.BodyMarkdown != nil && strings.TrimSpace(*payload.BodyMarkdown) != "" {
-		bodyFormats++
-	}
-	if bodyFormats > 1 {
+	if countBodyFormats(&payload) > 1 {
 		writeJSONError(w, http.StatusUnprocessableEntity, "specify only one of body, body_html, or body_markdown")
 		return
 	}
 
-	body := strVal(payload.Body)
-	if strings.TrimSpace(body) == "" && payload.BodyHTML != nil && strings.TrimSpace(*payload.BodyHTML) != "" {
+	body := ""
+	bodyMarkdown := ""
+	if payload.Body != nil {
+		body = *payload.Body
+	} else if payload.BodyHTML != nil {
 		body = content.HTMLToTiptapJSON(*payload.BodyHTML)
-	} else if strings.TrimSpace(body) == "" && payload.BodyMarkdown != nil && strings.TrimSpace(*payload.BodyMarkdown) != "" {
+	} else if payload.BodyMarkdown != nil {
+		bodyMarkdown = *payload.BodyMarkdown
 		body = content.MarkdownToTiptapJSON(*payload.BodyMarkdown)
 	}
 	body = h.filterBodyForUser(u, k, body)
@@ -623,7 +605,7 @@ func (h *Handler) handleContentCreate(w http.ResponseWriter, r *http.Request, u 
 		Title:              title,
 		Slug:               strVal(payload.Slug),
 		Body:               body,
-		BodyMarkdown:       strVal(payload.BodyMarkdown),
+		BodyMarkdown:       bodyMarkdown,
 		Excerpt:            strVal(payload.Excerpt),
 		ParentID:           parentID,
 		SortOrder:          sortOrder,
@@ -647,11 +629,7 @@ func (h *Handler) handleContentCreate(w http.ResponseWriter, r *http.Request, u 
 	})
 	var dupErr *content.DuplicateExternalRefError
 	if errors.As(err, &dupErr) && dupErr.Existing != nil {
-		if dupErr.Existing.PostType != postType {
-			writeJSONError(w, http.StatusConflict, "external_id already belongs to a "+dupErr.Existing.PostType)
-			return
-		}
-		h.applyContentUpdate(w, r, u, k, postType, dupErr.Existing, &payload, true, 0)
+		h.handleExternalRefUpsert(w, r, u, k, postType, dupErr.Existing, &payload)
 		return
 	}
 	if created != nil {
@@ -789,17 +767,7 @@ func (h *Handler) applyContentUpdate(w http.ResponseWriter, r *http.Request, u *
 	if payload.Slug != nil {
 		slug = strings.TrimSpace(*payload.Slug)
 	}
-	bodyFormats := 0
-	if payload.Body != nil && strings.TrimSpace(*payload.Body) != "" {
-		bodyFormats++
-	}
-	if payload.BodyHTML != nil && strings.TrimSpace(*payload.BodyHTML) != "" {
-		bodyFormats++
-	}
-	if payload.BodyMarkdown != nil && strings.TrimSpace(*payload.BodyMarkdown) != "" {
-		bodyFormats++
-	}
-	if bodyFormats > 1 {
+	if countBodyFormats(payload) > 1 {
 		writeJSONError(w, http.StatusUnprocessableEntity, "specify only one of body, body_html, or body_markdown")
 		return
 	}
@@ -808,8 +776,10 @@ func (h *Handler) applyContentUpdate(w http.ResponseWriter, r *http.Request, u *
 	bodyMarkdown := existing.BodyMarkdown
 	if payload.Body != nil {
 		body = *payload.Body
+		bodyMarkdown = ""
 	} else if payload.BodyHTML != nil {
 		body = content.HTMLToTiptapJSON(*payload.BodyHTML)
+		bodyMarkdown = ""
 	} else if payload.BodyMarkdown != nil {
 		bodyMarkdown = *payload.BodyMarkdown
 		body = content.MarkdownToTiptapJSON(*payload.BodyMarkdown)
@@ -954,6 +924,7 @@ func (h *Handler) applyContentUpdate(w http.ResponseWriter, r *http.Request, u *
 		ExternalSource:     extSrc,
 		ExternalID:         extID,
 		ExternalURL:        extURL,
+		UpdateExternalRef:  payload.ExternalSource != nil || payload.ExternalID != nil || payload.ExternalURL != nil,
 		SaveRevision:       true,
 		ExpectedVersion:    expectedVersion,
 	})
@@ -965,16 +936,10 @@ func (h *Handler) applyContentUpdate(w http.ResponseWriter, r *http.Request, u *
 		writePreconditionFailed(w, latestVer)
 		return
 	}
-	if err == nil && (payload.ExternalSource != nil || payload.ExternalID != nil || payload.ExternalURL != nil) {
-		if refErr := h.Posts.SetExternalRef(
-			existing.ID,
-			strVal(payload.ExternalSource),
-			strVal(payload.ExternalID),
-			core.SanitizeLinkURL(strVal(payload.ExternalURL)),
-		); refErr != nil {
-			h.writeInternalError(w, http.StatusConflict, "failed to update external reference", refErr)
-			return
-		}
+	var dupRefErr *content.DuplicateExternalRefError
+	if errors.As(err, &dupRefErr) {
+		writeJSONError(w, http.StatusConflict, "external_id already belongs to another item")
+		return
 	}
 	if updated != nil {
 		h.recordAudit(u, k, postType, updated.ID, "update", map[string]any{
@@ -990,6 +955,39 @@ func (h *Handler) applyContentUpdate(w http.ResponseWriter, r *http.Request, u *
 		return
 	}
 	h.writePostSaveResponseWithWarnings(w, http.StatusOK, updated, err, isUpsert, nil)
+}
+
+func countBodyFormats(payload *contentPayload) int {
+	if payload == nil {
+		return 0
+	}
+	n := 0
+	if payload.Body != nil {
+		n++
+	}
+	if payload.BodyHTML != nil {
+		n++
+	}
+	if payload.BodyMarkdown != nil {
+		n++
+	}
+	return n
+}
+
+func (h *Handler) handleExternalRefUpsert(w http.ResponseWriter, r *http.Request, u *auth.User, k *auth.APIKey, postType string, existing *content.Post, payload *contentPayload) {
+	if existing.PostType != postType {
+		writeJSONError(w, http.StatusConflict, "external_id already belongs to a "+existing.PostType)
+		return
+	}
+	reqLocale, ok := h.resolveContentLocale(w, strVal(payload.Locale))
+	if !ok {
+		return
+	}
+	if existing.Locale != "" && reqLocale != "" && existing.Locale != reqLocale {
+		writeJSONError(w, http.StatusConflict, "external_id already belongs to locale "+existing.Locale)
+		return
+	}
+	h.applyContentUpdate(w, r, u, k, postType, existing, payload, true, 0)
 }
 
 func (h *Handler) writePostSaveResponse(w http.ResponseWriter, status int, post *content.Post, err error) {

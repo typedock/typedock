@@ -2,7 +2,9 @@ package api
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -203,5 +205,92 @@ func TestContributorCannotMutateLivePostViaAPIUpdateOrRevisionRestore(t *testing
 	got, err := h.Posts.GetByID(post.ID)
 	if err != nil || got == nil || got.Title != "Live Post" || got.Body != origBody {
 		t.Fatalf("live post was modified by contributor: %+v", got)
+	}
+}
+
+func TestAPIEmptyStringPlusMarkdownRejectedAndBodyClearsStaleMarkdown(t *testing.T) {
+	h, router, _, _, token := setupAPITestWithHandler(t)
+
+	createRec := apiReq(t, router, http.MethodPost, "/api/v1/posts", token, map[string]any{
+		"title":         "MD Post",
+		"body_markdown": "Initial markdown body",
+		"status":        "draft",
+	})
+	if createRec.Code != http.StatusCreated {
+		t.Fatalf("create status = %d, body=%s", createRec.Code, createRec.Body.String())
+	}
+	var created struct {
+		Data struct {
+			ID string `json:"id"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(createRec.Body.Bytes(), &created); err != nil {
+		t.Fatalf("decode create: %v", err)
+	}
+
+	// Sending empty body + non-empty body_markdown must return 422 and leave post untouched.
+	ambig := apiReq(t, router, http.MethodPatch, "/api/v1/posts/"+created.Data.ID, token, map[string]any{
+		"body":          "",
+		"body_markdown": "New markdown body",
+	})
+	if ambig.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("ambiguous empty+markdown PATCH status = %d, want 422; body=%s", ambig.Code, ambig.Body.String())
+	}
+	afterAmbig, err := h.Posts.GetByID(created.Data.ID)
+	if err != nil || afterAmbig == nil || afterAmbig.BodyMarkdown != "Initial markdown body" {
+		t.Fatalf("post body_markdown changed after 422: %+v, err=%v", afterAmbig, err)
+	}
+
+	// Sending body: "" alone must clear both body and stale body_markdown.
+	clearRec := apiReq(t, router, http.MethodPatch, "/api/v1/posts/"+created.Data.ID, token, map[string]any{
+		"body": "",
+	})
+	if clearRec.Code != http.StatusOK {
+		t.Fatalf("clear body PATCH status = %d, body=%s", clearRec.Code, clearRec.Body.String())
+	}
+	afterClear, err := h.Posts.GetByID(created.Data.ID)
+	if err != nil || afterClear == nil {
+		t.Fatalf("GetByID after clear: %v", err)
+	}
+	if afterClear.Body != "" || afterClear.BodyMarkdown != "" {
+		t.Fatalf("expected both body and body_markdown cleared, got body=%q md=%q", afterClear.Body, afterClear.BodyMarkdown)
+	}
+}
+
+func TestRevisionRestoreRejectsStaleExpectedVersion(t *testing.T) {
+	h, _, _, u, _ := setupAPITestWithHandler(t)
+	post, err := h.Posts.Create(content.PostInput{
+		Title:        "Draft Title",
+		Body:         `{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"draft"}]}]}`,
+		Status:       "draft",
+		AuthorID:     u.ID,
+		SaveRevision: true,
+	})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	revs, err := h.Posts.ListRevisions(post.ID, 5)
+	if err != nil || len(revs) == 0 {
+		t.Fatalf("ListRevisions: %v, len=%d", err, len(revs))
+	}
+	authorizedVersion := post.Version
+
+	// Simulate another editor publishing the draft before restore executes.
+	if _, err := h.Posts.Update(post.ID, content.PostInput{
+		Title:    "Published Title",
+		Body:     `{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"published live"}]}]}`,
+		Status:   "published",
+		AuthorID: u.ID,
+	}); err != nil {
+		t.Fatalf("publish update: %v", err)
+	}
+
+	if _, err := h.Posts.RestoreRevisionExpectedVersionContext(context.Background(), post.ID, revs[0].ID, u.ID, authorizedVersion, nil); !errors.Is(err, content.ErrVersionConflict) {
+		t.Fatalf("RestoreRevisionExpectedVersionContext err = %v, want ErrVersionConflict", err)
+	}
+
+	stillLive, err := h.Posts.GetByID(post.ID)
+	if err != nil || stillLive == nil || stillLive.Title != "Published Title" {
+		t.Fatalf("published post was clobbered by stale revision restore: %+v", stillLive)
 	}
 }

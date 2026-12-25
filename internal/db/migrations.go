@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/url"
+	"os"
 	"regexp"
 	"slices"
 	"strconv"
@@ -190,9 +191,19 @@ func execMigrationStatement(d *DB, rawStmt string) error {
 }
 
 // Migrate runs all unapplied TypeDock-compatible migrations in version order.
-func (d *DB) Migrate() (*MigrationResult, error) {
+func (d *DB) Migrate() (res *MigrationResult, err error) {
 	migrateProcessMu.Lock()
 	defer migrateProcessMu.Unlock()
+
+	if d.Driver == "sqlite" && d.sqlitePath != "" {
+		release, lockErr := acquireSQLiteMigrationLock(d.sqlitePath)
+		if lockErr != nil {
+			return nil, fmt.Errorf("acquire sqlite migration lock: %w", lockErr)
+		}
+		defer func() {
+			err = errors.Join(err, release())
+		}()
+	}
 
 	if _, err := d.Exec(TranslateDDL(d.Driver, `
 		CREATE TABLE IF NOT EXISTS migrations (
@@ -220,7 +231,7 @@ func (d *DB) Migrate() (*MigrationResult, error) {
 		return nil, fmt.Errorf("read applied migrations: %w", err)
 	}
 
-	res := &MigrationResult{}
+	res = &MigrationResult{}
 	for _, m := range allMigrations() {
 		if applied[m.Version] {
 			continue
@@ -248,6 +259,43 @@ func (d *DB) Migrate() (*MigrationResult, error) {
 	}
 
 	return res, nil
+}
+
+func acquireSQLiteMigrationLock(sqlitePath string) (func() error, error) {
+	lockPath := sqlitePath + ".migrate.lock"
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+		if err == nil {
+			_, writeErr := fmt.Fprintf(f, "pid=%d\n", os.Getpid())
+			closeErr := f.Close()
+			if err := errors.Join(writeErr, closeErr); err != nil {
+				if rmErr := os.Remove(lockPath); rmErr != nil && !os.IsNotExist(rmErr) {
+					return nil, errors.Join(err, rmErr)
+				}
+				return nil, err
+			}
+			return func() error {
+				if rmErr := os.Remove(lockPath); rmErr != nil && !os.IsNotExist(rmErr) {
+					return rmErr
+				}
+				return nil
+			}, nil
+		}
+		if !os.IsExist(err) {
+			return nil, err
+		}
+		// Reclaim clearly stale lock files left behind by crashed processes.
+		if info, statErr := os.Stat(lockPath); statErr == nil && time.Since(info.ModTime()) > 2*time.Minute {
+			if rmErr := os.Remove(lockPath); rmErr == nil || os.IsNotExist(rmErr) {
+				continue
+			}
+		}
+		if time.Now().After(deadline) {
+			return nil, fmt.Errorf("timed out waiting for migration lock %s", lockPath)
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
 }
 
 func allMigrations() []Migration {
