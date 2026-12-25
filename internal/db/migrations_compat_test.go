@@ -49,6 +49,13 @@ func TestCheckSchemaCompatibilityRejectsUnknownMigrationsAndNewerMinVersion(t *t
 	if err := d.CheckSchemaCompatibility(); !errors.Is(err, ErrIncompatibleSchema) {
 		t.Fatalf("CheckSchemaCompatibility for v0.8.0 against min %s = %v, want ErrIncompatibleSchema", core.MinCompatibleDBVersion, err)
 	}
+	stOlder, err := d.MigrationStatus()
+	if err != nil {
+		t.Fatalf("MigrationStatus for v0.8.0: %v", err)
+	}
+	if stOlder.UpToDate {
+		t.Fatalf("expected MigrationStatus.UpToDate=false when core.Version=0.8.0 < min_compatible_version")
+	}
 	core.Version = "0.9.0"
 	if err := d.CheckSchemaCompatibility(); err != nil {
 		t.Fatalf("CheckSchemaCompatibility for v0.9.0 = %v, want nil", err)

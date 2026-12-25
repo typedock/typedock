@@ -1059,6 +1059,9 @@ func (m *Manager) InstallZipBytes(rawZip []byte, createdBy string) (*Manifest, e
 			return nil, fmt.Errorf("invalid plugin reader_scopes: %w", err)
 		}
 	}
+	if err := man.ValidateCompatibility(); err != nil {
+		return nil, err
+	}
 
 	if m.PkgStore != nil {
 		rel, err := m.PkgStore.Publish(context.Background(), pkgstore.PublishInput{

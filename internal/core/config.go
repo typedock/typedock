@@ -211,7 +211,7 @@ func LoadConfig(rootDir, dataDirOverride string) (*Config, error) {
 	}
 	if cfg.DBPort <= 0 {
 		switch strings.ToLower(strings.TrimSpace(cfg.DBDriver)) {
-		case "postgres", "postgresql":
+		case "postgres", "postgresql", "pgsql":
 			cfg.DBPort = 5432
 		default:
 			cfg.DBPort = 3306

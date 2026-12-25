@@ -112,6 +112,9 @@ func (ra *reloadableApp) Reload() (*auth.Service, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open db: %w", err)
 	}
+	if err := database.CheckSchemaCompatibility(); err != nil {
+		return nil, fmt.Errorf("schema compatibility check failed: %w", errors.Join(err, database.Close()))
+	}
 	if !cfg.Stateless && !cfg.SkipStartupInit {
 		if _, err := database.MigrateWithLock(); err != nil {
 			_ = database.Close()
