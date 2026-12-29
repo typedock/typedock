@@ -19,7 +19,13 @@ import (
 	"github.com/typedock/typedock/internal/plugin/native"
 )
 
-const packagesUsage = "usage: typedock -cli packages <install|rebuild> [flags]\n  install  -file <path>\n  rebuild  [-kind theme|plugin|embed] [-slug <slug>]"
+const packagesUsage = "usage: typedock -cli packages <list|install|enable|disable|remove|rebuild> [flags]\n" +
+	"  list     [-json]\n" +
+	"  install  -file <path>\n" +
+	"  enable   plugin/<slug>\n" +
+	"  disable  plugin/<slug>\n" +
+	"  remove   plugin/<slug>\n" +
+	"  rebuild  [-kind theme|plugin|embed] [-slug <slug>]"
 
 // PackagesDeps provides runtime dependencies for `-cli packages` subcommands.
 type PackagesDeps struct {
@@ -55,12 +61,24 @@ func PreflightPackagesArgs(args []string, stderr io.Writer) error {
 		return &ExitError{Code: 1, Err: errors.New(packagesUsage)}
 	}
 	switch strings.TrimSpace(args[0]) {
+	case "list":
+		_, err := parsePackagesListArgs(args[1:], stderr)
+		return err
 	case "install":
 		filePath, err := parsePackagesInstallArgs(args[1:], stderr)
 		if err != nil {
 			return err
 		}
 		return validateLocalZipFile(filePath)
+	case "enable":
+		_, err := parsePluginTargetArg("enable", args[1:], stderr)
+		return err
+	case "disable":
+		_, err := parsePluginTargetArg("disable", args[1:], stderr)
+		return err
+	case "remove":
+		_, err := parsePluginTargetArg("remove", args[1:], stderr)
+		return err
 	case "rebuild":
 		_, _, err := parsePackagesRebuildArgs(args[1:], stderr)
 		return err
@@ -69,19 +87,86 @@ func PreflightPackagesArgs(args []string, stderr io.Writer) error {
 	}
 }
 
-// RunPackages executes `-cli packages <install|rebuild> ...`.
+// RunPackages executes `-cli packages <list|install|enable|disable|remove|rebuild> ...`.
 func RunPackages(args []string, deps PackagesDeps, stdout, stderr io.Writer) error {
 	if len(args) == 0 {
 		return &ExitError{Code: 1, Err: errors.New(packagesUsage)}
 	}
 	switch strings.TrimSpace(args[0]) {
+	case "list":
+		return runPackagesList(args[1:], deps, stdout, stderr)
 	case "install":
 		return runPackagesInstall(args[1:], deps, stdout, stderr)
+	case "enable":
+		return runPackagesToggle("enable", "Enabled", true, args[1:], deps, stdout, stderr)
+	case "disable":
+		return runPackagesToggle("disable", "Disabled", false, args[1:], deps, stdout, stderr)
+	case "remove":
+		return runPackagesRemove(args[1:], deps, stdout, stderr)
 	case "rebuild":
 		return runPackagesRebuild(args[1:], deps, stdout, stderr)
 	default:
 		return &ExitError{Code: 1, Err: fmt.Errorf("unknown packages subcommand %q\n%s", args[0], packagesUsage)}
 	}
+}
+
+func parsePackagesListArgs(args []string, stderr io.Writer) (asJSON bool, err error) {
+	fs := flag.NewFlagSet("packages list", flag.ContinueOnError)
+	if stderr != nil {
+		fs.SetOutput(stderr)
+	}
+	jsonOut := fs.Bool("json", false, "Emit machine-readable JSON output")
+	if err := fs.Parse(args); err != nil {
+		return false, &ExitError{
+			Code: 1,
+			Err:  fmt.Errorf("packages list: %w (usage: typedock -cli packages list [-json])", err),
+		}
+	}
+	if fs.NArg() > 0 {
+		return false, &ExitError{
+			Code: 1,
+			Err:  fmt.Errorf("packages list: unexpected extra arguments %q", strings.Join(fs.Args(), " ")),
+		}
+	}
+	return *jsonOut, nil
+}
+
+func parsePluginTargetArg(subcmd string, args []string, stderr io.Writer) (string, error) {
+	fs := flag.NewFlagSet("packages "+subcmd, flag.ContinueOnError)
+	if stderr != nil {
+		fs.SetOutput(stderr)
+	}
+	if err := fs.Parse(args); err != nil {
+		return "", &ExitError{
+			Code: 1,
+			Err:  fmt.Errorf("packages %s: %w (usage: typedock -cli packages %s plugin/<slug>)", subcmd, err, subcmd),
+		}
+	}
+	if fs.NArg() != 1 {
+		return "", &ExitError{
+			Code: 1,
+			Err:  fmt.Errorf("packages %s: expected a single target plugin/<slug> (usage: typedock -cli packages %s plugin/<slug>)", subcmd, subcmd),
+		}
+	}
+	return parsePluginRef(subcmd, fs.Arg(0))
+}
+
+func parsePluginRef(subcmd, raw string) (string, error) {
+	s := strings.TrimSpace(raw)
+	if !strings.HasPrefix(s, "plugin/") {
+		return "", &ExitError{
+			Code: 1,
+			Err:  fmt.Errorf("packages %s: target %q must use the plugin/<slug> format", subcmd, raw),
+		}
+	}
+	slug := strings.TrimPrefix(s, "plugin/")
+	if err := pkgstore.ValidateSlug(slug); err != nil {
+		return "", &ExitError{
+			Code: 1,
+			Err:  fmt.Errorf("packages %s: %w", subcmd, err),
+		}
+	}
+	return slug, nil
 }
 
 func parsePackagesInstallArgs(args []string, stderr io.Writer) (string, error) {
@@ -235,21 +320,13 @@ func formatFileOpenError(path string, err error) error {
 	return fmt.Errorf("packages install: open %q: %w", path, err)
 }
 
-func runPackagesInstall(args []string, deps PackagesDeps, stdout, stderr io.Writer) error {
-	filePath, err := parsePackagesInstallArgs(args, stderr)
-	if err != nil {
-		return err
-	}
-	rawZip, err := readLocalZipFile(filePath)
-	if err != nil {
-		return err
-	}
+func buildPackagesManager(subcmd string, deps PackagesDeps) (*plugin.Manager, string, error) {
 	if deps.Config == nil || deps.DB == nil {
-		return &ExitError{Code: 1, Err: errors.New("packages install: runtime configuration and database are required")}
+		return nil, "", &ExitError{Code: 1, Err: fmt.Errorf("packages %s: runtime configuration and database are required", subcmd)}
 	}
 	if deps.EnsureSchema != nil {
 		if err := deps.EnsureSchema(); err != nil {
-			return &ExitError{Code: 1, Err: fmt.Errorf("packages install: %s", sanitizeCLIError(err))}
+			return nil, "", &ExitError{Code: 1, Err: fmt.Errorf("packages %s: %s", subcmd, sanitizeCLIError(err))}
 		}
 	}
 
@@ -259,11 +336,11 @@ func runPackagesInstall(args []string, deps PackagesDeps, stdout, stderr io.Writ
 	if deps.Config.Stateless {
 		storageTarget = "pkgstore"
 		if deps.BuildStorage == nil {
-			return &ExitError{Code: 1, Err: errors.New("packages install: stateless object storage is not configured; check TYPEDOCK_MEDIA_URI and S3_AUTH")}
+			return nil, "", &ExitError{Code: 1, Err: fmt.Errorf("packages %s: stateless object storage is not configured; check TYPEDOCK_MEDIA_URI and S3_AUTH", subcmd)}
 		}
 		drv, err := deps.BuildStorage()
 		if err != nil {
-			return &ExitError{Code: 1, Err: fmt.Errorf("packages install: initialize stateless object storage: %s; check storage configuration and credentials", sanitizeCLIError(err))}
+			return nil, "", &ExitError{Code: 1, Err: fmt.Errorf("packages %s: initialize stateless object storage: %s; check storage configuration and credentials", subcmd, sanitizeCLIError(err))}
 		}
 		pStore = pkgstore.NewStore(deps.DB, drv, deps.Config.EffectiveWorkDir())
 		pStore.SyncGenFunc = func() string { return siteSvc.SyncGen("packages") }
@@ -275,6 +352,100 @@ func runPackagesInstall(args []string, deps PackagesDeps, stdout, stderr io.Writ
 		deps.RegisterNative(mgr)
 	} else {
 		native.RegisterAll(mgr)
+	}
+	return mgr, storageTarget, nil
+}
+
+func runPackagesList(args []string, deps PackagesDeps, stdout, stderr io.Writer) error {
+	asJSON, err := parsePackagesListArgs(args, stderr)
+	if err != nil {
+		return err
+	}
+	mgr, _, err := buildPackagesManager("list", deps)
+	if err != nil {
+		return err
+	}
+	items, err := mgr.ListManaged()
+	if err != nil {
+		return &ExitError{Code: 1, Err: fmt.Errorf("packages list: %s", sanitizeCLIError(err))}
+	}
+	if asJSON {
+		return WriteJSON(stdout, map[string]any{"plugins": items})
+	}
+	if len(items) == 0 {
+		_, err = fmt.Fprintln(stdout, "No plugins installed.")
+		return err
+	}
+	for _, it := range items {
+		state := "disabled"
+		if it.Enabled {
+			state = "enabled"
+		}
+		origin := it.Origin
+		if it.Modified {
+			origin += " (modified)"
+		}
+		if _, err := fmt.Fprintf(stdout, "plugin/%-24s  %-10s  %-8s  origin=%s\n", it.Slug, it.Version, state, origin); err != nil {
+			return &ExitError{Code: 1, Err: err}
+		}
+	}
+	return nil
+}
+
+func runPackagesToggle(subcmd, pastTense string, enable bool, args []string, deps PackagesDeps, stdout, stderr io.Writer) error {
+	slug, err := parsePluginTargetArg(subcmd, args, stderr)
+	if err != nil {
+		return err
+	}
+	mgr, _, err := buildPackagesManager(subcmd, deps)
+	if err != nil {
+		return err
+	}
+	var toggleErr error
+	if enable {
+		toggleErr = mgr.Enable(slug)
+	} else {
+		toggleErr = mgr.Disable(slug)
+	}
+	if toggleErr != nil {
+		return &ExitError{Code: 1, Err: fmt.Errorf("packages %s: %s", subcmd, sanitizeCLIError(toggleErr))}
+	}
+	if _, err := fmt.Fprintf(stdout, "%s plugin %s\n", pastTense, slug); err != nil {
+		return &ExitError{Code: 1, Err: err}
+	}
+	return nil
+}
+
+func runPackagesRemove(args []string, deps PackagesDeps, stdout, stderr io.Writer) error {
+	slug, err := parsePluginTargetArg("remove", args, stderr)
+	if err != nil {
+		return err
+	}
+	mgr, storageTarget, err := buildPackagesManager("remove", deps)
+	if err != nil {
+		return err
+	}
+	if err := mgr.RemoveManagedPlugin(context.Background(), slug); err != nil {
+		return &ExitError{Code: 1, Err: fmt.Errorf("packages remove: %s", sanitizeCLIError(err))}
+	}
+	if _, err := fmt.Fprintf(stdout, "Removed plugin %s (%s; settings and KV preserved)\n", slug, storageTarget); err != nil {
+		return &ExitError{Code: 1, Err: err}
+	}
+	return nil
+}
+
+func runPackagesInstall(args []string, deps PackagesDeps, stdout, stderr io.Writer) error {
+	filePath, err := parsePackagesInstallArgs(args, stderr)
+	if err != nil {
+		return err
+	}
+	rawZip, err := readLocalZipFile(filePath)
+	if err != nil {
+		return err
+	}
+	mgr, storageTarget, err := buildPackagesManager("install", deps)
+	if err != nil {
+		return err
 	}
 
 	man, err := mgr.InstallNewZipBytes(rawZip, "")

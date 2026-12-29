@@ -1,7 +1,6 @@
 package plugin
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -129,6 +128,7 @@ type Manager struct {
 
 	mu                    sync.RWMutex
 	syncMu                sync.Mutex
+	installMu             sync.Mutex
 	lastPackagesGen       string
 	lastSyncCheck         time.Time
 	natives               map[string]NativePlugin
@@ -147,9 +147,10 @@ type Manager struct {
 	searchSyncState       map[string]searchSyncEntry
 
 	// Optional test hooks for deterministic sandbox HTTP/SSRF and post-publish testing.
-	httpClientFactory func(timeout time.Duration) *http.Client
-	urlValidator      func(ctx context.Context, rawURL string) error
-	afterPublishHook  func(slug string)
+	httpClientFactory        func(timeout time.Duration) *http.Client
+	urlValidator             func(ctx context.Context, rawURL string) error
+	afterPublishHook         func(slug string)
+	beforeSaveProvenanceHook func(slug string) error
 }
 
 func NewManager(cfg *core.Config, database *db.DB, site *content.SiteService, posts *content.PostService, cats *content.CategoryService, tags *content.TagService, med *media.Service, comps *component.Registry, logger *slog.Logger) *Manager {
@@ -1069,57 +1070,9 @@ func (m *Manager) InstallZip(r io.ReaderAt, size int64) (*Manifest, error) {
 // InstallZipBytes validates and installs a plugin ZIP archive from raw bytes.
 // Existing installations with the same slug are replaced (used by admin uploads).
 func (m *Manager) InstallZipBytes(rawZip []byte, createdBy string) (*Manifest, error) {
-	return m.installZipBytes(rawZip, createdBy, false)
-}
-
-// InstallNewZipBytes validates and installs a plugin ZIP archive only if the plugin slug does not
-// already exist (bundled/local filesystem, active pkgstore release, reserved native module, or
-// plugins.enabled option). It never enables or boots the plugin.
-func (m *Manager) InstallNewZipBytes(rawZip []byte, createdBy string) (*Manifest, error) {
-	return m.installZipBytes(rawZip, createdBy, true)
-}
-
-func (m *Manager) installZipBytes(rawZip []byte, createdBy string, newOnly bool) (*Manifest, error) {
-	files, _, err := pkgstore.ExtractSafeZip(bytes.NewReader(rawZip), int64(len(rawZip)), "plugin.json")
+	files, man, err := validatePluginZipArchive(rawZip)
 	if err != nil {
 		return nil, err
-	}
-
-	var man Manifest
-	if err := json.Unmarshal(files["plugin.json"], &man); err != nil {
-		return nil, fmt.Errorf("invalid plugin.json: %w", err)
-	}
-	if !validSlugRe.MatchString(man.Slug) {
-		return nil, fmt.Errorf("invalid plugin slug %q", man.Slug)
-	}
-	entry := strings.TrimSpace(man.Entry)
-	if entry == "" {
-		entry = "plugin.js"
-	}
-	if err := validatePluginRelativePath(entry); err != nil {
-		return nil, fmt.Errorf("invalid plugin entry: %w", err)
-	}
-	if _, ok := files[entry]; !ok {
-		return nil, fmt.Errorf("plugin entry file %q not found in zip archive", entry)
-	}
-	for _, mig := range man.Migrations {
-		if err := validatePluginRelativePath(mig); err != nil {
-			return nil, fmt.Errorf("invalid plugin migration path: %w", err)
-		}
-	}
-	if len(man.ReaderScopes) > 0 {
-		if err := reader.ValidateManifestReaderScopes(man.ReaderScopes); err != nil {
-			return nil, fmt.Errorf("invalid plugin reader_scopes: %w", err)
-		}
-	}
-	if err := man.ValidateCompatibility(); err != nil {
-		return nil, err
-	}
-
-	if newOnly {
-		if err := m.checkNewPluginInstallConflict(man.Slug); err != nil {
-			return nil, err
-		}
 	}
 
 	if m.PkgStore != nil {
@@ -1160,10 +1113,11 @@ func (m *Manager) installZipBytes(rawZip []byte, createdBy string, newOnly bool)
 		loaded.IsOverride = true
 		loaded.HasBundled = m.hasBundledPlugin(man.Slug)
 		loaded.HasPrevious = m.PkgStore.HasPrevious(ctx, pkgstore.KindPlugin, man.Slug)
+		m.recordManualOriginBestEffort(loaded.Slug, loaded.Version, createdBy)
 		if m.Site != nil {
 			m.Site.BumpSyncGen("packages")
 		}
-		if !newOnly && m.IsEnabled(man.Slug) {
+		if m.IsEnabled(man.Slug) {
 			m.BootAll()
 		}
 		return loaded, nil
@@ -1176,10 +1130,31 @@ func (m *Manager) installZipBytes(rawZip []byte, createdBy string, newOnly bool)
 		return nil, err
 	}
 	targetDir := filepath.Join(m.Config.PluginsDir, man.Slug)
-	if !newOnly && m.IsEnabled(man.Slug) {
+	loaded, err := LoadManifest(targetDir)
+	if err != nil {
+		return nil, err
+	}
+	m.recordManualOriginBestEffort(loaded.Slug, loaded.Version, createdBy)
+	if m.IsEnabled(man.Slug) {
 		m.BootAll()
 	}
-	return LoadManifest(targetDir)
+	return loaded, nil
+}
+
+// InstallNewZipBytes validates and installs a plugin ZIP archive only if the plugin slug does not
+// already exist (bundled/local filesystem, active pkgstore release, reserved native module, or
+// plugins.enabled option). It never enables or boots the plugin, and records local CLI provenance.
+func (m *Manager) InstallNewZipBytes(rawZip []byte, createdBy string) (*Manifest, error) {
+	res, err := m.InstallVerifiedPlugin(context.Background(), InstallRequest{
+		RawZip:    rawZip,
+		Mode:      InstallModeNew,
+		Origin:    OriginLocalCLI,
+		CreatedBy: createdBy,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return res.Manifest, nil
 }
 
 func (m *Manager) checkNewPluginInstallConflict(slug string) error {

@@ -167,7 +167,12 @@ func TestPreflightAndArgumentValidation(t *testing.T) {
 		want string
 	}{
 		{"no subcommand", nil, "usage:"},
-		{"unknown subcommand", []string{"list"}, "unknown packages subcommand"},
+		{"unknown subcommand", []string{"bogus"}, "unknown packages subcommand"},
+		{"list extra args", []string{"list", "extra"}, "extra arguments"},
+		{"enable missing target", []string{"enable"}, "expected a single target"},
+		{"enable bad prefix", []string{"enable", "theme/default"}, "plugin/<slug>"},
+		{"disable bad prefix", []string{"disable", "form"}, "plugin/<slug>"},
+		{"remove bad slug", []string{"remove", "plugin/Bad!Slug"}, "invalid package slug"},
 		{"install missing file", []string{"install"}, "-file <path> is required"},
 		{"install unknown flag", []string{"install", "-bogus"}, "packages install:"},
 		{"install extra positional", []string{"install", "-file", validFile, "extra.zip"}, "extra arguments"},
@@ -320,5 +325,64 @@ func TestRunPackagesInstallStatelessRebuildAndSecretRedaction(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "Rebuilt 1 package runtime bundle(s)") {
 		t.Fatalf("unexpected rebuild stdout: %q", out.String())
+	}
+}
+
+func TestRunPackagesListEnableDisableRemove(t *testing.T) {
+	cfg, database, _ := setupPackagesCLITestEnv(t, false)
+	zipPath := filepath.Join(t.TempDir(), "local-plug.zip")
+	writeTestPluginZipFile(t, zipPath, map[string]string{
+		"local-plug/plugin.json": `{"slug":"local-plug","name":"Local Plug","version":"1.0.0","entry":"plugin.js"}`,
+		"local-plug/plugin.js":   `function boot(ctx) { ctx.kv.set("persisted", "yes"); }`,
+	})
+	deps := PackagesDeps{Config: cfg, DB: database}
+
+	// Install local plugin via -file.
+	var out, errBuf bytes.Buffer
+	if err := RunPackages([]string{"install", "-file", zipPath}, deps, &out, &errBuf); err != nil {
+		t.Fatalf("install: %v", err)
+	}
+
+	// List offline (text + JSON).
+	out.Reset()
+	if err := RunPackages([]string{"list"}, deps, &out, &errBuf); err != nil {
+		t.Fatalf("list: %v", err)
+	}
+	if !strings.Contains(out.String(), "plugin/local-plug") || !strings.Contains(out.String(), "origin=local") || !strings.Contains(out.String(), "disabled") {
+		t.Fatalf("unexpected list output:\n%s", out.String())
+	}
+	out.Reset()
+	if err := RunPackages([]string{"list", "-json"}, deps, &out, &errBuf); err != nil {
+		t.Fatalf("list -json: %v", err)
+	}
+	if !strings.Contains(out.String(), `"origin": "local"`) {
+		t.Fatalf("unexpected list -json output:\n%s", out.String())
+	}
+
+	// Enable -> remove must fail while enabled -> disable -> remove succeeds and preserves KV.
+	out.Reset()
+	if err := RunPackages([]string{"enable", "plugin/local-plug"}, deps, &out, &errBuf); err != nil {
+		t.Fatalf("enable: %v", err)
+	}
+	if err := RunPackages([]string{"remove", "plugin/local-plug"}, deps, &out, &errBuf); err == nil {
+		t.Fatal("expected remove while enabled to fail")
+	}
+	out.Reset()
+	if err := RunPackages([]string{"disable", "plugin/local-plug"}, deps, &out, &errBuf); err != nil {
+		t.Fatalf("disable: %v", err)
+	}
+	out.Reset()
+	if err := RunPackages([]string{"remove", "plugin/local-plug"}, deps, &out, &errBuf); err != nil {
+		t.Fatalf("remove: %v", err)
+	}
+	if !strings.Contains(out.String(), "Removed plugin local-plug") {
+		t.Fatalf("unexpected remove stdout: %q", out.String())
+	}
+	if val, ok, err := plugin.NewPluginKV(database, "local-plug").Get(context.Background(), "persisted"); err != nil || !ok || val != "yes" {
+		t.Fatalf("KV must be preserved after CLI remove: (%q, %v, %v)", val, ok, err)
+	}
+	// Native module cannot be removed.
+	if err := RunPackages([]string{"remove", "plugin/backup"}, deps, &out, &errBuf); err == nil {
+		t.Fatal("expected native plugin remove to fail")
 	}
 }
