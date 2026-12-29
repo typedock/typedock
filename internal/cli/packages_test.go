@@ -175,7 +175,7 @@ func TestPreflightAndArgumentValidation(t *testing.T) {
 		{"enable bad prefix", []string{"enable", "theme/default"}, "plugin/<slug>"},
 		{"disable bad prefix", []string{"disable", "form"}, "plugin/<slug>"},
 		{"remove bad slug", []string{"remove", "plugin/Bad!Slug"}, "invalid package slug"},
-		{"install missing file", []string{"install"}, "is required"},
+		{"install missing file", []string{"install"}, "typedock.json not found"},
 		{"install bad range version", []string{"install", "plugin/form@^2.0.0"}, "exact MAJOR.MINOR.PATCH"},
 		{"install unknown flag", []string{"install", "-bogus"}, "packages install:"},
 		{"install extra positional", []string{"install", "-file", validFile, "extra.zip"}, "extra arguments"},

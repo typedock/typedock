@@ -22,10 +22,10 @@ import (
 
 const packagesUsage = "usage: typedock -cli packages <list|install|enable|disable|update|remove|rebuild> [flags]\n" +
 	"  list     [-json]\n" +
-	"  install  -file <path> | plugin/<slug>[@<version>]\n" +
+	"  install  [-file <path> | plugin/<slug>[@<version>]]  (no args uses typedock.json)\n" +
 	"  enable   plugin/<slug>\n" +
 	"  disable  plugin/<slug>\n" +
-	"  update   plugin/<slug>\n" +
+	"  update   [plugin/<slug>]                             (no args reconciles typedock.json)\n" +
 	"  remove   plugin/<slug>\n" +
 	"  rebuild  [-kind theme|plugin|embed] [-slug <slug>]"
 
@@ -72,6 +72,10 @@ func PreflightPackagesArgs(args []string, stderr io.Writer) error {
 		if err != nil {
 			return err
 		}
+		if target.declarative {
+			_, _, err := loadManifestFromCWD("install")
+			return err
+		}
 		if target.filePath != "" {
 			return validateLocalZipFile(target.filePath)
 		}
@@ -83,8 +87,16 @@ func PreflightPackagesArgs(args []string, stderr io.Writer) error {
 		_, err := parsePluginTargetArg("disable", args[1:], stderr)
 		return err
 	case "update":
-		_, err := parsePluginTargetArg("update", args[1:], stderr)
-		return err
+		slug, declarative, err := parsePackagesUpdateArgs(args[1:], stderr)
+		if err != nil {
+			return err
+		}
+		if declarative {
+			_, _, err := loadManifestFromCWD("update")
+			return err
+		}
+		_ = slug
+		return nil
 	case "remove":
 		_, err := parsePluginTargetArg("remove", args[1:], stderr)
 		return err
@@ -181,9 +193,34 @@ func parsePluginRef(subcmd, raw string) (string, error) {
 }
 
 type packagesInstallTarget struct {
-	filePath string
-	slug     string
-	version  string
+	filePath    string
+	slug        string
+	version     string
+	declarative bool
+}
+
+func parsePackagesUpdateArgs(args []string, stderr io.Writer) (slug string, declarative bool, err error) {
+	fs := flag.NewFlagSet("packages update", flag.ContinueOnError)
+	if stderr != nil {
+		fs.SetOutput(stderr)
+	}
+	if err := fs.Parse(args); err != nil {
+		return "", false, &ExitError{
+			Code: 1,
+			Err:  fmt.Errorf("packages update: %w (usage: typedock -cli packages update [plugin/<slug>])", err),
+		}
+	}
+	if fs.NArg() == 0 {
+		return "", true, nil
+	}
+	if fs.NArg() > 1 {
+		return "", false, &ExitError{
+			Code: 1,
+			Err:  fmt.Errorf("packages update: unexpected extra arguments %q", strings.Join(fs.Args()[1:], " ")),
+		}
+	}
+	slug, err = parsePluginRef("update", fs.Arg(0))
+	return slug, false, err
 }
 
 func parsePackagesInstallArgs(args []string, stderr io.Writer) (packagesInstallTarget, error) {
@@ -196,7 +233,7 @@ func parsePackagesInstallArgs(args []string, stderr io.Writer) (packagesInstallT
 	if err := fs.Parse(args); err != nil {
 		return packagesInstallTarget{}, &ExitError{
 			Code: 1,
-			Err:  fmt.Errorf("packages install: %w (usage: typedock -cli packages install -file <path> | plugin/<slug>[@<version>])", err),
+			Err:  fmt.Errorf("packages install: %w (usage: typedock -cli packages install [-file <path> | plugin/<slug>[@<version>]])", err),
 		}
 	}
 
@@ -230,10 +267,7 @@ func parsePackagesInstallArgs(args []string, stderr io.Writer) (packagesInstallT
 	}
 
 	if fs.NArg() == 0 {
-		return packagesInstallTarget{}, &ExitError{
-			Code: 1,
-			Err:  errors.New("packages install: -file <path> or plugin/<slug>[@<version>] is required (usage: typedock -cli packages install -file <path>)"),
-		}
+		return packagesInstallTarget{declarative: true}, nil
 	}
 	if fs.NArg() > 1 {
 		return packagesInstallTarget{}, &ExitError{
@@ -518,9 +552,12 @@ func buildPackagesRegistryClient(subcmd string, deps PackagesDeps, site *content
 }
 
 func runPackagesUpdate(args []string, deps PackagesDeps, stdout, stderr io.Writer) error {
-	slug, err := parsePluginTargetArg("update", args, stderr)
+	slug, declarative, err := parsePackagesUpdateArgs(args, stderr)
 	if err != nil {
 		return err
+	}
+	if declarative {
+		return runPackagesDeclarative("update", true, deps, stdout, stderr)
 	}
 	mgr, storageTarget, err := buildPackagesManager("update", deps)
 	if err != nil {
@@ -547,6 +584,9 @@ func runPackagesInstall(args []string, deps PackagesDeps, stdout, stderr io.Writ
 	target, err := parsePackagesInstallArgs(args, stderr)
 	if err != nil {
 		return err
+	}
+	if target.declarative {
+		return runPackagesDeclarative("install", false, deps, stdout, stderr)
 	}
 	if target.filePath != "" {
 		rawZip, err := readLocalZipFile(target.filePath)
