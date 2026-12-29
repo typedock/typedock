@@ -2,7 +2,15 @@
 {% block title %}{{ t('users.title') }}{% endblock %}
 {% block page_title %}{{ t('users.title') }}{% endblock %}
 {% block content %}
-<div style="display:grid;grid-template-columns:minmax(0,1fr) minmax(0,2fr);gap:1.5rem;align-items:start" class="mb-6">
+<style>
+.users-layout-wrap { container-type: inline-size; }
+.users-layout { display: grid; grid-template-columns: minmax(260px, 1fr) minmax(0, 2fr); gap: 1.5rem; align-items: start; }
+@container (max-width: 720px) {
+    .users-layout { grid-template-columns: minmax(0, 1fr); }
+}
+</style>
+<div class="users-layout-wrap mb-6">
+<div class="users-layout">
     <div class="card" style="padding:1.25rem;min-width:0">
         <h2 style="font-size:1rem;font-weight:600;margin-bottom:1rem">{{ t('users.add') }}</h2>
         <form method="post" action="{{ url('/admin/users') }}">
@@ -72,6 +80,7 @@
             </tbody>
         </table>
     </div>
+</div>
 </div>
 
 <div class="card" id="two-factor" style="max-width:780px">

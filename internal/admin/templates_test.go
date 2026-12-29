@@ -156,10 +156,11 @@ func TestUsersIndexLongSlugOverflowAndWrapping(t *testing.T) {
 	}
 	html := rec.Body.String()
 	for _, want := range []string{
-		"grid-template-columns:minmax(0,1fr) minmax(0,2fr)",
+		"container-type: inline-size",
+		"grid-template-columns: minmax(260px, 1fr) minmax(0, 2fr)",
+		"@container (max-width: 720px)",
+		"grid-template-columns: minmax(0, 1fr)",
 		"padding:0;overflow-x:auto;min-width:0",
-		"overflow-wrap:anywhere",
-		"/admin/users/u2/edit",
 	} {
 		if !strings.Contains(html, want) {
 			t.Errorf("expected %q in rendered users_index.html", want)
@@ -167,6 +168,37 @@ func TestUsersIndexLongSlugOverflowAndWrapping(t *testing.T) {
 	}
 	if strings.Contains(html, "padding:0;overflow:hidden") {
 		t.Errorf("users table card must not clip horizontal overflow with overflow:hidden")
+	}
+
+	// Scope long-slug and wrapping assertions to the second user's row and name cell.
+	rowIdx := strings.Index(html, "<strong>Admin Two</strong>")
+	if rowIdx < 0 {
+		t.Fatalf("expected second user row for Admin Two in rendered users_index.html")
+	}
+	rowStart := strings.LastIndex(html[:rowIdx], "<tr")
+	rowEndRel := strings.Index(html[rowIdx:], "</tr>")
+	if rowStart < 0 || rowEndRel < 0 {
+		t.Fatalf("failed to isolate <tr> for Admin Two")
+	}
+	u2Row := html[rowStart : rowIdx+rowEndRel+len("</tr>")]
+
+	tdStart := strings.Index(u2Row, "<td")
+	tdEnd := strings.Index(u2Row, "</td>")
+	if tdStart < 0 || tdEnd <= tdStart {
+		t.Fatalf("failed to isolate name <td> in Admin Two row")
+	}
+	nameCell := u2Row[tdStart : tdEnd+len("</td>")]
+	wantSlugTag := `<small style="color:#64748b;overflow-wrap:anywhere">(@` + longSlug + `)</small>`
+	if !strings.Contains(nameCell, `<td style="overflow-wrap:anywhere">`) {
+		t.Errorf("expected overflow-wrap:anywhere on Admin Two name cell, got: %s", nameCell)
+	}
+	if !strings.Contains(nameCell, wantSlugTag) {
+		t.Errorf("expected wrapped long slug %q in Admin Two name cell, got: %s", wantSlugTag, nameCell)
+	}
+	for _, action := range []string{"/admin/users/u2/edit", "/admin/users/u2/delete"} {
+		if !strings.Contains(u2Row, action) {
+			t.Errorf("expected action %q in Admin Two row", action)
+		}
 	}
 }
 
