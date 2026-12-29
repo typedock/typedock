@@ -49,10 +49,12 @@ type Config struct {
 	S3SecretKey       string   `json:"s3_secret_key,omitempty"`
 	S3PathStyle       bool     `json:"s3_path_style,omitempty"`
 	WorkDir           string   `json:"work_dir,omitempty"`
-	UpdateManifestURL string   `json:"update_manifest_url,omitempty"`
-	UpdatePublicKey   string   `json:"update_public_key,omitempty"`
-	UpdatePublicKeys  []string `json:"update_public_keys,omitempty"`
-	TrustedProxies    []string `json:"trusted_proxies,omitempty"`
+	UpdateManifestURL  string   `json:"update_manifest_url,omitempty"`
+	UpdatePublicKey    string   `json:"update_public_key,omitempty"`
+	UpdatePublicKeys   []string `json:"update_public_keys,omitempty"`
+	RegistryURL        string   `json:"registry_url,omitempty"`
+	RegistryPublicKeys []string `json:"registry_public_keys,omitempty"`
+	TrustedProxies     []string `json:"trusted_proxies,omitempty"`
 	RootDir           string   `json:"-"`
 	DataDir           string   `json:"data_dir,omitempty"`
 	PublicDir         string   `json:"public_dir,omitempty"`
@@ -286,6 +288,12 @@ func LoadConfig(rootDir, dataDirOverride string) (*Config, error) {
 	}
 	if v := strings.TrimSpace(os.Getenv("UPDATE_PUBLIC_KEYS")); v != "" {
 		cfg.UpdatePublicKeys = splitCSVOrLines(v)
+	}
+	if v := strings.TrimSpace(os.Getenv("TYPEDOCK_REGISTRY_URL")); v != "" {
+		cfg.RegistryURL = strings.TrimRight(v, "/")
+	}
+	if v := strings.TrimSpace(os.Getenv("TYPEDOCK_REGISTRY_PUBLIC_KEYS")); v != "" {
+		cfg.RegistryPublicKeys = splitCSVOrLines(v)
 	}
 	if v := strings.TrimSpace(os.Getenv("TRUSTED_PROXIES")); v != "" {
 		cfg.TrustedProxies = splitCSVOrLines(v)
