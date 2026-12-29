@@ -187,6 +187,9 @@ func (h *Handler) renderStatus(w http.ResponseWriter, r *http.Request, status in
 		"update_check_on_login":   updateCheckOnLogin,
 		"current_version":         core.Version,
 		"plugin_admin_menu":       pluginAdminMenu,
+		"can": func(perm string) bool {
+			return auth.Can(user, perm)
+		},
 		"url": func(p string) string {
 			return core.URL(r.Context(), p)
 		},

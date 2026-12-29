@@ -107,7 +107,8 @@ func TestAdminAssetCacheBusting(t *testing.T) {
 	}
 }
 
-func TestUsersIndexLongSlugOverflowAndWrapping(t *testing.T) {
+func newTestAdminTemplateHandler(t *testing.T) *Handler {
+	t.Helper()
 	tmp := t.TempDir()
 	cfg := core.DefaultConfig(tmp)
 	cfg.DBSQLitePath = ":memory:"
@@ -133,6 +134,11 @@ func TestUsersIndexLongSlugOverflowAndWrapping(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewHandler: %v", err)
 	}
+	return h
+}
+
+func TestUsersIndexLongSlugOverflowAndWrapping(t *testing.T) {
+	h := newTestAdminTemplateHandler(t)
 
 	longSlug := "%E3%82%A4%E3%83%AB%E3%82%B7%E3%83%AB%E7%B7%A8%E9%9B%86%E9%83%A8"
 	rows := []adminUserRow{
@@ -161,5 +167,200 @@ func TestUsersIndexLongSlugOverflowAndWrapping(t *testing.T) {
 	}
 	if strings.Contains(html, "padding:0;overflow:hidden") {
 		t.Errorf("users table card must not clip horizontal overflow with overflow:hidden")
+	}
+}
+
+func TestAdminSidebarNavMatchesRolePermissions(t *testing.T) {
+	h := newTestAdminTemplateHandler(t)
+
+	tests := []struct {
+		name     string
+		role     string
+		want     []string
+		forbid   []string
+		sections []string
+		noSect   []string
+	}{
+		{
+			name: "admin",
+			role: "admin",
+			want: []string{
+				`href="/admin/dashboard"`,
+				`href="/admin/posts"`,
+				`href="/admin/pages"`,
+				`href="/admin/media"`,
+				`href="/admin/categories"`,
+				`href="/admin/tags"`,
+				`href="/admin/reader-scopes"`,
+				`href="/admin/themes"`,
+				`href="/admin/theme-settings"`,
+				`href="/admin/embeds"`,
+				`href="/admin/plugins"`,
+				`href="/admin/external-sources"`,
+				`href="/admin/users"`,
+				`href="/admin/settings/general"`,
+				`href="/admin/users#two-factor"`,
+			},
+			forbid: []string{
+				`href="/admin/menus"`,
+				`href="/admin/slots"`,
+				`href="/admin/settings/security"`,
+			},
+			sections: []string{"Overview", "Content", "Appearance", "Site"},
+		},
+		{
+			name: "editor",
+			role: "editor",
+			want: []string{
+				`href="/admin/dashboard"`,
+				`href="/admin/posts"`,
+				`href="/admin/pages"`,
+				`href="/admin/media"`,
+				`href="/admin/categories"`,
+				`href="/admin/tags"`,
+				`href="/admin/reader-scopes"`,
+				`href="/admin/menus"`,
+				`href="/admin/embeds"`,
+				`href="/admin/settings/security"`,
+			},
+			forbid: []string{
+				`href="/admin/themes"`,
+				`href="/admin/theme-settings"`,
+				`href="/admin/plugins"`,
+				`href="/admin/external-sources"`,
+				`href="/admin/users"`,
+				`href="/admin/settings/general"`,
+			},
+			sections: []string{"Overview", "Content", "Appearance"},
+			noSect:   []string{"Site"},
+		},
+		{
+			name: "author",
+			role: "author",
+			want: []string{
+				`href="/admin/dashboard"`,
+				`href="/admin/posts"`,
+				`href="/admin/pages"`,
+				`href="/admin/media"`,
+				`href="/admin/tags"`,
+				`href="/admin/settings/security"`,
+			},
+			forbid: []string{
+				`href="/admin/categories"`,
+				`href="/admin/reader-scopes"`,
+				`href="/admin/menus"`,
+				`href="/admin/slots"`,
+				`href="/admin/themes"`,
+				`href="/admin/theme-settings"`,
+				`href="/admin/embeds"`,
+				`href="/admin/plugins"`,
+				`href="/admin/external-sources"`,
+				`href="/admin/users"`,
+				`href="/admin/settings/general"`,
+			},
+			sections: []string{"Overview", "Content"},
+			noSect:   []string{"Appearance", "Site"},
+		},
+		{
+			name: "contributor",
+			role: "contributor",
+			want: []string{
+				`href="/admin/dashboard"`,
+				`href="/admin/posts"`,
+				`href="/admin/pages"`,
+				`href="/admin/media"`,
+				`href="/admin/settings/security"`,
+			},
+			forbid: []string{
+				`href="/admin/categories"`,
+				`href="/admin/tags"`,
+				`href="/admin/reader-scopes"`,
+				`href="/admin/menus"`,
+				`href="/admin/slots"`,
+				`href="/admin/themes"`,
+				`href="/admin/theme-settings"`,
+				`href="/admin/embeds"`,
+				`href="/admin/plugins"`,
+				`href="/admin/external-sources"`,
+				`href="/admin/users"`,
+				`href="/admin/settings/general"`,
+			},
+			sections: []string{"Overview", "Content"},
+			noSect:   []string{"Appearance", "Site"},
+		},
+		{
+			name: "empty_role_defaults_to_contributor",
+			role: "",
+			want: []string{
+				`href="/admin/dashboard"`,
+				`href="/admin/posts"`,
+				`href="/admin/pages"`,
+				`href="/admin/media"`,
+				`href="/admin/settings/security"`,
+			},
+			forbid: []string{
+				`href="/admin/categories"`,
+				`href="/admin/tags"`,
+				`href="/admin/menus"`,
+				`href="/admin/embeds"`,
+			},
+			sections: []string{"Overview", "Content"},
+			noSect:   []string{"Appearance", "Site"},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "/admin/dashboard", nil)
+			req = req.WithContext(auth.WithUser(req.Context(), &auth.User{
+				ID:    "u-" + tc.name,
+				Name:  "Test User",
+				Email: tc.name + "@example.com",
+				Role:  tc.role,
+			}))
+			rec := httptest.NewRecorder()
+			h.render(rec, req, "dashboard.html", "dashboard", map[string]any{
+				"stats": map[string]any{
+					"published_posts": 0,
+					"draft_posts":     0,
+					"pages":           0,
+					"media":           0,
+				},
+			})
+			if rec.Code != http.StatusOK {
+				t.Fatalf("render status = %d, body = %s", rec.Code, rec.Body.String())
+			}
+
+			body := rec.Body.String()
+			start := strings.Index(body, `<nav class="admin-sidebar">`)
+			end := strings.Index(body, `</nav>`)
+			if start < 0 || end <= start {
+				t.Fatalf("admin sidebar not found in rendered HTML")
+			}
+			sidebar := body[start:end]
+
+			for _, want := range tc.want {
+				if !strings.Contains(sidebar, want) {
+					t.Errorf("role %q: expected %s in sidebar", tc.role, want)
+				}
+			}
+			for _, forbid := range tc.forbid {
+				if strings.Contains(sidebar, forbid) {
+					t.Errorf("role %q: unexpected %s in sidebar", tc.role, forbid)
+				}
+			}
+			for _, sec := range tc.sections {
+				marker := `<div class="admin-menu-section">` + sec + `</div>`
+				if !strings.Contains(sidebar, marker) {
+					t.Errorf("role %q: expected section %q in sidebar", tc.role, sec)
+				}
+			}
+			for _, sec := range tc.noSect {
+				marker := `<div class="admin-menu-section">` + sec + `</div>`
+				if strings.Contains(sidebar, marker) {
+					t.Errorf("role %q: unexpected empty/forbidden section %q in sidebar", tc.role, sec)
+				}
+			}
+		})
 	}
 }

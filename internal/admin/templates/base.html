@@ -28,69 +28,96 @@
                 <span>{{ t('nav.dashboard') }}</span>
             </a>
 
+            {% if can('posts:read') or can('pages:read') or can('media:read') or can('categories:manage') or can('tags:manage') %}
             <div class="admin-menu-section">{{ t('nav.section.content') }}</div>
+            {% if can('posts:read') %}
             <a href="{{ url('/admin/posts') }}" class="menu-item {% if active_nav == 'posts' %}is-active{% endif %}">
                 <span>{{ t('nav.posts') }}</span>
             </a>
+            {% endif %}
+            {% if can('pages:read') %}
             <a href="{{ url('/admin/pages') }}" class="menu-item {% if active_nav == 'pages' %}is-active{% endif %}">
                 <span>{{ t('nav.pages') }}</span>
             </a>
+            {% endif %}
+            {% if can('media:read') %}
             <a href="{{ url('/admin/media') }}" class="menu-item {% if active_nav == 'media' %}is-active{% endif %}">
                 <span>{{ t('nav.media') }}</span>
             </a>
+            {% endif %}
+            {% if can('categories:manage') %}
             <a href="{{ url('/admin/categories') }}" class="menu-item {% if active_nav == 'categories' %}is-active{% endif %}">
                 <span>{{ t('nav.categories') }}</span>
             </a>
+            {% endif %}
+            {% if can('tags:manage') %}
             <a href="{{ url('/admin/tags') }}" class="menu-item {% if active_nav == 'tags' %}is-active{% endif %}">
                 <span>{{ t('nav.tags') }}</span>
             </a>
-            {% if current_user.Role == "admin" or current_user.Role == "editor" %}
+            {% endif %}
+            {% if can('categories:manage') %}
             <a href="{{ url('/admin/reader-scopes') }}" class="menu-item {% if active_nav == 'reader-scopes' %}is-active{% endif %}">
                 <span>{{ t('nav.reader_scopes') }}</span>
             </a>
             {% endif %}
+            {% endif %}
 
+            {% if can('themes:manage') or can('menus:manage') or can('slots:manage') or can('embeds:manage') %}
             <div class="admin-menu-section">{{ t('nav.section.appearance') }}</div>
-            {% if current_user.Role == "admin" %}
+            {% if can('themes:manage') %}
             <a href="{{ url('/admin/themes') }}" class="menu-item {% if active_nav == 'themes' %}is-active{% endif %}">
                 <span>{{ t('nav.themes') }}</span>
             </a>
             <a href="{{ url('/admin/theme-settings') }}" class="menu-item {% if active_nav == 'theme-settings' or active_nav == 'menus' or active_nav == 'slots' %}is-active{% endif %}">
                 <span>{{ t('nav.theme_settings') }}</span>
             </a>
-            {% else %}
+            {% elif can('menus:manage') %}
             <a href="{{ url('/admin/menus') }}" class="menu-item {% if active_nav == 'menus' or active_nav == 'slots' %}is-active{% endif %}">
                 <span>{{ t('nav.menus_and_slots') }}</span>
             </a>
+            {% elif can('slots:manage') %}
+            <a href="{{ url('/admin/slots') }}" class="menu-item {% if active_nav == 'slots' %}is-active{% endif %}">
+                <span>{{ t('nav.slots') }}</span>
+            </a>
             {% endif %}
-            {% if current_user.Role == "admin" or current_user.Role == "editor" %}
+            {% if can('embeds:manage') %}
             <a href="{{ url('/admin/embeds') }}" class="menu-item {% if active_nav == 'embeds' %}is-active{% endif %}">
                 <span>{{ t('nav.embeds') }}</span>
             </a>
             {% endif %}
+            {% endif %}
 
-            {% if current_user.Role == "admin" %}
+            {% if can('modules:manage') or can('external_sources:manage') or can('users:manage') or can('settings:manage') %}
             <div class="admin-menu-section">{{ t('nav.section.site') }}</div>
+            {% if can('modules:manage') %}
             <a href="{{ url('/admin/plugins') }}" class="menu-item {% if active_nav == 'plugins' %}is-active{% endif %}">
                 <span>{{ t('nav.plugins') }}</span>
             </a>
+            {% endif %}
+            {% if can('external_sources:manage') %}
             <a href="{{ url('/admin/external-sources') }}" class="menu-item {% if active_nav == 'external-sources' %}is-active{% endif %}">
                 <span>{{ t('nav.external_sources') }}</span>
             </a>
+            {% endif %}
+            {% if can('users:manage') %}
             <a href="{{ url('/admin/users') }}" class="menu-item {% if active_nav == 'users' %}is-active{% endif %}">
                 <span>{{ t('nav.users') }}</span>
             </a>
+            {% endif %}
+            {% if can('settings:manage') %}
             <a href="{{ url('/admin/settings/general') }}" class="menu-item {% if active_nav == 'settings' or active_nav == 'mail' or active_nav == 'seo' or active_nav == 'api' or active_nav == 'update' %}is-active{% endif %}">
                 <span>{{ t('nav.settings') }}</span>
             </a>
-            {% if plugin_admin_menu %}
+            {% endif %}
+            {% endif %}
+
+            {% if can('modules:manage') and plugin_admin_menu %}
             <div class="admin-menu-section">{{ t('nav.section.plugins') }}</div>
             {% for item in plugin_admin_menu %}
             <a href="{{ url(item.Path) }}" class="menu-item {% if active_nav == 'plugin:' + item.PluginSlug %}is-active{% endif %}">
                 <span>{{ item.Label }}</span>
             </a>
             {% endfor %}
-            {% endif %}
             {% endif %}
         </div>
 
@@ -100,12 +127,12 @@
                 <span class="username" title="{{ current_user.Email }}">{{ current_user.Name }} <span style="font-size:10px;opacity:.75">({{ t('users.you') }} · {{ current_user.Role }})</span></span>
                 <div style="display:flex;align-items:center;gap:6px;margin-top:4px;flex-wrap:wrap">
                     {% if current_user.TwoFactorEnabled %}
-                    <a href="{% if current_user.Role == 'admin' %}{{ url('/admin/users') }}#two-factor{% else %}{{ url('/admin/settings/security') }}{% endif %}" style="display:inline-flex;align-items:center;gap:4px;font-size:11px;padding:1px 7px;border-radius:999px;background:rgba(34,197,94,.18);color:#86efac;text-decoration:none;font-weight:500" title="{{ t('users.2fa_card_title') }}">
+                    <a href="{% if can('users:manage') %}{{ url('/admin/users') }}#two-factor{% else %}{{ url('/admin/settings/security') }}{% endif %}" style="display:inline-flex;align-items:center;gap:4px;font-size:11px;padding:1px 7px;border-radius:999px;background:rgba(34,197,94,.18);color:#86efac;text-decoration:none;font-weight:500" title="{{ t('users.2fa_card_title') }}">
                         <span style="width:6px;height:6px;border-radius:50%;background:#4ade80;display:inline-block"></span>{{ t('users.2fa_enabled') }}
                     </a>
                     {% else %}
                     <span style="display:inline-flex;align-items:center;gap:4px;font-size:11px;padding:1px 7px;border-radius:999px;background:rgba(245,158,11,.18);color:#fcd34d;font-weight:500">{{ t('users.2fa_off') }}</span>
-                    <a href="{% if current_user.Role == 'admin' %}{{ url('/admin/users') }}#two-factor{% else %}{{ url('/admin/settings/security') }}{% endif %}" style="font-size:11px;color:#93c5fd;text-decoration:underline">{{ t('users.2fa_setup') }}</a>
+                    <a href="{% if can('users:manage') %}{{ url('/admin/users') }}#two-factor{% else %}{{ url('/admin/settings/security') }}{% endif %}" style="font-size:11px;color:#93c5fd;text-decoration:underline">{{ t('users.2fa_setup') }}</a>
                     {% endif %}
                 </div>
                 <details style="margin-top:8px">
