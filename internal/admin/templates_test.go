@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/typedock/typedock/internal/auth"
 	"github.com/typedock/typedock/internal/content"
 	"github.com/typedock/typedock/internal/core"
 	"github.com/typedock/typedock/internal/db"
@@ -103,5 +104,62 @@ func TestAdminAssetCacheBusting(t *testing.T) {
 	html2 := renderEdit()
 	if want := `/sub/admin/dist/editor.bundle.js?v=` + v2Bundle; !strings.Contains(html2, want) {
 		t.Errorf("expected updated %q in rendered HTML", want)
+	}
+}
+
+func TestUsersIndexLongSlugOverflowAndWrapping(t *testing.T) {
+	tmp := t.TempDir()
+	cfg := core.DefaultConfig(tmp)
+	cfg.DBSQLitePath = ":memory:"
+
+	database, err := db.Open(cfg)
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	t.Cleanup(func() {
+		if closeErr := database.Close(); closeErr != nil {
+			t.Errorf("database.Close: %v", closeErr)
+		}
+	})
+	if _, err := database.Migrate(); err != nil {
+		t.Fatalf("Migrate: %v", err)
+	}
+
+	h, err := NewHandler(Handler{
+		Config: cfg,
+		DB:     database,
+		Site:   content.NewSiteService(database),
+	})
+	if err != nil {
+		t.Fatalf("NewHandler: %v", err)
+	}
+
+	longSlug := "%E3%82%A4%E3%83%AB%E3%82%B7%E3%83%AB%E7%B7%A8%E9%9B%86%E9%83%A8"
+	rows := []adminUserRow{
+		{User: &auth.User{ID: "u1", Name: "Admin One", Email: "one@example.com", Role: "admin", Slug: "admin-one"}},
+		{User: &auth.User{ID: "u2", Name: "Admin Two", Email: "two@example.com", Role: "admin", Slug: longSlug}},
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/admin/users", nil)
+	rec := httptest.NewRecorder()
+	h.render(rec, req, "users_index.html", "users", map[string]any{
+		"users": rows,
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("render status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+	html := rec.Body.String()
+	for _, want := range []string{
+		"grid-template-columns:minmax(0,1fr) minmax(0,2fr)",
+		"padding:0;overflow-x:auto;min-width:0",
+		"overflow-wrap:anywhere",
+		"/admin/users/u2/edit",
+	} {
+		if !strings.Contains(html, want) {
+			t.Errorf("expected %q in rendered users_index.html", want)
+		}
+	}
+	if strings.Contains(html, "padding:0;overflow:hidden") {
+		t.Errorf("users table card must not clip horizontal overflow with overflow:hidden")
 	}
 }
