@@ -97,6 +97,7 @@ go test ./...
 ./typedock -cli doctor            # Diagnose DB, migrations, storage, and secrets
 ./typedock -cli migrate -status   # Check pending schema migrations
 ./typedock -cli migrate           # Run database migrations (with advisory lock)
+./typedock -cli packages install -file ./plugin.zip  # Install a new plugin from a local ZIP (disabled)
 ./typedock -cli packages rebuild  # Rebuild stateless runtime.zip bundles from source.zip
 ./typedock -cli queue-work        # Process scheduled posts and queued jobs (cron / scheduled job)
 ./typedock -cli check-update      # Check configured update manifest

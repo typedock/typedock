@@ -219,6 +219,14 @@ func main() {
 			fmt.Printf("typedock %s\n", core.Version)
 			return
 		}
+		if cliCmd == "packages" {
+			if err := cli.PreflightPackagesArgs(cliArgs, os.Stderr); err != nil {
+				if msg := err.Error(); msg != "" {
+					fmt.Fprintf(os.Stderr, "cli error: %s\n", msg)
+				}
+				os.Exit(cli.ExitCode(err))
+			}
+		}
 		resolvedRoot := resolveRootDir(*rootDir)
 		cfg, err := core.LoadConfig(resolvedRoot, *dataDir)
 		if err != nil {
@@ -769,34 +777,17 @@ func runCLI(cmd string, args []string, cfg *core.Config, database *db.DB) error 
 		}
 		return cli.RunCheck(args, cfg, database, os.Stdout, os.Stderr)
 	case "packages":
-		if cfg == nil || !cfg.Stateless {
-			return fmt.Errorf("`-cli packages` is only applicable when TYPEDOCK_STATELESS=true")
-		}
-		if err := ensureSchemaForCLI(cfg, database); err != nil {
-			return err
-		}
-		if len(args) == 0 || args[0] != "rebuild" {
-			return fmt.Errorf("usage: -cli packages rebuild [-kind theme|plugin|embed] [-slug <slug>]")
-		}
-		pfs := flag.NewFlagSet("packages rebuild", flag.ContinueOnError)
-		kind := pfs.String("kind", "", "Optional package kind filter (theme, plugin, embed)")
-		slug := pfs.String("slug", "", "Optional package slug filter")
-		if err := pfs.Parse(args[1:]); err != nil {
-			return err
-		}
-		drv, err := buildStatelessStorage(cfg)
-		if err != nil {
-			return err
-		}
-		pStore := pkgstore.NewStore(database, drv, cfg.EffectiveWorkDir())
-		n, err := pStore.RebuildRuntime(context.Background(), *kind, *slug)
-		if err != nil {
-			return err
-		}
-		siteSvc := content.NewSiteService(database)
-		siteSvc.BumpSyncGen("packages")
-		fmt.Printf("Rebuilt %d package runtime bundle(s) to format v%d\n", n, pkgstore.RuntimeFormatVersion)
-		return nil
+		return cli.RunPackages(args, cli.PackagesDeps{
+			Config: cfg,
+			DB:     database,
+			EnsureSchema: func() error {
+				return ensureSchemaForCLI(cfg, database)
+			},
+			BuildStorage: func() (media.KeyedStorageDriver, error) {
+				return buildStatelessStorage(cfg)
+			},
+			RegisterNative: native.RegisterAll,
+		}, os.Stdout, os.Stderr)
 	case "theme":
 		return cli.RunTheme(args, cfg, os.Stdout, os.Stderr)
 	case "plugin":

@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+- **CLI Local Plugin ZIP Installation (`-cli packages install -file <path>`)** (`main.go`, `internal/cli/packages.go`, `internal/plugin/manager.go`, `docs/plugins/guide.md`, `docs/getting-started/deployment.md`, `README.md`): Added `typedock -cli packages install -file <path>` for installing new drop-in JavaScript plugins from local ZIP archives in both traditional (`filesystem`, respecting `TYPEDOCK_PLUGINS_DIR`) and stateless (`pkgstore`) deployments without executing plugin JS or modifying `plugins.enabled`/KV state. Reuses the shared ZIP/manifest/compatibility validator, rejects existing/bundled/active/reserved/enabled slug conflicts and non-regular/oversized/URL/stdin inputs, distinguishes post-publish stateless extraction failures from pre-publish errors, and preserves existing `-cli packages rebuild`, `-cli plugin`, and Admin ZIP upload replacement behavior.
+
 ## [0.8.1] - 2026-12-25
 
 ### Added

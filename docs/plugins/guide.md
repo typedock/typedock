@@ -157,4 +157,18 @@ The Default and Kinari themes expose the `translation_fallback` slot inside the 
 
 ## Installing a Plugin
 
-Drop the plugin directory into `plugins/<slug>/` (or mount it at `/app/plugins/<slug>` in Docker), then enable it under **Admin → Plugins**.
+You can install a JavaScript plugin in one of three ways:
+
+1. **CLI from a local ZIP archive** (works in both traditional and `TYPEDOCK_STATELESS=true` deployments):
+
+   ```bash
+   ./typedock -root /path/to/site -cli packages install -file ./form-2.0.1.zip
+   ```
+
+   - Global flags such as `-root` and `-data` must precede `-cli`. Relative `-file` paths are resolved from the current working directory.
+   - The command reads a single local regular `.zip` file (no URLs or stdin), validates `plugin.json` and archive safety limits without executing plugin JavaScript, and installs the plugin in a **disabled** state (`filesystem` into `PluginsDir` / `TYPEDOCK_PLUGINS_DIR` in traditional mode, or `pkgstore` in stateless mode).
+   - It is **new-install only**: if the slug already exists (bundled, local directory/symlink, active `pkgstore` release, reserved native module, or still listed in `plugins.enabled`), the command exits non-zero without modifying existing files, settings, or KV data.
+   - Restart standalone/FastCGI processes if needed (stateless instances sync via `sync.packages_gen`), then enable the plugin under **Admin → Plugins**.
+
+2. **Admin UI upload**: Upload a plugin `.zip` under **Admin → Plugins** (also supports replacing an existing plugin version).
+3. **Filesystem drop-in**: Drop the plugin directory into `plugins/<slug>/` (or mount it at `/app/plugins/<slug>` in Docker), then enable it under **Admin → Plugins**.
