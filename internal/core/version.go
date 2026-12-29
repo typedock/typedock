@@ -68,6 +68,41 @@ func CompareSemver(a, b string) (int, bool) {
 	return 0, true
 }
 
+// NormalizeSemverString trims whitespace and a leading "v" or "V" prefix.
+func NormalizeSemverString(v string) string {
+	s := strings.TrimSpace(v)
+	s = strings.TrimPrefix(s, "v")
+	s = strings.TrimPrefix(s, "V")
+	return s
+}
+
+// IsExactStableSemver reports whether raw is a strict numeric "MAJOR.MINOR.PATCH" version
+// without ranges, wildcards, leading "v", or prerelease/build suffixes.
+func IsExactStableSemver(raw string) bool {
+	s := strings.TrimSpace(raw)
+	if s == "" || strings.ContainsAny(s, "vV^~><=*xX+- \t\r\n") {
+		return false
+	}
+	parts := strings.Split(s, ".")
+	if len(parts) != 3 {
+		return false
+	}
+	for _, p := range parts {
+		if p == "" {
+			return false
+		}
+		if len(p) > 1 && p[0] == '0' {
+			return false
+		}
+		for i := 0; i < len(p); i++ {
+			if p[i] < '0' || p[i] > '9' {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 // IsDevVersion reports whether v is a local development build version (e.g. "0.1.0-dev" or "dev").
 func IsDevVersion(v string) bool {
 	s := strings.ToLower(strings.TrimSpace(v))

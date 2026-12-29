@@ -551,11 +551,13 @@ func (rt *JSRuntime) componentRenderContextArg(rc *component.RenderContext) map[
 	if rc.Post != nil {
 		postPath := rc.PostPath(rc.Post)
 		ctxArg["post"] = map[string]any{
-			"id":      rc.Post.ID,
-			"title":   rc.Post.Title,
-			"slug":    rc.Post.Slug,
-			"excerpt": rc.Post.Excerpt,
-			"url":     rc.AbsoluteURL(postPath),
+			"id":           rc.Post.ID,
+			"title":        rc.Post.Title,
+			"slug":         rc.Post.Slug,
+			"excerpt":      rc.Post.Excerpt,
+			"url":          rc.AbsoluteURL(postPath),
+			"updated_at":   rc.Post.UpdatedAt,
+			"published_at": rc.Post.PublishedAt,
 		}
 	}
 	return ctxArg

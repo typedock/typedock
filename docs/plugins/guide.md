@@ -155,6 +155,50 @@ if (ctx.hasCapability("translator")) {
 
 The Default and Kinari themes expose the `translation_fallback` slot inside the notice shown on public HTML fallback pages. Place a plugin component in that slot to offer a translation widget or show a cached translation. Component callbacks can read `renderCtx.isFallback`, `renderCtx.fallbackFrom` (the source locale, empty on ordinary pages), and `renderCtx.locale` (the requested locale). On a reader-gated article, the slot renders after the reader unlocks the article and the response keeps its private cache policy.
 
-## Installing a Plugin
+## Installing and Managing Plugins
 
-Drop the plugin directory into `plugins/<slug>/` (or mount it at `/app/plugins/<slug>` in Docker), then enable it under **Admin → Plugins**.
+You can install and manage JavaScript plugins in four ways:
+
+1. **Admin UI — Official Plugins catalog** (**Admin → Plugins → Official Plugins**):
+   - Opens the signed v2 plugin registry catalog (`TYPEDOCK_REGISTRY_URL`, verified with `Ed25519 + ML-DSA-65` under context `typedock-registry-catalog-v2` and independent keys from `TYPEDOCK_REGISTRY_PUBLIC_KEYS` / embedded registry keyring).
+   - Search runs locally over the verified catalog without sending search queries or your site URL to external servers.
+   - Displays external requests, personal data handling, and required accounts/paid services before installation.
+   - One-click **Install** downloads and verifies the ZIP archive into a **disabled** state (`filesystem` or `pkgstore`), then offers **Enable** as a separate step. Updates to registry-managed plugins require disabling first and explicitly confirming version/disclosure changes.
+   - Bundled, manually uploaded, locally modified, and unknown plugins are never automatically overwritten or taken over. If the registry is unreachable or no trusted registry keys are configured, existing plugins and local ZIP uploads remain fully usable.
+
+2. **CLI — Official Registry & Declarative Manifests**:
+
+   ```bash
+   ./typedock -root /path/to/site -cli packages list
+   ./typedock -root /path/to/site -cli packages install plugin/form
+   ./typedock -root /path/to/site -cli packages install plugin/form@2.0.1
+   ./typedock -root /path/to/site -cli packages enable plugin/form
+   ./typedock -root /path/to/site -cli packages disable plugin/form
+   ./typedock -root /path/to/site -cli packages update plugin/form
+   ./typedock -root /path/to/site -cli packages remove plugin/form
+   ```
+
+   For reproducible deployments, place a `typedock.json` file with exact `MAJOR.MINOR.PATCH` versions in the working directory:
+
+   ```json
+   {
+     "plugins": {
+       "form": "2.0.1",
+       "redirect": "2.0.0"
+     }
+   }
+   ```
+
+   Run `-cli packages install` (no arguments) to verify and install all listed plugins and write `typedock.lock` atomically, or `-cli packages update` to reconcile manifest version changes. Lock files never bypass catalog signature or revocation checks, and removing an entry from `typedock.json` never auto-deletes installed plugins. `remove` deletes only disabled managed (`registry` or CLI `-file`) plugins while preserving `plugin_kv` and plugin options.
+
+3. **CLI — Local ZIP archive (offline)** (works in both traditional and `TYPEDOCK_STATELESS=true` deployments):
+
+   ```bash
+   ./typedock -root /path/to/site -cli packages install -file ./form-2.0.1.zip
+   ```
+
+   - Global flags such as `-root` and `-data` must precede `-cli`. Relative `-file` paths are resolved from the current working directory.
+   - Reads a single local regular `.zip` file (no URLs or stdin), validates `plugin.json` and archive safety limits without executing plugin JavaScript, and installs the plugin in a **disabled** state (`filesystem` into `PluginsDir` / `TYPEDOCK_PLUGINS_DIR` in traditional mode, or `pkgstore` in stateless mode).
+   - Rejects existing bundled, local directory/symlink, active `pkgstore`, reserved native, and `plugins.enabled` conflicts without modifying existing files, settings, or KV data.
+
+4. **Admin UI ZIP upload / Filesystem drop-in**: Upload a plugin `.zip` under **Admin → Plugins** (supports manual in-place replacement), or drop a plugin directory into `plugins/<slug>/` (or `/app/plugins/<slug>` in Docker), then enable it under **Admin → Plugins**.

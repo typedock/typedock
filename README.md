@@ -97,6 +97,14 @@ go test ./...
 ./typedock -cli doctor            # Diagnose DB, migrations, storage, and secrets
 ./typedock -cli migrate -status   # Check pending schema migrations
 ./typedock -cli migrate           # Run database migrations (with advisory lock)
+./typedock -cli packages list     # List installed plugins, enabled state, and origin (offline)
+./typedock -cli packages install -file ./plugin.zip  # Install a new plugin from a local ZIP (disabled)
+./typedock -cli packages install plugin/form         # Install a signed plugin from the official registry (disabled)
+./typedock -cli packages install                     # Install exact pinned plugins from typedock.json + typedock.lock
+./typedock -cli packages update [plugin/<slug>]      # Update disabled registry plugins or reconcile typedock.json
+./typedock -cli packages enable plugin/form          # Enable an installed plugin
+./typedock -cli packages disable plugin/form         # Disable an installed plugin
+./typedock -cli packages remove plugin/form          # Remove a disabled managed plugin (preserves settings & KV)
 ./typedock -cli packages rebuild  # Rebuild stateless runtime.zip bundles from source.zip
 ./typedock -cli queue-work        # Process scheduled posts and queued jobs (cron / scheduled job)
 ./typedock -cli check-update      # Check configured update manifest
