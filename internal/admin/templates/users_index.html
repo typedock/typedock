@@ -2,8 +2,16 @@
 {% block title %}{{ t('users.title') }}{% endblock %}
 {% block page_title %}{{ t('users.title') }}{% endblock %}
 {% block content %}
-<div style="display:grid;grid-template-columns:1fr 2fr;gap:1.5rem;align-items:start" class="mb-6">
-    <div class="card" style="padding:1.25rem">
+<style>
+.users-layout-wrap { container-type: inline-size; }
+.users-layout { display: grid; grid-template-columns: minmax(260px, 1fr) minmax(0, 2fr); gap: 1.5rem; align-items: start; }
+@container (max-width: 720px) {
+    .users-layout { grid-template-columns: minmax(0, 1fr); }
+}
+</style>
+<div class="users-layout-wrap mb-6">
+<div class="users-layout">
+    <div class="card" style="padding:1.25rem;min-width:0">
         <h2 style="font-size:1rem;font-weight:600;margin-bottom:1rem">{{ t('users.add') }}</h2>
         <form method="post" action="{{ url('/admin/users') }}">
             <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
@@ -23,8 +31,8 @@
         </form>
     </div>
 
-    <div class="card" style="padding:0;overflow:hidden">
-        <table class="data-table" style="width:100%">
+    <div class="card" style="padding:0;overflow-x:auto;min-width:0">
+        <table class="data-table" style="width:100%;border:0;box-shadow:none;border-radius:0">
             <thead>
                 <tr>
                     <th>{{ t('users.col.name') }}</th>
@@ -37,15 +45,15 @@
             <tbody>
             {% for u in users %}
                 <tr>
-                    <td>
+                    <td style="overflow-wrap:anywhere">
                         <strong>{{ u.Name }}</strong>
                         {% if u.ID == current_user.ID %}<span class="badge" style="background:#e0f2fe;color:#0369a1;margin-left:4px">{{ t('users.you') }}</span>{% endif %}
                         {% if u.IsLocked %}<span class="badge" style="background:#fee2e2;color:#b91c1c;margin-left:4px">{{ t('users.locked_badge') }}</span>{% endif %}
-                        {% if u.Slug %} <small style="color:#64748b">(@{{ u.Slug }})</small>{% endif %}
+                        {% if u.Slug %} <small style="color:#64748b;overflow-wrap:anywhere">(@{{ u.Slug }})</small>{% endif %}
                     </td>
-                    <td>{{ u.Email }}</td>
-                    <td><span class="badge">{{ u.Role }}</span></td>
-                    <td>
+                    <td style="overflow-wrap:anywhere">{{ u.Email }}</td>
+                    <td style="white-space:nowrap"><span class="badge">{{ u.Role }}</span></td>
+                    <td style="white-space:nowrap">
                         {% if u.TwoFactorEnabled %}
                         <span class="badge" style="background:#dcfce7;color:#166534">{{ t('users.2fa_enabled') }}</span>
                         {% else %}
@@ -72,6 +80,7 @@
             </tbody>
         </table>
     </div>
+</div>
 </div>
 
 <div class="card" id="two-factor" style="max-width:780px">
