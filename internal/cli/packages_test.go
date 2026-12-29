@@ -19,7 +19,9 @@ import (
 	"github.com/typedock/typedock/internal/media"
 	"github.com/typedock/typedock/internal/pkgstore"
 	"github.com/typedock/typedock/internal/plugin"
+	"github.com/typedock/typedock/internal/registry"
 	"github.com/typedock/typedock/internal/s3client"
+	"github.com/typedock/typedock/internal/update"
 )
 
 type cliFakeStorage struct {
@@ -173,7 +175,8 @@ func TestPreflightAndArgumentValidation(t *testing.T) {
 		{"enable bad prefix", []string{"enable", "theme/default"}, "plugin/<slug>"},
 		{"disable bad prefix", []string{"disable", "form"}, "plugin/<slug>"},
 		{"remove bad slug", []string{"remove", "plugin/Bad!Slug"}, "invalid package slug"},
-		{"install missing file", []string{"install"}, "-file <path> is required"},
+		{"install missing file", []string{"install"}, "is required"},
+		{"install bad range version", []string{"install", "plugin/form@^2.0.0"}, "exact MAJOR.MINOR.PATCH"},
 		{"install unknown flag", []string{"install", "-bogus"}, "packages install:"},
 		{"install extra positional", []string{"install", "-file", validFile, "extra.zip"}, "extra arguments"},
 		{"install duplicate file flag", []string{"install", "-file", validFile, "-file", validFile}, "specified once"},
@@ -384,5 +387,124 @@ func TestRunPackagesListEnableDisableRemove(t *testing.T) {
 	// Native module cannot be removed.
 	if err := RunPackages([]string{"remove", "plugin/backup"}, deps, &out, &errBuf); err == nil {
 		t.Fatal("expected native plugin remove to fail")
+	}
+}
+
+func TestRunPackagesOnlineInstallAndUpdate(t *testing.T) {
+	origVer := core.Version
+	t.Cleanup(func() { core.Version = origVer })
+	core.Version = "0.9.0"
+
+	priv, pub, err := update.GenerateHybridKeyPair()
+	if err != nil {
+		t.Fatalf("GenerateHybridKeyPair: %v", err)
+	}
+	v1Path := filepath.Join(t.TempDir(), "1.0.0.zip")
+	v2Path := filepath.Join(t.TempDir(), "1.1.0.zip")
+	writeTestPluginZipFile(t, v1Path, map[string]string{
+		"demo-online/plugin.json": `{"slug":"demo-online","name":"Demo Online","version":"1.0.0","entry":"plugin.js"}`,
+		"demo-online/plugin.js":   `function boot(ctx) {}`,
+	})
+	writeTestPluginZipFile(t, v2Path, map[string]string{
+		"demo-online/plugin.json": `{"slug":"demo-online","name":"Demo Online","version":"1.1.0","entry":"plugin.js"}`,
+		"demo-online/plugin.js":   `function boot(ctx) {}`,
+	})
+	v1Raw, err := os.ReadFile(v1Path)
+	if err != nil {
+		t.Fatalf("read v1: %v", err)
+	}
+	v2Raw, err := os.ReadFile(v2Path)
+	if err != nil {
+		t.Fatalf("read v2: %v", err)
+	}
+	v1SHA := sha256HexCLI(v1Raw)
+	v2SHA := sha256HexCLI(v2Raw)
+
+	now := timeNowFixed()
+	var (
+		mu     sync.RWMutex
+		catRaw []byte
+		sigRaw []byte
+	)
+	setCat := func(gen uint64, rels []registry.CatalogRelease) {
+		cat := registry.CatalogV2{
+			SchemaVersion:    2,
+			RegistryID:       "typedock-official",
+			Generation:       gen,
+			IssuedAt:         now.Add(-timeHour()).Format("2006-01-02T15:04:05Z07:00"),
+			ExpiresAt:        now.Add(24 * timeHour()).Format("2006-01-02T15:04:05Z07:00"),
+			SignatureSubject: "catalog.json",
+			Plugins: []registry.CatalogPlugin{
+				{
+					Slug:          "demo-online",
+					DefaultLocale: "en",
+					Author:        "TypeDock",
+					Translations:  map[string]registry.LocalizedMeta{"en": {Name: "Demo Online", Summary: "Demo"}},
+					Releases:      rels,
+				},
+			},
+		}
+		b, mErr := jsonMarshalCLI(cat)
+		if mErr != nil {
+			t.Fatalf("marshal cat: %v", mErr)
+		}
+		s, sErr := update.SignHybridWithContext(priv, update.RegistryCatalogSignatureContext, b, "gen", "cli test")
+		if sErr != nil {
+			t.Fatalf("sign cat: %v", sErr)
+		}
+		mu.Lock()
+		catRaw = b
+		sigRaw = []byte(s)
+		mu.Unlock()
+	}
+
+	srv := newLocalRegistryServer(t, &mu, &catRaw, &sigRaw, map[string][]byte{
+		"/v2/packages/plugins/demo-online/1.0.0.zip": v1Raw,
+		"/v2/packages/plugins/demo-online/1.1.0.zip": v2Raw,
+	})
+	defer srv.Close()
+
+	cfg, database, _ := setupPackagesCLITestEnv(t, false)
+	deps := PackagesDeps{
+		Config: cfg,
+		DB:     database,
+		BuildRegistry: func(site *content.SiteService) (*registry.Client, error) {
+			return &registry.Client{
+				BaseURL:           srv.URL + "/v2",
+				TrustedKeys:       []string{pub.FormatPublicKey()},
+				Site:              site,
+				HTTPClient:        srv.Client(),
+				Now:               timeNowFixed,
+				AllowInsecureHTTP: true,
+			}, nil
+		},
+	}
+
+	rel1 := registry.CatalogRelease{
+		Version: "1.0.0", MinTypeDockVersion: ">=0.8.1",
+		DownloadPath: "packages/plugins/demo-online/1.0.0.zip", SHA256: v1SHA, Size: int64(len(v1Raw)),
+	}
+	rel2 := registry.CatalogRelease{
+		Version: "1.1.0", MinTypeDockVersion: ">=0.8.1",
+		DownloadPath: "packages/plugins/demo-online/1.1.0.zip", SHA256: v2SHA, Size: int64(len(v2Raw)),
+	}
+	setCat(1, []registry.CatalogRelease{rel1})
+
+	var out, errBuf bytes.Buffer
+	if err := RunPackages([]string{"install", "plugin/demo-online@1.0.0"}, deps, &out, &errBuf); err != nil {
+		t.Fatalf("online install failed: %v", err)
+	}
+	if !strings.Contains(out.String(), "Installed plugin demo-online 1.0.0 (registry -> filesystem, disabled)") {
+		t.Fatalf("unexpected online install stdout: %q", out.String())
+	}
+
+	// Publish v1.1.0 and update via CLI.
+	setCat(2, []registry.CatalogRelease{rel1, rel2})
+	out.Reset()
+	if err := RunPackages([]string{"update", "plugin/demo-online"}, deps, &out, &errBuf); err != nil {
+		t.Fatalf("online update failed: %v", err)
+	}
+	if !strings.Contains(out.String(), "Updated plugin demo-online to 1.1.0 (filesystem, disabled)") {
+		t.Fatalf("unexpected online update stdout: %q", out.String())
 	}
 }

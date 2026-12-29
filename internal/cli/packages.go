@@ -17,13 +17,15 @@ import (
 	"github.com/typedock/typedock/internal/pkgstore"
 	"github.com/typedock/typedock/internal/plugin"
 	"github.com/typedock/typedock/internal/plugin/native"
+	"github.com/typedock/typedock/internal/registry"
 )
 
-const packagesUsage = "usage: typedock -cli packages <list|install|enable|disable|remove|rebuild> [flags]\n" +
+const packagesUsage = "usage: typedock -cli packages <list|install|enable|disable|update|remove|rebuild> [flags]\n" +
 	"  list     [-json]\n" +
-	"  install  -file <path>\n" +
+	"  install  -file <path> | plugin/<slug>[@<version>]\n" +
 	"  enable   plugin/<slug>\n" +
 	"  disable  plugin/<slug>\n" +
+	"  update   plugin/<slug>\n" +
 	"  remove   plugin/<slug>\n" +
 	"  rebuild  [-kind theme|plugin|embed] [-slug <slug>]"
 
@@ -33,6 +35,7 @@ type PackagesDeps struct {
 	DB             *db.DB
 	EnsureSchema   func() error
 	BuildStorage   func() (media.KeyedStorageDriver, error)
+	BuildRegistry  func(site *content.SiteService) (*registry.Client, error)
 	RegisterNative func(*plugin.Manager)
 }
 
@@ -65,16 +68,22 @@ func PreflightPackagesArgs(args []string, stderr io.Writer) error {
 		_, err := parsePackagesListArgs(args[1:], stderr)
 		return err
 	case "install":
-		filePath, err := parsePackagesInstallArgs(args[1:], stderr)
+		target, err := parsePackagesInstallArgs(args[1:], stderr)
 		if err != nil {
 			return err
 		}
-		return validateLocalZipFile(filePath)
+		if target.filePath != "" {
+			return validateLocalZipFile(target.filePath)
+		}
+		return nil
 	case "enable":
 		_, err := parsePluginTargetArg("enable", args[1:], stderr)
 		return err
 	case "disable":
 		_, err := parsePluginTargetArg("disable", args[1:], stderr)
+		return err
+	case "update":
+		_, err := parsePluginTargetArg("update", args[1:], stderr)
 		return err
 	case "remove":
 		_, err := parsePluginTargetArg("remove", args[1:], stderr)
@@ -101,6 +110,8 @@ func RunPackages(args []string, deps PackagesDeps, stdout, stderr io.Writer) err
 		return runPackagesToggle("enable", "Enabled", true, args[1:], deps, stdout, stderr)
 	case "disable":
 		return runPackagesToggle("disable", "Disabled", false, args[1:], deps, stdout, stderr)
+	case "update":
+		return runPackagesUpdate(args[1:], deps, stdout, stderr)
 	case "remove":
 		return runPackagesRemove(args[1:], deps, stdout, stderr)
 	case "rebuild":
@@ -169,7 +180,13 @@ func parsePluginRef(subcmd, raw string) (string, error) {
 	return slug, nil
 }
 
-func parsePackagesInstallArgs(args []string, stderr io.Writer) (string, error) {
+type packagesInstallTarget struct {
+	filePath string
+	slug     string
+	version  string
+}
+
+func parsePackagesInstallArgs(args []string, stderr io.Writer) (packagesInstallTarget, error) {
 	fs := flag.NewFlagSet("packages install", flag.ContinueOnError)
 	if stderr != nil {
 		fs.SetOutput(stderr)
@@ -177,37 +194,88 @@ func parsePackagesInstallArgs(args []string, stderr io.Writer) (string, error) {
 	var fileFlag singleFileFlag
 	fs.Var(&fileFlag, "file", "Path to a local plugin ZIP archive")
 	if err := fs.Parse(args); err != nil {
-		return "", &ExitError{
+		return packagesInstallTarget{}, &ExitError{
 			Code: 1,
-			Err:  fmt.Errorf("packages install: %w (usage: typedock -cli packages install -file <path>)", err),
+			Err:  fmt.Errorf("packages install: %w (usage: typedock -cli packages install -file <path> | plugin/<slug>[@<version>])", err),
 		}
 	}
-	if fs.NArg() > 0 {
-		return "", &ExitError{
+
+	if fileFlag.set {
+		if fs.NArg() > 0 {
+			return packagesInstallTarget{}, &ExitError{
+				Code: 1,
+				Err:  fmt.Errorf("packages install: unexpected extra arguments %q; pass exactly one local ZIP via -file <path>", strings.Join(fs.Args(), " ")),
+			}
+		}
+		filePath := strings.TrimSpace(fileFlag.value)
+		if filePath == "" {
+			return packagesInstallTarget{}, &ExitError{
+				Code: 1,
+				Err:  errors.New("packages install: -file <path> is required (usage: typedock -cli packages install -file <path>)"),
+			}
+		}
+		if filePath == "-" {
+			return packagesInstallTarget{}, &ExitError{
+				Code: 1,
+				Err:  errors.New("packages install: standard input '-' is not supported; pass a local .zip file path"),
+			}
+		}
+		if isURLInput(filePath) {
+			return packagesInstallTarget{}, &ExitError{
+				Code: 1,
+				Err:  errors.New("packages install: URLs are not supported; download the archive first and pass a local .zip file path"),
+			}
+		}
+		return packagesInstallTarget{filePath: filePath}, nil
+	}
+
+	if fs.NArg() == 0 {
+		return packagesInstallTarget{}, &ExitError{
 			Code: 1,
-			Err:  fmt.Errorf("packages install: unexpected extra arguments %q; pass exactly one local ZIP via -file <path>", strings.Join(fs.Args(), " ")),
+			Err:  errors.New("packages install: -file <path> or plugin/<slug>[@<version>] is required (usage: typedock -cli packages install -file <path>)"),
 		}
 	}
-	filePath := strings.TrimSpace(fileFlag.value)
-	if filePath == "" {
-		return "", &ExitError{
+	if fs.NArg() > 1 {
+		return packagesInstallTarget{}, &ExitError{
 			Code: 1,
-			Err:  errors.New("packages install: -file <path> is required (usage: typedock -cli packages install -file <path>)"),
+			Err:  fmt.Errorf("packages install: unexpected extra arguments %q; pass a single target", strings.Join(fs.Args()[1:], " ")),
 		}
 	}
-	if filePath == "-" {
-		return "", &ExitError{
+	slug, version, err := parsePluginVersionedRef("install", fs.Arg(0))
+	if err != nil {
+		return packagesInstallTarget{}, err
+	}
+	return packagesInstallTarget{slug: slug, version: version}, nil
+}
+
+func parsePluginVersionedRef(subcmd, raw string) (slug, version string, err error) {
+	s := strings.TrimSpace(raw)
+	if !strings.HasPrefix(s, "plugin/") {
+		return "", "", &ExitError{
 			Code: 1,
-			Err:  errors.New("packages install: standard input '-' is not supported; pass a local .zip file path"),
+			Err:  fmt.Errorf("packages %s: target %q must use plugin/<slug> or plugin/<slug>@<version>", subcmd, raw),
 		}
 	}
-	if isURLInput(filePath) {
-		return "", &ExitError{
+	rest := strings.TrimPrefix(s, "plugin/")
+	if idx := strings.Index(rest, "@"); idx >= 0 {
+		slug = rest[:idx]
+		version = rest[idx+1:]
+		if !core.IsExactStableSemver(version) {
+			return "", "", &ExitError{
+				Code: 1,
+				Err:  fmt.Errorf("packages %s: version %q must be an exact MAJOR.MINOR.PATCH version (ranges are not allowed)", subcmd, version),
+			}
+		}
+	} else {
+		slug = rest
+	}
+	if err := pkgstore.ValidateSlug(slug); err != nil {
+		return "", "", &ExitError{
 			Code: 1,
-			Err:  errors.New("packages install: URLs are not supported; download the archive first and pass a local .zip file path"),
+			Err:  fmt.Errorf("packages %s: %w", subcmd, err),
 		}
 	}
-	return filePath, nil
+	return slug, version, nil
 }
 
 func parsePackagesRebuildArgs(args []string, stderr io.Writer) (kind string, slug string, err error) {
@@ -434,26 +502,90 @@ func runPackagesRemove(args []string, deps PackagesDeps, stdout, stderr io.Write
 	return nil
 }
 
+func buildPackagesRegistryClient(subcmd string, deps PackagesDeps, site *content.SiteService) (*registry.Client, error) {
+	if deps.BuildRegistry != nil {
+		c, err := deps.BuildRegistry(site)
+		if err != nil {
+			return nil, &ExitError{Code: 1, Err: fmt.Errorf("packages %s: %s", subcmd, sanitizeCLIError(err))}
+		}
+		return c, nil
+	}
+	c, err := registry.NewClientFromConfig(deps.Config, site)
+	if err != nil {
+		return nil, &ExitError{Code: 1, Err: fmt.Errorf("packages %s: %s", subcmd, sanitizeCLIError(err))}
+	}
+	return c, nil
+}
+
+func runPackagesUpdate(args []string, deps PackagesDeps, stdout, stderr io.Writer) error {
+	slug, err := parsePluginTargetArg("update", args, stderr)
+	if err != nil {
+		return err
+	}
+	mgr, storageTarget, err := buildPackagesManager("update", deps)
+	if err != nil {
+		return err
+	}
+	regClient, err := buildPackagesRegistryClient("update", deps, mgr.Site)
+	if err != nil {
+		return err
+	}
+	res, _, _, err := registry.InstallPlugin(context.Background(), regClient, mgr, registry.InstallOptions{
+		Slug: slug,
+		Mode: plugin.InstallModeUpdate,
+	})
+	if err != nil {
+		return &ExitError{Code: 1, Err: fmt.Errorf("packages update: %s", sanitizeCLIError(err))}
+	}
+	if _, err := fmt.Fprintf(stdout, "Updated plugin %s to %s (%s, disabled)\n", res.Manifest.Slug, res.Manifest.Version, storageTarget); err != nil {
+		return &ExitError{Code: 1, Err: err}
+	}
+	return nil
+}
+
 func runPackagesInstall(args []string, deps PackagesDeps, stdout, stderr io.Writer) error {
-	filePath, err := parsePackagesInstallArgs(args, stderr)
+	target, err := parsePackagesInstallArgs(args, stderr)
 	if err != nil {
 		return err
 	}
-	rawZip, err := readLocalZipFile(filePath)
-	if err != nil {
-		return err
+	if target.filePath != "" {
+		rawZip, err := readLocalZipFile(target.filePath)
+		if err != nil {
+			return err
+		}
+		mgr, storageTarget, err := buildPackagesManager("install", deps)
+		if err != nil {
+			return err
+		}
+
+		man, err := mgr.InstallNewZipBytes(rawZip, "")
+		if err != nil {
+			return &ExitError{Code: 1, Err: formatPackagesInstallError(err)}
+		}
+
+		if _, err := fmt.Fprintf(stdout, "Installed plugin %s %s (%s, disabled)\n", man.Slug, man.Version, storageTarget); err != nil {
+			return &ExitError{Code: 1, Err: err}
+		}
+		return nil
 	}
+
 	mgr, storageTarget, err := buildPackagesManager("install", deps)
 	if err != nil {
 		return err
 	}
-
-	man, err := mgr.InstallNewZipBytes(rawZip, "")
+	regClient, err := buildPackagesRegistryClient("install", deps, mgr.Site)
+	if err != nil {
+		return err
+	}
+	res, _, _, err := registry.InstallPlugin(context.Background(), regClient, mgr, registry.InstallOptions{
+		Slug:    target.slug,
+		Version: target.version,
+		Mode:    plugin.InstallModeNew,
+	})
 	if err != nil {
 		return &ExitError{Code: 1, Err: formatPackagesInstallError(err)}
 	}
-
-	if _, err := fmt.Fprintf(stdout, "Installed plugin %s %s (%s, disabled)\n", man.Slug, man.Version, storageTarget); err != nil {
+	if _, err := fmt.Fprintf(stdout, "Installed plugin %s %s (registry -> %s, disabled)\n", res.Manifest.Slug, res.Manifest.Version, storageTarget); err != nil {
 		return &ExitError{Code: 1, Err: err}
 	}
 	return nil
