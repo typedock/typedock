@@ -34,32 +34,32 @@ func (h *Handler) registerPluginRoutes(
 }
 
 type officialPluginRow struct {
-	Slug                string
-	Name                string
-	Summary             string
-	Description         string
-	Author              string
-	Tags                []string
-	LatestVersion       string
-	LatestSHA256        string
-	MinTypeDockVersion  string
-	TestedUpTo          string
-	ExternalRequests    []string
-	PersonalData        string
-	RequiredServices    []string
-	Installed           bool
-	InstalledVersion    string
-	InstalledEnabled    bool
-	InstalledOrigin     string
-	InstalledModified   bool
-	AdminEntry          string
-	State               string // available, just_installed, bundled_disabled, installed_enabled, installed_disabled, update_available, unmanaged_conflict, incompatible
-	UnavailableReason   string
-	DisclosureChanged   bool
-	InstalledRevoked    bool
-	RevokedReason       string
-	RevokedAction       string
-	UpdateNeedsDisable  bool
+	Slug               string
+	Name               string
+	Summary            string
+	Description        string
+	Author             string
+	Tags               []string
+	LatestVersion      string
+	LatestSHA256       string
+	MinTypeDockVersion string
+	TestedUpTo         string
+	ExternalRequests   []string
+	PersonalData       string
+	RequiredServices   []string
+	Installed          bool
+	InstalledVersion   string
+	InstalledEnabled   bool
+	InstalledOrigin    string
+	InstalledModified  bool
+	AdminEntry         string
+	State              string // available, just_installed, bundled_disabled, installed_enabled, installed_disabled, update_available, unmanaged_conflict, incompatible
+	UnavailableReason  string
+	DisclosureChanged  bool
+	InstalledRevoked   bool
+	RevokedReason      string
+	RevokedAction      string
+	UpdateNeedsDisable bool
 }
 
 func (h *Handler) registryClient() (*registry.Client, error) {

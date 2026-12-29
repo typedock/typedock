@@ -138,8 +138,8 @@ func (p *CatalogPlugin) Localized(locale string) LocalizedMeta {
 		}
 	}
 	sort.Strings(keys)
-	for _, k := range keys {
-		meta := byLower[k]
+	if len(keys) > 0 {
+		meta := byLower[keys[0]]
 		if strings.TrimSpace(meta.Name) == "" {
 			meta.Name = p.Slug
 		}
