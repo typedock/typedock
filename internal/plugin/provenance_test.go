@@ -103,7 +103,7 @@ func TestProvenanceUpdateRemoveAndTamperProtectionFilesystem(t *testing.T) {
 		t.Fatalf("Enable note-block: %v", err)
 	}
 	if _, err := mgr.InstallVerifiedPlugin(context.Background(), InstallRequest{
-		RawZip: v2Zip, Mode: InstallModeUpdate, Origin: OriginRegistry,
+		RawZip: v2Zip, Mode: InstallModeUpdate, Origin: OriginRegistry, RegistryID: "typedock-official",
 	}); !errors.Is(err, ErrPluginEnabled) {
 		t.Fatalf("update while enabled = %v, want ErrPluginEnabled", err)
 	}
@@ -116,7 +116,7 @@ func TestProvenanceUpdateRemoveAndTamperProtectionFilesystem(t *testing.T) {
 		t.Fatalf("Disable note-block: %v", err)
 	}
 	if _, err := mgr.InstallVerifiedPlugin(context.Background(), InstallRequest{
-		RawZip: v1Zip, Mode: InstallModeUpdate, Origin: OriginRegistry,
+		RawZip: v1Zip, Mode: InstallModeUpdate, Origin: OriginRegistry, RegistryID: "typedock-official",
 	}); !errors.Is(err, ErrPluginDowngrade) {
 		t.Fatalf("same-version update = %v, want ErrPluginDowngrade", err)
 	}
@@ -226,7 +226,8 @@ func TestProvenanceStatelessRemovePostSaveErrorAndConcurrency(t *testing.T) {
 		t.Fatalf("expected 1 success and 1 conflict, got ok=%d conflict=%d", okCount, conflictCount)
 	}
 
-	// 2. Remove managed stateless plugin: deactivates and purges objects + DB rows.
+	// 2. Remove managed stateless plugin: logically deactivates active release while keeping
+	// content-addressed objects intact so concurrent reinstalls of the same archive stay safe.
 	rel, err := store.GetActive(context.Background(), pkgstore.KindPlugin, "cloud-note")
 	if err != nil || rel == nil {
 		t.Fatalf("expected active release before remove: (%+v, %v)", rel, err)
@@ -238,8 +239,8 @@ func TestProvenanceStatelessRemovePostSaveErrorAndConcurrency(t *testing.T) {
 	if activeAfter, err := store.GetActive(context.Background(), pkgstore.KindPlugin, "cloud-note"); err != nil || activeAfter != nil {
 		t.Fatalf("expected no active release after remove: (%+v, %v)", activeAfter, err)
 	}
-	if storage.HasKey(sourceKey) {
-		t.Fatalf("expected source.zip %q purged from object storage", sourceKey)
+	if !storage.HasKey(sourceKey) {
+		t.Fatalf("logical remove must keep content-addressed source.zip %q intact", sourceKey)
 	}
 
 	// 3. Post-save provenance write failure reports PostSaveProvenanceError without deleting saved release.
@@ -259,6 +260,279 @@ func TestProvenanceStatelessRemovePostSaveErrorAndConcurrency(t *testing.T) {
 	}
 	if active, getErr := store.GetActive(context.Background(), pkgstore.KindPlugin, "cloud-note"); getErr != nil || active == nil {
 		t.Fatalf("saved release must remain intact on PostSaveProvenanceError: (%+v, %v)", active, getErr)
+	}
+}
+
+func TestStatelessRemoveAndReinstallPreservesSharedObjects(t *testing.T) {
+	mgrA, cfgA, database := setupPluginTestEnv(t)
+	cfgA.Stateless = true
+	cfgA.WorkDir = filepath.Join(t.TempDir(), "work-a")
+	if err := cfgA.EnsureWorkDirs(); err != nil {
+		t.Fatalf("EnsureWorkDirs A: %v", err)
+	}
+	storage := newMemKeyedStorage()
+	storeA := pkgstore.NewStore(database, storage, cfgA.EffectiveWorkDir())
+	mgrA.PkgStore = storeA
+
+	// Second independent instance sharing the same DB and object storage.
+	cfgB := *cfgA
+	cfgB.WorkDir = filepath.Join(t.TempDir(), "work-b")
+	if err := cfgB.EnsureWorkDirs(); err != nil {
+		t.Fatalf("EnsureWorkDirs B: %v", err)
+	}
+	siteB := content.NewSiteService(database)
+	storeB := pkgstore.NewStore(database, storage, cfgB.EffectiveWorkDir())
+	mgrB := NewManager(&cfgB, database, siteB, nil, nil, nil, nil, component.NewRegistry(), nil)
+	mgrB.PkgStore = storeB
+
+	zipWithAsset := makeTestZip(t, map[string]string{
+		"asset-plug/plugin.json":     `{"slug":"asset-plug","name":"Asset Plug","version":"1.0.0","entry":"plugin.js"}`,
+		"asset-plug/plugin.js":       `function boot(ctx) {}`,
+		"asset-plug/assets/icon.svg": `<svg xmlns="http://www.w3.org/2000/svg"/>`,
+	})
+
+	// Install on A, remove on A, immediately reinstall identical archive on B.
+	if _, err := mgrA.InstallVerifiedPlugin(context.Background(), InstallRequest{
+		RawZip: zipWithAsset, Mode: InstallModeNew, Origin: OriginRegistry, RegistryID: "reg-a",
+	}); err != nil {
+		t.Fatalf("install A: %v", err)
+	}
+	if err := mgrA.RemoveManagedPlugin(context.Background(), "asset-plug"); err != nil {
+		t.Fatalf("remove A: %v", err)
+	}
+	if _, err := mgrB.InstallVerifiedPlugin(context.Background(), InstallRequest{
+		RawZip: zipWithAsset, Mode: InstallModeNew, Origin: OriginRegistry, RegistryID: "reg-a",
+	}); err != nil {
+		t.Fatalf("reinstall B: %v", err)
+	}
+
+	// Verify source.zip, public asset, and cold extraction into an empty WorkDir all succeed.
+	rel, err := storeB.GetActive(context.Background(), pkgstore.KindPlugin, "asset-plug")
+	if err != nil || rel == nil {
+		t.Fatalf("expected active release on B: (%+v, %v)", rel, err)
+	}
+	if !storage.HasKey(rel.SourceKey) {
+		t.Fatalf("expected source.zip %q intact in object storage", rel.SourceKey)
+	}
+	assetKey := strings.TrimRight(rel.AssetsPrefix, "/") + "/icon.svg"
+	if !storage.HasKey(assetKey) {
+		t.Fatalf("expected public asset %q intact in object storage", assetKey)
+	}
+	coldStore := pkgstore.NewStore(database, storage, filepath.Join(t.TempDir(), "work-cold"))
+	dir, _, err := coldStore.EnsureExtracted(context.Background(), pkgstore.KindPlugin, "asset-plug")
+	if err != nil || dir == "" {
+		t.Fatalf("cold EnsureExtracted failed: (%q, %v)", dir, err)
+	}
+	if _, err := LoadManifest(dir); err != nil {
+		t.Fatalf("cold LoadManifest failed: %v", err)
+	}
+}
+
+func TestStatelessIndependentManagersConcurrentProvenanceAndActivation(t *testing.T) {
+	mgrA, cfgA, database := setupPluginTestEnv(t)
+	cfgA.Stateless = true
+	cfgA.WorkDir = filepath.Join(t.TempDir(), "work-a")
+	if err := cfgA.EnsureWorkDirs(); err != nil {
+		t.Fatalf("EnsureWorkDirs A: %v", err)
+	}
+	storage := newMemKeyedStorage()
+	mgrA.PkgStore = pkgstore.NewStore(database, storage, cfgA.EffectiveWorkDir())
+
+	cfgB := *cfgA
+	cfgB.WorkDir = filepath.Join(t.TempDir(), "work-b")
+	if err := cfgB.EnsureWorkDirs(); err != nil {
+		t.Fatalf("EnsureWorkDirs B: %v", err)
+	}
+	mgrB := NewManager(&cfgB, database, content.NewSiteService(database), nil, nil, nil, nil, component.NewRegistry(), nil)
+	mgrB.PkgStore = pkgstore.NewStore(database, storage, cfgB.EffectiveWorkDir())
+
+	// 1. Concurrent installs of DIFFERENT slugs on independent Managers must preserve BOTH provenance records.
+	zipForm := makeTestZip(t, map[string]string{
+		"plug-a/plugin.json": `{"slug":"plug-a","name":"Plug A","version":"1.0.0","entry":"plugin.js"}`,
+		"plug-a/plugin.js":   `function boot(ctx) {}`,
+	})
+	zipRedir := makeTestZip(t, map[string]string{
+		"plug-b/plugin.json": `{"slug":"plug-b","name":"Plug B","version":"2.0.0","entry":"plugin.js"}`,
+		"plug-b/plugin.js":   `function boot(ctx) {}`,
+	})
+	var wg sync.WaitGroup
+	errCh := make(chan error, 2)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		_, err := mgrA.InstallVerifiedPlugin(context.Background(), InstallRequest{
+			RawZip: zipForm, Mode: InstallModeNew, Origin: OriginRegistry, RegistryID: "official",
+		})
+		errCh <- err
+	}()
+	go func() {
+		defer wg.Done()
+		_, err := mgrB.InstallVerifiedPlugin(context.Background(), InstallRequest{
+			RawZip: zipRedir, Mode: InstallModeNew, Origin: OriginRegistry, RegistryID: "official",
+		})
+		errCh <- err
+	}()
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		if err != nil {
+			t.Fatalf("concurrent distinct slug install failed: %v", err)
+		}
+	}
+	for _, slug := range []string{"plug-a", "plug-b"} {
+		origin, modified, _, err := mgrA.InspectPluginOrigin(slug)
+		if err != nil || modified || origin != OriginRegistry {
+			t.Fatalf("expected preserved OriginRegistry for %s, got (%q, %v, %v)", slug, origin, modified, err)
+		}
+	}
+
+	// 2. Concurrent installs of the SAME slug with DIFFERENT versions (different content_hash)
+	// across independent Managers must leave exactly 1 active release.
+	sameV1 := makeTestZip(t, map[string]string{
+		"race-plug/plugin.json": `{"slug":"race-plug","name":"Race","version":"1.0.0","entry":"plugin.js"}`,
+		"race-plug/plugin.js":   `function boot(ctx) { /* v1 */ }`,
+	})
+	sameV2 := makeTestZip(t, map[string]string{
+		"race-plug/plugin.json": `{"slug":"race-plug","name":"Race","version":"2.0.0","entry":"plugin.js"}`,
+		"race-plug/plugin.js":   `function boot(ctx) { /* v2 */ }`,
+	})
+	raceErrs := make(chan error, 2)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		_, err := mgrA.InstallVerifiedPlugin(context.Background(), InstallRequest{
+			RawZip: sameV1, Mode: InstallModeNew, Origin: OriginRegistry, RegistryID: "official",
+		})
+		raceErrs <- err
+	}()
+	go func() {
+		defer wg.Done()
+		_, err := mgrB.InstallVerifiedPlugin(context.Background(), InstallRequest{
+			RawZip: sameV2, Mode: InstallModeNew, Origin: OriginRegistry, RegistryID: "official",
+		})
+		raceErrs <- err
+	}()
+	wg.Wait()
+	close(raceErrs)
+	var okCnt, conflictCnt int
+	for err := range raceErrs {
+		if err == nil {
+			okCnt++
+		} else if errors.Is(err, ErrPluginConflict) {
+			conflictCnt++
+		} else {
+			t.Fatalf("unexpected same-slug concurrent error: %v", err)
+		}
+	}
+	if okCnt != 1 || conflictCnt != 1 {
+		t.Fatalf("expected 1 success + 1 conflict for same-slug different-hash race, got ok=%d conflict=%d", okCnt, conflictCnt)
+	}
+	var activeCount int
+	if err := database.QueryRow(`SELECT COUNT(*) FROM package_releases WHERE kind = 'plugin' AND slug = 'race-plug' AND status = 'active'`).Scan(&activeCount); err != nil {
+		t.Fatalf("count active releases: %v", err)
+	}
+	if activeCount != 1 {
+		t.Fatalf("active release count = %d, want 1", activeCount)
+	}
+}
+
+func TestRemoveSerializedWithManualUploadAndEnable(t *testing.T) {
+	mgrA, cfg, database := setupPluginTestEnv(t)
+	mgrB := NewManager(cfg, database, content.NewSiteService(database), nil, nil, nil, nil, component.NewRegistry(), nil)
+
+	v1Zip := makeTestZip(t, map[string]string{
+		"lock-plug/plugin.json": `{"slug":"lock-plug","name":"Lock Plug","version":"1.0.0","entry":"plugin.js"}`,
+		"lock-plug/plugin.js":   `function boot(ctx) {}`,
+	})
+	manualZip := makeTestZip(t, map[string]string{
+		"lock-plug/plugin.json": `{"slug":"lock-plug","name":"Lock Plug","version":"1.9.0","entry":"plugin.js"}`,
+		"lock-plug/plugin.js":   `function boot(ctx) { /* manual */ }`,
+	})
+
+	// Case 1: Pause inside RemoveManagedPlugin right after check; start manual InstallZipBytes from mgrB.
+	// Because both share the DB slug lock, manual upload waits until remove finishes and is NOT deleted by remove.
+	if _, err := mgrA.InstallVerifiedPlugin(context.Background(), InstallRequest{
+		RawZip: v1Zip, Mode: InstallModeNew, Origin: OriginRegistry, RegistryID: "official",
+	}); err != nil {
+		t.Fatalf("install v1: %v", err)
+	}
+	uploadDone := make(chan error, 1)
+	mgrA.beforeRemoveDeleteHook = func(_ string) {
+		go func() {
+			_, err := mgrB.InstallZipBytes(manualZip, "admin-b")
+			uploadDone <- err
+		}()
+	}
+	if err := mgrA.RemoveManagedPlugin(context.Background(), "lock-plug"); err != nil {
+		t.Fatalf("remove A: %v", err)
+	}
+	mgrA.beforeRemoveDeleteHook = nil
+	if err := <-uploadDone; err != nil {
+		t.Fatalf("serialized manual upload B failed: %v", err)
+	}
+	// The manually uploaded v1.9.0 must still exist intact on disk!
+	man, err := LoadManifest(filepath.Join(cfg.PluginsDir, "lock-plug"))
+	if err != nil || man.Version != "1.9.0" {
+		t.Fatalf("expected manual upload v1.9.0 preserved, got (%+v, %v)", man, err)
+	}
+	// And a subsequent managed remove must reject the manual plugin.
+	if err := mgrA.RemoveManagedPlugin(context.Background(), "lock-plug"); !errors.Is(err, ErrPluginNotManaged) {
+		t.Fatalf("expected manual plugin protected from remove, got %v", err)
+	}
+
+	// Case 2: Pause inside RemoveManagedPlugin right after check; start Enable from mgrB.
+	// Because both share the DB slug lock, Enable runs after remove completes and fails ("not found")
+	// rather than leaving an enabled slug with deleted files.
+	v2Zip := makeTestZip(t, map[string]string{
+		"lock-plug2/plugin.json": `{"slug":"lock-plug2","name":"Lock Plug 2","version":"1.0.0","entry":"plugin.js"}`,
+		"lock-plug2/plugin.js":   `function boot(ctx) {}`,
+	})
+	if _, err := mgrA.InstallVerifiedPlugin(context.Background(), InstallRequest{
+		RawZip: v2Zip, Mode: InstallModeNew, Origin: OriginRegistry, RegistryID: "official",
+	}); err != nil {
+		t.Fatalf("install lock-plug2: %v", err)
+	}
+	enableDone := make(chan error, 1)
+	mgrA.beforeRemoveDeleteHook = func(_ string) {
+		go func() {
+			enableDone <- mgrB.Enable("lock-plug2")
+		}()
+	}
+	if err := mgrA.RemoveManagedPlugin(context.Background(), "lock-plug2"); err != nil {
+		t.Fatalf("remove lock-plug2: %v", err)
+	}
+	mgrA.beforeRemoveDeleteHook = nil
+	if err := <-enableDone; err == nil {
+		t.Fatal("expected Enable after serialized remove to fail with not found")
+	}
+	if mgrB.IsEnabled("lock-plug2") {
+		t.Fatal("removed plugin must not remain enabled in plugins.enabled")
+	}
+}
+
+func TestUpdateRejectsDifferentRegistryID(t *testing.T) {
+	mgr, cfg, _ := setupPluginTestEnv(t)
+	v1Zip := makeTestZip(t, map[string]string{
+		"reg-guard/plugin.json": `{"slug":"reg-guard","name":"Reg Guard","version":"1.0.0","entry":"plugin.js"}`,
+		"reg-guard/plugin.js":   `function boot(ctx) {}`,
+	})
+	v2Zip := makeTestZip(t, map[string]string{
+		"reg-guard/plugin.json": `{"slug":"reg-guard","name":"Reg Guard","version":"2.0.0","entry":"plugin.js"}`,
+		"reg-guard/plugin.js":   `function boot(ctx) {}`,
+	})
+	if _, err := mgr.InstallVerifiedPlugin(context.Background(), InstallRequest{
+		RawZip: v1Zip, Mode: InstallModeNew, Origin: OriginRegistry, RegistryID: "registry-a",
+	}); err != nil {
+		t.Fatalf("install from registry-a: %v", err)
+	}
+	if _, err := mgr.InstallVerifiedPlugin(context.Background(), InstallRequest{
+		RawZip: v2Zip, Mode: InstallModeUpdate, Origin: OriginRegistry, RegistryID: "registry-b",
+	}); !errors.Is(err, ErrPluginNotManaged) {
+		t.Fatalf("expected ErrPluginNotManaged when updating from different registry_id, got %v", err)
+	}
+	man, err := LoadManifest(filepath.Join(cfg.PluginsDir, "reg-guard"))
+	if err != nil || man.Version != "1.0.0" {
+		t.Fatalf("expected v1.0.0 unchanged after cross-registry rejection, got (%+v, %v)", man, err)
 	}
 }
 

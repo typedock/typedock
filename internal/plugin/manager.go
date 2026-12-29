@@ -128,7 +128,8 @@ type Manager struct {
 
 	mu                    sync.RWMutex
 	syncMu                sync.Mutex
-	installMu             sync.Mutex
+	slugLocksMu           sync.Mutex
+	slugLocks             map[string]*sync.Mutex
 	lastPackagesGen       string
 	lastSyncCheck         time.Time
 	natives               map[string]NativePlugin
@@ -151,6 +152,7 @@ type Manager struct {
 	urlValidator             func(ctx context.Context, rawURL string) error
 	afterPublishHook         func(slug string)
 	beforeSaveProvenanceHook func(slug string) error
+	beforeRemoveDeleteHook   func(slug string)
 }
 
 func NewManager(cfg *core.Config, database *db.DB, site *content.SiteService, posts *content.PostService, cats *content.CategoryService, tags *content.TagService, med *media.Service, comps *component.Registry, logger *slog.Logger) *Manager {
@@ -290,11 +292,52 @@ func (m *Manager) EnabledSlugs() []string {
 	return out
 }
 
-func (m *Manager) saveEnabledSlugs(slugs []string) error {
+func (m *Manager) mutateEnabledSlugsCAS(ctx context.Context, mutate func(current []string) ([]string, bool, error)) error {
 	if m.Site == nil {
 		return nil
 	}
-	return m.Site.Set(enabledPluginsOptionKey, slugs, "plugins")
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	const maxAttempts = 12
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		m.Site.InvalidateCache()
+		raw, existed, err := m.Site.GetRawContext(ctx, enabledPluginsOptionKey)
+		if err != nil {
+			return fmt.Errorf("read %s: %w", enabledPluginsOptionKey, err)
+		}
+		var current []string
+		if existed && strings.TrimSpace(raw) != "" {
+			var decoded any
+			if uErr := json.Unmarshal([]byte(raw), &decoded); uErr == nil {
+				if arr, ok := decoded.([]any); ok {
+					for _, item := range arr {
+						if s, ok := item.(string); ok && s != "" {
+							current = append(current, s)
+						}
+					}
+				}
+			}
+		}
+		next, changed, err := mutate(current)
+		if err != nil {
+			return err
+		}
+		if !changed {
+			return nil
+		}
+		if next == nil {
+			next = []string{}
+		}
+		swapped, err := m.Site.CompareAndSwapOption(ctx, enabledPluginsOptionKey, "plugins", raw, existed, next)
+		if err != nil {
+			return err
+		}
+		if swapped {
+			return nil
+		}
+	}
+	return fmt.Errorf("concurrent updates to %s exceeded retry limit", enabledPluginsOptionKey)
 }
 
 // List returns PluginInfo for every discovered plugin with live enabled/error status.
@@ -544,6 +587,13 @@ func (m *Manager) Enable(slug string) error {
 	if m.IsStateless() && slug == "backup" {
 		return fmt.Errorf("backup plugin is disabled in stateless mode; use managed database backups and object storage protection")
 	}
+	ctx := context.Background()
+	unlock, err := m.acquirePluginSlugLock(ctx, slug)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
 	manifests := map[string]*Manifest{}
 	for _, man := range m.Discover() {
 		manifests[man.Slug] = man
@@ -553,24 +603,22 @@ func (m *Manager) Enable(slug string) error {
 		return fmt.Errorf("plugin %q not found", slug)
 	}
 
-	enabled := m.EnabledSlugs()
-	if slices.Contains(enabled, slug) {
-		return nil
-	}
-
-	// Check `provides` collisions against currently enabled plugins
-	for _, activeSlug := range enabled {
-		if activeMan, exists := manifests[activeSlug]; exists {
-			for _, cap := range target.Provides {
-				if slices.Contains(activeMan.Provides, cap) {
-					return fmt.Errorf("%w: %q is already provided by %q", ErrProvidesConflict, cap, activeSlug)
+	if err := m.mutateEnabledSlugsCAS(ctx, func(enabled []string) ([]string, bool, error) {
+		if slices.Contains(enabled, slug) {
+			return enabled, false, nil
+		}
+		// Check `provides` collisions against currently enabled plugins.
+		for _, activeSlug := range enabled {
+			if activeMan, exists := manifests[activeSlug]; exists {
+				for _, cap := range target.Provides {
+					if slices.Contains(activeMan.Provides, cap) {
+						return nil, false, fmt.Errorf("%w: %q is already provided by %q", ErrProvidesConflict, cap, activeSlug)
+					}
 				}
 			}
 		}
-	}
-
-	enabled = append(enabled, slug)
-	if err := m.saveEnabledSlugs(enabled); err != nil {
+		return append(enabled, slug), true, nil
+	}); err != nil {
 		return err
 	}
 	if m.Site != nil && m.IsStateless() {
@@ -589,14 +637,25 @@ func (m *Manager) Enable(slug string) error {
 
 // Disable disables a plugin and reloads active plugins.
 func (m *Manager) Disable(slug string) error {
-	enabled := m.EnabledSlugs()
-	next := make([]string, 0, len(enabled))
-	for _, s := range enabled {
-		if s != slug {
+	ctx := context.Background()
+	unlock, err := m.acquirePluginSlugLock(ctx, slug)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
+	if err := m.mutateEnabledSlugsCAS(ctx, func(enabled []string) ([]string, bool, error) {
+		next := make([]string, 0, len(enabled))
+		removed := false
+		for _, s := range enabled {
+			if s == slug {
+				removed = true
+				continue
+			}
 			next = append(next, s)
 		}
-	}
-	if err := m.saveEnabledSlugs(next); err != nil {
+		return next, removed, nil
+	}); err != nil {
 		return err
 	}
 	if m.Site != nil && m.IsStateless() {
@@ -1075,8 +1134,14 @@ func (m *Manager) InstallZipBytes(rawZip []byte, createdBy string) (*Manifest, e
 		return nil, err
 	}
 
+	ctx := context.Background()
+	unlock, err := m.acquirePluginSlugLock(ctx, man.Slug)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+
 	if m.PkgStore != nil {
-		ctx := context.Background()
 		rel, err := m.PkgStore.Publish(ctx, pkgstore.PublishInput{
 			Kind:      pkgstore.KindPlugin,
 			Slug:      man.Slug,
@@ -1237,7 +1302,14 @@ func (m *Manager) RollbackPlugin(slug string) (*Manifest, error) {
 	if m.PkgStore == nil {
 		return nil, fmt.Errorf("plugin release rollback is only available in stateless mode")
 	}
-	if _, err := m.PkgStore.RollbackToPrevious(context.Background(), pkgstore.KindPlugin, slug); err != nil {
+	ctx := context.Background()
+	unlock, err := m.acquirePluginSlugLock(ctx, slug)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+
+	if _, err := m.PkgStore.RollbackToPrevious(ctx, pkgstore.KindPlugin, slug); err != nil {
 		return nil, err
 	}
 	if m.Site != nil {
@@ -1252,10 +1324,17 @@ func (m *Manager) RestoreBundledPlugin(slug string) (*Manifest, error) {
 	if m.PkgStore == nil {
 		return nil, fmt.Errorf("bundled plugin restore is only available in stateless mode")
 	}
+	ctx := context.Background()
+	unlock, err := m.acquirePluginSlugLock(ctx, slug)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+
 	if !m.hasBundledPlugin(slug) {
 		return nil, fmt.Errorf("plugin %q has no bundled image version to restore", slug)
 	}
-	if err := m.PkgStore.RestoreBundled(context.Background(), pkgstore.KindPlugin, slug); err != nil {
+	if err := m.PkgStore.RestoreBundled(ctx, pkgstore.KindPlugin, slug); err != nil {
 		return nil, err
 	}
 	if m.Site != nil {

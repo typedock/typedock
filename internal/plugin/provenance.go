@@ -21,7 +21,11 @@ import (
 	"github.com/typedock/typedock/internal/reader"
 )
 
-const pluginProvenanceOptionKey = "plugins.provenance"
+const (
+	pluginProvenanceLegacyKey = "plugins.provenance"
+	pluginProvenanceKeyPrefix = "plugins.provenance."
+	pluginProvenanceGroup     = "plugins_provenance"
+)
 
 const (
 	OriginNative   = "native"
@@ -51,15 +55,43 @@ type Disclosures struct {
 
 // Equal reports whether two Disclosure structs have identical normalized values.
 func (d Disclosures) Equal(other Disclosures) bool {
-	if strings.TrimSpace(d.PersonalData) != strings.TrimSpace(other.PersonalData) {
-		return false
+	return d.Digest() == other.Digest()
+}
+
+// Digest returns a deterministic SHA-256 hex digest of the normalized disclosure fields
+// so Admin POST handlers can verify the disclosures did not change between render and submit.
+func (d Disclosures) Digest() string {
+	norm := Disclosures{
+		ExternalRequests: normalizeDisclosureSlice(d.ExternalRequests),
+		PersonalData:     strings.TrimSpace(d.PersonalData),
+		RequiredServices: normalizeDisclosureSlice(d.RequiredServices),
 	}
-	return slices.Equal(d.ExternalRequests, other.ExternalRequests) &&
-		slices.Equal(d.RequiredServices, other.RequiredServices)
+	b, err := json.Marshal(norm)
+	if err != nil {
+		b = []byte(norm.PersonalData)
+	}
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
+}
+
+func normalizeDisclosureSlice(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(in))
+	for _, s := range in {
+		if t := strings.TrimSpace(s); t != "" {
+			out = append(out, t)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 // ProvenanceRecord tracks the verified installation origin and integrity fingerprint of a plugin
-// in site_options ("plugins.provenance"), portable across SQLite, MySQL, PostgreSQL, and libSQL.
+// in per-slug site_options rows ("plugins.provenance.<slug>"), portable across all supported DBs.
 type ProvenanceRecord struct {
 	Origin        string            `json:"origin"`
 	RegistryID    string            `json:"registry_id,omitempty"`
@@ -131,30 +163,6 @@ func (e *PostSaveProvenanceError) Error() string {
 }
 
 func (e *PostSaveProvenanceError) Unwrap() error {
-	if e == nil {
-		return nil
-	}
-	return e.Err
-}
-
-// PostDeactivatePurgeError reports that a stateless plugin release was deactivated
-// (no longer active or loaded after restart), but physical object/row deletion partially failed.
-type PostDeactivatePurgeError struct {
-	Slug string
-	Err  error
-}
-
-func (e *PostDeactivatePurgeError) Error() string {
-	if e == nil {
-		return ""
-	}
-	return fmt.Sprintf(
-		"plugin %q was deactivated in pkgstore, but physical cleanup failed (%v); inspect object storage and database state before retrying",
-		e.Slug, e.Err,
-	)
-}
-
-func (e *PostDeactivatePurgeError) Unwrap() error {
 	if e == nil {
 		return nil
 	}
@@ -243,51 +251,115 @@ func computeFileHashesDigest(hashes map[string]string) string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 
-// LoadProvenance reads the site's plugins.provenance map strictly (DB/JSON errors fail closed).
+func provenanceKeyForSlug(slug string) string {
+	return pluginProvenanceKeyPrefix + strings.TrimSpace(slug)
+}
+
+// LoadProvenance reads all per-slug provenance rows ("plugins.provenance.<slug>") directly from DB,
+// merging any legacy single-key entries without letting concurrent writes clobber other slugs.
 func (m *Manager) LoadProvenance() (map[string]ProvenanceRecord, error) {
 	if m == nil || m.Site == nil {
 		return nil, errors.New("site service is not configured")
 	}
+	ctx := context.Background()
+	records := make(map[string]ProvenanceRecord)
+
+	// Read legacy single-key map if present (backward-compatible fallback).
 	m.Site.InvalidateCache()
-	raw, ok, err := m.Site.GetRawContext(context.Background(), pluginProvenanceOptionKey)
+	if legacyRaw, ok, err := m.Site.GetRawContext(ctx, pluginProvenanceLegacyKey); err != nil {
+		return nil, fmt.Errorf("read %s: %w", pluginProvenanceLegacyKey, err)
+	} else if ok && strings.TrimSpace(legacyRaw) != "" {
+		var legacyMap map[string]ProvenanceRecord
+		if err := json.Unmarshal([]byte(legacyRaw), &legacyMap); err != nil {
+			return nil, fmt.Errorf("parse %s: %w", pluginProvenanceLegacyKey, err)
+		}
+		for k, v := range legacyMap {
+			records[k] = v
+		}
+	}
+
+	// Per-slug rows take precedence and never conflict across distinct slugs.
+	byKey, err := m.Site.ListRawByPrefixContext(ctx, pluginProvenanceKeyPrefix)
 	if err != nil {
-		return nil, fmt.Errorf("read %s: %w", pluginProvenanceOptionKey, err)
+		return nil, fmt.Errorf("list %s*: %w", pluginProvenanceKeyPrefix, err)
 	}
-	if !ok || strings.TrimSpace(raw) == "" {
-		return map[string]ProvenanceRecord{}, nil
-	}
-	var records map[string]ProvenanceRecord
-	if err := json.Unmarshal([]byte(raw), &records); err != nil {
-		return nil, fmt.Errorf("parse %s: %w", pluginProvenanceOptionKey, err)
-	}
-	if records == nil {
-		records = map[string]ProvenanceRecord{}
+	for k, raw := range byKey {
+		slug := strings.TrimPrefix(k, pluginProvenanceKeyPrefix)
+		if slug == "" || strings.TrimSpace(raw) == "" {
+			continue
+		}
+		var rec ProvenanceRecord
+		if err := json.Unmarshal([]byte(raw), &rec); err != nil {
+			return nil, fmt.Errorf("parse %s: %w", k, err)
+		}
+		records[slug] = rec
 	}
 	return records, nil
 }
 
-// SaveProvenance persists the site's plugins.provenance map in site_options.
-func (m *Manager) SaveProvenance(records map[string]ProvenanceRecord) error {
+func (m *Manager) loadPluginProvenance(ctx context.Context, slug string) (ProvenanceRecord, bool, error) {
+	if m == nil || m.Site == nil {
+		return ProvenanceRecord{}, false, errors.New("site service is not configured")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	m.Site.InvalidateCache()
+	key := provenanceKeyForSlug(slug)
+	raw, ok, err := m.Site.GetRawContext(ctx, key)
+	if err != nil {
+		return ProvenanceRecord{}, false, fmt.Errorf("read %s: %w", key, err)
+	}
+	if ok && strings.TrimSpace(raw) != "" {
+		var rec ProvenanceRecord
+		if err := json.Unmarshal([]byte(raw), &rec); err != nil {
+			return ProvenanceRecord{}, false, fmt.Errorf("parse %s: %w", key, err)
+		}
+		return rec, true, nil
+	}
+	// Fallback to legacy single-key map if no per-slug row exists yet.
+	legacyRaw, legacyOK, legacyErr := m.Site.GetRawContext(ctx, pluginProvenanceLegacyKey)
+	if legacyErr != nil {
+		return ProvenanceRecord{}, false, fmt.Errorf("read %s: %w", pluginProvenanceLegacyKey, legacyErr)
+	}
+	if legacyOK && strings.TrimSpace(legacyRaw) != "" {
+		var legacyMap map[string]ProvenanceRecord
+		if err := json.Unmarshal([]byte(legacyRaw), &legacyMap); err != nil {
+			return ProvenanceRecord{}, false, fmt.Errorf("parse %s: %w", pluginProvenanceLegacyKey, err)
+		}
+		if rec, found := legacyMap[slug]; found {
+			return rec, true, nil
+		}
+	}
+	return ProvenanceRecord{}, false, nil
+}
+
+func (m *Manager) savePluginProvenance(ctx context.Context, slug string, rec ProvenanceRecord) error {
 	if m == nil || m.Site == nil {
 		return errors.New("site service is not configured")
 	}
-	if records == nil {
-		records = map[string]ProvenanceRecord{}
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	return m.Site.Set(pluginProvenanceOptionKey, records, "plugins")
+	return m.Site.SetContext(ctx, provenanceKeyForSlug(slug), rec, pluginProvenanceGroup)
+}
+
+func (m *Manager) deletePluginProvenance(ctx context.Context, slug string) error {
+	if m == nil || m.Site == nil {
+		return errors.New("site service is not configured")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return m.Site.DeleteOption(ctx, provenanceKeyForSlug(slug))
 }
 
 func (m *Manager) recordManualOriginBestEffort(slug, version, createdBy string) {
 	if m == nil || m.Site == nil || strings.TrimSpace(slug) == "" {
 		return
 	}
-	records, err := m.LoadProvenance()
-	if err != nil {
-		slog.Warn("load plugin provenance after manual install failed", "plugin", slug, "err", err)
-		return
-	}
 	now := core.NowUTC()
-	records[slug] = ProvenanceRecord{
+	rec := ProvenanceRecord{
 		Origin:      OriginManual,
 		Slug:        slug,
 		Version:     strings.TrimSpace(version),
@@ -295,7 +367,7 @@ func (m *Manager) recordManualOriginBestEffort(slug, version, createdBy string) 
 		InstalledAt: now,
 		UpdatedAt:   now,
 	}
-	if err := m.SaveProvenance(records); err != nil {
+	if err := m.savePluginProvenance(context.Background(), slug, rec); err != nil {
 		slog.Warn("save manual plugin provenance failed", "plugin", slug, "err", err)
 	}
 }
@@ -304,14 +376,14 @@ func (m *Manager) recordManualOriginBestEffort(slug, version, createdBy string) 
 // persisted provenance against the live filesystem contents or active pkgstore release.
 // Slugs and versions alone are never sufficient to claim OriginRegistry or OriginLocalCLI.
 func (m *Manager) InspectPluginOrigin(slug string) (origin string, modified bool, rec *ProvenanceRecord, err error) {
-	records, err := m.LoadProvenance()
+	stored, hasRec, err := m.loadPluginProvenance(context.Background(), slug)
 	if err != nil {
 		return "", false, nil, err
 	}
-	return m.inspectPluginOriginWithRecords(slug, records)
+	return m.inspectPluginOriginWithRecord(slug, stored, hasRec)
 }
 
-func (m *Manager) inspectPluginOriginWithRecords(slug string, records map[string]ProvenanceRecord) (origin string, modified bool, rec *ProvenanceRecord, err error) {
+func (m *Manager) inspectPluginOriginWithRecord(slug string, stored ProvenanceRecord, hasRec bool) (origin string, modified bool, rec *ProvenanceRecord, err error) {
 	m.mu.RLock()
 	_, isNative := m.natives[slug]
 	m.mu.RUnlock()
@@ -319,7 +391,6 @@ func (m *Manager) inspectPluginOriginWithRecords(slug string, records map[string
 		return OriginNative, false, nil, nil
 	}
 
-	stored, hasRec := records[slug]
 	var storedCopy *ProvenanceRecord
 	if hasRec {
 		cp := stored
@@ -352,7 +423,6 @@ func (m *Manager) inspectPluginOriginWithRecords(slug string, records map[string
 		// No active pkgstore override: check if bundled in PluginsDir.
 		if m.hasBundledPlugin(slug) {
 			if hasRec && (stored.Origin == OriginRegistry || stored.Origin == OriginLocalCLI) {
-				// Bundled version was restored after a previously recorded override.
 				return OriginBundled, true, storedCopy, nil
 			}
 			return OriginBundled, false, storedCopy, nil
@@ -416,7 +486,8 @@ func (m *Manager) ListManaged() ([]ManagedPluginInfo, error) {
 	infos := m.List()
 	out := make([]ManagedPluginInfo, 0, len(infos))
 	for _, info := range infos {
-		origin, modified, rec, err := m.inspectPluginOriginWithRecords(info.Manifest.Slug, records)
+		stored, hasRec := records[info.Manifest.Slug]
+		origin, modified, rec, err := m.inspectPluginOriginWithRecord(info.Manifest.Slug, stored, hasRec)
 		if err != nil {
 			return nil, err
 		}
@@ -442,8 +513,8 @@ func (m *Manager) ListManaged() ([]ManagedPluginInfo, error) {
 
 // InstallVerifiedPlugin validates a plugin ZIP archive and performs either a strict new install
 // or an explicit update of a disabled, unmodified registry-managed plugin.
-// Both Admin UI and CLI share this path so conflict, compatibility, locking, and provenance
-// rules stay identical across entrypoints.
+// Both Admin UI and CLI share this path so conflict, compatibility, locking, registry-ID, and
+// provenance rules stay identical across entrypoints.
 func (m *Manager) InstallVerifiedPlugin(ctx context.Context, req InstallRequest) (*InstallResult, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -484,13 +555,13 @@ func (m *Manager) InstallVerifiedPlugin(ctx context.Context, req InstallRequest)
 		}
 	}
 
-	unlock, err := m.acquirePluginMutationLock(ctx)
+	unlock, err := m.acquirePluginSlugLock(ctx, man.Slug)
 	if err != nil {
 		return nil, err
 	}
 	defer unlock()
 
-	records, err := m.LoadProvenance()
+	stored, hasRec, err := m.loadPluginProvenance(ctx, man.Slug)
 	if err != nil {
 		return nil, err
 	}
@@ -505,6 +576,10 @@ func (m *Manager) InstallVerifiedPlugin(ctx context.Context, req InstallRequest)
 		if req.Origin != OriginRegistry {
 			return nil, fmt.Errorf("%w: only registry-managed plugins can be updated", ErrPluginNotManaged)
 		}
+		wantReg := strings.TrimSpace(req.RegistryID)
+		if wantReg == "" {
+			return nil, fmt.Errorf("%w: registry_id is required when updating plugin %q", ErrPluginNotManaged, man.Slug)
+		}
 		enabledSlugs, err := m.enabledSlugsStrict()
 		if err != nil {
 			return nil, fmt.Errorf("read %s option: %w", enabledPluginsOptionKey, err)
@@ -512,7 +587,7 @@ func (m *Manager) InstallVerifiedPlugin(ctx context.Context, req InstallRequest)
 		if slices.Contains(enabledSlugs, man.Slug) {
 			return nil, fmt.Errorf("%w: disable plugin %q before updating", ErrPluginEnabled, man.Slug)
 		}
-		origin, modified, rec, err := m.inspectPluginOriginWithRecords(man.Slug, records)
+		origin, modified, rec, err := m.inspectPluginOriginWithRecord(man.Slug, stored, hasRec)
 		if err != nil {
 			return nil, err
 		}
@@ -524,6 +599,10 @@ func (m *Manager) InstallVerifiedPlugin(ctx context.Context, req InstallRequest)
 		}
 		if origin != OriginRegistry || rec == nil {
 			return nil, fmt.Errorf("%w: plugin %q has origin %q (only unmodified registry plugins can be updated)", ErrPluginNotManaged, man.Slug, origin)
+		}
+		curReg := strings.TrimSpace(rec.RegistryID)
+		if curReg == "" || curReg != wantReg {
+			return nil, fmt.Errorf("%w: plugin %q was installed from registry %q and cannot be updated from %q", ErrPluginNotManaged, man.Slug, curReg, wantReg)
 		}
 		newVer := strings.TrimSpace(man.Version)
 		if newVer == "" {
@@ -609,7 +688,6 @@ func (m *Manager) InstallVerifiedPlugin(ctx context.Context, req InstallRequest)
 			UpdatedAt:     now,
 			Disclosures:   cloneDisclosures(req.Disclosures),
 		}
-		records[loaded.Slug] = prov
 		if m.beforeSaveProvenanceHook != nil {
 			if hookErr := m.beforeSaveProvenanceHook(loaded.Slug); hookErr != nil {
 				return nil, &PostSaveProvenanceError{
@@ -620,7 +698,7 @@ func (m *Manager) InstallVerifiedPlugin(ctx context.Context, req InstallRequest)
 				}
 			}
 		}
-		if err := m.SaveProvenance(records); err != nil {
+		if err := m.savePluginProvenance(ctx, loaded.Slug, prov); err != nil {
 			return nil, &PostSaveProvenanceError{
 				Slug:    loaded.Slug,
 				Version: loaded.Version,
@@ -669,7 +747,6 @@ func (m *Manager) InstallVerifiedPlugin(ctx context.Context, req InstallRequest)
 		UpdatedAt:     now,
 		Disclosures:   cloneDisclosures(req.Disclosures),
 	}
-	records[loaded.Slug] = prov
 	if m.beforeSaveProvenanceHook != nil {
 		if hookErr := m.beforeSaveProvenanceHook(loaded.Slug); hookErr != nil {
 			return nil, &PostSaveProvenanceError{
@@ -680,7 +757,7 @@ func (m *Manager) InstallVerifiedPlugin(ctx context.Context, req InstallRequest)
 			}
 		}
 	}
-	if err := m.SaveProvenance(records); err != nil {
+	if err := m.savePluginProvenance(ctx, loaded.Slug, prov); err != nil {
 		return nil, &PostSaveProvenanceError{
 			Slug:    loaded.Slug,
 			Version: loaded.Version,
@@ -696,6 +773,8 @@ func (m *Manager) InstallVerifiedPlugin(ctx context.Context, req InstallRequest)
 }
 
 // RemoveManagedPlugin deletes a disabled, unmodified plugin installed via registry or CLI `-file`.
+// In stateless mode, removal performs logical deactivation (DeactivateAll) without physically
+// deleting content-addressed objects so concurrent reinstalls of the same archive remain safe.
 // Native modules, bundled plugins, manually modified/unknown plugins, and enabled plugins are rejected.
 // Plugin KV entries and plugin options are always preserved.
 func (m *Manager) RemoveManagedPlugin(ctx context.Context, slug string) error {
@@ -707,13 +786,13 @@ func (m *Manager) RemoveManagedPlugin(ctx context.Context, slug string) error {
 		return fmt.Errorf("invalid plugin slug %q", slug)
 	}
 
-	unlock, err := m.acquirePluginMutationLock(ctx)
+	unlock, err := m.acquirePluginSlugLock(ctx, slug)
 	if err != nil {
 		return err
 	}
 	defer unlock()
 
-	records, err := m.LoadProvenance()
+	stored, hasRec, err := m.loadPluginProvenance(ctx, slug)
 	if err != nil {
 		return err
 	}
@@ -726,7 +805,7 @@ func (m *Manager) RemoveManagedPlugin(ctx context.Context, slug string) error {
 		return fmt.Errorf("%w: disable plugin %q before removing", ErrPluginEnabled, slug)
 	}
 
-	origin, modified, _, err := m.inspectPluginOriginWithRecords(slug, records)
+	origin, modified, _, err := m.inspectPluginOriginWithRecord(slug, stored, hasRec)
 	if err != nil {
 		return err
 	}
@@ -740,20 +819,19 @@ func (m *Manager) RemoveManagedPlugin(ctx context.Context, slug string) error {
 		return fmt.Errorf("%w: plugin %q has origin %q (native, bundled, manual, and unknown plugins cannot be removed)", ErrPluginNotManaged, slug, origin)
 	}
 
+	if m.beforeRemoveDeleteHook != nil {
+		m.beforeRemoveDeleteHook(slug)
+	}
+
 	if m.PkgStore != nil {
-		// Step 1: deactivate releases so the plugin is immediately absent from discovery and restarts.
+		// Logical removal: deactivate active/previous releases without touching content-addressed objects.
 		if err := m.PkgStore.DeactivateAll(ctx, pkgstore.KindPlugin, slug); err != nil {
 			return err
 		}
 		if m.Site != nil {
 			m.Site.BumpSyncGen("packages")
 		}
-		// Step 2: physically purge inactive rows, source.zip, assets, and workdir cache.
-		if _, purgeErr := m.PkgStore.PurgeInactiveReleases(ctx, pkgstore.KindPlugin, slug); purgeErr != nil {
-			return &PostDeactivatePurgeError{Slug: slug, Err: purgeErr}
-		}
-		delete(records, slug)
-		if err := m.SaveProvenance(records); err != nil {
+		if err := m.deletePluginProvenance(ctx, slug); err != nil {
 			return &PostSaveProvenanceError{
 				Slug:    slug,
 				Version: "",
@@ -771,8 +849,7 @@ func (m *Manager) RemoveManagedPlugin(ctx context.Context, slug string) error {
 	if err := os.RemoveAll(targetDir); err != nil {
 		return fmt.Errorf("remove plugin directory %q: %w", slug, err)
 	}
-	delete(records, slug)
-	if err := m.SaveProvenance(records); err != nil {
+	if err := m.deletePluginProvenance(ctx, slug); err != nil {
 		return &PostSaveProvenanceError{
 			Slug:    slug,
 			Version: "",

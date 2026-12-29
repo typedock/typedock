@@ -276,6 +276,101 @@ func (s *SiteService) SetContext(ctx context.Context, key string, value any, gro
 	return err
 }
 
+// CompareAndSwapOption atomically inserts (when existed=false) or updates (when existed=true and
+// current value equals expectedRaw) a single site_options row. Returns (true, nil) on swap,
+// (false, nil) on concurrent modification so callers can reload and retry.
+func (s *SiteService) CompareAndSwapOption(ctx context.Context, key, group, expectedRaw string, existed bool, newValue any) (bool, error) {
+	if s == nil || s.db == nil {
+		return false, errors.New("site service is not configured")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := s.validatePublicRouting([]Option{{Key: key, Value: newValue}}); err != nil {
+		return false, err
+	}
+	raw, err := json.Marshal(newValue)
+	if err != nil {
+		return false, err
+	}
+	now := core.NowUTC()
+	var res sql.Result
+	if !existed {
+		res, err = s.db.ExecContext(ctx, `
+			INSERT INTO site_options (key_name, value, group_name, updated_at)
+			VALUES (?, ?, ?, ?)
+			ON CONFLICT(key_name) DO NOTHING
+		`, key, string(raw), group, now)
+	} else {
+		res, err = s.db.ExecContext(ctx, `
+			UPDATE site_options
+			SET value = ?, group_name = ?, updated_at = ?
+			WHERE key_name = ? AND value = ?
+		`, string(raw), group, now, key, expectedRaw)
+	}
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	if n == 0 {
+		s.InvalidateCache()
+		return false, nil
+	}
+	s.db.BumpSiteOptionsGen()
+	s.InvalidateCache()
+	return true, nil
+}
+
+// DeleteOption removes a single key from site_options.
+func (s *SiteService) DeleteOption(ctx context.Context, key string) error {
+	if s == nil || s.db == nil {
+		return errors.New("site service is not configured")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if _, err := s.db.ExecContext(ctx, `DELETE FROM site_options WHERE key_name = ?`, key); err != nil {
+		return err
+	}
+	s.db.BumpSiteOptionsGen()
+	s.InvalidateCache()
+	return nil
+}
+
+// ListRawByPrefixContext queries site_options directly (bypassing in-memory cache) for all keys
+// matching prefix.
+func (s *SiteService) ListRawByPrefixContext(ctx context.Context, prefix string) (out map[string]string, err error) {
+	if s == nil || s.db == nil {
+		return map[string]string{}, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	esc := strings.NewReplacer("!", "!!", "%", "!%", "_", "!_").Replace(prefix) + "%"
+	rows, err := s.db.QueryContext(ctx, `SELECT key_name, value FROM site_options WHERE key_name LIKE ? ESCAPE '!'`, esc)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		err = errors.Join(err, rows.Close())
+	}()
+	out = make(map[string]string)
+	for rows.Next() {
+		var k string
+		var raw sql.NullString
+		if scanErr := rows.Scan(&k, &raw); scanErr != nil {
+			return nil, scanErr
+		}
+		if raw.Valid {
+			out[k] = raw.String
+		}
+	}
+	return out, rows.Err()
+}
+
 // Option is one key/value pair written by SetMany.
 type Option struct {
 	Key   string
