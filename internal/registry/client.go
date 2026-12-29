@@ -244,7 +244,7 @@ func (c *Client) FetchLatestCatalog(ctx context.Context) (*VerifiedCatalog, erro
 	sum := sha256.Sum256(rawCatalog)
 	catSHA := hex.EncodeToString(sum[:])
 
-	if err := c.verifyAndPersistMonotonicState(cat.RegistryID, cat.Generation, catSHA, now); err != nil {
+	if err := c.verifyAndPersistMonotonicState(ctx, cat.RegistryID, cat.Generation, catSHA, now); err != nil {
 		return nil, err
 	}
 
@@ -257,6 +257,18 @@ func (c *Client) FetchLatestCatalog(ctx context.Context) (*VerifiedCatalog, erro
 		FetchedAt:     now,
 	}
 	c.cacheMu.Lock()
+	if c.cached != nil && c.cached.Catalog != nil && c.cached.Catalog.RegistryID == cat.RegistryID {
+		if cat.Generation < c.cached.Catalog.Generation {
+			prevGen := c.cached.Catalog.Generation
+			c.cacheMu.Unlock()
+			return nil, fmt.Errorf("%w: received generation %d older than cached %d", ErrCatalogRollback, cat.Generation, prevGen)
+		}
+		if cat.Generation == c.cached.Catalog.Generation && c.cached.CatalogSHA256 != "" && c.cached.CatalogSHA256 != catSHA {
+			prevSHA := c.cached.CatalogSHA256
+			c.cacheMu.Unlock()
+			return nil, fmt.Errorf("%w: catalog generation %d content hash changed (%s != %s)", ErrCatalogRollback, cat.Generation, catSHA, prevSHA)
+		}
+	}
 	c.cached = verified
 	c.cacheMu.Unlock()
 	return verified, nil
@@ -383,40 +395,47 @@ func (c *Client) fetchBytes(ctx context.Context, origin *url.URL, targetURL stri
 	return raw, nil
 }
 
-func (c *Client) verifyAndPersistMonotonicState(registryID string, gen uint64, catalogSHA string, now time.Time) error {
+func (c *Client) verifyAndPersistMonotonicState(ctx context.Context, registryID string, gen uint64, catalogSHA string, now time.Time) error {
 	if c.Site == nil {
 		return nil
 	}
-	c.Site.InvalidateCache()
-	raw, ok, err := c.Site.GetRawContext(context.Background(), verifiedStateOptionKey)
-	if err != nil {
-		return fmt.Errorf("read %s: %w", verifiedStateOptionKey, err)
-	}
-	if ok && strings.TrimSpace(raw) != "" {
-		var prev VerifiedState
-		if err := json.Unmarshal([]byte(raw), &prev); err != nil {
-			return fmt.Errorf("parse %s: %w", verifiedStateOptionKey, err)
+	const maxAttempts = 12
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		c.Site.InvalidateCache()
+		raw, existed, err := c.Site.GetRawContext(ctx, verifiedStateOptionKey)
+		if err != nil {
+			return fmt.Errorf("read %s: %w", verifiedStateOptionKey, err)
 		}
-		if prev.RegistryID == registryID {
-			if gen < prev.Generation {
-				return fmt.Errorf("%w: received generation %d older than previously verified %d", ErrCatalogRollback, gen, prev.Generation)
+		if existed && strings.TrimSpace(raw) != "" {
+			var prev VerifiedState
+			if err := json.Unmarshal([]byte(raw), &prev); err != nil {
+				return fmt.Errorf("parse %s: %w", verifiedStateOptionKey, err)
 			}
-			if gen == prev.Generation && prev.CatalogSHA256 != "" && prev.CatalogSHA256 != catalogSHA {
-				return fmt.Errorf("%w: catalog generation %d content hash changed (%s != %s)", ErrCatalogRollback, gen, catalogSHA, prev.CatalogSHA256)
-			}
-			if gen == prev.Generation && prev.CatalogSHA256 == catalogSHA {
-				return nil
+			if prev.RegistryID == registryID {
+				if gen < prev.Generation {
+					return fmt.Errorf("%w: received generation %d older than previously verified %d", ErrCatalogRollback, gen, prev.Generation)
+				}
+				if gen == prev.Generation && prev.CatalogSHA256 != "" && prev.CatalogSHA256 != catalogSHA {
+					return fmt.Errorf("%w: catalog generation %d content hash changed (%s != %s)", ErrCatalogRollback, gen, catalogSHA, prev.CatalogSHA256)
+				}
+				if gen == prev.Generation && prev.CatalogSHA256 == catalogSHA {
+					return nil
+				}
 			}
 		}
+		next := VerifiedState{
+			RegistryID:    registryID,
+			Generation:    gen,
+			CatalogSHA256: catalogSHA,
+			VerifiedAt:    now.UTC().Format(time.RFC3339),
+		}
+		swapped, err := c.Site.CompareAndSwapOption(ctx, verifiedStateOptionKey, "registry", raw, existed, next)
+		if err != nil {
+			return fmt.Errorf("persist %s: %w", verifiedStateOptionKey, err)
+		}
+		if swapped {
+			return nil
+		}
 	}
-	next := VerifiedState{
-		RegistryID:    registryID,
-		Generation:    gen,
-		CatalogSHA256: catalogSHA,
-		VerifiedAt:    now.UTC().Format(time.RFC3339),
-	}
-	if err := c.Site.Set(verifiedStateOptionKey, next, "registry"); err != nil {
-		return fmt.Errorf("persist %s: %w", verifiedStateOptionKey, err)
-	}
-	return nil
+	return fmt.Errorf("concurrent updates to %s exceeded retry limit", verifiedStateOptionKey)
 }

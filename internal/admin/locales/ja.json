@@ -101,6 +101,8 @@
   "plugins.official.disclosure.personal_data": "個人情報:",
   "plugins.official.disclosure.services": "必要なアカウント・有料サービス:",
   "plugins.official.disclosure.none": "なし",
+  "plugins.official.disclosure.before": "現在の開示内容",
+  "plugins.official.disclosure.after": "更新後の開示内容",
   "plugins.official.btn.install": "インストール",
   "plugins.official.btn.update": "更新",
   "plugins.official.badge.installed": "インストールしました",

@@ -479,7 +479,12 @@ func planDeclarativePluginAction(
 	if origin != plugin.OriginRegistry || rec == nil {
 		return "", fmt.Errorf("%w: plugin %q already exists with origin %q (bundled/manual/local plugins are not adopted automatically)", plugin.ErrPluginConflict, slug, origin)
 	}
-	if rec.Version == rel.Version && rec.ZipSHA256 == rel.SHA256 && (rec.RegistryID == "" || rec.RegistryID == registryID) {
+	curReg := strings.TrimSpace(rec.RegistryID)
+	wantReg := strings.TrimSpace(registryID)
+	if curReg == "" || wantReg == "" || curReg != wantReg {
+		return "", fmt.Errorf("%w: plugin %q belongs to registry %q and cannot be managed by %q", plugin.ErrPluginConflict, slug, curReg, wantReg)
+	}
+	if rec.Version == rel.Version && rec.ZipSHA256 == rel.SHA256 {
 		return "skip", nil
 	}
 	if !allowUpdate {

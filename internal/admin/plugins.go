@@ -34,32 +34,36 @@ func (h *Handler) registerPluginRoutes(
 }
 
 type officialPluginRow struct {
-	Slug               string
-	Name               string
-	Summary            string
-	Description        string
-	Author             string
-	Tags               []string
-	LatestVersion      string
-	LatestSHA256       string
-	MinTypeDockVersion string
-	TestedUpTo         string
-	ExternalRequests   []string
-	PersonalData       string
-	RequiredServices   []string
-	Installed          bool
-	InstalledVersion   string
-	InstalledEnabled   bool
-	InstalledOrigin    string
-	InstalledModified  bool
-	AdminEntry         string
-	State              string // available, just_installed, bundled_disabled, installed_enabled, installed_disabled, update_available, unmanaged_conflict, incompatible
-	UnavailableReason  string
-	DisclosureChanged  bool
-	InstalledRevoked   bool
-	RevokedReason      string
-	RevokedAction      string
-	UpdateNeedsDisable bool
+	Slug                      string
+	Name                      string
+	Summary                   string
+	Description               string
+	Author                    string
+	Tags                      []string
+	LatestVersion             string
+	LatestSHA256              string
+	LatestDisclosuresHash     string
+	MinTypeDockVersion        string
+	TestedUpTo                string
+	ExternalRequests          []string
+	PersonalData              string
+	RequiredServices          []string
+	InstalledExternalRequests []string
+	InstalledPersonalData     string
+	InstalledRequiredServices []string
+	Installed                 bool
+	InstalledVersion          string
+	InstalledEnabled          bool
+	InstalledOrigin           string
+	InstalledModified         bool
+	AdminEntry                string
+	State                     string // available, just_installed, bundled_disabled, installed_enabled, installed_disabled, update_available, unmanaged_conflict, incompatible
+	UnavailableReason         string
+	DisclosureChanged         bool
+	InstalledRevoked          bool
+	RevokedReason             string
+	RevokedAction             string
+	UpdateNeedsDisable        bool
 }
 
 func (h *Handler) registryClient() (*registry.Client, error) {
@@ -162,15 +166,16 @@ func (h *Handler) buildOfficialPluginRows(r *http.Request, locale, query, justIn
 		disc := entry.EffectiveDisclosures(rel)
 
 		row := officialPluginRow{
-			Slug:             entry.Slug,
-			Name:             loc.Name,
-			Summary:          loc.Summary,
-			Description:      loc.Description,
-			Author:           entry.Author,
-			Tags:             entry.Tags,
-			ExternalRequests: disc.ExternalRequests,
-			PersonalData:     disc.PersonalData,
-			RequiredServices: disc.RequiredServices,
+			Slug:                  entry.Slug,
+			Name:                  loc.Name,
+			Summary:               loc.Summary,
+			Description:           loc.Description,
+			Author:                entry.Author,
+			Tags:                  entry.Tags,
+			LatestDisclosuresHash: disc.Digest(),
+			ExternalRequests:      disc.ExternalRequests,
+			PersonalData:          disc.PersonalData,
+			RequiredServices:      disc.RequiredServices,
 		}
 		if hasCompat && rel != nil {
 			row.LatestVersion = rel.Version
@@ -187,6 +192,11 @@ func (h *Handler) buildOfficialPluginRows(r *http.Request, locale, query, justIn
 			row.InstalledOrigin = installed.Origin
 			row.InstalledModified = installed.Modified
 			row.AdminEntry = installed.AdminEntry
+			if installed.Record != nil && installed.Record.Disclosures != nil {
+				row.InstalledExternalRequests = installed.Record.Disclosures.ExternalRequests
+				row.InstalledPersonalData = installed.Record.Disclosures.PersonalData
+				row.InstalledRequiredServices = installed.Record.Disclosures.RequiredServices
+			}
 			if rev, isRevoked := entry.RevocationFor(installed.Version); isRevoked {
 				row.InstalledRevoked = true
 				row.RevokedReason = rev.Reason
@@ -195,7 +205,7 @@ func (h *Handler) buildOfficialPluginRows(r *http.Request, locale, query, justIn
 		}
 
 		row.State, row.UnavailableReason, row.DisclosureChanged, row.UpdateNeedsDisable = classifyOfficialRowState(
-			entry, rel, hasCompat, installed, isInstalled, justInstalled == entry.Slug, disc,
+			vc.Catalog.RegistryID, entry, rel, hasCompat, installed, isInstalled, justInstalled == entry.Slug, disc,
 		)
 		rows = append(rows, row)
 	}
@@ -203,6 +213,7 @@ func (h *Handler) buildOfficialPluginRows(r *http.Request, locale, query, justIn
 }
 
 func classifyOfficialRowState(
+	registryID string,
 	entry *registry.CatalogPlugin,
 	rel *registry.CatalogRelease,
 	hasCompat bool,
@@ -212,7 +223,10 @@ func classifyOfficialRowState(
 	latestDisc plugin.Disclosures,
 ) (state string, reason string, disclosureChanged bool, updateNeedsDisable bool) {
 	if isInstalled {
-		if isJustInstalled && !installed.Enabled && installed.Origin == plugin.OriginRegistry && !installed.Modified {
+		sameRegistry := installed.Record != nil &&
+			strings.TrimSpace(installed.Record.RegistryID) != "" &&
+			strings.TrimSpace(installed.Record.RegistryID) == strings.TrimSpace(registryID)
+		if isJustInstalled && !installed.Enabled && installed.Origin == plugin.OriginRegistry && !installed.Modified && sameRegistry {
 			return "just_installed", "", false, false
 		}
 		if installed.Origin == plugin.OriginBundled {
@@ -221,10 +235,10 @@ func classifyOfficialRowState(
 			}
 			return "bundled_disabled", "", false, false
 		}
-		if installed.Origin == plugin.OriginRegistry && !installed.Modified {
+		if installed.Origin == plugin.OriginRegistry && !installed.Modified && sameRegistry {
 			if hasCompat && rel != nil {
 				if cmp, ok := core.CompareSemver(rel.Version, installed.Version); ok && cmp > 0 {
-					if installed.Record != nil && installed.Record.Disclosures != nil {
+					if installed.Record.Disclosures != nil {
 						disclosureChanged = !installed.Record.Disclosures.Equal(latestDisc)
 					} else {
 						disclosureChanged = len(latestDisc.ExternalRequests) > 0 || strings.TrimSpace(latestDisc.PersonalData) != "" || len(latestDisc.RequiredServices) > 0
@@ -237,7 +251,7 @@ func classifyOfficialRowState(
 			}
 			return "installed_disabled", "", false, false
 		}
-		// Manual, local CLI, native, modified, or unknown: preserve existing version without auto-takeover.
+		// Manual, local CLI, native, different registry, modified, or unknown: preserve existing version.
 		return "unmanaged_conflict", "", false, false
 	}
 
@@ -288,10 +302,11 @@ func (h *Handler) handlePluginRegistryInstall(w http.ResponseWriter, r *http.Req
 	slug := strings.TrimSpace(r.FormValue("slug"))
 	version := strings.TrimSpace(r.FormValue("version"))
 	sha256Hex := strings.TrimSpace(r.FormValue("sha256"))
+	disclosuresHash := strings.TrimSpace(r.FormValue("disclosures_hash"))
 	q := strings.TrimSpace(r.FormValue("q"))
 
-	if slug == "" || version == "" || sha256Hex == "" {
-		setFlash(w, r, "error", "Plugin installation request is missing slug, version, or hash. Refresh the list and try again.")
+	if slug == "" || version == "" || sha256Hex == "" || disclosuresHash == "" {
+		setFlash(w, r, "error", "Plugin installation request is missing slug, version, hash, or disclosure digest. Refresh the list and try again.")
 		http.Redirect(w, r, officialRedirectURL(r, q, ""), http.StatusFound)
 		return
 	}
@@ -303,11 +318,12 @@ func (h *Handler) handlePluginRegistryInstall(w http.ResponseWriter, r *http.Req
 	}
 
 	res, _, _, err := registry.InstallPlugin(r.Context(), client, h.Plugins, registry.InstallOptions{
-		Slug:           slug,
-		Version:        version,
-		ExpectedSHA256: sha256Hex,
-		CreatedBy:      currentUserID(r),
-		Mode:           plugin.InstallModeNew,
+		Slug:                    slug,
+		Version:                 version,
+		ExpectedSHA256:          sha256Hex,
+		ExpectedDisclosuresHash: disclosuresHash,
+		CreatedBy:               currentUserID(r),
+		Mode:                    plugin.InstallModeNew,
 	})
 	if err != nil {
 		setFlash(w, r, "error", "Official plugin install failed: "+err.Error())
@@ -326,11 +342,12 @@ func (h *Handler) handlePluginRegistryUpdate(w http.ResponseWriter, r *http.Requ
 	slug := strings.TrimSpace(r.FormValue("slug"))
 	version := strings.TrimSpace(r.FormValue("version"))
 	sha256Hex := strings.TrimSpace(r.FormValue("sha256"))
+	disclosuresHash := strings.TrimSpace(r.FormValue("disclosures_hash"))
 	confirm := strings.TrimSpace(r.FormValue("confirm_update"))
 	q := strings.TrimSpace(r.FormValue("q"))
 
-	if slug == "" || version == "" || sha256Hex == "" {
-		setFlash(w, r, "error", "Plugin update request is missing slug, version, or hash. Refresh the list and try again.")
+	if slug == "" || version == "" || sha256Hex == "" || disclosuresHash == "" {
+		setFlash(w, r, "error", "Plugin update request is missing slug, version, hash, or disclosure digest. Refresh the list and try again.")
 		http.Redirect(w, r, officialRedirectURL(r, q, ""), http.StatusFound)
 		return
 	}
@@ -347,11 +364,12 @@ func (h *Handler) handlePluginRegistryUpdate(w http.ResponseWriter, r *http.Requ
 	}
 
 	res, _, _, err := registry.InstallPlugin(r.Context(), client, h.Plugins, registry.InstallOptions{
-		Slug:           slug,
-		Version:        version,
-		ExpectedSHA256: sha256Hex,
-		CreatedBy:      currentUserID(r),
-		Mode:           plugin.InstallModeUpdate,
+		Slug:                    slug,
+		Version:                 version,
+		ExpectedSHA256:          sha256Hex,
+		ExpectedDisclosuresHash: disclosuresHash,
+		CreatedBy:               currentUserID(r),
+		Mode:                    plugin.InstallModeUpdate,
 	})
 	if err != nil {
 		setFlash(w, r, "error", "Official plugin update failed: "+err.Error())

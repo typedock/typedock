@@ -292,35 +292,62 @@ function boot(ctx) {
 		t.Fatalf("expected bundled form plugin with Bundled badge and Enable action")
 	}
 
-	// 4. Invalid CSRF token must be rejected with 403.
+	v1DiscHash := (plugin.Disclosures{PersonalData: "None"}).Digest()
+	v2DiscHash := rel2Disc.Digest()
+
+	// 4. Invalid CSRF token must be rejected with 419/403.
 	badCSRFCode, _ := postFormExpectOK(t, adminClient, ts1.URL+"/admin/plugins/registry/install", url.Values{
-		"_csrf_token": {"invalid-csrf"},
-		"slug":        {"last-updated"},
-		"version":     {"1.0.0"},
-		"sha256":      {v1SHA},
+		"_csrf_token":      {"invalid-csrf"},
+		"slug":             {"last-updated"},
+		"version":          {"1.0.0"},
+		"sha256":           {v1SHA},
+		"disclosures_hash": {v1DiscHash},
 	})
 	if badCSRFCode != 419 && badCSRFCode != http.StatusForbidden {
 		t.Fatalf("invalid CSRF install status = %d, want 419 or 403", badCSRFCode)
 	}
 
-	// 5. Mismatched SHA-256 must fail without creating files on disk.
+	// 5. Mismatched SHA-256 or stale disclosures_hash (same version + same ZIP, changed disclosures)
+	// must fail without writing any files on disk.
 	csrf := extractCSRF(t, officialHTML)
 	postFormExpectOK(t, adminClient, ts1.URL+"/admin/plugins/registry/install", url.Values{
-		"_csrf_token": {csrf},
-		"slug":        {"last-updated"},
-		"version":     {"1.0.0"},
-		"sha256":      {strings.Repeat("f", 64)},
+		"_csrf_token":      {csrf},
+		"slug":             {"last-updated"},
+		"version":          {"1.0.0"},
+		"sha256":           {strings.Repeat("f", 64)},
+		"disclosures_hash": {v1DiscHash},
 	})
 	if _, statErr := os.Lstat(filepath.Join(pluginsDir, "last-updated")); !os.IsNotExist(statErr) {
 		t.Fatalf("mismatched hash must not install plugin; statErr=%v", statErr)
 	}
+	// Simulate catalog updating disclosures ONLY (same version 1.0.0, same ZIP SHA-256) after page render.
+	staleDiscCat := makeCat(2, []registry.CatalogRelease{rel1}, nil)
+	staleDiscCat.Plugins[1].Disclosures = plugin.Disclosures{
+		ExternalRequests: []string{"https://analytics.example.com"},
+		PersonalData:     "Email address",
+	}
+	publish(staleDiscCat)
+	postFormExpectOK(t, adminClient, ts1.URL+"/admin/plugins/registry/install", url.Values{
+		"_csrf_token":      {csrf},
+		"slug":             {"last-updated"},
+		"version":          {"1.0.0"},
+		"sha256":           {v1SHA},
+		"disclosures_hash": {v1DiscHash},
+	})
+	if _, statErr := os.Lstat(filepath.Join(pluginsDir, "last-updated")); !os.IsNotExist(statErr) {
+		t.Fatalf("stale disclosures_hash must not install plugin even when version and ZIP are identical; statErr=%v", statErr)
+	}
+	// Advance to gen 3 with the original disclosures so v1.0.0 install proceeds with verified disclosures_hash.
+	publish(makeCat(3, []registry.CatalogRelease{rel1}, nil))
+	regClient.InvalidateCache()
 
 	// 6. One-click install via POST -> 302 PRG -> shows Installed + Enable, still disabled.
 	resp, err := noRedirect.PostForm(ts1.URL+"/admin/plugins/registry/install", url.Values{
-		"_csrf_token": {csrf},
-		"slug":        {"last-updated"},
-		"version":     {"1.0.0"},
-		"sha256":      {v1SHA},
+		"_csrf_token":      {csrf},
+		"slug":             {"last-updated"},
+		"version":          {"1.0.0"},
+		"sha256":           {v1SHA},
+		"disclosures_hash": {v1DiscHash},
 	})
 	if err != nil {
 		t.Fatalf("POST install: %v", err)
@@ -357,12 +384,21 @@ function boot(ctx) {
 		t.Fatalf("expected Goja last_updated block rendered on public post; status=%d", pubCode)
 	}
 
-	// 8. Publish v1.1.0 with disclosure change -> requires disabling first + explicit confirmation.
-	publish(makeCat(2, []registry.CatalogRelease{rel1, rel2}, nil))
+	// 8. Publish v1.1.0 with disclosure change -> shows before/after disclosures diff, requires disabling first + explicit confirmation.
+	publish(makeCat(4, []registry.CatalogRelease{rel1, rel2}, nil))
 	regClient.InvalidateCache()
 	_, _, updPromptHTML := fetchBody(t, adminClient, ts1.URL+"/admin/plugins?view=official")
-	if !strings.Contains(updPromptHTML, "Disable the plugin before updating") || !strings.Contains(updPromptHTML, "Disclosures changed") {
-		t.Fatalf("expected disable-before-update and disclosure-changed notices")
+	for _, want := range []string{
+		"Disable the plugin before updating",
+		"Disclosures changed",
+		"Current disclosures",
+		"Updated disclosures",
+		"https://time.example.com",
+		"Example Time API",
+	} {
+		if !strings.Contains(updPromptHTML, want) {
+			t.Fatalf("expected %q in update disclosure diff view", want)
+		}
 	}
 	// Disable then attempt update without confirm_update -> rejected.
 	csrf3 := extractCSRF(t, updPromptHTML)
@@ -370,10 +406,11 @@ function boot(ctx) {
 	_, _, readyUpdHTML := fetchBody(t, adminClient, ts1.URL+"/admin/plugins?view=official")
 	csrf4 := extractCSRF(t, readyUpdHTML)
 	postFormExpectOK(t, adminClient, ts1.URL+"/admin/plugins/registry/update", url.Values{
-		"_csrf_token": {csrf4},
-		"slug":        {"last-updated"},
-		"version":     {"1.1.0"},
-		"sha256":      {v2SHA},
+		"_csrf_token":      {csrf4},
+		"slug":             {"last-updated"},
+		"version":          {"1.1.0"},
+		"sha256":           {v2SHA},
+		"disclosures_hash": {v2DiscHash},
 	})
 	// Confirm still 1.0.0 before confirmation.
 	if man, mErr := plugin.LoadManifest(filepath.Join(pluginsDir, "last-updated")); mErr != nil || man.Version != "1.0.0" {
@@ -381,11 +418,12 @@ function boot(ctx) {
 	}
 	// Now confirm_update=1 -> updates cleanly to 1.1.0.
 	postFormExpectOK(t, adminClient, ts1.URL+"/admin/plugins/registry/update", url.Values{
-		"_csrf_token":    {csrf4},
-		"slug":           {"last-updated"},
-		"version":        {"1.1.0"},
-		"sha256":         {v2SHA},
-		"confirm_update": {"1"},
+		"_csrf_token":      {csrf4},
+		"slug":             {"last-updated"},
+		"version":          {"1.1.0"},
+		"sha256":           {v2SHA},
+		"disclosures_hash": {v2DiscHash},
+		"confirm_update":   {"1"},
 	})
 	if man, mErr := plugin.LoadManifest(filepath.Join(pluginsDir, "last-updated")); mErr != nil || man.Version != "1.1.0" {
 		t.Fatalf("expected version 1.1.0 after confirmed update, got (%+v, %v)", man, mErr)
@@ -393,7 +431,7 @@ function boot(ctx) {
 
 	// 9. Revoking installed version 1.1.0 warns admin without deleting or disabling it.
 	postFormExpectOK(t, adminClient, ts1.URL+"/admin/plugins/last-updated/enable", url.Values{"_csrf_token": {csrf4}})
-	publish(makeCat(3, []registry.CatalogRelease{rel1, rel2}, map[string]registry.RevocationInfo{
+	publish(makeCat(5, []registry.CatalogRelease{rel1, rel2}, map[string]registry.RevocationInfo{
 		"1.1.0": {Reason: "Bug in date formatting", RecommendedAction: "Disable until 1.1.1"},
 	}))
 	regClient.InvalidateCache()
@@ -610,15 +648,18 @@ func TestAdminOfficialPluginsKitAcceptance(t *testing.T) {
 			// Install both form and redirect from Official Plugins UI in one POST each.
 			_, _, offHTML := fetchBody(t, client, ts1.URL+"/admin/plugins?view=official")
 			csrf := extractCSRF(t, offHTML)
-			for _, item := range []struct{ slug, ver, sha string }{
-				{"form", "2.0.1", formSHA},
-				{"redirect", "2.0.0", redirectSHA},
+			formDiscHash := (plugin.Disclosures{PersonalData: "Stores submissions in site DB"}).Digest()
+			redirDiscHash := (plugin.Disclosures{PersonalData: "None"}).Digest()
+			for _, item := range []struct{ slug, ver, sha, discHash string }{
+				{"form", "2.0.1", formSHA, formDiscHash},
+				{"redirect", "2.0.0", redirectSHA, redirDiscHash},
 			} {
 				postFormExpectOK(t, client, ts1.URL+"/admin/plugins/registry/install", url.Values{
-					"_csrf_token": {csrf},
-					"slug":        {item.slug},
-					"version":     {item.ver},
-					"sha256":      {item.sha},
+					"_csrf_token":      {csrf},
+					"slug":             {item.slug},
+					"version":          {item.ver},
+					"sha256":           {item.sha},
+					"disclosures_hash": {item.discHash},
 				})
 				postFormExpectOK(t, client, ts1.URL+"/admin/plugins/"+item.slug+"/enable", url.Values{
 					"_csrf_token": {csrf},

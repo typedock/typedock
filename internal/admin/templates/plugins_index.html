@@ -72,6 +72,20 @@
                         {% endif %}
                     </td>
                     <td style="font-size:12px;min-width:220px">
+                        {% if item.State == 'update_available' and item.DisclosureChanged %}
+                        <div class="mb-2" style="padding:6px 8px;background:#f8fafc;border:1px solid #e2e8f0;border-radius:6px">
+                            <div class="font-medium text-slate-600 mb-1">{{ t('plugins.official.disclosure.before') }} (v{{ item.InstalledVersion }})</div>
+                            <div><strong>{{ t('plugins.official.disclosure.external') }}</strong> {% if item.InstalledExternalRequests %}{{ item.InstalledExternalRequests|join:", " }}{% else %}{{ t('plugins.official.disclosure.none') }}{% endif %}</div>
+                            <div><strong>{{ t('plugins.official.disclosure.personal_data') }}</strong> {% if item.InstalledPersonalData %}{{ item.InstalledPersonalData }}{% else %}{{ t('plugins.official.disclosure.none') }}{% endif %}</div>
+                            <div><strong>{{ t('plugins.official.disclosure.services') }}</strong> {% if item.InstalledRequiredServices %}{{ item.InstalledRequiredServices|join:", " }}{% else %}{{ t('plugins.official.disclosure.none') }}{% endif %}</div>
+                        </div>
+                        <div style="padding:6px 8px;background:#fffbeb;border:1px solid #fde68a;border-radius:6px">
+                            <div class="font-medium text-amber-800 mb-1">{{ t('plugins.official.disclosure.after') }} (v{{ item.LatestVersion }})</div>
+                            <div><strong>{{ t('plugins.official.disclosure.external') }}</strong> {% if item.ExternalRequests %}{{ item.ExternalRequests|join:", " }}{% else %}{{ t('plugins.official.disclosure.none') }}{% endif %}</div>
+                            <div><strong>{{ t('plugins.official.disclosure.personal_data') }}</strong> {% if item.PersonalData %}{{ item.PersonalData }}{% else %}{{ t('plugins.official.disclosure.none') }}{% endif %}</div>
+                            <div><strong>{{ t('plugins.official.disclosure.services') }}</strong> {% if item.RequiredServices %}{{ item.RequiredServices|join:", " }}{% else %}{{ t('plugins.official.disclosure.none') }}{% endif %}</div>
+                        </div>
+                        {% else %}
                         <div>
                             <strong>{{ t('plugins.official.disclosure.external') }}</strong>
                             {% if item.ExternalRequests %}{{ item.ExternalRequests|join:", " }}{% else %}{{ t('plugins.official.disclosure.none') }}{% endif %}
@@ -84,6 +98,7 @@
                             <strong>{{ t('plugins.official.disclosure.services') }}</strong>
                             {% if item.RequiredServices %}{{ item.RequiredServices|join:", " }}{% else %}{{ t('plugins.official.disclosure.none') }}{% endif %}
                         </div>
+                        {% endif %}
                     </td>
                     <td style="font-size:12px;white-space:nowrap">
                         {% if item.LatestVersion %}
@@ -103,6 +118,7 @@
                             <input type="hidden" name="slug" value="{{ item.Slug }}">
                             <input type="hidden" name="version" value="{{ item.LatestVersion }}">
                             <input type="hidden" name="sha256" value="{{ item.LatestSHA256 }}">
+                            <input type="hidden" name="disclosures_hash" value="{{ item.LatestDisclosuresHash }}">
                             <input type="hidden" name="q" value="{{ official_query }}">
                             <button type="submit" class="btn btn-primary btn-sm">{{ t('plugins.official.btn.install') }}</button>
                         </form>
@@ -145,6 +161,7 @@
                                 <input type="hidden" name="slug" value="{{ item.Slug }}">
                                 <input type="hidden" name="version" value="{{ item.LatestVersion }}">
                                 <input type="hidden" name="sha256" value="{{ item.LatestSHA256 }}">
+                                <input type="hidden" name="disclosures_hash" value="{{ item.LatestDisclosuresHash }}">
                                 <input type="hidden" name="q" value="{{ official_query }}">
                                 <label class="text-xs" style="display:flex;align-items:center;gap:4px">
                                     <input type="checkbox" name="confirm_update" value="1" required>

@@ -331,4 +331,41 @@ func TestRegistryClientVerificationFreshnessRollbackRevocationAndDownload(t *tes
 	if err != nil || vc3.Catalog.Generation != 3 {
 		t.Fatalf("expected gen 3 to succeed, got (%+v, %v)", vc3, err)
 	}
+
+	// 11. Reversed save order across two separate Clients (gen 12 persisted before gen 11):
+	// gen 11 must be rejected via CAS re-check, and a fresh restarted Client retains max generation 12.
+	clientA := &Client{
+		BaseURL: srv.URL + "/v2", TrustedKeys: []string{pubText}, Site: site,
+		HTTPClient: srv.Client(), Now: func() time.Time { return now }, AllowInsecureHTTP: true,
+	}
+	clientB := &Client{
+		BaseURL: srv.URL + "/v2", TrustedKeys: []string{pubText}, Site: site,
+		HTTPClient: srv.Client(), Now: func() time.Time { return now }, AllowInsecureHTTP: true,
+	}
+	setCatalog(baseCatalog(10), priv, update.RegistryCatalogSignatureContext)
+	if _, err := clientA.FetchLatestCatalog(context.Background()); err != nil {
+		t.Fatalf("gen 10: %v", err)
+	}
+	setCatalog(baseCatalog(12), priv, update.RegistryCatalogSignatureContext)
+	if _, err := clientA.FetchLatestCatalog(context.Background()); err != nil {
+		t.Fatalf("gen 12: %v", err)
+	}
+	setCatalog(baseCatalog(11), priv, update.RegistryCatalogSignatureContext)
+	if _, err := clientB.FetchLatestCatalog(context.Background()); !errors.Is(err, ErrCatalogRollback) {
+		t.Fatalf("expected gen 11 after gen 12 to fail with ErrCatalogRollback, got %v", err)
+	}
+	// Fresh restarted Client must still reject gen 11 and reject tampered gen 12 content.
+	afterRestart := &Client{
+		BaseURL: srv.URL + "/v2", TrustedKeys: []string{pubText}, Site: site,
+		HTTPClient: srv.Client(), Now: func() time.Time { return now }, AllowInsecureHTTP: true,
+	}
+	if _, err := afterRestart.FetchLatestCatalog(context.Background()); !errors.Is(err, ErrCatalogRollback) {
+		t.Fatalf("after restart gen 11 must still be rejected, got %v", err)
+	}
+	diffGen12 := baseCatalog(12)
+	diffGen12.Plugins[0].Author = "Different Gen 12 Author"
+	setCatalog(diffGen12, priv, update.RegistryCatalogSignatureContext)
+	if _, err := afterRestart.FetchLatestCatalog(context.Background()); !errors.Is(err, ErrCatalogRollback) {
+		t.Fatalf("after restart different gen 12 content must be rejected, got %v", err)
+	}
 }

@@ -24,11 +24,12 @@ var (
 
 // InstallOptions specifies a verified registry plugin install or update operation shared by Admin UI and CLI.
 type InstallOptions struct {
-	Slug           string
-	Version        string // optional: empty selects latest compatible non-revoked stable release
-	ExpectedSHA256 string // optional: when set (Admin POST), must match latest verified catalog SHA-256
-	CreatedBy      string
-	Mode           plugin.InstallMode // InstallModeNew or InstallModeUpdate
+	Slug                    string
+	Version                 string // optional: empty selects latest compatible non-revoked stable release
+	ExpectedSHA256          string // optional: when set (Admin POST), must match latest verified catalog SHA-256
+	ExpectedDisclosuresHash string // optional: when set (Admin POST), must match effective disclosures digest
+	CreatedBy               string
+	Mode                    plugin.InstallMode // InstallModeNew or InstallModeUpdate
 }
 
 // InstallPlugin fetches and verifies the latest signed catalog (bypassing search cache),
@@ -77,12 +78,16 @@ func InstallPlugin(
 		return nil, entry, rel, fmt.Errorf("%w: %s %s sha256 is now %s", ErrReleaseChanged, slug, rel.Version, rel.SHA256)
 	}
 
+	disclosures := entry.EffectiveDisclosures(rel)
+	if wantDisc := strings.ToLower(strings.TrimSpace(opts.ExpectedDisclosuresHash)); wantDisc != "" && disclosures.Digest() != wantDisc {
+		return nil, entry, rel, fmt.Errorf("%w: disclosures for %s %s changed since the page was loaded", ErrReleaseChanged, slug, rel.Version)
+	}
+
 	rawZip, err := client.DownloadReleaseZip(ctx, slug, rel)
 	if err != nil {
 		return nil, entry, rel, err
 	}
 
-	disclosures := entry.EffectiveDisclosures(rel)
 	res, err := mgr.InstallVerifiedPlugin(ctx, plugin.InstallRequest{
 		RawZip:            rawZip,
 		Mode:              mode,

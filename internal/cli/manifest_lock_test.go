@@ -294,4 +294,49 @@ func TestDeclarativeInstallUpdateLockRevocationConflictAndResume(t *testing.T) {
 	if err := RunPackages([]string{"update"}, deps, &out, &errBuf); err == nil || !strings.Contains(err.Error(), "not adopted") {
 		t.Fatalf("expected conflict refusing to adopt manual gamma plugin, got %v", err)
 	}
+
+	// 6. Switching registry_id must reject updating an existing plugin installed from another registry.
+	catOtherReg := registry.CatalogV2{
+		SchemaVersion:    2,
+		RegistryID:       "other-registry",
+		Generation:       1,
+		IssuedAt:         now.Add(-timeHour()).Format("2006-01-02T15:04:05Z07:00"),
+		ExpiresAt:        now.Add(24 * timeHour()).Format("2006-01-02T15:04:05Z07:00"),
+		SignatureSubject: "catalog.json",
+		Plugins: []registry.CatalogPlugin{
+			{
+				Slug: "alpha", DefaultLocale: "en", Author: "Other",
+				Translations: map[string]registry.LocalizedMeta{"en": {Name: "Alpha", Summary: "Alpha"}},
+				Releases: []registry.CatalogRelease{
+					{Version: "1.2.0", MinTypeDockVersion: ">=0.8.1", DownloadPath: "packages/plugins/alpha/1.2.0.zip", SHA256: alphaV3SHA, Size: int64(len(alphaV3))},
+				},
+			},
+		},
+	}
+	bOther, err := jsonMarshalCLI(catOtherReg)
+	if err != nil {
+		t.Fatalf("marshal other reg: %v", err)
+	}
+	sOther, err := update.SignHybridWithContext(priv, update.RegistryCatalogSignatureContext, bOther, "gen", "other")
+	if err != nil {
+		t.Fatalf("sign other reg: %v", err)
+	}
+	mu.Lock()
+	catRaw = bOther
+	sigRaw = []byte(sOther)
+	mu.Unlock()
+	lockBefore, err := os.ReadFile(filepath.Join(workDir, "typedock.lock"))
+	if err != nil {
+		t.Fatalf("read lock before cross-registry attempt: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(workDir, "typedock.json"), []byte(`{"plugins":{"alpha":"1.2.0"}}`), 0o644); err != nil {
+		t.Fatalf("write typedock.json alpha 1.2.0: %v", err)
+	}
+	if err := RunPackages([]string{"update"}, deps, &out, &errBuf); err == nil || !strings.Contains(err.Error(), "belongs to registry") {
+		t.Fatalf("expected declarative cross-registry update rejection, got %v", err)
+	}
+	lockAfter, err := os.ReadFile(filepath.Join(workDir, "typedock.lock"))
+	if err != nil || string(lockAfter) != string(lockBefore) {
+		t.Fatalf("typedock.lock must remain unchanged after cross-registry rejection")
+	}
 }

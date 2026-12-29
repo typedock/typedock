@@ -101,6 +101,8 @@
   "plugins.official.disclosure.personal_data": "Personal data:",
   "plugins.official.disclosure.services": "Account / paid service:",
   "plugins.official.disclosure.none": "None",
+  "plugins.official.disclosure.before": "Current disclosures",
+  "plugins.official.disclosure.after": "Updated disclosures",
   "plugins.official.btn.install": "Install",
   "plugins.official.btn.update": "Update",
   "plugins.official.badge.installed": "Installed",
