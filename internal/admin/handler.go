@@ -29,6 +29,7 @@ import (
 	"github.com/typedock/typedock/internal/plugin"
 	"github.com/typedock/typedock/internal/queue"
 	"github.com/typedock/typedock/internal/reader"
+	"github.com/typedock/typedock/internal/registry"
 	"github.com/typedock/typedock/internal/theme"
 )
 
@@ -48,6 +49,7 @@ type Handler struct {
 	Components              *component.Registry
 	Slots                   *component.SlotService
 	Plugins                 *plugin.Manager
+	Registry                *registry.Client
 	Reader                  *reader.Service
 	External                *external.Service
 	Embeds                  *embed.Service
@@ -67,7 +69,10 @@ type Handler struct {
 	updateHTTPClient        *http.Client
 }
 
-var authLimiterInitMu sync.Mutex
+var (
+	authLimiterInitMu sync.Mutex
+	registryInitMu    sync.Mutex
+)
 
 func (h *Handler) allowAuthRate(r *http.Request, bucket string) bool {
 	authLimiterInitMu.Lock()

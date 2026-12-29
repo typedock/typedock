@@ -40,6 +40,7 @@ import (
 	"github.com/typedock/typedock/internal/plugin/native"
 	"github.com/typedock/typedock/internal/queue"
 	"github.com/typedock/typedock/internal/reader"
+	"github.com/typedock/typedock/internal/registry"
 	"github.com/typedock/typedock/internal/s3client"
 	"github.com/typedock/typedock/internal/search"
 	"github.com/typedock/typedock/internal/seo"
@@ -474,6 +475,15 @@ func buildApp(
 	native.RegisterAll(pluginMgr)
 	pluginMgr.BootAll()
 
+	regClient := registryClientOverride
+	if regClient == nil {
+		if rc, rcErr := registry.NewClientFromConfig(cfg, siteSvc); rcErr == nil {
+			regClient = rc
+		} else if logger != nil {
+			logger.Warn("registry client configuration invalid; official plugin catalog will fail closed", "err", rcErr)
+		}
+	}
+
 	adminHandler, err := admin.NewHandler(admin.Handler{
 		Config:         cfg,
 		DB:             database,
@@ -489,6 +499,7 @@ func buildApp(
 		Components:     compRegistry,
 		Slots:          slotSvc,
 		Plugins:        pluginMgr,
+		Registry:       regClient,
 		Reader:         readerSvc,
 		External:       extSvc,
 		Embeds:         embedSvc,
@@ -983,4 +994,5 @@ var (
 	externalHTTPClientOverride    *http.Client
 	statelessStorageOverride      media.KeyedStorageDriver
 	statelessSyncIntervalOverride time.Duration
+	registryClientOverride        *registry.Client
 )
