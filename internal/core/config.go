@@ -20,47 +20,49 @@ var Version = "0.1.0-dev"
 // Config holds runtime configuration loaded from config.json and environment variables.
 // Environment variables always override values from config.json.
 type Config struct {
-	AppEnv            string   `json:"app_env,omitempty"`
-	AppDebug          bool     `json:"app_debug,omitempty"`
-	AppURL            string   `json:"app_url,omitempty"`
-	AppBasePath       string   `json:"app_base_path,omitempty"`
-	AppKey            string   `json:"app_key,omitempty"`
-	SessionSecret     string   `json:"session_secret,omitempty"`
-	DBDriver          string   `json:"db_driver,omitempty"`
-	DBSQLitePath      string   `json:"db_sqlite_path,omitempty"`
-	DBHost            string   `json:"db_host,omitempty"`
-	DBPort            int      `json:"db_port,omitempty"`
-	DBDatabase        string   `json:"db_database,omitempty"`
-	DBUsername        string   `json:"db_username,omitempty"`
-	DBPassword        string   `json:"db_password,omitempty"`
-	DBURL             string   `json:"db_url,omitempty"`
-	DBAuthToken       string   `json:"db_auth_token,omitempty"`
-	DBSocket          string   `json:"db_socket,omitempty"`
-	DBTLS             string   `json:"db_tls,omitempty"`
-	DBMaxOpenConns    int      `json:"db_max_open_conns,omitempty"`
-	DBMaxIdleConns    int      `json:"db_max_idle_conns,omitempty"`
-	Stateless         bool     `json:"stateless,omitempty"`
-	MediaURI          string   `json:"media_uri,omitempty"`
-	MediaBaseURL      string   `json:"media_base_url,omitempty"`
-	S3Auth            string   `json:"s3_auth,omitempty"`
-	S3Endpoint        string   `json:"s3_endpoint,omitempty"`
-	S3Region          string   `json:"s3_region,omitempty"`
-	S3AccessKey       string   `json:"s3_access_key,omitempty"`
-	S3SecretKey       string   `json:"s3_secret_key,omitempty"`
-	S3PathStyle       bool     `json:"s3_path_style,omitempty"`
-	WorkDir           string   `json:"work_dir,omitempty"`
-	UpdateManifestURL string   `json:"update_manifest_url,omitempty"`
-	UpdatePublicKey   string   `json:"update_public_key,omitempty"`
-	UpdatePublicKeys  []string `json:"update_public_keys,omitempty"`
-	TrustedProxies    []string `json:"trusted_proxies,omitempty"`
-	RootDir           string   `json:"-"`
-	DataDir           string   `json:"data_dir,omitempty"`
-	PublicDir         string   `json:"public_dir,omitempty"`
-	ThemesDir         string   `json:"themes_dir,omitempty"`
-	PluginsDir        string   `json:"plugins_dir,omitempty"`
-	EmbedsDir         string   `json:"embeds_dir,omitempty"`
-	UploadMaxBytes    int64    `json:"upload_max_bytes,omitempty"`
-	SkipStartupInit   bool     `json:"skip_startup_init,omitempty"`
+	AppEnv             string   `json:"app_env,omitempty"`
+	AppDebug           bool     `json:"app_debug,omitempty"`
+	AppURL             string   `json:"app_url,omitempty"`
+	AppBasePath        string   `json:"app_base_path,omitempty"`
+	AppKey             string   `json:"app_key,omitempty"`
+	SessionSecret      string   `json:"session_secret,omitempty"`
+	DBDriver           string   `json:"db_driver,omitempty"`
+	DBSQLitePath       string   `json:"db_sqlite_path,omitempty"`
+	DBHost             string   `json:"db_host,omitempty"`
+	DBPort             int      `json:"db_port,omitempty"`
+	DBDatabase         string   `json:"db_database,omitempty"`
+	DBUsername         string   `json:"db_username,omitempty"`
+	DBPassword         string   `json:"db_password,omitempty"`
+	DBURL              string   `json:"db_url,omitempty"`
+	DBAuthToken        string   `json:"db_auth_token,omitempty"`
+	DBSocket           string   `json:"db_socket,omitempty"`
+	DBTLS              string   `json:"db_tls,omitempty"`
+	DBMaxOpenConns     int      `json:"db_max_open_conns,omitempty"`
+	DBMaxIdleConns     int      `json:"db_max_idle_conns,omitempty"`
+	Stateless          bool     `json:"stateless,omitempty"`
+	MediaURI           string   `json:"media_uri,omitempty"`
+	MediaBaseURL       string   `json:"media_base_url,omitempty"`
+	S3Auth             string   `json:"s3_auth,omitempty"`
+	S3Endpoint         string   `json:"s3_endpoint,omitempty"`
+	S3Region           string   `json:"s3_region,omitempty"`
+	S3AccessKey        string   `json:"s3_access_key,omitempty"`
+	S3SecretKey        string   `json:"s3_secret_key,omitempty"`
+	S3PathStyle        bool     `json:"s3_path_style,omitempty"`
+	WorkDir            string   `json:"work_dir,omitempty"`
+	UpdateManifestURL  string   `json:"update_manifest_url,omitempty"`
+	UpdatePublicKey    string   `json:"update_public_key,omitempty"`
+	UpdatePublicKeys   []string `json:"update_public_keys,omitempty"`
+	RegistryURL        string   `json:"registry_url,omitempty"`
+	RegistryPublicKeys []string `json:"registry_public_keys,omitempty"`
+	TrustedProxies     []string `json:"trusted_proxies,omitempty"`
+	RootDir            string   `json:"-"`
+	DataDir            string   `json:"data_dir,omitempty"`
+	PublicDir          string   `json:"public_dir,omitempty"`
+	ThemesDir          string   `json:"themes_dir,omitempty"`
+	PluginsDir         string   `json:"plugins_dir,omitempty"`
+	EmbedsDir          string   `json:"embeds_dir,omitempty"`
+	UploadMaxBytes     int64    `json:"upload_max_bytes,omitempty"`
+	SkipStartupInit    bool     `json:"skip_startup_init,omitempty"`
 }
 
 // pointerConfig is written to <RootDir>/config.json when secrets & full config live
@@ -286,6 +288,12 @@ func LoadConfig(rootDir, dataDirOverride string) (*Config, error) {
 	}
 	if v := strings.TrimSpace(os.Getenv("UPDATE_PUBLIC_KEYS")); v != "" {
 		cfg.UpdatePublicKeys = splitCSVOrLines(v)
+	}
+	if v := strings.TrimSpace(os.Getenv("TYPEDOCK_REGISTRY_URL")); v != "" {
+		cfg.RegistryURL = strings.TrimRight(v, "/")
+	}
+	if v := strings.TrimSpace(os.Getenv("TYPEDOCK_REGISTRY_PUBLIC_KEYS")); v != "" {
+		cfg.RegistryPublicKeys = splitCSVOrLines(v)
 	}
 	if v := strings.TrimSpace(os.Getenv("TRUSTED_PROXIES")); v != "" {
 		cfg.TrustedProxies = splitCSVOrLines(v)

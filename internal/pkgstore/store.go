@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/typedock/typedock/internal/core"
 	"github.com/typedock/typedock/internal/db"
@@ -115,6 +116,151 @@ func (s *Store) Storage() media.KeyedStorageDriver {
 	return s.storage
 }
 
+// ErrActiveReleaseExists is returned by PublishNew when an active release already exists for (kind, slug).
+var ErrActiveReleaseExists = errors.New("active package release already exists")
+
+func (s *Store) acquireSlugLock(ctx context.Context, kind, slug string) (func(), error) {
+	lockKey := fmt.Sprintf("pkgstore.lock.%s.%s", kind, slug)
+	return s.db.AcquireOptionLock(ctx, lockKey, 10*time.Second, 2*time.Minute)
+}
+
+// PublishNew publishes a package release only if no active release currently exists for (kind, slug).
+// It serializes concurrent callers across instances via a DB-backed lease lock on (kind, slug) so it
+// works safely on SQLite, MySQL 8.4 (avoiding ERROR 1093 self-referencing UPDATE), PostgreSQL, and libSQL.
+func (s *Store) PublishNew(ctx context.Context, in PublishInput) (*Release, error) {
+	if s == nil || s.db == nil || s.storage == nil {
+		return nil, errors.New("stateless package store is not configured")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ValidateSlug(in.Slug); err != nil {
+		return nil, err
+	}
+
+	// Fast pre-check before uploading artifacts to object storage.
+	if existing, err := s.queryActiveMeta(ctx, in.Kind, in.Slug); err != nil {
+		return nil, fmt.Errorf("check active release: %w", err)
+	} else if existing != nil {
+		return nil, fmt.Errorf("%w: %s/%s (%s)", ErrActiveReleaseExists, in.Kind, in.Slug, existing.Version)
+	}
+
+	rtFiles, pubAssets, previewAsset := ClassifyPackageFiles(in.Kind, in.Files)
+	rtZip, manifest, contentHash, err := BuildRuntimeZip(in.Kind, in.Slug, in.Version, in.SourceZip, rtFiles, pubAssets, previewAsset)
+	if err != nil {
+		return nil, err
+	}
+
+	sourceRelKey := fmt.Sprintf("packages/%s/%s/%s/source.zip", PluralKind(in.Kind), in.Slug, contentHash)
+	sourceKey, err := s.storage.PutObject(ctx, sourceRelKey, "application/zip", in.SourceZip)
+	if err != nil {
+		return nil, fmt.Errorf("upload source.zip: %w", err)
+	}
+	if _, err := s.storage.HeadObject(ctx, sourceKey); err != nil {
+		return nil, fmt.Errorf("verify uploaded source.zip: %w", err)
+	}
+
+	assetsRelPrefix := PublicAssetRelPrefix(in.Kind, in.Slug, contentHash)
+	assetsPrefix, err := s.uploadAssetsParallel(ctx, assetsRelPrefix, pubAssets, in.UploadLimit)
+	if err != nil {
+		return nil, fmt.Errorf("upload public assets: %w", err)
+	}
+	if assetsPrefix == "" {
+		assetsPrefix = assetsRelPrefix
+		if s3k, ok := s.storage.(*media.S3KeyedStorage); ok && s3k != nil && s3k.Prefix != "" {
+			assetsPrefix = s3client.JoinKey(s3k.Prefix, assetsRelPrefix)
+		}
+	}
+
+	if _, err := ExtractRuntimeZipToDir(rtZip, s.runtimeDir(in.Kind, in.Slug, contentHash)); err != nil {
+		return nil, fmt.Errorf("verify runtime.zip extraction: %w", err)
+	}
+
+	manifestJSON, err := json.Marshal(manifest)
+	if err != nil {
+		return nil, fmt.Errorf("encode runtime manifest: %w", err)
+	}
+	now := core.NowUTC()
+	var userArg any
+	if strings.TrimSpace(in.CreatedBy) != "" {
+		userArg = strings.TrimSpace(in.CreatedBy)
+	}
+
+	// Serialize DB activation across all processes/instances for this (kind, slug).
+	unlockDB, err := s.acquireSlugLock(ctx, in.Kind, in.Slug)
+	if err != nil {
+		return nil, err
+	}
+	defer unlockDB()
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if existing, err := s.queryActiveMeta(ctx, in.Kind, in.Slug); err != nil {
+		return nil, fmt.Errorf("re-check active release: %w", err)
+	} else if existing != nil {
+		return nil, fmt.Errorf("%w: %s/%s (%s)", ErrActiveReleaseExists, in.Kind, in.Slug, existing.Version)
+	}
+
+	stagedID := core.NewID()
+	if _, err := s.db.ExecContext(ctx, `
+		INSERT INTO package_releases (
+			id, kind, slug, version, content_hash, source_sha256,
+			runtime_format_version, runtime_manifest_json, runtime_zip,
+			source_key, assets_prefix, status, created_by, created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(kind, slug, content_hash) DO NOTHING
+	`, stagedID, in.Kind, in.Slug, manifest.Version, contentHash, manifest.SourceSHA256,
+		manifest.FormatVersion, string(manifestJSON), rtZip,
+		sourceKey, assetsPrefix, StatusInactive, userArg, now, now); err != nil {
+		return nil, fmt.Errorf("stage package release: %w", err)
+	}
+
+	target, err := s.FindByHash(ctx, in.Kind, in.Slug, contentHash)
+	if err != nil {
+		return nil, fmt.Errorf("locate staged release: %w", err)
+	}
+	if target == nil {
+		return nil, errors.New("staged package release missing after insert")
+	}
+	if target.Status == StatusActive {
+		return nil, fmt.Errorf("%w: %s/%s (%s)", ErrActiveReleaseExists, in.Kind, in.Slug, target.Version)
+	}
+	if target.ID != stagedID {
+		if _, err := s.db.ExecContext(ctx, `
+			UPDATE package_releases
+			SET version = ?, runtime_format_version = ?, runtime_manifest_json = ?, runtime_zip = ?,
+			    source_key = ?, assets_prefix = ?, updated_at = ?
+			WHERE id = ?
+		`, manifest.Version, manifest.FormatVersion, string(manifestJSON), rtZip, sourceKey, assetsPrefix, now, target.ID); err != nil {
+			return nil, fmt.Errorf("refresh staged release: %w", err)
+		}
+	}
+
+	// Safe portable UPDATE (no self-referencing subquery; serialized by acquireSlugLock).
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE package_releases
+		SET status = ?, updated_at = ?
+		WHERE id = ? AND status != ?
+	`, StatusActive, now, target.ID, StatusActive)
+	if err != nil {
+		return nil, fmt.Errorf("activate new package release: %w", err)
+	}
+	if affected, raErr := res.RowsAffected(); raErr == nil && affected == 0 {
+		return nil, fmt.Errorf("%w: %s/%s activated concurrently", ErrActiveReleaseExists, in.Kind, in.Slug)
+	}
+
+	s.InvalidateMetaCache()
+	target.Version = manifest.Version
+	target.RuntimeFormatVersion = manifest.FormatVersion
+	target.Manifest = manifest
+	target.SourceKey = sourceKey
+	target.AssetsPrefix = assetsPrefix
+	target.Status = StatusActive
+	target.UpdatedAt = now
+	return target, nil
+}
+
 // Publish builds runtime.zip, uploads source.zip and public assets to object storage,
 // stages the release as inactive first, and then performs a single atomic SQL UPDATE
 // to switch generations (preserving the existing active release if staging fails, and
@@ -174,6 +320,12 @@ func (s *Store) Publish(ctx context.Context, in PublishInput) (*Release, error) 
 	if strings.TrimSpace(in.CreatedBy) != "" {
 		userArg = strings.TrimSpace(in.CreatedBy)
 	}
+
+	unlockDB, err := s.acquireSlugLock(ctx, in.Kind, in.Slug)
+	if err != nil {
+		return nil, err
+	}
+	defer unlockDB()
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -548,6 +700,36 @@ func (s *Store) RestoreBundled(ctx context.Context, kind, slug string) error {
 		WHERE kind = ? AND slug = ? AND status IN (?, ?)
 	`, StatusActive, StatusPrevious, StatusPrevious, StatusInactive, now, kind, slug, StatusActive, StatusPrevious); err != nil {
 		return err
+	}
+	s.InvalidateMetaCache()
+	return nil
+}
+
+// DeactivateAll marks all active and previous releases for (kind, slug) as inactive so the
+// package immediately disappears from discovery and cold restarts without physically deleting
+// shared content-addressed objects (avoiding races with concurrent reinstalls of the same archive).
+func (s *Store) DeactivateAll(ctx context.Context, kind, slug string) error {
+	if s == nil || s.db == nil {
+		return errors.New("stateless package store is not configured")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	unlockDB, err := s.acquireSlugLock(ctx, kind, slug)
+	if err != nil {
+		return err
+	}
+	defer unlockDB()
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := core.NowUTC()
+	if _, err := s.db.ExecContext(ctx, `
+		UPDATE package_releases
+		SET status = ?, updated_at = ?
+		WHERE kind = ? AND slug = ? AND status IN (?, ?)
+	`, StatusInactive, now, kind, slug, StatusActive, StatusPrevious); err != nil {
+		return fmt.Errorf("deactivate releases for %s/%s: %w", kind, slug, err)
 	}
 	s.InvalidateMetaCache()
 	return nil

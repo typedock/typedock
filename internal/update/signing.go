@@ -29,6 +29,10 @@ const (
 	// (passed natively as the FIPS 204 ML-DSA context and bound inside the canonical transcript).
 	ReleaseSignatureContext = "typedock-release-v1"
 
+	// RegistryCatalogSignatureContext provides domain separation for signed plugin registry
+	// catalog v2 signatures so release signatures and registry signatures are never interchangeable.
+	RegistryCatalogSignatureContext = "typedock-registry-catalog-v2"
+
 	// PublicKeyPrefix identifies a compact TypeDock v1 hybrid public key string:
 	//   tdpk1:<16-hex-key-id>:<base64(ed25519Pub || mldsa65Pub)>
 	PublicKeyPrefix = "tdpk1"
@@ -310,8 +314,18 @@ func ParseHybridPublicKey(text string) (*HybridPublicKey, error) {
 // Ed25519 and ML-DSA-65 (FIPS 204) under ReleaseSignatureContext and returns a formatted
 // JSON HybridSignature envelope.
 func SignHybrid(priv *HybridPrivateKey, data []byte, releaseVersion, comment string) (string, error) {
+	return SignHybridWithContext(priv, ReleaseSignatureContext, data, releaseVersion, comment)
+}
+
+// SignHybridWithContext signs data using both Ed25519 and ML-DSA-65 (FIPS 204) under an explicit
+// domain separation context (e.g. ReleaseSignatureContext or RegistryCatalogSignatureContext).
+func SignHybridWithContext(priv *HybridPrivateKey, sigContext string, data []byte, releaseVersion, comment string) (string, error) {
 	if priv == nil || len(priv.Ed25519) != ed25519.PrivateKeySize || priv.MLDSA65 == nil {
 		return "", errors.New("invalid hybrid private key")
+	}
+	sigContext = strings.TrimSpace(sigContext)
+	if sigContext == "" {
+		return "", errors.New("signature context is required")
 	}
 	releaseVersion = strings.TrimSpace(releaseVersion)
 	if releaseVersion == "" {
@@ -320,7 +334,7 @@ func SignHybrid(priv *HybridPrivateKey, data []byte, releaseVersion, comment str
 	env := HybridSignature{
 		Version:        1,
 		Algorithm:      HybridAlgorithm,
-		Context:        ReleaseSignatureContext,
+		Context:        sigContext,
 		KeyID:          priv.KeyID,
 		ReleaseVersion: releaseVersion,
 		SignedAt:       time.Now().UTC().Format(time.RFC3339),
@@ -329,7 +343,7 @@ func SignHybrid(priv *HybridPrivateKey, data []byte, releaseVersion, comment str
 	transcript := hybridSigningPayload(&env, data)
 	edSig := ed25519.Sign(priv.Ed25519, transcript)
 	mlSig, err := priv.MLDSA65.Sign(rand.Reader, transcript, &mldsa.Options{
-		Context: ReleaseSignatureContext,
+		Context: sigContext,
 	})
 	if err != nil {
 		return "", fmt.Errorf("sign with mldsa65: %w", err)
@@ -343,10 +357,14 @@ func SignHybrid(priv *HybridPrivateKey, data []byte, releaseVersion, comment str
 	return string(b) + "\n", nil
 }
 
-func parseHybridSignatureEnvelope(sigText string) (*HybridSignature, []byte, []byte, error) {
+func parseHybridSignatureEnvelope(sigText, expectedContext string) (*HybridSignature, []byte, []byte, error) {
 	sigText = strings.TrimSpace(sigText)
 	if sigText == "" {
 		return nil, nil, nil, errors.New("empty signature")
+	}
+	expectedContext = strings.TrimSpace(expectedContext)
+	if expectedContext == "" {
+		return nil, nil, nil, errors.New("expected signature context is required")
 	}
 	var env HybridSignature
 	if err := json.Unmarshal([]byte(sigText), &env); err != nil {
@@ -358,8 +376,8 @@ func parseHybridSignatureEnvelope(sigText string) (*HybridSignature, []byte, []b
 	if env.Algorithm != HybridAlgorithm {
 		return nil, nil, nil, fmt.Errorf("unsupported signature algorithm %q (expected %q)", env.Algorithm, HybridAlgorithm)
 	}
-	if env.Context != ReleaseSignatureContext {
-		return nil, nil, nil, fmt.Errorf("invalid signature context %q (expected %q)", env.Context, ReleaseSignatureContext)
+	if env.Context != expectedContext {
+		return nil, nil, nil, fmt.Errorf("invalid signature context %q (expected %q)", env.Context, expectedContext)
 	}
 	env.KeyID = strings.ToLower(strings.TrimSpace(env.KeyID))
 	if env.KeyID == "" {
@@ -385,7 +403,7 @@ func parseHybridSignatureEnvelope(sigText string) (*HybridSignature, []byte, []b
 	return &env, edSig, mlSig, nil
 }
 
-func verifyHybridParsed(pk *HybridPublicKey, env *HybridSignature, edSig, mlSig, data []byte) error {
+func verifyHybridParsed(pk *HybridPublicKey, env *HybridSignature, expectedContext string, edSig, mlSig, data []byte) error {
 	if pk == nil || pk.MLDSA65 == nil || len(pk.Ed25519) != ed25519.PublicKeySize {
 		return errors.New("invalid hybrid public key")
 	}
@@ -397,37 +415,49 @@ func verifyHybridParsed(pk *HybridPublicKey, env *HybridSignature, edSig, mlSig,
 		return errors.New("ed25519 signature verification failed")
 	}
 	if err := mldsa.Verify(pk.MLDSA65, transcript, mlSig, &mldsa.Options{
-		Context: ReleaseSignatureContext,
+		Context: expectedContext,
 	}); err != nil {
 		return fmt.Errorf("mldsa65 signature verification failed: %w", err)
 	}
 	return nil
 }
 
-// VerifyHybrid verifies a detached HybridSignature envelope against a single `tdpk1:...` public key.
-// Both Ed25519 and ML-DSA-65 signatures MUST pass over the authenticated metadata + payload transcript.
+// VerifyHybrid verifies a detached HybridSignature envelope against a single `tdpk1:...` public key
+// under ReleaseSignatureContext.
 func VerifyHybrid(pubKeyText, sigText string, data []byte) (*HybridSignature, error) {
+	return VerifyHybridWithContext(pubKeyText, ReleaseSignatureContext, sigText, data)
+}
+
+// VerifyHybridWithContext verifies a detached HybridSignature envelope against a single `tdpk1:...`
+// public key under an explicit domain separation context.
+func VerifyHybridWithContext(pubKeyText, expectedContext, sigText string, data []byte) (*HybridSignature, error) {
 	pk, err := ParseHybridPublicKey(pubKeyText)
 	if err != nil {
 		return nil, err
 	}
-	env, edSig, mlSig, err := parseHybridSignatureEnvelope(sigText)
+	env, edSig, mlSig, err := parseHybridSignatureEnvelope(sigText, expectedContext)
 	if err != nil {
 		return nil, err
 	}
-	if err := verifyHybridParsed(pk, env, edSig, mlSig, data); err != nil {
+	if err := verifyHybridParsed(pk, env, expectedContext, edSig, mlSig, data); err != nil {
 		return nil, err
 	}
 	return env, nil
 }
 
-// VerifyHybridAny verifies sigText over data against any matching key in pubKeys (keyring).
-// Enables zero-downtime key rotation by matching key_id across all trusted keys.
+// VerifyHybridAny verifies sigText over data against any matching key in pubKeys (keyring)
+// under ReleaseSignatureContext.
 func VerifyHybridAny(pubKeys []string, sigText string, data []byte) (matchedKeyID string, sig *HybridSignature, err error) {
+	return VerifyHybridAnyWithContext(pubKeys, ReleaseSignatureContext, sigText, data)
+}
+
+// VerifyHybridAnyWithContext verifies sigText over data against any matching key in pubKeys (keyring)
+// under an explicit domain separation context.
+func VerifyHybridAnyWithContext(pubKeys []string, expectedContext, sigText string, data []byte) (matchedKeyID string, sig *HybridSignature, err error) {
 	if len(pubKeys) == 0 {
 		return "", nil, errors.New("no trusted public keys configured")
 	}
-	env, edSig, mlSig, err := parseHybridSignatureEnvelope(sigText)
+	env, edSig, mlSig, err := parseHybridSignatureEnvelope(sigText, expectedContext)
 	if err != nil {
 		return "", nil, err
 	}
@@ -446,7 +476,7 @@ func VerifyHybridAny(pubKeys []string, sigText string, data []byte) (matchedKeyI
 	}
 	var lastErr error
 	for _, pk := range matched {
-		if vErr := verifyHybridParsed(pk, env, edSig, mlSig, data); vErr == nil {
+		if vErr := verifyHybridParsed(pk, env, expectedContext, edSig, mlSig, data); vErr == nil {
 			return pk.KeyID, env, nil
 		} else {
 			lastErr = vErr

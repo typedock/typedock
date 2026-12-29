@@ -1,7 +1,6 @@
 package plugin
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -129,6 +128,8 @@ type Manager struct {
 
 	mu                    sync.RWMutex
 	syncMu                sync.Mutex
+	slugLocksMu           sync.Mutex
+	slugLocks             map[string]*sync.Mutex
 	lastPackagesGen       string
 	lastSyncCheck         time.Time
 	natives               map[string]NativePlugin
@@ -146,9 +147,12 @@ type Manager struct {
 	searchSyncMu          sync.Mutex
 	searchSyncState       map[string]searchSyncEntry
 
-	// Optional test hooks for deterministic sandbox HTTP/SSRF testing.
-	httpClientFactory func(timeout time.Duration) *http.Client
-	urlValidator      func(ctx context.Context, rawURL string) error
+	// Optional test hooks for deterministic sandbox HTTP/SSRF and post-publish testing.
+	httpClientFactory        func(timeout time.Duration) *http.Client
+	urlValidator             func(ctx context.Context, rawURL string) error
+	afterPublishHook         func(slug string)
+	beforeSaveProvenanceHook func(slug string) error
+	beforeRemoveDeleteHook   func(slug string)
 }
 
 func NewManager(cfg *core.Config, database *db.DB, site *content.SiteService, posts *content.PostService, cats *content.CategoryService, tags *content.TagService, med *media.Service, comps *component.Registry, logger *slog.Logger) *Manager {
@@ -288,11 +292,52 @@ func (m *Manager) EnabledSlugs() []string {
 	return out
 }
 
-func (m *Manager) saveEnabledSlugs(slugs []string) error {
+func (m *Manager) mutateEnabledSlugsCAS(ctx context.Context, mutate func(current []string) ([]string, bool, error)) error {
 	if m.Site == nil {
 		return nil
 	}
-	return m.Site.Set(enabledPluginsOptionKey, slugs, "plugins")
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	const maxAttempts = 12
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		m.Site.InvalidateCache()
+		raw, existed, err := m.Site.GetRawContext(ctx, enabledPluginsOptionKey)
+		if err != nil {
+			return fmt.Errorf("read %s: %w", enabledPluginsOptionKey, err)
+		}
+		var current []string
+		if existed && strings.TrimSpace(raw) != "" {
+			var decoded any
+			if uErr := json.Unmarshal([]byte(raw), &decoded); uErr == nil {
+				if arr, ok := decoded.([]any); ok {
+					for _, item := range arr {
+						if s, ok := item.(string); ok && s != "" {
+							current = append(current, s)
+						}
+					}
+				}
+			}
+		}
+		next, changed, err := mutate(current)
+		if err != nil {
+			return err
+		}
+		if !changed {
+			return nil
+		}
+		if next == nil {
+			next = []string{}
+		}
+		swapped, err := m.Site.CompareAndSwapOption(ctx, enabledPluginsOptionKey, "plugins", raw, existed, next)
+		if err != nil {
+			return err
+		}
+		if swapped {
+			return nil
+		}
+	}
+	return fmt.Errorf("concurrent updates to %s exceeded retry limit", enabledPluginsOptionKey)
 }
 
 // List returns PluginInfo for every discovered plugin with live enabled/error status.
@@ -542,6 +587,13 @@ func (m *Manager) Enable(slug string) error {
 	if m.IsStateless() && slug == "backup" {
 		return fmt.Errorf("backup plugin is disabled in stateless mode; use managed database backups and object storage protection")
 	}
+	ctx := context.Background()
+	unlock, err := m.acquirePluginSlugLock(ctx, slug)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
 	manifests := map[string]*Manifest{}
 	for _, man := range m.Discover() {
 		manifests[man.Slug] = man
@@ -551,24 +603,22 @@ func (m *Manager) Enable(slug string) error {
 		return fmt.Errorf("plugin %q not found", slug)
 	}
 
-	enabled := m.EnabledSlugs()
-	if slices.Contains(enabled, slug) {
-		return nil
-	}
-
-	// Check `provides` collisions against currently enabled plugins
-	for _, activeSlug := range enabled {
-		if activeMan, exists := manifests[activeSlug]; exists {
-			for _, cap := range target.Provides {
-				if slices.Contains(activeMan.Provides, cap) {
-					return fmt.Errorf("%w: %q is already provided by %q", ErrProvidesConflict, cap, activeSlug)
+	if err := m.mutateEnabledSlugsCAS(ctx, func(enabled []string) ([]string, bool, error) {
+		if slices.Contains(enabled, slug) {
+			return enabled, false, nil
+		}
+		// Check `provides` collisions against currently enabled plugins.
+		for _, activeSlug := range enabled {
+			if activeMan, exists := manifests[activeSlug]; exists {
+				for _, cap := range target.Provides {
+					if slices.Contains(activeMan.Provides, cap) {
+						return nil, false, fmt.Errorf("%w: %q is already provided by %q", ErrProvidesConflict, cap, activeSlug)
+					}
 				}
 			}
 		}
-	}
-
-	enabled = append(enabled, slug)
-	if err := m.saveEnabledSlugs(enabled); err != nil {
+		return append(enabled, slug), true, nil
+	}); err != nil {
 		return err
 	}
 	if m.Site != nil && m.IsStateless() {
@@ -587,14 +637,25 @@ func (m *Manager) Enable(slug string) error {
 
 // Disable disables a plugin and reloads active plugins.
 func (m *Manager) Disable(slug string) error {
-	enabled := m.EnabledSlugs()
-	next := make([]string, 0, len(enabled))
-	for _, s := range enabled {
-		if s != slug {
+	ctx := context.Background()
+	unlock, err := m.acquirePluginSlugLock(ctx, slug)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
+	if err := m.mutateEnabledSlugsCAS(ctx, func(enabled []string) ([]string, bool, error) {
+		next := make([]string, 0, len(enabled))
+		removed := false
+		for _, s := range enabled {
+			if s == slug {
+				removed = true
+				continue
+			}
 			next = append(next, s)
 		}
-	}
-	if err := m.saveEnabledSlugs(next); err != nil {
+		return next, removed, nil
+	}); err != nil {
 		return err
 	}
 	if m.Site != nil && m.IsStateless() {
@@ -1013,6 +1074,41 @@ func (m *Manager) matchRoute(isAdmin bool, slug, method, sub string) RouteHandle
 
 // --- ZIP Plugin Installer ---
 
+// ErrPluginConflict is returned when a new-only plugin install encounters an existing slug,
+// directory/symlink entry, active pkgstore release, reserved native module, or enabled setting.
+var ErrPluginConflict = errors.New("plugin already exists")
+
+// PostPublishError reports a failure after a stateless plugin release was already published to
+// pkgstore (object storage + active DB release). Callers must not delete the active release or
+// fall back to local disk.
+type PostPublishError struct {
+	Slug    string
+	Version string
+	Stage   string
+	Err     error
+}
+
+func (e *PostPublishError) Error() string {
+	if e == nil {
+		return ""
+	}
+	ver := strings.TrimSpace(e.Version)
+	if ver == "" {
+		ver = "unknown"
+	}
+	return fmt.Sprintf(
+		"plugin %q (%s) was published to pkgstore as active, but %s failed (%v); verify work directory permissions, DB, and object storage, or run `-cli packages rebuild -kind plugin -slug %s`",
+		e.Slug, ver, e.Stage, e.Err, e.Slug,
+	)
+}
+
+func (e *PostPublishError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Err
+}
+
 // InstallZip validates and installs a plugin ZIP archive using the shared safe ZIP validator.
 // In stateless mode, publishes 3-tier artifacts (source.zip + assets in object storage, runtime.zip in DB).
 // In traditional mode, installs atomically into PluginsDir.
@@ -1031,40 +1127,22 @@ func (m *Manager) InstallZip(r io.ReaderAt, size int64) (*Manifest, error) {
 }
 
 // InstallZipBytes validates and installs a plugin ZIP archive from raw bytes.
+// Existing installations with the same slug are replaced (used by admin uploads).
 func (m *Manager) InstallZipBytes(rawZip []byte, createdBy string) (*Manifest, error) {
-	files, _, err := pkgstore.ExtractSafeZip(bytes.NewReader(rawZip), int64(len(rawZip)), "plugin.json")
+	files, man, err := validatePluginZipArchive(rawZip)
 	if err != nil {
 		return nil, err
 	}
 
-	var man Manifest
-	if err := json.Unmarshal(files["plugin.json"], &man); err != nil {
-		return nil, fmt.Errorf("invalid plugin.json: %w", err)
-	}
-	if !validSlugRe.MatchString(man.Slug) {
-		return nil, fmt.Errorf("invalid plugin slug %q", man.Slug)
-	}
-	entry := strings.TrimSpace(man.Entry)
-	if entry == "" {
-		entry = "plugin.js"
-	}
-	if err := validatePluginRelativePath(entry); err != nil {
-		return nil, fmt.Errorf("invalid plugin entry: %w", err)
-	}
-	if _, ok := files[entry]; !ok {
-		return nil, fmt.Errorf("plugin entry file %q not found in zip archive", entry)
-	}
-	if len(man.ReaderScopes) > 0 {
-		if err := reader.ValidateManifestReaderScopes(man.ReaderScopes); err != nil {
-			return nil, fmt.Errorf("invalid plugin reader_scopes: %w", err)
-		}
-	}
-	if err := man.ValidateCompatibility(); err != nil {
+	ctx := context.Background()
+	unlock, err := m.acquirePluginSlugLock(ctx, man.Slug)
+	if err != nil {
 		return nil, err
 	}
+	defer unlock()
 
 	if m.PkgStore != nil {
-		rel, err := m.PkgStore.Publish(context.Background(), pkgstore.PublishInput{
+		rel, err := m.PkgStore.Publish(ctx, pkgstore.PublishInput{
 			Kind:      pkgstore.KindPlugin,
 			Slug:      man.Slug,
 			Version:   man.Version,
@@ -1075,18 +1153,32 @@ func (m *Manager) InstallZipBytes(rawZip []byte, createdBy string) (*Manifest, e
 		if err != nil {
 			return nil, err
 		}
-		extractedDir, _, err := m.PkgStore.EnsureExtracted(context.Background(), pkgstore.KindPlugin, man.Slug)
+		if m.afterPublishHook != nil {
+			m.afterPublishHook(man.Slug)
+		}
+		extractedDir, _, err := m.PkgStore.EnsureExtracted(ctx, pkgstore.KindPlugin, man.Slug)
 		if err != nil {
-			return nil, err
+			return nil, &PostPublishError{
+				Slug:    man.Slug,
+				Version: rel.Version,
+				Stage:   "extracting runtime bundle",
+				Err:     err,
+			}
 		}
 		loaded, err := LoadManifest(extractedDir)
 		if err != nil {
-			return nil, err
+			return nil, &PostPublishError{
+				Slug:    man.Slug,
+				Version: rel.Version,
+				Stage:   "loading extracted manifest",
+				Err:     err,
+			}
 		}
 		loaded.ContentHash = rel.ContentHash
 		loaded.IsOverride = true
 		loaded.HasBundled = m.hasBundledPlugin(man.Slug)
-		loaded.HasPrevious = m.PkgStore.HasPrevious(context.Background(), pkgstore.KindPlugin, man.Slug)
+		loaded.HasPrevious = m.PkgStore.HasPrevious(ctx, pkgstore.KindPlugin, man.Slug)
+		m.recordManualOriginBestEffort(loaded.Slug, loaded.Version, createdBy)
 		if m.Site != nil {
 			m.Site.BumpSyncGen("packages")
 		}
@@ -1096,14 +1188,113 @@ func (m *Manager) InstallZipBytes(rawZip []byte, createdBy string) (*Manifest, e
 		return loaded, nil
 	}
 
+	if m.Config == nil || strings.TrimSpace(m.Config.PluginsDir) == "" {
+		return nil, errors.New("plugins directory is not configured")
+	}
 	if err := pkgstore.InstallToFilesystemAtomic(files, m.Config.PluginsDir, man.Slug); err != nil {
 		return nil, err
 	}
 	targetDir := filepath.Join(m.Config.PluginsDir, man.Slug)
+	loaded, err := LoadManifest(targetDir)
+	if err != nil {
+		return nil, err
+	}
+	m.recordManualOriginBestEffort(loaded.Slug, loaded.Version, createdBy)
 	if m.IsEnabled(man.Slug) {
 		m.BootAll()
 	}
-	return LoadManifest(targetDir)
+	return loaded, nil
+}
+
+// InstallNewZipBytes validates and installs a plugin ZIP archive only if the plugin slug does not
+// already exist (bundled/local filesystem, active pkgstore release, reserved native module, or
+// plugins.enabled option). It never enables or boots the plugin, and records local CLI provenance.
+func (m *Manager) InstallNewZipBytes(rawZip []byte, createdBy string) (*Manifest, error) {
+	res, err := m.InstallVerifiedPlugin(context.Background(), InstallRequest{
+		RawZip:    rawZip,
+		Mode:      InstallModeNew,
+		Origin:    OriginLocalCLI,
+		CreatedBy: createdBy,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return res.Manifest, nil
+}
+
+func (m *Manager) checkNewPluginInstallConflict(slug string) error {
+	m.mu.RLock()
+	_, isNative := m.natives[slug]
+	m.mu.RUnlock()
+	if isNative {
+		return fmt.Errorf("%w: slug %q is reserved by a built-in native module", ErrPluginConflict, slug)
+	}
+
+	if m.Config != nil && strings.TrimSpace(m.Config.PluginsDir) != "" {
+		targetPath := filepath.Join(m.Config.PluginsDir, slug)
+		if _, err := os.Lstat(targetPath); err == nil {
+			return fmt.Errorf("%w: plugin %q already exists in plugins directory", ErrPluginConflict, slug)
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("check existing plugin path for %q: %w", slug, err)
+		}
+	} else if m.PkgStore == nil {
+		return errors.New("plugins directory is not configured")
+	}
+
+	if m.PkgStore != nil {
+		activeRel, err := m.PkgStore.GetActive(context.Background(), pkgstore.KindPlugin, slug)
+		if err != nil {
+			return fmt.Errorf("check active package release for %q: %w", slug, err)
+		}
+		if activeRel != nil {
+			return fmt.Errorf("%w: plugin %q already has an active pkgstore release (version %s)", ErrPluginConflict, slug, activeRel.Version)
+		}
+	}
+
+	if m.Site == nil {
+		return errors.New("site service is not configured")
+	}
+	enabledSlugs, err := m.enabledSlugsStrict()
+	if err != nil {
+		return fmt.Errorf("read %s option: %w", enabledPluginsOptionKey, err)
+	}
+	if slices.Contains(enabledSlugs, slug) {
+		return fmt.Errorf("%w: plugin %q is still listed in %s", ErrPluginConflict, slug, enabledPluginsOptionKey)
+	}
+	return nil
+}
+
+func (m *Manager) enabledSlugsStrict() ([]string, error) {
+	m.Site.InvalidateCache()
+	raw, ok, err := m.Site.GetRawContext(context.Background(), enabledPluginsOptionKey)
+	if err != nil {
+		return nil, err
+	}
+	if !ok || strings.TrimSpace(raw) == "" {
+		return nil, nil
+	}
+	var decoded any
+	if err := json.Unmarshal([]byte(raw), &decoded); err != nil {
+		return nil, fmt.Errorf("parse %s: %w", enabledPluginsOptionKey, err)
+	}
+	if decoded == nil {
+		return nil, nil
+	}
+	items, ok := decoded.([]any)
+	if !ok {
+		return nil, fmt.Errorf("unexpected %s format", enabledPluginsOptionKey)
+	}
+	out := make([]string, 0, len(items))
+	for _, item := range items {
+		s, ok := item.(string)
+		if !ok {
+			return nil, fmt.Errorf("unexpected non-string entry in %s", enabledPluginsOptionKey)
+		}
+		if s != "" {
+			out = append(out, s)
+		}
+	}
+	return out, nil
 }
 
 // RollbackPlugin reverts a stateless plugin release to its previous version.
@@ -1111,7 +1302,14 @@ func (m *Manager) RollbackPlugin(slug string) (*Manifest, error) {
 	if m.PkgStore == nil {
 		return nil, fmt.Errorf("plugin release rollback is only available in stateless mode")
 	}
-	if _, err := m.PkgStore.RollbackToPrevious(context.Background(), pkgstore.KindPlugin, slug); err != nil {
+	ctx := context.Background()
+	unlock, err := m.acquirePluginSlugLock(ctx, slug)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+
+	if _, err := m.PkgStore.RollbackToPrevious(ctx, pkgstore.KindPlugin, slug); err != nil {
 		return nil, err
 	}
 	if m.Site != nil {
@@ -1126,10 +1324,17 @@ func (m *Manager) RestoreBundledPlugin(slug string) (*Manifest, error) {
 	if m.PkgStore == nil {
 		return nil, fmt.Errorf("bundled plugin restore is only available in stateless mode")
 	}
+	ctx := context.Background()
+	unlock, err := m.acquirePluginSlugLock(ctx, slug)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+
 	if !m.hasBundledPlugin(slug) {
 		return nil, fmt.Errorf("plugin %q has no bundled image version to restore", slug)
 	}
-	if err := m.PkgStore.RestoreBundled(context.Background(), pkgstore.KindPlugin, slug); err != nil {
+	if err := m.PkgStore.RestoreBundled(ctx, pkgstore.KindPlugin, slug); err != nil {
 		return nil, err
 	}
 	if m.Site != nil {

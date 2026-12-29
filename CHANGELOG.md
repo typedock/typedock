@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+- **Official Plugin Catalog UI, Signed Registry v2 Client & Full Package Management CLI (Phase 2A–2D)** (`internal/registry/`, `internal/plugin/provenance.go`, `internal/plugin/lock.go`, `internal/plugin/manager.go`, `internal/plugin/sandbox.go`, `internal/pkgstore/store.go`, `internal/update/signing.go`, `cmd/tdsign/main.go`, `internal/admin/plugins.go`, `internal/admin/templates/plugins_index.html`, `internal/cli/packages.go`, `internal/cli/manifest_lock.go`, `main.go`, `docs/`):
+  - **Admin Official Plugins Tab**: Added Installed / Official Plugins tab switching under `/admin/plugins?view=official` with local client-private search, localized display (admin locale → default locale → fallback), upfront disclosures (external requests, personal data, required accounts/paid services), one-click install into disabled state via `POST /admin/plugins/registry/install` (PRG + flash, works with JS disabled), explicit confirmation updates via `POST /admin/plugins/registry/update`, revocation warnings without auto-deletion, and zero registry traffic on public routes or the Installed tab.
+  - **Context-Separated Hybrid Signing & Verified Registry v2 Client**: Added `SignHybridWithContext` / `VerifyHybridAnyWithContext` (`typedock-registry-catalog-v2` distinct from `typedock-release-v1`) and `-context` flag to `tdsign`; added `internal/registry` with independent fail-closed registry keyring (`TYPEDOCK_REGISTRY_PUBLIC_KEYS`), schema v2 validation, expiry checks, restart-persistent monotonic generation & content-hash rollback protection (`registry.verified_state`), 15-minute search cache with mandatory fresh verification on install/update, same-host download enforcement, and exact byte-length + SHA-256 verification.
+  - **Provenance Tracking, Locking & Package Lifecycle CLI**: Added site-scoped provenance (`plugins.provenance`) with filesystem file-hash tamper detection and stateless active-release verification, cross-process filesystem lock and conditional stateless `PublishNew`, two-step stateless removal (`DeactivateAll` + `PurgeInactiveReleases`), `renderCtx.post.updated_at` / `published_at` exposure for Goja components, and `-cli packages <list|install|enable|disable|update|remove|rebuild>` including offline `-file <path>`, online `plugin/<slug>[@<version>]`, and declarative `typedock.json` + atomic `typedock.lock` workflows.
+
 ## [0.8.1] - 2026-12-25
 
 ### Added

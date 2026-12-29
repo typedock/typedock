@@ -50,8 +50,8 @@ func printUsage(w io.Writer) {
 
 Usage:
   tdsign keygen [-label <label>]
-  tdsign sign -in <file> -out <file.sig> -version <tag> [-comment <text>] [-key-file <path>]
-  tdsign verify -in <file> -sig <file.sig> [-version <tag>] [-pub <tdpk1:...>] [-keyring <path>]
+  tdsign sign -in <file> -out <file.sig> -version <tag> [-context <ctx>] [-comment <text>] [-key-file <path>]
+  tdsign verify -in <file> -sig <file.sig> [-version <tag>] [-context <ctx>] [-pub <tdpk1:...>] [-keyring <path>]
   tdsign check-keyring [-keyring <path>] [-key-file <path>]`); err != nil {
 		return
 	}
@@ -116,6 +116,7 @@ func runSign(args []string, stdout io.Writer) error {
 	inPath := fs.String("in", "", "Input file to sign (e.g. checksums.txt)")
 	outPath := fs.String("out", "", "Output signature file (defaults to <in>.sig)")
 	releaseVersion := fs.String("version", "", "Release version tag bound into signature (e.g. v0.5.0)")
+	sigContext := fs.String("context", update.ReleaseSignatureContext, "Domain separation context (default: typedock-release-v1)")
 	comment := fs.String("comment", "", "Optional authenticated comment embedded in signature envelope")
 	keyFile := fs.String("key-file", "", "Optional path to file containing tdsk1:... secret key (defaults to TYPEDOCK_SIGNING_KEY env)")
 	if err := fs.Parse(args); err != nil {
@@ -139,15 +140,15 @@ func runSign(args []string, stdout io.Writer) error {
 	if err != nil {
 		return fmt.Errorf("read input file: %w", err)
 	}
-	sigText, err := update.SignHybrid(priv, data, *releaseVersion, *comment)
+	sigText, err := update.SignHybridWithContext(priv, *sigContext, data, *releaseVersion, *comment)
 	if err != nil {
 		return err
 	}
 	if err := os.WriteFile(targetOut, []byte(sigText), 0o644); err != nil {
 		return fmt.Errorf("write signature file: %w", err)
 	}
-	_, err = fmt.Fprintf(stdout, "Signed %s -> %s (algorithm=%s key_id=%s version=%s)\n",
-		*inPath, targetOut, update.HybridAlgorithm, priv.KeyID, strings.TrimSpace(*releaseVersion))
+	_, err = fmt.Fprintf(stdout, "Signed %s -> %s (algorithm=%s key_id=%s version=%s context=%s)\n",
+		*inPath, targetOut, update.HybridAlgorithm, priv.KeyID, strings.TrimSpace(*releaseVersion), strings.TrimSpace(*sigContext))
 	return err
 }
 
@@ -175,6 +176,7 @@ func runVerify(args []string, stdout io.Writer) error {
 	inPath := fs.String("in", "", "Signed file path (e.g. checksums.txt)")
 	sigPath := fs.String("sig", "", "Detached signature file path (defaults to <in>.sig)")
 	wantVersion := fs.String("version", "", "Expected release_version tag (e.g. v0.5.0)")
+	sigContext := fs.String("context", update.ReleaseSignatureContext, "Expected domain separation context (default: typedock-release-v1)")
 	pub := fs.String("pub", "", "Comma/newline-separated tdpk1:... public keys (defaults to keyring)")
 	keyringPath := fs.String("keyring", "", "Optional release_keyring.json path (defaults to embedded keyring)")
 	if err := fs.Parse(args); err != nil {
@@ -204,7 +206,7 @@ func runVerify(args []string, stdout io.Writer) error {
 			return err
 		}
 	}
-	keyID, env, err := update.VerifyHybridAny(pubKeys, string(sigBytes), data)
+	keyID, env, err := update.VerifyHybridAnyWithContext(pubKeys, *sigContext, string(sigBytes), data)
 	if err != nil {
 		return err
 	}

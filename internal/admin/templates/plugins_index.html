@@ -3,6 +3,202 @@
 {% block page_title %}{{ t('plugins.page_title') }}{% endblock %}
 
 {% block content %}
+<div class="flex items-center gap-2 mb-4" role="tablist" aria-label="{{ t('plugins.page_title') }}">
+    <a href="{{ url('/admin/plugins') }}" role="tab" aria-selected="{% if view != 'official' %}true{% else %}false{% endif %}" class="btn btn-sm {% if view != 'official' %}btn-primary{% else %}btn-ghost{% endif %}">
+        {{ t('plugins.tab.installed') }}
+    </a>
+    <a href="{{ url('/admin/plugins?view=official') }}" role="tab" aria-selected="{% if view == 'official' %}true{% else %}false{% endif %}" class="btn btn-sm {% if view == 'official' %}btn-primary{% else %}btn-ghost{% endif %}">
+        {{ t('plugins.tab.official') }}
+    </a>
+</div>
+
+{% if view == 'official' %}
+<div class="card mb-6">
+    <div class="card-header">
+        <div>
+            <h2 class="text-base font-semibold">{{ t('plugins.official.title') }}</h2>
+            <p class="text-xs text-slate-500 mt-1">{{ t('plugins.official.desc') }}</p>
+        </div>
+    </div>
+    <div class="card-body">
+        <form method="get" action="{{ url('/admin/plugins') }}" class="flex flex-wrap items-center gap-2 mb-4">
+            <input type="hidden" name="view" value="official">
+            <input type="search" name="q" value="{{ official_query }}" placeholder="{{ t('plugins.official.search_placeholder') }}" class="form-input" style="max-width:360px">
+            <button type="submit" class="btn btn-primary btn-sm">{{ t('plugins.official.search_btn') }}</button>
+            {% if official_query %}
+            <a href="{{ url('/admin/plugins?view=official') }}" class="btn btn-ghost btn-sm">{{ t('plugins.official.clear_btn') }}</a>
+            {% endif %}
+        </form>
+
+        {% if official_error %}
+        <div class="alert alert-error mb-4" role="alert">{{ official_error }}</div>
+        {% elif official_plugins %}
+        <div style="overflow-x:auto">
+        <table class="table">
+            <thead>
+                <tr>
+                    <th>{{ t('plugins.official.col.plugin') }}</th>
+                    <th>{{ t('plugins.official.col.disclosures') }}</th>
+                    <th>{{ t('plugins.official.col.version') }}</th>
+                    <th style="text-align:right">{{ t('plugins.official.col.action') }}</th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for item in official_plugins %}
+                <tr>
+                    <td>
+                        <div class="font-medium">{{ item.Name }}</div>
+                        <div class="text-xs text-slate-500 mt-1">{{ item.Summary }}</div>
+                        {% if item.Description %}
+                        <div class="text-xs text-slate-500 mt-1">{{ item.Description }}</div>
+                        {% endif %}
+                        <div class="text-xs text-slate-400 mt-1">
+                            <code>{{ item.Slug }}</code>
+                            {% if item.Author %} &middot; {{ item.Author }}{% endif %}
+                            {% for tag in item.Tags %}
+                            <span class="badge" style="margin-left:4px">{{ tag }}</span>
+                            {% endfor %}
+                        </div>
+                        {% if item.InstalledRevoked %}
+                        <div class="alert alert-error mt-2" role="alert" style="padding:6px 10px;font-size:12px">
+                            <strong>{{ t('plugins.official.badge.revoked') }}</strong> (v{{ item.InstalledVersion }}): {{ item.RevokedReason }}{% if item.RevokedAction %} &mdash; {{ item.RevokedAction }}{% endif %}
+                        </div>
+                        {% endif %}
+                        {% if item.State == 'unmanaged_conflict' %}
+                        <div class="text-xs text-slate-500 mt-1">{{ t('plugins.official.unmanaged_note') }}</div>
+                        {% endif %}
+                        {% if item.UnavailableReason %}
+                        <div class="text-xs text-red-700 mt-1">{{ item.UnavailableReason }}</div>
+                        {% endif %}
+                    </td>
+                    <td style="font-size:12px;min-width:220px">
+                        {% if item.State == 'update_available' and item.DisclosureChanged %}
+                        <div class="mb-2" style="padding:6px 8px;background:#f8fafc;border:1px solid #e2e8f0;border-radius:6px">
+                            <div class="font-medium text-slate-600 mb-1">{{ t('plugins.official.disclosure.before') }} (v{{ item.InstalledVersion }})</div>
+                            <div><strong>{{ t('plugins.official.disclosure.external') }}</strong> {% if item.InstalledExternalRequests %}{{ item.InstalledExternalRequests|join:", " }}{% else %}{{ t('plugins.official.disclosure.none') }}{% endif %}</div>
+                            <div><strong>{{ t('plugins.official.disclosure.personal_data') }}</strong> {% if item.InstalledPersonalData %}{{ item.InstalledPersonalData }}{% else %}{{ t('plugins.official.disclosure.none') }}{% endif %}</div>
+                            <div><strong>{{ t('plugins.official.disclosure.services') }}</strong> {% if item.InstalledRequiredServices %}{{ item.InstalledRequiredServices|join:", " }}{% else %}{{ t('plugins.official.disclosure.none') }}{% endif %}</div>
+                        </div>
+                        <div style="padding:6px 8px;background:#fffbeb;border:1px solid #fde68a;border-radius:6px">
+                            <div class="font-medium text-amber-800 mb-1">{{ t('plugins.official.disclosure.after') }} (v{{ item.LatestVersion }})</div>
+                            <div><strong>{{ t('plugins.official.disclosure.external') }}</strong> {% if item.ExternalRequests %}{{ item.ExternalRequests|join:", " }}{% else %}{{ t('plugins.official.disclosure.none') }}{% endif %}</div>
+                            <div><strong>{{ t('plugins.official.disclosure.personal_data') }}</strong> {% if item.PersonalData %}{{ item.PersonalData }}{% else %}{{ t('plugins.official.disclosure.none') }}{% endif %}</div>
+                            <div><strong>{{ t('plugins.official.disclosure.services') }}</strong> {% if item.RequiredServices %}{{ item.RequiredServices|join:", " }}{% else %}{{ t('plugins.official.disclosure.none') }}{% endif %}</div>
+                        </div>
+                        {% else %}
+                        <div>
+                            <strong>{{ t('plugins.official.disclosure.external') }}</strong>
+                            {% if item.ExternalRequests %}{{ item.ExternalRequests|join:", " }}{% else %}{{ t('plugins.official.disclosure.none') }}{% endif %}
+                        </div>
+                        <div class="mt-1">
+                            <strong>{{ t('plugins.official.disclosure.personal_data') }}</strong>
+                            {% if item.PersonalData %}{{ item.PersonalData }}{% else %}{{ t('plugins.official.disclosure.none') }}{% endif %}
+                        </div>
+                        <div class="mt-1">
+                            <strong>{{ t('plugins.official.disclosure.services') }}</strong>
+                            {% if item.RequiredServices %}{{ item.RequiredServices|join:", " }}{% else %}{{ t('plugins.official.disclosure.none') }}{% endif %}
+                        </div>
+                        {% endif %}
+                    </td>
+                    <td style="font-size:12px;white-space:nowrap">
+                        {% if item.LatestVersion %}
+                        <div>{{ t('plugins.official.latest_version') }} <strong>v{{ item.LatestVersion }}</strong></div>
+                        {% endif %}
+                        {% if item.Installed %}
+                        <div class="mt-1">{{ t('plugins.official.installed_version') }} <strong>v{{ item.InstalledVersion }}</strong></div>
+                        {% endif %}
+                        {% if item.TestedUpTo %}
+                        <div class="text-slate-400 mt-1">{{ t('plugins.official.tested_up_to') }} {{ item.TestedUpTo }}</div>
+                        {% endif %}
+                    </td>
+                    <td style="text-align:right;white-space:nowrap">
+                        {% if item.State == 'available' %}
+                        <form method="post" action="{{ url('/admin/plugins/registry/install') }}" data-submit-once="1" style="display:inline">
+                            <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
+                            <input type="hidden" name="slug" value="{{ item.Slug }}">
+                            <input type="hidden" name="version" value="{{ item.LatestVersion }}">
+                            <input type="hidden" name="sha256" value="{{ item.LatestSHA256 }}">
+                            <input type="hidden" name="disclosures_hash" value="{{ item.LatestDisclosuresHash }}">
+                            <input type="hidden" name="q" value="{{ official_query }}">
+                            <button type="submit" class="btn btn-primary btn-sm">{{ t('plugins.official.btn.install') }}</button>
+                        </form>
+                        {% elif item.State == 'just_installed' %}
+                        <span class="badge badge-success" style="margin-right:6px">{{ t('plugins.official.badge.installed') }}</span>
+                        <form method="post" action="{{ url('/admin/plugins/' + item.Slug + '/enable') }}" data-submit-once="1" style="display:inline">
+                            <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
+                            <button type="submit" class="btn btn-primary btn-sm">{{ t('plugins.btn.enable') }}</button>
+                        </form>
+                        {% elif item.State == 'bundled_disabled' %}
+                        <span class="badge badge-info" style="margin-right:6px">{{ t('plugins.official.badge.bundled') }}</span>
+                        <form method="post" action="{{ url('/admin/plugins/' + item.Slug + '/enable') }}" data-submit-once="1" style="display:inline">
+                            <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
+                            <button type="submit" class="btn btn-primary btn-sm">{{ t('plugins.btn.enable') }}</button>
+                        </form>
+                        {% elif item.State == 'installed_enabled' %}
+                        <span class="badge badge-success" style="margin-right:6px">{{ t('plugins.status.enabled') }}</span>
+                        {% if item.AdminEntry %}
+                        <a href="{{ url(item.AdminEntry) }}" class="btn btn-ghost btn-sm">{{ t('plugins.btn.configure') }}</a>
+                        {% endif %}
+                        {% elif item.State == 'installed_disabled' %}
+                        <span class="badge" style="margin-right:6px">{{ t('plugins.status.disabled') }}</span>
+                        <form method="post" action="{{ url('/admin/plugins/' + item.Slug + '/enable') }}" data-submit-once="1" style="display:inline">
+                            <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
+                            <button type="submit" class="btn btn-primary btn-sm">{{ t('plugins.btn.enable') }}</button>
+                        </form>
+                        {% elif item.State == 'update_available' %}
+                            {% if item.DisclosureChanged %}
+                            <div class="text-xs text-amber-800 mb-1" style="white-space:normal;text-align:left;max-width:240px">{{ t('plugins.official.disclosure_changed') }}</div>
+                            {% endif %}
+                            {% if item.UpdateNeedsDisable %}
+                            <div class="text-xs text-slate-500 mb-1">{{ t('plugins.official.disable_before_update') }}</div>
+                            <form method="post" action="{{ url('/admin/plugins/' + item.Slug + '/disable') }}" data-submit-once="1" style="display:inline">
+                                <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
+                                <button type="submit" class="btn btn-sm">{{ t('plugins.btn.disable') }}</button>
+                            </form>
+                            {% else %}
+                            <form method="post" action="{{ url('/admin/plugins/registry/update') }}" data-submit-once="1" style="display:inline-flex;flex-direction:column;align-items:flex-end;gap:4px">
+                                <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
+                                <input type="hidden" name="slug" value="{{ item.Slug }}">
+                                <input type="hidden" name="version" value="{{ item.LatestVersion }}">
+                                <input type="hidden" name="sha256" value="{{ item.LatestSHA256 }}">
+                                <input type="hidden" name="disclosures_hash" value="{{ item.LatestDisclosuresHash }}">
+                                <input type="hidden" name="q" value="{{ official_query }}">
+                                <label class="text-xs" style="display:flex;align-items:center;gap:4px">
+                                    <input type="checkbox" name="confirm_update" value="1" required>
+                                    <span>{{ t('plugins.official.confirm_update') }}</span>
+                                </label>
+                                <button type="submit" class="btn btn-primary btn-sm">{{ t('plugins.official.btn.update') }} (v{{ item.InstalledVersion }} &rarr; v{{ item.LatestVersion }})</button>
+                            </form>
+                            {% endif %}
+                        {% elif item.State == 'unmanaged_conflict' %}
+                        <span class="badge">{{ t('plugins.official.badge.unmanaged') }}</span>
+                        {% else %}
+                        <span class="badge">{{ t('plugins.official.badge.incompatible') }}</span>
+                        {% endif %}
+                    </td>
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+        </div>
+        {% else %}
+        <div class="text-sm text-slate-500">{{ t('plugins.official.empty') }}</div>
+        {% endif %}
+    </div>
+</div>
+<script>
+(function(){
+    document.addEventListener("submit", function(e){
+        var form = e.target;
+        if (!form || !form.matches || !form.matches("form[data-submit-once='1']")) return;
+        if (form.dataset.submitting === "1") { e.preventDefault(); return; }
+        form.dataset.submitting = "1";
+        var btn = form.querySelector("button[type='submit']");
+        if (btn) btn.disabled = true;
+    });
+})();
+</script>
+{% else %}
 {% if stateless %}
 <div class="alert mb-4" style="background:#eff6ff;border:1px solid #bfdbfe;color:#1e3a8a;padding:12px 16px;border-radius:8px;font-size:13px">
     {{ t('stateless.backup_operator_notice') }}{% if has_migrated_backup_schedule %} {{ t('stateless.backup_schedule_paused') }}{% endif %}
@@ -201,4 +397,5 @@
         </form>
     </div>
 </div>
+{% endif %}
 {% endblock %}

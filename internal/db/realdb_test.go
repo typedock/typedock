@@ -1,9 +1,16 @@
 package db_test
 
 import (
+	"archive/zip"
+	"bytes"
 	"context"
+	"errors"
+	"io"
+	"net/http"
 	"os"
 	"strconv"
+	"strings"
+	"sync"
 	"testing"
 
 	"github.com/typedock/typedock/internal/backup"
@@ -12,8 +19,10 @@ import (
 	"github.com/typedock/typedock/internal/core"
 	"github.com/typedock/typedock/internal/db"
 	"github.com/typedock/typedock/internal/media"
+	"github.com/typedock/typedock/internal/pkgstore"
 	"github.com/typedock/typedock/internal/plugin"
 	"github.com/typedock/typedock/internal/plugin/native"
+	"github.com/typedock/typedock/internal/s3client"
 )
 
 // openRealDB opens the MySQL/PostgreSQL server named by TYPEDOCK_TEST_DB_DRIVER
@@ -205,5 +214,180 @@ func TestRealDBBackupPluginCreateAndVerify(t *testing.T) {
 	}
 	if err := bp.DeleteBackup(rec.ID); err != nil {
 		t.Fatalf("DeleteBackup on %s: %v", database.Driver, err)
+	}
+}
+
+type realDBMemStorage struct {
+	mu      sync.RWMutex
+	objects map[string][]byte
+	types   map[string]string
+}
+
+func newRealDBMemStorage() *realDBMemStorage {
+	return &realDBMemStorage{
+		objects: make(map[string][]byte),
+		types:   make(map[string]string),
+	}
+}
+
+func (m *realDBMemStorage) DriverName() string { return "mem" }
+
+func (m *realDBMemStorage) PutObject(_ context.Context, relKey, contentType string, data []byte) (string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	key := "realdb/" + strings.TrimLeft(relKey, "/")
+	m.objects[key] = append([]byte(nil), data...)
+	m.types[key] = contentType
+	return key, nil
+}
+
+func (m *realDBMemStorage) OpenObject(_ context.Context, storageKey string, _ s3client.OpenOptions) (*s3client.ObjectStream, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	data, ok := m.objects[storageKey]
+	if !ok {
+		return nil, s3client.ErrNotFound
+	}
+	return &s3client.ObjectStream{
+		StatusCode: http.StatusOK,
+		Meta:       s3client.ObjectMeta{ContentType: m.types[storageKey], ContentLength: int64(len(data))},
+		Body:       io.NopCloser(bytes.NewReader(data)),
+	}, nil
+}
+
+func (m *realDBMemStorage) HeadObject(_ context.Context, storageKey string) (*s3client.ObjectMeta, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	data, ok := m.objects[storageKey]
+	if !ok {
+		return nil, s3client.ErrNotFound
+	}
+	return &s3client.ObjectMeta{ContentType: m.types[storageKey], ContentLength: int64(len(data))}, nil
+}
+
+func (m *realDBMemStorage) DeleteObject(_ context.Context, storageKey string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.objects, storageKey)
+	delete(m.types, storageKey)
+	return nil
+}
+
+func (m *realDBMemStorage) TestConnection(_ context.Context) error { return nil }
+
+func makeRealDBZip(t *testing.T, files map[string]string) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	for name, body := range files {
+		w, err := zw.Create(name)
+		if err != nil {
+			t.Fatalf("zip create %s: %v", name, err)
+		}
+		if _, err := w.Write([]byte(body)); err != nil {
+			t.Fatalf("zip write %s: %v", name, err)
+		}
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatalf("zip close: %v", err)
+	}
+	return buf.Bytes()
+}
+
+// TestRealDBPkgStorePublishNewAndConcurrentActivation runs against live MySQL 8.4 and PostgreSQL 16
+// in CI to verify PublishNew (no MySQL ERROR 1093), duplicate rejection, and cross-store concurrency.
+func TestRealDBPkgStorePublishNewAndConcurrentActivation(t *testing.T) {
+	database := openRealDB(t)
+	storage := newRealDBMemStorage()
+
+	slug1 := "realdb-pnew-" + core.NewID()[:8]
+	slugRace := "realdb-race-" + core.NewID()[:8]
+
+	storeA := pkgstore.NewStore(database, storage, t.TempDir())
+	storeB := pkgstore.NewStore(database, storage, t.TempDir())
+
+	filesV1 := map[string][]byte{
+		"plugin.json": []byte(`{"slug":"` + slug1 + `","name":"RealDB Plug","version":"1.0.0","entry":"plugin.js"}`),
+		"plugin.js":   []byte(`function boot(ctx) {}`),
+	}
+	zipV1 := makeRealDBZip(t, map[string]string{
+		"plugin.json": string(filesV1["plugin.json"]),
+		"plugin.js":   string(filesV1["plugin.js"]),
+	})
+
+	// 1. Initial PublishNew on clean DB must succeed (fails on MySQL 8.4 if self-referencing UPDATE is used).
+	rel, err := storeA.PublishNew(context.Background(), pkgstore.PublishInput{
+		Kind: pkgstore.KindPlugin, Slug: slug1, Version: "1.0.0", SourceZip: zipV1, Files: filesV1,
+	})
+	if err != nil || rel == nil || rel.Status != pkgstore.StatusActive {
+		t.Fatalf("initial PublishNew on %s failed: (%+v, %v)", database.Driver, rel, err)
+	}
+
+	// 2. Re-running PublishNew for the same slug must fail with ErrActiveReleaseExists.
+	if _, err := storeB.PublishNew(context.Background(), pkgstore.PublishInput{
+		Kind: pkgstore.KindPlugin, Slug: slug1, Version: "1.0.0", SourceZip: zipV1, Files: filesV1,
+	}); !errors.Is(err, pkgstore.ErrActiveReleaseExists) {
+		t.Fatalf("duplicate PublishNew on %s = %v, want ErrActiveReleaseExists", database.Driver, err)
+	}
+
+	var activeCnt int
+	if err := database.QueryRow(`SELECT COUNT(*) FROM package_releases WHERE kind = 'plugin' AND slug = ? AND status = 'active'`, slug1).Scan(&activeCnt); err != nil {
+		t.Fatalf("count active %s: %v", slug1, err)
+	}
+	if activeCnt != 1 {
+		t.Fatalf("active count for %s = %d, want 1", slug1, activeCnt)
+	}
+
+	// 3. Concurrent PublishNew of two different versions (different content_hash) on independent Stores:
+	// exactly one succeeds and exactly one active row exists.
+	rFiles1 := map[string][]byte{
+		"plugin.json": []byte(`{"slug":"` + slugRace + `","name":"Race","version":"1.0.0","entry":"plugin.js"}`),
+		"plugin.js":   []byte(`function boot(ctx) { /* 1 */ }`),
+	}
+	rFiles2 := map[string][]byte{
+		"plugin.json": []byte(`{"slug":"` + slugRace + `","name":"Race","version":"2.0.0","entry":"plugin.js"}`),
+		"plugin.js":   []byte(`function boot(ctx) { /* 2 */ }`),
+	}
+	rZip1 := makeRealDBZip(t, map[string]string{"plugin.json": string(rFiles1["plugin.json"]), "plugin.js": string(rFiles1["plugin.js"])})
+	rZip2 := makeRealDBZip(t, map[string]string{"plugin.json": string(rFiles2["plugin.json"]), "plugin.js": string(rFiles2["plugin.js"])})
+
+	var wg sync.WaitGroup
+	errs := make(chan error, 2)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		_, pErr := storeA.PublishNew(context.Background(), pkgstore.PublishInput{
+			Kind: pkgstore.KindPlugin, Slug: slugRace, Version: "1.0.0", SourceZip: rZip1, Files: rFiles1,
+		})
+		errs <- pErr
+	}()
+	go func() {
+		defer wg.Done()
+		_, pErr := storeB.PublishNew(context.Background(), pkgstore.PublishInput{
+			Kind: pkgstore.KindPlugin, Slug: slugRace, Version: "2.0.0", SourceZip: rZip2, Files: rFiles2,
+		})
+		errs <- pErr
+	}()
+	wg.Wait()
+	close(errs)
+
+	var okCnt, dupCnt int
+	for pErr := range errs {
+		if pErr == nil {
+			okCnt++
+		} else if errors.Is(pErr, pkgstore.ErrActiveReleaseExists) {
+			dupCnt++
+		} else {
+			t.Fatalf("unexpected concurrent PublishNew error on %s: %v", database.Driver, pErr)
+		}
+	}
+	if okCnt != 1 || dupCnt != 1 {
+		t.Fatalf("concurrent PublishNew on %s: ok=%d dup=%d, want 1 and 1", database.Driver, okCnt, dupCnt)
+	}
+	if err := database.QueryRow(`SELECT COUNT(*) FROM package_releases WHERE kind = 'plugin' AND slug = ? AND status = 'active'`, slugRace).Scan(&activeCnt); err != nil {
+		t.Fatalf("count active %s: %v", slugRace, err)
+	}
+	if activeCnt != 1 {
+		t.Fatalf("active count for %s = %d, want 1", slugRace, activeCnt)
 	}
 }

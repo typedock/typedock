@@ -101,3 +101,12 @@ Official TypeDock builds embed the trusted hybrid public keyring (`internal/upda
 | `UPDATE_MANIFEST_URL` | `""` | HTTPS URL to a release manifest JSON (defaults to official GitHub Releases). |
 | `UPDATE_PUBLIC_KEYS` | *(embedded keyring)* | Comma-separated hybrid public keys (`tdpk1:...`) to override the embedded keyring for custom mirrors or key rotation. |
 | `UPDATE_PUBLIC_KEY` | `""` | Single hybrid public key (`tdpk1:...`, shorthand merged with `UPDATE_PUBLIC_KEYS`). |
+
+## Signed Official Plugin Registry (Hybrid Ed25519 + ML-DSA-65)
+
+Official plugin catalog lookups (`Admin → Plugins → Official Plugins` and `-cli packages install/update`) verify `catalog.json` + `catalog.json.sig` under the dedicated `typedock-registry-catalog-v2` signature context using registry-specific public keys (independent of `UPDATE_PUBLIC_KEYS`). When no trusted registry keys are configured, registry lookups fail closed while local ZIP installation and existing plugins remain available.
+
+| Variable | Default | Description |
+|---|---|---|
+| `TYPEDOCK_REGISTRY_URL` | `https://registry.typedock.com/v2` | HTTPS base URL of the signed v2 plugin registry catalog and ZIP distribution. |
+| `TYPEDOCK_REGISTRY_PUBLIC_KEYS` | *(embedded registry keyring)* | Comma- or newline-separated hybrid public keys (`tdpk1:...`) trusted for plugin registry catalog signatures. |
