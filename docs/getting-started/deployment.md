@@ -115,7 +115,7 @@ For managed container platforms with ephemeral filesystems and horizontal scalin
 - **Backups**: The built-in `Backup & Export` plugin and `-cli backup` are disabled in stateless mode (existing DB config/history is preserved). Protect the site using managed DB point-in-time recovery, object storage versioning/replication, and secret key backups.
 - **Admin recovery**: File-based `<DataDir>/.recovery` is disabled on ephemeral filesystems. Use email password reset (`/admin/forgot-password`) or run `-cli user reset-password / unlock / disable-2fa` in a management job.
 - **Theme / package ZIP limits**: Admin ZIP uploads are subject to runtime HTTP limits (e.g. 32 MiB on Cloud Run HTTP/1). For media-heavy themes exceeding this limit, host large static media directly on your CDN and reference those URLs in the theme.
-- **CLI plugin installation**: You can pre-install a new JavaScript plugin ZIP into `pkgstore` (disabled until enabled in Admin) from a one-shot job using `./typedock -root /app -cli packages install -file /path/to/plugin.zip`. Existing active releases, bundled plugins, reserved native modules, and entries still present in `plugins.enabled` are rejected without modifying state.
+- **CLI plugin installation**: You can manage JavaScript plugins in `pkgstore` from a one-shot job using `-cli packages list`, `-cli packages install -file /path/to/plugin.zip`, `-cli packages install plugin/<slug>[@<version>]`, `-cli packages enable|disable|update|remove plugin/<slug>`, or declarative `typedock.json` / `typedock.lock` runs (`-cli packages install` / `update`). Existing active releases, bundled plugins, reserved native modules, and entries still present in `plugins.enabled` are rejected without modifying state.
 
 ---
 
