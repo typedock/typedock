@@ -50,10 +50,78 @@ import (
 
 const httpShutdownTimeout = 10 * time.Second
 
-type retiredApp struct {
-	q      *queue.Queue
-	db     *db.DB
-	closed bool
+type appGeneration struct {
+	handler  http.Handler
+	q        *queue.Queue
+	db       *db.DB
+	stopTick context.CancelFunc
+
+	httpWG    sync.WaitGroup
+	closeOnce sync.Once
+	closeErr  error
+}
+
+func (g *appGeneration) stopJobs() {
+	if g == nil {
+		return
+	}
+	if g.stopTick != nil {
+		g.stopTick()
+	}
+	if g.q != nil {
+		g.q.StopNewTicks()
+	}
+}
+
+func (g *appGeneration) waitHTTP(ctx context.Context) error {
+	if g == nil {
+		return nil
+	}
+	done := make(chan struct{})
+	go func() {
+		g.httpWG.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (g *appGeneration) waitDrained(ctx context.Context) error {
+	if g == nil {
+		return nil
+	}
+	if err := g.waitHTTP(ctx); err != nil {
+		return fmt.Errorf("wait for in-flight HTTP requests: %w", err)
+	}
+	if g.q != nil {
+		if err := g.q.WaitInFlight(ctx); err != nil {
+			return fmt.Errorf("wait for queue ticks: %w", err)
+		}
+	}
+	return nil
+}
+
+func (g *appGeneration) closeDB(ctx context.Context) error {
+	if g == nil || g.db == nil {
+		return nil
+	}
+	done := make(chan error, 1)
+	go func() {
+		g.closeOnce.Do(func() {
+			g.closeErr = g.db.Close()
+		})
+		done <- g.closeErr
+	}()
+	select {
+	case err := <-done:
+		return err
+	case <-ctx.Done():
+		return fmt.Errorf("close database: %w", ctx.Err())
+	}
 }
 
 // reloadableApp wraps the live http.Handler and *db.DB so the installer can
@@ -62,26 +130,49 @@ type reloadableApp struct {
 	rootDir          string
 	dataDir          string
 	logger           *slog.Logger
-	isTicker         bool
 	disablePiggyback bool
 
-	mu         sync.Mutex
-	closing    bool
+	// reloadMu serializes Reload() calls only; StopNewJobs/Shutdown never wait on reloadMu.
+	reloadMu sync.Mutex
+
+	// genMu guards only fast pointer/list mutations and httpWG registration (never held across I/O or DB close).
+	genMu      sync.RWMutex
+	isTicker   bool
 	lockedMode core.RuntimeMode
-	currentDB  *db.DB
-	currentQ   *queue.Queue
-	stopTick   context.CancelFunc
-	retired    []*retiredApp
-	handler    atomic.Pointer[http.Handler]
+	currentGen *appGeneration
+	retired    []*appGeneration
+	closing    atomic.Bool
+
+	// Optional test hooks for deterministic reload/shutdown concurrency verification.
+	reloadBeforeSwapHook func()
+	wrapHandlerHook      func(h http.Handler, database *db.DB) http.Handler
 }
 
 func (ra *reloadableApp) Mode() core.RuntimeMode {
-	ra.mu.Lock()
-	defer ra.mu.Unlock()
+	ra.genMu.RLock()
+	defer ra.genMu.RUnlock()
 	if ra.lockedMode == "" {
 		return core.ModeStandard
 	}
 	return ra.lockedMode
+}
+
+func (ra *reloadableApp) DB() *db.DB {
+	ra.genMu.RLock()
+	defer ra.genMu.RUnlock()
+	if ra.currentGen == nil {
+		return nil
+	}
+	return ra.currentGen.db
+}
+
+func (ra *reloadableApp) Queue() *queue.Queue {
+	ra.genMu.RLock()
+	defer ra.genMu.RUnlock()
+	if ra.currentGen == nil {
+		return nil
+	}
+	return ra.currentGen.q
 }
 
 func newReloadableApp(rootDir, dataDir string, logger *slog.Logger) (*reloadableApp, error) {
@@ -102,18 +193,30 @@ func newReloadableAppWithOptions(rootDir, dataDir string, logger *slog.Logger, d
 }
 
 func (ra *reloadableApp) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if h := ra.handler.Load(); h != nil {
-		(*h).ServeHTTP(w, r)
+	ra.genMu.RLock()
+	gen := ra.currentGen
+	if gen != nil {
+		gen.httpWG.Add(1)
+	}
+	ra.genMu.RUnlock()
+
+	if gen == nil {
+		http.Error(w, "Application not initialized", http.StatusServiceUnavailable)
 		return
 	}
-	http.Error(w, "Application not initialized", http.StatusServiceUnavailable)
+	defer gen.httpWG.Done()
+	gen.handler.ServeHTTP(w, r)
 }
 
 func (ra *reloadableApp) Reload() (*auth.Service, error) {
-	ra.mu.Lock()
-	defer ra.mu.Unlock()
+	if ra.closing.Load() {
+		return nil, errors.New("application is shutting down")
+	}
 
-	if ra.closing {
+	ra.reloadMu.Lock()
+	defer ra.reloadMu.Unlock()
+
+	if ra.closing.Load() {
 		return nil, errors.New("application is shutting down")
 	}
 
@@ -121,8 +224,11 @@ func (ra *reloadableApp) Reload() (*auth.Service, error) {
 	if err != nil {
 		return nil, fmt.Errorf("load config: %w", err)
 	}
-	if ra.lockedMode != "" && cfg.EffectiveMode() != ra.lockedMode {
-		return nil, fmt.Errorf("runtime mode change from %q to %q is not allowed while running; restart process to change TYPEDOCK_MODE", ra.lockedMode, cfg.EffectiveMode())
+	ra.genMu.RLock()
+	prevMode := ra.lockedMode
+	ra.genMu.RUnlock()
+	if prevMode != "" && cfg.EffectiveMode() != prevMode {
+		return nil, fmt.Errorf("runtime mode change from %q to %q is not allowed while running; restart process to change TYPEDOCK_MODE", prevMode, cfg.EffectiveMode())
 	}
 	if err := cfg.ValidateRuntime(core.RuntimeValidateWeb); err != nil {
 		return nil, fmt.Errorf("invalid %s configuration: %w", cfg.EffectiveMode(), err)
@@ -152,158 +258,155 @@ func (ra *reloadableApp) Reload() (*auth.Service, error) {
 	}
 	if cfg.RunsStartupInit() {
 		if _, err := database.MigrateWithLock(); err != nil {
-			_ = database.Close()
-			return nil, fmt.Errorf("migrate db: %w", err)
+			return nil, fmt.Errorf("migrate db: %w", errors.Join(err, database.Close()))
 		}
 		if err := content.RecomputeReaderGateMetadata(context.Background(), database); err != nil {
 			return nil, fmt.Errorf("recompute reader_gate metadata: %w", errors.Join(err, database.Close()))
 		}
 		if _, err := bootstrapFromEnv(database, ra.logger); err != nil {
-			_ = database.Close()
-			return nil, fmt.Errorf("bootstrap from env: %w", err)
+			return nil, fmt.Errorf("bootstrap from env: %w", errors.Join(err, database.Close()))
 		}
 	}
 
 	effectiveDisablePiggyback := !cfg.RunsWebJobs(ra.disablePiggyback)
 	h, q, authSvc, err := buildApp(cfg, database, ra.logger, ra.Reload, effectiveDisablePiggyback)
 	if err != nil {
-		_ = database.Close()
-		return nil, err
+		return nil, errors.Join(err, database.Close())
+	}
+	if ra.wrapHandlerHook != nil {
+		h = ra.wrapHandlerHook(h, database)
+	}
+	if ra.reloadBeforeSwapHook != nil {
+		ra.reloadBeforeSwapHook()
 	}
 
-	oldDB := ra.currentDB
-	oldQ := ra.currentQ
-	if ra.stopTick != nil {
-		ra.stopTick()
-		ra.stopTick = nil
-	}
-	if oldQ != nil {
-		oldQ.StopNewTicks()
+	newGen := &appGeneration{
+		handler: h,
+		q:       q,
+		db:      database,
 	}
 
+	ra.genMu.Lock()
+	if ra.closing.Load() {
+		ra.genMu.Unlock()
+		if closeErr := database.Close(); closeErr != nil && ra.logger != nil {
+			ra.logger.Warn("close aborted reload database failed", "err", closeErr)
+		}
+		return nil, errors.New("application is shutting down")
+	}
+
+	oldGen := ra.currentGen
 	ra.lockedMode = cfg.EffectiveMode()
-	ra.currentDB = database
-	ra.currentQ = q
-	ra.handler.Store(&h)
-
+	ra.currentGen = newGen
 	if ra.isTicker && q != nil && cfg.RunsWebJobs(false) {
 		tickCtx, cancel := context.WithCancel(context.Background())
-		ra.stopTick = cancel
+		newGen.stopTick = cancel
 		q.StartBackgroundTicker(tickCtx, 30*time.Second)
 	}
+	if oldGen != nil {
+		ra.retired = append(ra.retired, oldGen)
+	}
+	ra.genMu.Unlock()
 
-	if oldQ != nil || oldDB != nil {
-		ret := &retiredApp{q: oldQ, db: oldDB}
-		ra.retired = append(ra.retired, ret)
-		go ra.retireEntry(ret)
+	if oldGen != nil {
+		oldGen.stopJobs()
+		go ra.retireGeneration(oldGen)
 	}
 
 	return authSvc, nil
 }
 
-func (ra *reloadableApp) retireEntry(ret *retiredApp) {
-	if ret.q != nil {
-		waitCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		if err := ret.q.WaitInFlight(waitCtx); err != nil && ra.logger != nil {
-			ra.logger.Warn("wait for pre-reload queue ticks failed", "err", err)
-		}
-		cancel()
+// retireGeneration drains all in-flight HTTP requests and queue ticks on an old generation
+// before closing its database. The generation stays tracked in ra.retired until fully finished
+// so Shutdown() always accounts for it.
+func (ra *reloadableApp) retireGeneration(gen *appGeneration) {
+	if err := gen.waitDrained(context.Background()); err != nil && ra.logger != nil {
+		ra.logger.Warn("drain retired generation failed", "err", err)
 	}
-	if err := ra.closeRetiredEntry(ret); err != nil && ra.logger != nil {
-		ra.logger.Warn("close pre-reload database failed", "err", err)
+	if err := gen.closeDB(context.Background()); err != nil && ra.logger != nil {
+		ra.logger.Warn("close retired database failed", "err", err)
 	}
+	ra.removeRetired(gen)
 }
 
-func (ra *reloadableApp) closeRetiredEntry(ret *retiredApp) error {
-	ra.mu.Lock()
-	defer ra.mu.Unlock()
-	if ret.closed {
-		return nil
-	}
-	ret.closed = true
+func (ra *reloadableApp) removeRetired(gen *appGeneration) {
+	ra.genMu.Lock()
+	defer ra.genMu.Unlock()
 	for i, existing := range ra.retired {
-		if existing == ret {
+		if existing == gen {
 			ra.retired = append(ra.retired[:i], ra.retired[i+1:]...)
 			break
 		}
 	}
-	if ret.db != nil {
-		return ret.db.Close()
-	}
-	return nil
 }
 
 func (ra *reloadableApp) StartTicker() {
-	ra.mu.Lock()
-	defer ra.mu.Unlock()
-	if ra.closing {
+	ra.genMu.Lock()
+	defer ra.genMu.Unlock()
+	if ra.closing.Load() {
 		return
 	}
 	ra.isTicker = true
-	if ra.stopTick == nil && ra.currentQ != nil && ra.lockedMode != core.ModeStateless {
+	if ra.currentGen != nil && ra.currentGen.stopTick == nil && ra.currentGen.q != nil && ra.lockedMode != core.ModeStateless {
 		tickCtx, cancel := context.WithCancel(context.Background())
-		ra.stopTick = cancel
-		ra.currentQ.StartBackgroundTicker(tickCtx, 30*time.Second)
+		ra.currentGen.stopTick = cancel
+		ra.currentGen.q.StartBackgroundTicker(tickCtx, 30*time.Second)
 	}
 }
 
 // StopNewJobs stops any new background ticker or piggyback ticks from starting across both
-// the current and any previously reloaded instances.
+// the current and any previously reloaded generations. It never blocks on Reload().
 func (ra *reloadableApp) StopNewJobs() {
-	ra.mu.Lock()
-	defer ra.mu.Unlock()
-	ra.closing = true
-	if ra.stopTick != nil {
-		ra.stopTick()
-		ra.stopTick = nil
+	ra.closing.Store(true)
+	ra.genMu.RLock()
+	cur := ra.currentGen
+	retired := append([]*appGeneration(nil), ra.retired...)
+	ra.genMu.RUnlock()
+
+	if cur != nil {
+		cur.stopJobs()
 	}
-	if ra.currentQ != nil {
-		ra.currentQ.StopNewTicks()
-	}
-	for _, ret := range ra.retired {
-		if ret.q != nil {
-			ret.q.StopNewTicks()
-		}
+	for _, gen := range retired {
+		gen.stopJobs()
 	}
 }
 
-// Shutdown stops new jobs, waits within ctx for all in-flight queue ticks (including ticks
-// started before a Reload) to return, and closes all open databases.
+// Shutdown stops new jobs, waits within ctx for all in-flight HTTP requests and queue ticks
+// across current and pre-reload generations, and closes all open databases within ctx.
 func (ra *reloadableApp) Shutdown(ctx context.Context) error {
 	ra.StopNewJobs()
 
-	ra.mu.Lock()
-	curQ := ra.currentQ
-	retired := append([]*retiredApp(nil), ra.retired...)
-	ra.mu.Unlock()
+	ra.genMu.RLock()
+	cur := ra.currentGen
+	retired := append([]*appGeneration(nil), ra.retired...)
+	ra.genMu.RUnlock()
 
-	for _, ret := range retired {
-		if ret.q != nil {
-			if err := ret.q.WaitInFlight(ctx); err != nil {
-				return fmt.Errorf("wait for pre-reload queue ticks: %w", err)
-			}
+	for _, gen := range retired {
+		if err := gen.waitDrained(ctx); err != nil {
+			return fmt.Errorf("drain pre-reload generation: %w", err)
 		}
 	}
-	if curQ != nil {
-		if err := curQ.WaitInFlight(ctx); err != nil {
-			return fmt.Errorf("wait for queue ticks: %w", err)
+	if cur != nil {
+		if err := cur.waitDrained(ctx); err != nil {
+			return fmt.Errorf("drain active generation: %w", err)
 		}
 	}
 
 	var errs []error
-	for _, ret := range retired {
-		if err := ra.closeRetiredEntry(ret); err != nil {
+	for _, gen := range retired {
+		if err := gen.closeDB(ctx); err != nil {
 			errs = append(errs, fmt.Errorf("close pre-reload database: %w", err))
+		} else {
+			ra.removeRetired(gen)
 		}
 	}
-	ra.mu.Lock()
-	curDB := ra.currentDB
-	ra.currentDB = nil
-	ra.mu.Unlock()
-	if curDB != nil {
-		if err := curDB.Close(); err != nil {
+	if cur != nil {
+		if err := cur.closeDB(ctx); err != nil {
 			errs = append(errs, fmt.Errorf("close database: %w", err))
 		}
+	}
+	if len(errs) == 0 && ctx.Err() != nil {
+		errs = append(errs, ctx.Err())
 	}
 	return errors.Join(errs...)
 }
@@ -330,6 +433,9 @@ func gracefulShutdownHTTP(ctx context.Context, srv *http.Server, app *reloadable
 		if err := app.Shutdown(ctx); err != nil {
 			errs = append(errs, err)
 		}
+	}
+	if len(errs) == 0 && ctx.Err() != nil {
+		errs = append(errs, ctx.Err())
 	}
 	return errors.Join(errs...)
 }
@@ -939,12 +1045,20 @@ func runCLI(cmd string, args []string, cfg *core.Config, database *db.DB) error 
 		if err := ensureSchemaForCLI(cfg, database); err != nil {
 			return err
 		}
-		return cli.RunApply(args, buildStateEngine(cfg, database), os.Stdout, os.Stderr)
+		eng, err := buildStateEngine(cfg, database)
+		if err != nil {
+			return err
+		}
+		return cli.RunApply(args, eng, os.Stdout, os.Stderr)
 	case "export-state":
 		if err := ensureSchemaForCLI(cfg, database); err != nil {
 			return err
 		}
-		return cli.RunExportState(args, buildStateEngine(cfg, database), os.Stdout, os.Stderr)
+		eng, err := buildStateEngine(cfg, database)
+		if err != nil {
+			return err
+		}
+		return cli.RunExportState(args, eng, os.Stdout, os.Stderr)
 	case "search":
 		if err := ensureSchemaForCLI(cfg, database); err != nil {
 			return err

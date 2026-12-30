@@ -249,11 +249,26 @@ func TestManagedConfigValidationAndNoAutoSecrets(t *testing.T) {
 		t.Fatal("expected SQLite inside WorkDir to be rejected in managed mode")
 	}
 
-	// Overlapping DataDir and WorkDir rejected.
+	// SQLite outside DataDir (e.g., ephemeral /tmp/cms.db) rejected.
+	outsideDBCfg := *cfg
+	outsideDBCfg.DBSQLitePath = filepath.Join(tmp, "ephemeral.db")
+	if err := outsideDBCfg.ValidateRuntime(RuntimeValidateWeb); err == nil || !strings.Contains(err.Error(), "must reside inside TYPEDOCK_DATA_DIR") {
+		t.Fatalf("expected SQLite outside TYPEDOCK_DATA_DIR to be rejected, got %v", err)
+	}
+
+	// Overlapping DataDir and WorkDir rejected (lexical and via symlink).
 	overlapCfg := *cfg
 	overlapCfg.WorkDir = filepath.Join(dataDir, "tmp")
 	if err := overlapCfg.ValidateRuntime(RuntimeValidateWeb); err == nil {
 		t.Fatal("expected overlapping DataDir/WorkDir to be rejected in managed mode")
+	}
+	symLinkWork := filepath.Join(tmp, "work-link")
+	if err := os.Symlink(dataDir, symLinkWork); err == nil {
+		symCfg := *cfg
+		symCfg.WorkDir = symLinkWork
+		if err := symCfg.ValidateRuntime(RuntimeValidateWeb); err == nil {
+			t.Fatal("expected symlink-overlapping DataDir/WorkDir to be rejected in managed mode")
+		}
 	}
 
 	// Unwritable DataDir (regular file blocking directory creation) rejected.
@@ -268,13 +283,24 @@ func TestManagedConfigValidationAndNoAutoSecrets(t *testing.T) {
 		t.Fatal("expected unwritable DataDir to be rejected in managed mode")
 	}
 
-	// External MySQL works in managed mode.
-	mysqlCfg := *cfg
-	mysqlCfg.DBDriver = "mysql"
-	mysqlCfg.DBHost = "127.0.0.1"
-	mysqlCfg.DBDatabase = "typedock"
-	if err := mysqlCfg.ValidateRuntime(RuntimeValidateWeb); err != nil {
-		t.Fatalf("expected valid managed MySQL config, got: %v", err)
+	// All supported external DB driver aliases (including turso) work in both managed and stateless modes.
+	for _, driver := range []string{"mysql", "postgres", "postgresql", "pgsql", "libsql", "turso"} {
+		for _, mode := range []RuntimeMode{ModeManaged, ModeStateless} {
+			extCfg := *cfg
+			extCfg.Mode = mode
+			extCfg.DBDriver = driver
+			extCfg.DBURL = ""
+			extCfg.DBSocket = ""
+			if driver == "libsql" || driver == "turso" {
+				extCfg.DBURL = "libsql://example.turso.io"
+			} else {
+				extCfg.DBHost = "127.0.0.1"
+				extCfg.DBDatabase = "typedock"
+			}
+			if err := extCfg.ValidateRuntime(RuntimeValidateWeb); err != nil {
+				t.Errorf("mode=%s driver=%s expected valid config, got: %v", mode, driver, err)
+			}
+		}
 	}
 
 	// Stateless still rejects SQLite.

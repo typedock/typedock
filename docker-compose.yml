@@ -9,9 +9,8 @@ services:
     ports:
       - "8080:8080"
     environment:
-      # Runtime mode: omit (or set standard) for local volumes, or set managed/stateless
-      # with TYPEDOCK_MEDIA_URI, APP_KEY, SESSION_SECRET, and S3_* credentials.
-      TYPEDOCK_MODE: ${TYPEDOCK_MODE:-standard}
+      # Standard mode (local persistent volumes). For managed (SQLite + S3/R2) or
+      # stateless (external DB + S3/GCS) container configurations, see docs/getting-started/deployment.md.
       APP_ENV: production
       APP_URL: http://localhost:8080
       # Database (defaults to SQLite at /app/storage/cms.db)

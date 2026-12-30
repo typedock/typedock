@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"log/slog"
 	"path/filepath"
 	"time"
@@ -20,7 +21,7 @@ import (
 	"github.com/typedock/typedock/internal/theme"
 )
 
-func buildStateEngine(cfg *core.Config, database *db.DB) *state.Engine {
+func buildStateEngine(cfg *core.Config, database *db.DB) (*state.Engine, error) {
 	siteSvc := content.NewSiteService(database)
 	postSvc := content.NewPostService(database)
 	catSvc := content.NewCategoryService(database)
@@ -31,11 +32,13 @@ func buildStateEngine(cfg *core.Config, database *db.DB) *state.Engine {
 
 	var pStore *pkgstore.Store
 	if cfg != nil && cfg.UsesObjectMedia() {
-		if drv, err := buildObjectStorage(cfg); err == nil && drv != nil {
-			mediaSvc.ConfigureStateless(drv, filepath.Join(cfg.EffectiveWorkDir(), "tmp"), cfg.MediaBaseURL)
-			pStore = pkgstore.NewStore(database, drv, cfg.EffectiveWorkDir())
-			pStore.SyncGenFunc = func() string { return siteSvc.SyncGen("packages") }
+		drv, err := buildObjectStorage(cfg)
+		if err != nil {
+			return nil, fmt.Errorf("init object storage: %w", err)
 		}
+		mediaSvc.ConfigureStateless(drv, filepath.Join(cfg.EffectiveWorkDir(), "tmp"), cfg.MediaBaseURL)
+		pStore = pkgstore.NewStore(database, drv, cfg.EffectiveWorkDir())
+		pStore.SyncGenFunc = func() string { return siteSvc.SyncGen("packages") }
 	}
 	postSvc.OnChange = func() {
 		if cfg != nil && cfg.UsesPackageStore() {
@@ -84,5 +87,5 @@ func buildStateEngine(cfg *core.Config, database *db.DB) *state.Engine {
 		ThemeSettings: themeSettings,
 		Plugins:       pluginMgr,
 		External:      extSvc,
-	}
+	}, nil
 }

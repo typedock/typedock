@@ -209,6 +209,9 @@ func (c *Config) validateManagedRuntime(scope RuntimeValidationMode) error {
 			return fmt.Errorf("in-memory SQLite database (%q) is not allowed in managed mode; store the database on persistent TYPEDOCK_DATA_DIR", c.DBSQLitePath)
 		}
 		dbPath := cleanSQLiteFilePath(c.DBSQLitePath)
+		if !isSubPath(c.DataDir, dbPath) {
+			return fmt.Errorf("SQLite database path (%s) must reside inside TYPEDOCK_DATA_DIR (%s) in managed mode", c.DBSQLitePath, c.DataDir)
+		}
 		if isSubPath(workDir, dbPath) {
 			return fmt.Errorf("SQLite database path (%s) must not reside inside TYPEDOCK_WORK_DIR (%s) in managed mode", c.DBSQLitePath, workDir)
 		}
@@ -219,7 +222,7 @@ func (c *Config) validateManagedRuntime(scope RuntimeValidationMode) error {
 		if !CheckDirWritable(dbDir) {
 			return fmt.Errorf("SQLite database directory (%s) is not writable in managed mode", dbDir)
 		}
-	case "mysql", "postgres", "postgresql", "pgsql", "libsql":
+	case "mysql", "postgres", "postgresql", "pgsql", "libsql", "turso":
 		if err := c.validateExternalDBFields(driver, "managed"); err != nil {
 			return err
 		}
@@ -227,7 +230,7 @@ func (c *Config) validateManagedRuntime(scope RuntimeValidationMode) error {
 			return fmt.Errorf("TYPEDOCK_DATA_DIR (%s) is not writable in managed mode", c.DataDir)
 		}
 	default:
-		return fmt.Errorf("unsupported DB_DRIVER %q in managed mode (supported: sqlite, mysql, postgres, libsql)", c.DBDriver)
+		return fmt.Errorf("unsupported DB_DRIVER %q in managed mode (supported: sqlite, mysql, postgres, libsql, turso)", c.DBDriver)
 	}
 	if scope == RuntimeValidateInitCLI {
 		return nil
@@ -237,9 +240,9 @@ func (c *Config) validateManagedRuntime(scope RuntimeValidationMode) error {
 
 func (c *Config) validateExternalDBFields(driver, modeName string) error {
 	switch driver {
-	case "mysql", "postgres", "postgresql", "pgsql", "libsql":
+	case "mysql", "postgres", "postgresql", "pgsql", "libsql", "turso":
 	default:
-		return fmt.Errorf("unsupported DB_DRIVER %q in %s mode (supported: mysql, postgres, libsql)", c.DBDriver, modeName)
+		return fmt.Errorf("unsupported DB_DRIVER %q in %s mode (supported: mysql, postgres, libsql, turso)", c.DBDriver, modeName)
 	}
 	if strings.TrimSpace(c.DBURL) != "" && strings.TrimSpace(c.DBSocket) != "" {
 		return fmt.Errorf("DB_URL and DB_SOCKET cannot be used together")
@@ -315,18 +318,38 @@ func cleanSQLiteFilePath(raw string) string {
 	return s
 }
 
+// resolveRealPath resolves symlinks on the deepest existing ancestor of p so containment
+// and overlap checks hold even when symlinks exist or leaf directories have not been created yet.
+func resolveRealPath(p string) string {
+	abs, err := filepath.Abs(p)
+	if err != nil {
+		abs = filepath.Clean(p)
+	}
+	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
+		return resolved
+	}
+	cur := abs
+	var tail []string
+	for {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return abs
+		}
+		tail = append([]string{filepath.Base(cur)}, tail...)
+		cur = parent
+		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
+			parts := append([]string{resolved}, tail...)
+			return filepath.Join(parts...)
+		}
+	}
+}
+
 func isSubPath(parent, child string) bool {
 	if strings.TrimSpace(parent) == "" || strings.TrimSpace(child) == "" {
 		return false
 	}
-	absParent, err := filepath.Abs(parent)
-	if err != nil {
-		absParent = filepath.Clean(parent)
-	}
-	absChild, err := filepath.Abs(child)
-	if err != nil {
-		absChild = filepath.Clean(child)
-	}
+	absParent := resolveRealPath(parent)
+	absChild := resolveRealPath(child)
 	rel, err := filepath.Rel(absParent, absChild)
 	if err != nil {
 		return false

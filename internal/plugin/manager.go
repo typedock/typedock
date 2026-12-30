@@ -134,6 +134,7 @@ type Manager struct {
 	lastSyncCheck         time.Time
 	natives               map[string]NativePlugin
 	activeJS              map[string]*JSRuntime
+	bootedSlugs           map[string]bool
 	loadErrors            map[string]string
 	publicRoutes          []registeredRoute
 	adminRoutes           []registeredRoute
@@ -174,6 +175,7 @@ func NewManager(cfg *core.Config, database *db.DB, site *content.SiteService, po
 		Logger:                logger,
 		natives:               make(map[string]NativePlugin),
 		activeJS:              make(map[string]*JSRuntime),
+		bootedSlugs:           make(map[string]bool),
 		loadErrors:            make(map[string]string),
 		pluginCompKeys:        make(map[string][]string),
 		pluginSourceProviders: make(map[string][]string),
@@ -417,9 +419,9 @@ func (m *Manager) BootAll() {
 			if activeRel, relErr := m.PkgStore.GetActive(context.Background(), pkgstore.KindPlugin, slug); relErr == nil && activeRel != nil {
 				extractedDir, _, extErr := m.PkgStore.EnsureExtracted(context.Background(), pkgstore.KindPlugin, slug)
 				if extErr != nil {
-					m.setLoadError(slug, "failed to restore stateless plugin release: "+extErr.Error())
+					m.setLoadError(slug, "failed to restore plugin release: "+extErr.Error())
 					if m.Logger != nil {
-						m.Logger.Error("failed to restore stateless plugin release", "plugin", slug, "err", extErr)
+						m.Logger.Error("failed to restore plugin release", "plugin", slug, "err", extErr)
 					}
 					continue
 				}
@@ -437,6 +439,10 @@ func (m *Manager) BootAll() {
 		}
 		man, ok := manifests[slug]
 		if !ok {
+			m.setLoadError(slug, "enabled plugin manifest not found")
+			if m.Logger != nil {
+				m.Logger.Error("enabled plugin manifest not found", "plugin", slug)
+			}
 			continue
 		}
 		// Enforce provides collision detection even at boot time
@@ -459,6 +465,12 @@ func (m *Manager) BootAll() {
 			}
 			continue
 		}
+		m.mu.Lock()
+		if m.bootedSlugs == nil {
+			m.bootedSlugs = make(map[string]bool)
+		}
+		m.bootedSlugs[slug] = true
+		m.mu.Unlock()
 		for _, cap := range man.Provides {
 			claimedProvides[cap] = slug
 		}
@@ -467,7 +479,7 @@ func (m *Manager) BootAll() {
 }
 
 // CheckReadiness verifies that all enabled plugins (and their active pkgstore overrides)
-// are restored and loaded without errors. It relies on in-memory state and local WorkDir
+// are booted and restored without errors. It relies on in-memory state and local WorkDir
 // extraction cache without scanning remote object storage.
 func (m *Manager) CheckReadiness(ctx context.Context) error {
 	if m == nil {
@@ -483,6 +495,10 @@ func (m *Manager) CheckReadiness(ctx context.Context) error {
 	for k, v := range m.loadErrors {
 		loadErrs[k] = v
 	}
+	booted := make(map[string]bool, len(m.bootedSlugs))
+	for k, v := range m.bootedSlugs {
+		booted[k] = v
+	}
 	m.mu.RUnlock()
 
 	for _, slug := range enabled {
@@ -491,6 +507,9 @@ func (m *Manager) CheckReadiness(ctx context.Context) error {
 		}
 		if msg := loadErrs[slug]; msg != "" {
 			return fmt.Errorf("enabled plugin %q failed to load: %s", slug, msg)
+		}
+		if !booted[slug] {
+			return fmt.Errorf("enabled plugin %q is not booted", slug)
 		}
 		if m.PkgStore != nil {
 			dir, rel, err := m.PkgStore.EnsureExtracted(ctx, pkgstore.KindPlugin, slug)
@@ -567,6 +586,7 @@ func (m *Manager) resetRuntimeState() {
 		_ = np.Shutdown()
 	}
 	m.activeJS = make(map[string]*JSRuntime)
+	m.bootedSlugs = make(map[string]bool)
 	m.loadErrors = make(map[string]string)
 	m.publicRoutes = nil
 	m.adminRoutes = nil

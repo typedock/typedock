@@ -131,7 +131,7 @@ func (l *Loader) Load(slug string) (*Manifest, error) {
 		extractedDir, activeRel, err := l.PkgStore.EnsureExtracted(context.Background(), pkgstore.KindTheme, slug)
 		if err != nil {
 			// Fail loudly rather than silently falling back to bundled theme when DB override fails to restore.
-			return nil, fmt.Errorf("restore stateless theme %q: %w", slug, err)
+			return nil, fmt.Errorf("restore theme %q: %w", slug, err)
 		}
 		if activeRel != nil && extractedDir != "" {
 			dir = extractedDir

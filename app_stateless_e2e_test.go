@@ -683,7 +683,10 @@ func TestStatelessReviewRegressions(t *testing.T) {
 		t.Fatalf("initial embed render unexpected: code=%d", recEmbWarm.Code)
 	}
 
-	eng := buildStateEngine(cfgA, dbA)
+	eng, err := buildStateEngine(cfgA, dbA)
+	if err != nil {
+		t.Fatalf("buildStateEngine: %v", err)
+	}
 	bodyMD := "Published through CLI Apply"
 	applyDoc := &state.Document{
 		APIVersion: state.APIVersion,

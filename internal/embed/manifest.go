@@ -110,7 +110,7 @@ func (l *Loader) Load(slug string) (*Manifest, error) {
 	if l.PkgStore != nil {
 		extractedDir, activeRel, err := l.PkgStore.EnsureExtracted(context.Background(), pkgstore.KindEmbed, slug)
 		if err != nil {
-			return nil, fmt.Errorf("restore stateless embed template %q: %w", slug, err)
+			return nil, fmt.Errorf("restore embed template %q: %w", slug, err)
 		}
 		if activeRel != nil && extractedDir != "" {
 			dir = extractedDir

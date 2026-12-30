@@ -246,18 +246,18 @@ func TestM04M05M08ManagedSQLiteFullLifecycle(t *testing.T) {
 	}
 
 	// Seed pre-existing backup schedule option to verify M08 preserves DB settings without running backup.
-	siteSvc := content.NewSiteService(app1.currentDB)
+	siteSvc := content.NewSiteService(app1.DB())
 	if err := siteSvc.Set("plugin.backup.schedule", "daily", "plugin:backup"); err != nil {
 		t.Fatalf("seed backup schedule: %v", err)
 	}
 	cfg1 := makeManagedTestConfig(t, rootDir, dataDir, workDir1, "")
-	if err := runCLI("backup", []string{"create"}, cfg1, app1.currentDB); err == nil {
+	if err := runCLI("backup", []string{"create"}, cfg1, app1.DB()); err == nil {
 		t.Fatal("-cli backup must fail in managed mode")
 	}
-	if err := runCLI("update", nil, cfg1, app1.currentDB); err == nil {
+	if err := runCLI("update", nil, cfg1, app1.DB()); err == nil {
 		t.Fatal("-cli update must fail in managed mode")
 	}
-	if err := runCLI("rollback", nil, cfg1, app1.currentDB); err == nil {
+	if err := runCLI("rollback", nil, cfg1, app1.DB()); err == nil {
 		t.Fatal("-cli rollback must fail in managed mode")
 	}
 	if got := siteSvc.GetString("plugin.backup.schedule", ""); got != "daily" {
@@ -265,7 +265,7 @@ func TestM04M05M08ManagedSQLiteFullLifecycle(t *testing.T) {
 	}
 
 	// Backup plugin enable rejected; cloud-storage UI save blocked.
-	pluginMgr := plugin.NewManager(cfg1, app1.currentDB, siteSvc, nil, nil, nil, nil, nil, logger)
+	pluginMgr := plugin.NewManager(cfg1, app1.DB(), siteSvc, nil, nil, nil, nil, nil, logger)
 	native.RegisterAll(pluginMgr)
 	if err := pluginMgr.Enable("backup"); err == nil {
 		t.Fatal("backup plugin must not be enableable in managed mode")
@@ -273,10 +273,10 @@ func TestM04M05M08ManagedSQLiteFullLifecycle(t *testing.T) {
 
 	// M04: Scheduled post published by web queue tick + plugin KV write.
 	// Flush any initial piggyback tick before creating the scheduled post so Tick() deterministically publishes it.
-	if _, err := app1.currentQ.Tick(context.Background(), 10); err != nil {
+	if _, err := app1.Queue().Tick(context.Background(), 10); err != nil {
 		t.Fatalf("flush initial queue Tick: %v", err)
 	}
-	postSvc := content.NewPostService(app1.currentDB)
+	postSvc := content.NewPostService(app1.DB())
 	past := time.Now().UTC().Add(-2 * time.Minute).Format(time.RFC3339)
 	schedPost, err := postSvc.Create(content.PostInput{
 		Title:        "Scheduled Managed Post",
@@ -289,7 +289,7 @@ func TestM04M05M08ManagedSQLiteFullLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create scheduled post: %v", err)
 	}
-	tickRes, err := app1.currentQ.Tick(context.Background(), 10)
+	tickRes, err := app1.Queue().Tick(context.Background(), 10)
 	if err != nil {
 		t.Fatalf("queue Tick: %v", err)
 	}
@@ -297,13 +297,13 @@ func TestM04M05M08ManagedSQLiteFullLifecycle(t *testing.T) {
 	if err != nil || reloadedSched.Status != "published" {
 		t.Fatalf("scheduled post status = %v (err=%v, tick=%+v), want published", reloadedSched, err, tickRes)
 	}
-	formKV := plugin.NewPluginKV(app1.currentDB, "form")
+	formKV := plugin.NewPluginKV(app1.DB(), "form")
 	if err := formKV.Set(context.Background(), "submission:1", `{"email":"reader@example.com"}`); err != nil {
 		t.Fatalf("KVSet: %v", err)
 	}
 
 	// M05: Media upload -> object storage, failure never falls back to local disk, CDN swap needs no post re-save.
-	mediaSvc := media.NewService(app1.currentDB, cfg1.UploadsDir(), cfg1.UploadMaxBytes)
+	mediaSvc := media.NewService(app1.DB(), cfg1.UploadsDir(), cfg1.UploadMaxBytes)
 	mediaSvc.ConfigureStateless(storage, filepath.Join(workDir1, "tmp"), "")
 	pngBytes := makeMinimalPNG(t)
 	uploaded, err := mediaSvc.Upload("hero.png", bytes.NewReader(pngBytes), "", "")
@@ -582,9 +582,7 @@ func TestM10HTTPGracefulShutdownAndProcessSIGTERM(t *testing.T) {
 	// Start a slow periodic tick on pre-reload queue, then trigger Reload so it becomes a retired queue.
 	preStarted := make(chan struct{})
 	preRelease := make(chan struct{})
-	app.mu.Lock()
-	preQ := app.currentQ
-	app.mu.Unlock()
+	preQ := app.Queue()
 	preQ.RegisterPeriodic("pre-reload-slow", func(ctx context.Context) error {
 		select {
 		case <-preStarted:
@@ -1041,4 +1039,327 @@ func extractHiddenCSRF(t *testing.T, htmlBody string) string {
 		t.Fatalf("unterminated csrf token in HTML")
 	}
 	return rest[:end]
+}
+
+func TestReview1HTTPRequestSpansReloadWithoutClosingDB(t *testing.T) {
+	rootDir, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("getwd: %v", err)
+	}
+	dataDir := filepath.Join(t.TempDir(), "storage")
+	t.Setenv("TYPEDOCK_MODE", "standard")
+
+	reqEntered := make(chan struct{})
+	reqProceed := make(chan struct{})
+	var genNum atomic.Int32
+	var oldDB *db.DB
+
+	ra := &reloadableApp{
+		rootDir:          rootDir,
+		dataDir:          dataDir,
+		logger:           slog.New(slog.NewTextHandler(io.Discard, nil)),
+		disablePiggyback: true,
+		wrapHandlerHook: func(next http.Handler, database *db.DB) http.Handler {
+			n := genNum.Add(1)
+			if n == 1 {
+				oldDB = database
+				return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.URL.Path == "/_test/span-reload" {
+						close(reqEntered)
+						<-reqProceed
+						var one int
+						if err := database.QueryRow(`SELECT 1`).Scan(&one); err != nil {
+							http.Error(w, err.Error(), http.StatusInternalServerError)
+							return
+						}
+						w.WriteHeader(http.StatusOK)
+						return
+					}
+					next.ServeHTTP(w, r)
+				})
+			}
+			return next
+		},
+	}
+	if _, err := ra.Reload(); err != nil {
+		t.Fatalf("initial Reload: %v", err)
+	}
+	defer ra.Close()
+
+	// Start request A on generation 1 and pause it before its DB query.
+	recA := httptest.NewRecorder()
+	reqADone := make(chan struct{})
+	go func() {
+		defer close(reqADone)
+		ra.ServeHTTP(recA, httptest.NewRequest(http.MethodGet, "/_test/span-reload", nil))
+	}()
+	<-reqEntered
+
+	// Trigger Reload() while request A is in flight and generation 1 has zero active queue ticks.
+	if _, err := ra.Reload(); err != nil {
+		t.Fatalf("second Reload: %v", err)
+	}
+	// Give retireGeneration goroutine a moment to prove it does NOT close oldDB prematurely.
+	time.Sleep(50 * time.Millisecond)
+
+	// Resume request A -> DB query on oldDB must succeed.
+	close(reqProceed)
+	<-reqADone
+	if recA.Code != http.StatusOK {
+		t.Fatalf("in-flight request across reload failed: status=%d body=%q", recA.Code, recA.Body.String())
+	}
+
+	// Once request A finishes, oldDB must eventually be closed by retireGeneration.
+	deadline := time.Now().Add(2 * time.Second)
+	closed := false
+	for time.Now().Before(deadline) {
+		if oldDB.Ping() != nil {
+			closed = true
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !closed {
+		t.Fatal("retired DB was not closed after in-flight HTTP request completed")
+	}
+}
+
+func TestReview2ReadyzPluginMatrix(t *testing.T) {
+	rootDir, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("getwd: %v", err)
+	}
+	baseTmp := t.TempDir()
+	dataDir := filepath.Join(baseTmp, "persistent")
+	if err := os.MkdirAll(dataDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	storage := newFakeStatelessStorage()
+	oldOverride := statelessStorageOverride
+	statelessStorageOverride = storage
+	defer func() { statelessStorageOverride = oldOverride }()
+
+	cfg := makeManagedTestConfig(t, rootDir, dataDir, filepath.Join(baseTmp, "work-init"), "")
+	database, err := db.Open(cfg)
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer func() { _ = database.Close() }()
+	if _, err := database.MigrateWithLock(); err != nil {
+		t.Fatalf("MigrateWithLock: %v", err)
+	}
+	if _, err := database.SeedInitial(db.SeedOptions{
+		SiteName:      "Readyz Matrix",
+		AdminEmail:    "admin@example.com",
+		AdminName:     "Admin",
+		AdminPassword: "password-12345",
+	}); err != nil {
+		t.Fatalf("SeedInitial: %v", err)
+	}
+
+	siteSvc := content.NewSiteService(database)
+	pStore := pkgstore.NewStore(database, storage, cfg.EffectiveWorkDir())
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	mgr := plugin.NewManager(cfg, database, siteSvc, nil, nil, nil, nil, nil, logger)
+	mgr.PkgStore = pStore
+	pkgZip := buildZipBytes(t, map[string][]byte{
+		"pkg-ok/plugin.json": []byte(`{"slug":"pkg-ok","name":"Pkg OK","version":"1.0.0","entry":"plugin.js"}`),
+		"pkg-ok/plugin.js":   []byte(`function init(ctx) {}`),
+	})
+	if _, err := mgr.InstallZipBytes(pkgZip, "admin"); err != nil {
+		t.Fatalf("install pkg-ok: %v", err)
+	}
+
+	checkReadyz := func(name string, enabled []string, corruptSlug string, wantStatus int) {
+		t.Helper()
+		t.Run(name, func(t *testing.T) {
+			if err := siteSvc.Set("plugins.enabled", enabled, "plugins"); err != nil {
+				t.Fatalf("set plugins.enabled: %v", err)
+			}
+			if corruptSlug != "" {
+				if _, err := database.Exec(`UPDATE package_releases SET runtime_zip = ? WHERE kind='plugin' AND slug=? AND status='active'`, []byte("corrupt"), corruptSlug); err != nil {
+					t.Fatalf("corrupt %s: %v", corruptSlug, err)
+				}
+			}
+			freshCfg := makeManagedTestConfig(t, rootDir, dataDir, filepath.Join(baseTmp, "work-"+strings.ReplaceAll(name, " ", "-")), "")
+			h, err := buildAppHandler(freshCfg, database, logger)
+			if err != nil {
+				t.Fatalf("buildAppHandler: %v", err)
+			}
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+			if rec.Code != wantStatus {
+				t.Fatalf("/readyz = %d (%s), want %d", rec.Code, rec.Body.String(), wantStatus)
+			}
+		})
+	}
+
+	checkReadyz("enabled bundled plugin exists", []string{"form"}, "", http.StatusOK)
+	checkReadyz("enabled pkgstore plugin exists", []string{"pkg-ok"}, "", http.StatusOK)
+	checkReadyz("enabled plugin disappeared", []string{"ghost-removed-plugin"}, "", http.StatusServiceUnavailable)
+	checkReadyz("disabled plugin disappeared", []string{}, "", http.StatusOK)
+	checkReadyz("backup disabled by runtime policy", []string{"backup"}, "", http.StatusOK)
+	checkReadyz("enabled pkgstore plugin corrupted zip", []string{"pkg-ok"}, "pkg-ok", http.StatusServiceUnavailable)
+}
+
+func TestReview3ShutdownDuringReloadAndInFlightHTTP(t *testing.T) {
+	rootDir, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("getwd: %v", err)
+	}
+	dataDir := filepath.Join(t.TempDir(), "storage")
+	t.Setenv("TYPEDOCK_MODE", "standard")
+
+	// Part A: SIGTERM / gracefulShutdownHTTP arrives while Reload() is blocked holding reloadMu.
+	reloadBlocked := make(chan struct{})
+	releaseReload := make(chan struct{})
+	var reloadHookArmed atomic.Bool
+
+	app, err := newReloadableAppWithOptions(rootDir, dataDir, slog.New(slog.NewTextHandler(io.Discard, nil)), true)
+	if err != nil {
+		t.Fatalf("newReloadableAppWithOptions: %v", err)
+	}
+	app.reloadBeforeSwapHook = func() {
+		if reloadHookArmed.CompareAndSwap(true, false) {
+			close(reloadBlocked)
+			<-releaseReload
+		}
+	}
+	reloadHookArmed.Store(true)
+	reloadErrCh := make(chan error, 1)
+	go func() {
+		_, rErr := app.Reload()
+		reloadErrCh <- rErr
+	}()
+	<-reloadBlocked
+
+	// Shutdown must NOT block on Reload()'s mutex and must complete quickly.
+	shutCtx, shutCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer shutCancel()
+	start := time.Now()
+	if err := gracefulShutdownHTTP(shutCtx, nil, app); err != nil {
+		t.Fatalf("gracefulShutdownHTTP during blocked Reload failed: %v", err)
+	}
+	if time.Since(start) > 1*time.Second {
+		t.Fatalf("gracefulShutdownHTTP took too long while Reload blocked: %v", time.Since(start))
+	}
+	close(releaseReload)
+	if rErr := <-reloadErrCh; rErr == nil || !strings.Contains(rErr.Error(), "shutting down") {
+		t.Fatalf("expected Reload aborted with shutting down error, got %v", rErr)
+	}
+
+	// Part B: Real http.Server with an in-flight slow HTTP POST request during gracefulShutdownHTTP.
+	dataDir2 := filepath.Join(t.TempDir(), "storage-http")
+	reqEntered := make(chan struct{})
+	reqRelease := make(chan struct{})
+	app2 := &reloadableApp{
+		rootDir:          rootDir,
+		dataDir:          dataDir2,
+		logger:           slog.New(slog.NewTextHandler(io.Discard, nil)),
+		disablePiggyback: true,
+		wrapHandlerHook: func(next http.Handler, database *db.DB) http.Handler {
+			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodPost && r.URL.Path == "/_test/slow-post" {
+					close(reqEntered)
+					<-reqRelease
+					w.WriteHeader(http.StatusCreated)
+					if _, wErr := w.Write([]byte("committed")); wErr != nil {
+						return
+					}
+					return
+				}
+				next.ServeHTTP(w, r)
+			})
+		},
+	}
+	if _, err := app2.Reload(); err != nil {
+		t.Fatalf("app2 Reload: %v", err)
+	}
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	srv := &http.Server{Handler: app2}
+	serveErrCh := make(chan error, 1)
+	go func() { serveErrCh <- srv.Serve(ln) }()
+
+	// Launch in-flight POST request.
+	respCh := make(chan *http.Response, 1)
+	respErrCh := make(chan error, 1)
+	go func() {
+		resp, reqErr := http.Post("http://"+ln.Addr().String()+"/_test/slow-post", "text/plain", strings.NewReader("payload"))
+		if reqErr != nil {
+			respErrCh <- reqErr
+			return
+		}
+		respCh <- resp
+	}()
+	<-reqEntered
+
+	// Start gracefulShutdownHTTP while POST is in-flight; release POST shortly after.
+	shutDone := make(chan error, 1)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		shutDone <- gracefulShutdownHTTP(ctx, srv, app2)
+	}()
+	time.Sleep(60 * time.Millisecond)
+	close(reqRelease)
+
+	select {
+	case reqErr := <-respErrCh:
+		t.Fatalf("in-flight HTTP POST failed during graceful shutdown: %v", reqErr)
+	case resp := <-respCh:
+		body, _ := io.ReadAll(resp.Body)
+		if closeErr := resp.Body.Close(); closeErr != nil {
+			t.Fatalf("close resp body: %v", closeErr)
+		}
+		if resp.StatusCode != http.StatusCreated || string(body) != "committed" {
+			t.Fatalf("unexpected in-flight POST response: status=%d body=%q", resp.StatusCode, string(body))
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for in-flight HTTP POST response")
+	}
+	if err := <-shutDone; err != nil {
+		t.Fatalf("gracefulShutdownHTTP with in-flight HTTP POST failed: %v", err)
+	}
+	if sErr := <-serveErrCh; sErr != nil && sErr != http.ErrServerClosed {
+		t.Fatalf("unexpected srv.Serve error: %v", sErr)
+	}
+}
+
+func TestReview5BuildStateEnginePropagatesStorageError(t *testing.T) {
+	rootDir, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("getwd: %v", err)
+	}
+	baseTmp := t.TempDir()
+	dataDir := filepath.Join(baseTmp, "persistent")
+	workDir := filepath.Join(baseTmp, "work")
+	if err := os.MkdirAll(dataDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cfg := makeManagedTestConfig(t, rootDir, dataDir, workDir, "")
+	database, err := db.Open(cfg)
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer func() { _ = database.Close() }()
+	if _, err := database.MigrateWithLock(); err != nil {
+		t.Fatalf("MigrateWithLock: %v", err)
+	}
+
+	// Clear test override and set an invalid MediaURI so object storage initialization fails.
+	oldOverride := statelessStorageOverride
+	statelessStorageOverride = nil
+	defer func() { statelessStorageOverride = oldOverride }()
+
+	cfg.MediaURI = "invalid://not-supported"
+	if _, err := buildStateEngine(cfg, database); err == nil {
+		t.Fatal("expected buildStateEngine to propagate object storage initialization error")
+	}
+	if err := runCLI("export-state", []string{"-out", filepath.Join(baseTmp, "out.json")}, cfg, database); err == nil {
+		t.Fatal("expected -cli export-state to fail when object storage initialization fails")
+	}
 }
