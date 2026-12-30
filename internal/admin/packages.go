@@ -14,8 +14,31 @@ import (
 	"github.com/typedock/typedock/internal/pkgstore"
 )
 
-func (h *Handler) isStateless() bool {
-	return h != nil && h.Config != nil && h.Config.Stateless
+func (h *Handler) usesPackageStore() bool {
+	return h != nil && h.Config != nil && h.Config.UsesPackageStore()
+}
+
+func (h *Handler) allowsWebInstaller() bool {
+	return h == nil || h.Config == nil || h.Config.AllowsWebInstaller()
+}
+
+func (h *Handler) allowsLocalBackup() bool {
+	return h == nil || h.Config == nil || h.Config.AllowsLocalBackup()
+}
+
+func (h *Handler) allowsSelfUpdate() bool {
+	return h == nil || h.Config == nil || h.Config.AllowsSelfUpdate()
+}
+
+func (h *Handler) allowsFileRecovery() bool {
+	return h == nil || h.Config == nil || h.Config.AllowsFileRecovery()
+}
+
+func (h *Handler) runtimeModeName() string {
+	if h == nil || h.Config == nil {
+		return string(core.ModeStandard)
+	}
+	return string(h.Config.EffectiveMode())
 }
 
 func (h *Handler) readUploadedZip(w http.ResponseWriter, r *http.Request, fieldName string) (raw []byte, err error) {
@@ -75,7 +98,7 @@ func (h *Handler) runPackageReleaseAction(
 	if err != nil {
 		setFlash(w, r, "error", errPrefix+": "+err.Error())
 	} else {
-		if bumpSync && h.Site != nil && h.isStateless() {
+		if bumpSync && h.Site != nil && h.usesPackageStore() {
 			h.Site.BumpSyncGen("packages")
 		}
 		if clearEmbedCache && h.Embeds != nil {
@@ -200,7 +223,7 @@ func (h *Handler) handleEmbedTemplateUpload(w http.ResponseWriter, r *http.Reque
 	if err != nil {
 		setFlash(w, r, "error", "Embed template install failed: "+err.Error())
 	} else {
-		if h.Site != nil && h.isStateless() {
+		if h.Site != nil && h.usesPackageStore() {
 			h.Site.BumpSyncGen("packages")
 		}
 		if h.Embeds != nil {
@@ -233,7 +256,7 @@ func (h *Handler) handleEmbedTemplateReplace(w http.ResponseWriter, r *http.Requ
 	if err != nil {
 		setFlash(w, r, "error", "Embed template replace failed: "+err.Error())
 	} else {
-		if h.Site != nil && h.isStateless() {
+		if h.Site != nil && h.usesPackageStore() {
 			h.Site.BumpSyncGen("packages")
 		}
 		if h.Embeds != nil {

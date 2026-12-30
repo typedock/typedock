@@ -435,14 +435,14 @@ func buildPackagesManager(subcmd string, deps PackagesDeps) (*plugin.Manager, st
 	siteSvc := content.NewSiteService(deps.DB)
 	var pStore *pkgstore.Store
 	storageTarget := "filesystem"
-	if deps.Config.Stateless {
+	if deps.Config.UsesPackageStore() {
 		storageTarget = "pkgstore"
 		if deps.BuildStorage == nil {
-			return nil, "", &ExitError{Code: 1, Err: fmt.Errorf("packages %s: stateless object storage is not configured; check TYPEDOCK_MEDIA_URI and S3_AUTH", subcmd)}
+			return nil, "", &ExitError{Code: 1, Err: fmt.Errorf("packages %s: object storage is not configured; check TYPEDOCK_MEDIA_URI and S3_AUTH", subcmd)}
 		}
 		drv, err := deps.BuildStorage()
 		if err != nil {
-			return nil, "", &ExitError{Code: 1, Err: fmt.Errorf("packages %s: initialize stateless object storage: %s; check storage configuration and credentials", subcmd, sanitizeCLIError(err))}
+			return nil, "", &ExitError{Code: 1, Err: fmt.Errorf("packages %s: initialize object storage: %s; check storage configuration and credentials", subcmd, sanitizeCLIError(err))}
 		}
 		pStore = pkgstore.NewStore(deps.DB, drv, deps.Config.EffectiveWorkDir())
 		pStore.SyncGenFunc = func() string { return siteSvc.SyncGen("packages") }
@@ -632,8 +632,8 @@ func runPackagesInstall(args []string, deps PackagesDeps, stdout, stderr io.Writ
 }
 
 func runPackagesRebuild(args []string, deps PackagesDeps, stdout, stderr io.Writer) error {
-	if deps.Config == nil || !deps.Config.Stateless {
-		return &ExitError{Code: 1, Err: errors.New("`-cli packages rebuild` is only applicable when TYPEDOCK_STATELESS=true")}
+	if deps.Config == nil || !deps.Config.UsesPackageStore() {
+		return &ExitError{Code: 1, Err: errors.New("`-cli packages rebuild` is only applicable in managed or stateless mode (TYPEDOCK_MODE=managed|stateless)")}
 	}
 	kind, slug, err := parsePackagesRebuildArgs(args, stderr)
 	if err != nil {

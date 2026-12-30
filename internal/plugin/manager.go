@@ -134,6 +134,7 @@ type Manager struct {
 	lastSyncCheck         time.Time
 	natives               map[string]NativePlugin
 	activeJS              map[string]*JSRuntime
+	bootedSlugs           map[string]bool
 	loadErrors            map[string]string
 	publicRoutes          []registeredRoute
 	adminRoutes           []registeredRoute
@@ -174,6 +175,7 @@ func NewManager(cfg *core.Config, database *db.DB, site *content.SiteService, po
 		Logger:                logger,
 		natives:               make(map[string]NativePlugin),
 		activeJS:              make(map[string]*JSRuntime),
+		bootedSlugs:           make(map[string]bool),
 		loadErrors:            make(map[string]string),
 		pluginCompKeys:        make(map[string][]string),
 		pluginSourceProviders: make(map[string][]string),
@@ -191,9 +193,16 @@ func (m *Manager) RegisterNative(p NativePlugin) {
 	m.natives[man.Slug] = p
 }
 
-// IsStateless reports whether this plugin manager is operating in stateless container mode.
-func (m *Manager) IsStateless() bool {
-	return m != nil && m.Config != nil && m.Config.Stateless
+func (m *Manager) usesPackageStore() bool {
+	return m != nil && m.Config != nil && m.Config.UsesPackageStore()
+}
+
+func (m *Manager) usesObjectMedia() bool {
+	return m != nil && m.Config != nil && m.Config.UsesObjectMedia()
+}
+
+func (m *Manager) allowsLocalBackup() bool {
+	return m == nil || m.Config == nil || m.Config.AllowsLocalBackup()
 }
 
 func (m *Manager) hasBundledPlugin(slug string) bool {
@@ -354,15 +363,20 @@ func (m *Manager) List() []PluginInfo {
 	}
 
 	out := make([]PluginInfo, 0, len(manifests))
-	stateless := m.IsStateless()
+	allowBackup := m.allowsLocalBackup()
+	objMedia := m.usesObjectMedia()
+	modeName := "standard"
+	if m.Config != nil {
+		modeName = string(m.Config.EffectiveMode())
+	}
 	for _, man := range manifests {
 		isEnabled := slices.Contains(enabled, man.Slug)
 		disabledReason := ""
-		if stateless && man.Slug == "backup" {
+		if !allowBackup && man.Slug == "backup" {
 			isEnabled = false
-			disabledReason = "Backup & Export is managed by the infrastructure operator in stateless mode (use managed DB snapshots and object storage retention)."
-		} else if stateless && man.Slug == "cloud-storage" {
-			disabledReason = "Object storage is managed via TYPEDOCK_MEDIA_URI in stateless mode."
+			disabledReason = fmt.Sprintf("Backup & Export is disabled in %s mode (use external database snapshots and object storage retention).", modeName)
+		} else if objMedia && man.Slug == "cloud-storage" {
+			disabledReason = fmt.Sprintf("Object storage is managed via TYPEDOCK_MEDIA_URI in %s mode.", modeName)
 		}
 		info := PluginInfo{
 			Manifest:                man,
@@ -393,11 +407,11 @@ func (m *Manager) BootAll() {
 		manifests[man.Slug] = man
 	}
 
-	stateless := m.IsStateless()
+	allowBackup := m.allowsLocalBackup()
 	claimedProvides := map[string]string{}
 	for _, slug := range enabled {
-		if stateless && slug == "backup" {
-			// Do not boot Backup & Export or register backup:scheduled in stateless mode;
+		if !allowBackup && slug == "backup" {
+			// Do not boot Backup & Export or register backup:scheduled in managed/stateless mode;
 			// preserve existing DB configuration and history untouched.
 			continue
 		}
@@ -405,9 +419,9 @@ func (m *Manager) BootAll() {
 			if activeRel, relErr := m.PkgStore.GetActive(context.Background(), pkgstore.KindPlugin, slug); relErr == nil && activeRel != nil {
 				extractedDir, _, extErr := m.PkgStore.EnsureExtracted(context.Background(), pkgstore.KindPlugin, slug)
 				if extErr != nil {
-					m.setLoadError(slug, "failed to restore stateless plugin release: "+extErr.Error())
+					m.setLoadError(slug, "failed to restore plugin release: "+extErr.Error())
 					if m.Logger != nil {
-						m.Logger.Error("failed to restore stateless plugin release", "plugin", slug, "err", extErr)
+						m.Logger.Error("failed to restore plugin release", "plugin", slug, "err", extErr)
 					}
 					continue
 				}
@@ -425,6 +439,10 @@ func (m *Manager) BootAll() {
 		}
 		man, ok := manifests[slug]
 		if !ok {
+			m.setLoadError(slug, "enabled plugin manifest not found")
+			if m.Logger != nil {
+				m.Logger.Error("enabled plugin manifest not found", "plugin", slug)
+			}
 			continue
 		}
 		// Enforce provides collision detection even at boot time
@@ -447,6 +465,12 @@ func (m *Manager) BootAll() {
 			}
 			continue
 		}
+		m.mu.Lock()
+		if m.bootedSlugs == nil {
+			m.bootedSlugs = make(map[string]bool)
+		}
+		m.bootedSlugs[slug] = true
+		m.mu.Unlock()
 		for _, cap := range man.Provides {
 			claimedProvides[cap] = slug
 		}
@@ -454,10 +478,58 @@ func (m *Manager) BootAll() {
 	m.registerCoreReaderListeners()
 }
 
+// CheckReadiness verifies that all enabled plugins (and their active pkgstore overrides)
+// are booted and restored without errors. It relies on in-memory state and local WorkDir
+// extraction cache without scanning remote object storage.
+func (m *Manager) CheckReadiness(ctx context.Context) error {
+	if m == nil {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	enabled := m.EnabledSlugs()
+	allowBackup := m.allowsLocalBackup()
+	m.mu.RLock()
+	loadErrs := make(map[string]string, len(m.loadErrors))
+	for k, v := range m.loadErrors {
+		loadErrs[k] = v
+	}
+	booted := make(map[string]bool, len(m.bootedSlugs))
+	for k, v := range m.bootedSlugs {
+		booted[k] = v
+	}
+	m.mu.RUnlock()
+
+	for _, slug := range enabled {
+		if !allowBackup && slug == "backup" {
+			continue
+		}
+		if msg := loadErrs[slug]; msg != "" {
+			return fmt.Errorf("enabled plugin %q failed to load: %s", slug, msg)
+		}
+		if !booted[slug] {
+			return fmt.Errorf("enabled plugin %q is not booted", slug)
+		}
+		if m.PkgStore != nil {
+			dir, rel, err := m.PkgStore.EnsureExtracted(ctx, pkgstore.KindPlugin, slug)
+			if err != nil {
+				return fmt.Errorf("restore active plugin %q: %w", slug, err)
+			}
+			if rel != nil && dir != "" {
+				if _, err := LoadManifest(dir); err != nil {
+					return fmt.Errorf("load restored plugin %q manifest: %w", slug, err)
+				}
+			}
+		}
+	}
+	return nil
+}
+
 // SyncPackagesIfNeeded checks cross-instance sync.packages_gen and reloads plugins when changed.
 // When force is true (e.g. admin or preview request), bypasses the local check interval.
 func (m *Manager) SyncPackagesIfNeeded(force bool) bool {
-	if m == nil || m.Site == nil || !m.IsStateless() {
+	if m == nil || m.Site == nil || !m.usesPackageStore() {
 		return false
 	}
 	interval := m.SyncInterval
@@ -514,6 +586,7 @@ func (m *Manager) resetRuntimeState() {
 		_ = np.Shutdown()
 	}
 	m.activeJS = make(map[string]*JSRuntime)
+	m.bootedSlugs = make(map[string]bool)
 	m.loadErrors = make(map[string]string)
 	m.publicRoutes = nil
 	m.adminRoutes = nil
@@ -584,8 +657,8 @@ func (m *Manager) bootOne(man *Manifest) error {
 
 // Enable checks provides collisions, persists the plugin as enabled, and reloads active plugins.
 func (m *Manager) Enable(slug string) error {
-	if m.IsStateless() && slug == "backup" {
-		return fmt.Errorf("backup plugin is disabled in stateless mode; use managed database backups and object storage protection")
+	if !m.allowsLocalBackup() && slug == "backup" {
+		return fmt.Errorf("backup plugin is disabled in %s mode; use external database backups and object storage protection", m.Config.EffectiveMode())
 	}
 	ctx := context.Background()
 	unlock, err := m.acquirePluginSlugLock(ctx, slug)
@@ -621,7 +694,7 @@ func (m *Manager) Enable(slug string) error {
 	}); err != nil {
 		return err
 	}
-	if m.Site != nil && m.IsStateless() {
+	if m.Site != nil && m.usesPackageStore() {
 		m.Site.BumpSyncGen("packages")
 	}
 	m.BootAll()
@@ -658,7 +731,7 @@ func (m *Manager) Disable(slug string) error {
 	}); err != nil {
 		return err
 	}
-	if m.Site != nil && m.IsStateless() {
+	if m.Site != nil && m.usesPackageStore() {
 		m.Site.BumpSyncGen("packages")
 	}
 	m.BootAll()
@@ -1297,10 +1370,10 @@ func (m *Manager) enabledSlugsStrict() ([]string, error) {
 	return out, nil
 }
 
-// RollbackPlugin reverts a stateless plugin release to its previous version.
+// RollbackPlugin reverts a pkgstore plugin release to its previous version.
 func (m *Manager) RollbackPlugin(slug string) (*Manifest, error) {
 	if m.PkgStore == nil {
-		return nil, fmt.Errorf("plugin release rollback is only available in stateless mode")
+		return nil, fmt.Errorf("plugin release rollback is only available in managed and stateless modes")
 	}
 	ctx := context.Background()
 	unlock, err := m.acquirePluginSlugLock(ctx, slug)
@@ -1319,10 +1392,10 @@ func (m *Manager) RollbackPlugin(slug string) (*Manifest, error) {
 	return m.ManifestBySlug(slug), nil
 }
 
-// RestoreBundledPlugin deactivates stateless overrides for slug so the bundled image plugin is used.
+// RestoreBundledPlugin deactivates pkgstore overrides for slug so the bundled image plugin is used.
 func (m *Manager) RestoreBundledPlugin(slug string) (*Manifest, error) {
 	if m.PkgStore == nil {
-		return nil, fmt.Errorf("bundled plugin restore is only available in stateless mode")
+		return nil, fmt.Errorf("bundled plugin restore is only available in managed and stateless modes")
 	}
 	ctx := context.Background()
 	unlock, err := m.acquirePluginSlugLock(ctx, slug)

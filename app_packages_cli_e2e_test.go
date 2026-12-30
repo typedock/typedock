@@ -149,7 +149,7 @@ func makePackagesE2EConfig(t *testing.T, siteRoot, sharedDir, dbPath, pluginsDir
 	cfg.DBSQLitePath = dbPath
 	cfg.PluginsDir = pluginsDir
 	if stateless {
-		cfg.Stateless = true
+		cfg.Mode = core.ModeStateless
 		cfg.WorkDir = filepath.Join(sharedDir, workSubdir)
 		cfg.AppURL = "https://cms.example.com"
 		cfg.AppKey = "base64:0123456789abcdef0123456789abcdef"
@@ -234,7 +234,7 @@ function boot(ctx) {
 					return ensureSchemaForCLI(cfg1, database)
 				},
 				BuildStorage: func() (media.KeyedStorageDriver, error) {
-					return buildStatelessStorage(cfg1)
+					return buildObjectStorage(cfg1)
 				},
 				RegisterNative: native.RegisterAll,
 			}, &out, &errBuf)
@@ -402,7 +402,7 @@ func TestCLIPackagesInstallOfficialKitAcceptance(t *testing.T) {
 					return ensureSchemaForCLI(cfg1, database)
 				},
 				BuildStorage: func() (media.KeyedStorageDriver, error) {
-					return buildStatelessStorage(cfg1)
+					return buildObjectStorage(cfg1)
 				},
 				RegisterNative: native.RegisterAll,
 			}

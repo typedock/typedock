@@ -28,7 +28,7 @@ func (h *Handler) serveFavicon(w http.ResponseWriter, r *http.Request) {
 					rel, _, _ = strings.Cut(rel, "?")
 					rel, _, _ = strings.Cut(rel, "#")
 					if rel != "" && !strings.Contains(rel, "..") {
-						if h.Config.Stateless && h.Media != nil {
+						if h.Config.UsesObjectMedia() && h.Media != nil {
 							h.Media.ServeUploadProxy(w, r, rel)
 							return
 						}

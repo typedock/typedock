@@ -902,7 +902,7 @@ func (h *Handler) serveUpload(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	if h.Config != nil && h.Config.Stateless && h.Media != nil {
+	if h.Config != nil && h.Config.UsesObjectMedia() && h.Media != nil {
 		h.Media.ServeUploadProxy(w, r, rel)
 		return
 	}

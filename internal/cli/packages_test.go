@@ -115,7 +115,7 @@ func setupPackagesCLITestEnv(t *testing.T, stateless bool) (*core.Config, *db.DB
 	cfg.DBSQLitePath = filepath.Join(cfg.DataDir, "cms.db")
 	cfg.PluginsDir = filepath.Join(tmp, "empty-plugins")
 	if stateless {
-		cfg.Stateless = true
+		cfg.Mode = core.ModeStateless
 		cfg.WorkDir = filepath.Join(tmp, "work")
 		if err := cfg.EnsureWorkDirs(); err != nil {
 			t.Fatalf("EnsureWorkDirs: %v", err)
@@ -263,8 +263,8 @@ func TestRunPackagesInstallRelativePathArbitraryFilenameAndFilesystem(t *testing
 	out.Reset()
 	errBuf.Reset()
 	err = RunPackages([]string{"rebuild"}, PackagesDeps{Config: cfg, DB: database}, &out, &errBuf)
-	if err == nil || !strings.Contains(err.Error(), "TYPEDOCK_STATELESS=true") {
-		t.Fatalf("expected stateless-only error for rebuild in normal mode, got %v", err)
+	if err == nil || !strings.Contains(err.Error(), "TYPEDOCK_MODE=managed|stateless") {
+		t.Fatalf("expected managed/stateless-only error for rebuild in standard mode, got %v", err)
 	}
 }
 

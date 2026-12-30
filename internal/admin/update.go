@@ -344,19 +344,21 @@ func (h *Handler) updateTemplateData(manifestURL string, trustedKeys []string, k
 		keyringErrMsg = core.PublicError(h.Config, "invalid or corrupt release keyring (updates blocked)", keyringErr)
 	}
 	data := map[string]any{
-		"current_version":  core.Version,
-		"platform":         runtime.GOOS + "/" + runtime.GOARCH,
-		"runtime_mode":     runtimeMode,
-		"is_docker":        isDocker,
-		"db_driver":        h.DB.Driver,
-		"manifest_url":     manifestURL,
-		"effective_source": effectiveSource,
-		"default_source":   update.DefaultManifestURL,
-		"has_public_keys":  len(trustedKeys) > 0,
-		"keyring_count":    len(trustedKeys),
-		"keyring_ids":      strings.Join(keyIDs, ", "),
-		"keyring_error":    keyringErrMsg,
-		"has_prev_binary":  hasPrev,
+		"current_version":    core.Version,
+		"platform":           runtime.GOOS + "/" + runtime.GOARCH,
+		"runtime_mode":       runtimeMode,
+		"typedock_mode":      h.runtimeModeName(),
+		"allows_self_update": h.allowsSelfUpdate(),
+		"is_docker":          isDocker,
+		"db_driver":          h.DB.Driver,
+		"manifest_url":       manifestURL,
+		"effective_source":   effectiveSource,
+		"default_source":     update.DefaultManifestURL,
+		"has_public_keys":    len(trustedKeys) > 0,
+		"keyring_count":      len(trustedKeys),
+		"keyring_ids":        strings.Join(keyIDs, ", "),
+		"keyring_error":      keyringErrMsg,
+		"has_prev_binary":    hasPrev && h.allowsSelfUpdate(),
 	}
 	if checkResult != nil {
 		data["check_result"] = checkResult
@@ -443,8 +445,8 @@ func (h *Handler) handleAPIUpdateStatus(w http.ResponseWriter, r *http.Request) 
 }
 
 func (h *Handler) handleSettingsUpdateConfig(w http.ResponseWriter, r *http.Request) {
-	if h.isStateless() {
-		setFlash(w, r, "error", "In-place self-updates are disabled in stateless mode. Deploy a new container image and run `-cli migrate`.")
+	if !h.allowsSelfUpdate() {
+		setFlash(w, r, "error", fmt.Sprintf("In-place self-updates are disabled in %s mode. Deploy a new container image to update.", h.runtimeModeName()))
 		http.Redirect(w, r, core.URL(r.Context(), "/admin/settings/update"), http.StatusFound)
 		return
 	}
@@ -473,8 +475,8 @@ func (h *Handler) handleSettingsUpdateCheck(w http.ResponseWriter, r *http.Reque
 }
 
 func (h *Handler) handleSettingsUpdateApply(w http.ResponseWriter, r *http.Request) {
-	if h.isStateless() {
-		setFlash(w, r, "error", "In-place self-updates are disabled in stateless mode. Deploy a new container image after running `-cli migrate`.")
+	if !h.allowsSelfUpdate() {
+		setFlash(w, r, "error", fmt.Sprintf("In-place self-updates are disabled in %s mode. Deploy a new container image to update.", h.runtimeModeName()))
 		http.Redirect(w, r, core.URL(r.Context(), "/admin/settings/update"), http.StatusFound)
 		return
 	}
@@ -549,8 +551,8 @@ func (h *Handler) handleSettingsUpdateApply(w http.ResponseWriter, r *http.Reque
 }
 
 func (h *Handler) handleSettingsUpdateRollback(w http.ResponseWriter, r *http.Request) {
-	if h.isStateless() {
-		setFlash(w, r, "error", "In-place rollback is disabled in stateless mode. Switch back to the previous container revision in your orchestrator.")
+	if !h.allowsSelfUpdate() {
+		setFlash(w, r, "error", fmt.Sprintf("In-place rollback is disabled in %s mode. Switch back to the previous container image in your deployment.", h.runtimeModeName()))
 		http.Redirect(w, r, core.URL(r.Context(), "/admin/settings/update"), http.StatusFound)
 		return
 	}

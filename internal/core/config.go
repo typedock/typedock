@@ -20,49 +20,50 @@ var Version = "0.1.0-dev"
 // Config holds runtime configuration loaded from config.json and environment variables.
 // Environment variables always override values from config.json.
 type Config struct {
-	AppEnv             string   `json:"app_env,omitempty"`
-	AppDebug           bool     `json:"app_debug,omitempty"`
-	AppURL             string   `json:"app_url,omitempty"`
-	AppBasePath        string   `json:"app_base_path,omitempty"`
-	AppKey             string   `json:"app_key,omitempty"`
-	SessionSecret      string   `json:"session_secret,omitempty"`
-	DBDriver           string   `json:"db_driver,omitempty"`
-	DBSQLitePath       string   `json:"db_sqlite_path,omitempty"`
-	DBHost             string   `json:"db_host,omitempty"`
-	DBPort             int      `json:"db_port,omitempty"`
-	DBDatabase         string   `json:"db_database,omitempty"`
-	DBUsername         string   `json:"db_username,omitempty"`
-	DBPassword         string   `json:"db_password,omitempty"`
-	DBURL              string   `json:"db_url,omitempty"`
-	DBAuthToken        string   `json:"db_auth_token,omitempty"`
-	DBSocket           string   `json:"db_socket,omitempty"`
-	DBTLS              string   `json:"db_tls,omitempty"`
-	DBMaxOpenConns     int      `json:"db_max_open_conns,omitempty"`
-	DBMaxIdleConns     int      `json:"db_max_idle_conns,omitempty"`
-	Stateless          bool     `json:"stateless,omitempty"`
-	MediaURI           string   `json:"media_uri,omitempty"`
-	MediaBaseURL       string   `json:"media_base_url,omitempty"`
-	S3Auth             string   `json:"s3_auth,omitempty"`
-	S3Endpoint         string   `json:"s3_endpoint,omitempty"`
-	S3Region           string   `json:"s3_region,omitempty"`
-	S3AccessKey        string   `json:"s3_access_key,omitempty"`
-	S3SecretKey        string   `json:"s3_secret_key,omitempty"`
-	S3PathStyle        bool     `json:"s3_path_style,omitempty"`
-	WorkDir            string   `json:"work_dir,omitempty"`
-	UpdateManifestURL  string   `json:"update_manifest_url,omitempty"`
-	UpdatePublicKey    string   `json:"update_public_key,omitempty"`
-	UpdatePublicKeys   []string `json:"update_public_keys,omitempty"`
-	RegistryURL        string   `json:"registry_url,omitempty"`
-	RegistryPublicKeys []string `json:"registry_public_keys,omitempty"`
-	TrustedProxies     []string `json:"trusted_proxies,omitempty"`
-	RootDir            string   `json:"-"`
-	DataDir            string   `json:"data_dir,omitempty"`
-	PublicDir          string   `json:"public_dir,omitempty"`
-	ThemesDir          string   `json:"themes_dir,omitempty"`
-	PluginsDir         string   `json:"plugins_dir,omitempty"`
-	EmbedsDir          string   `json:"embeds_dir,omitempty"`
-	UploadMaxBytes     int64    `json:"upload_max_bytes,omitempty"`
-	SkipStartupInit    bool     `json:"skip_startup_init,omitempty"`
+	AppEnv             string      `json:"app_env,omitempty"`
+	AppDebug           bool        `json:"app_debug,omitempty"`
+	AppURL             string      `json:"app_url,omitempty"`
+	AppBasePath        string      `json:"app_base_path,omitempty"`
+	AppKey             string      `json:"app_key,omitempty"`
+	SessionSecret      string      `json:"session_secret,omitempty"`
+	DBDriver           string      `json:"db_driver,omitempty"`
+	DBSQLitePath       string      `json:"db_sqlite_path,omitempty"`
+	DBHost             string      `json:"db_host,omitempty"`
+	DBPort             int         `json:"db_port,omitempty"`
+	DBDatabase         string      `json:"db_database,omitempty"`
+	DBUsername         string      `json:"db_username,omitempty"`
+	DBPassword         string      `json:"db_password,omitempty"`
+	DBURL              string      `json:"db_url,omitempty"`
+	DBAuthToken        string      `json:"db_auth_token,omitempty"`
+	DBSocket           string      `json:"db_socket,omitempty"`
+	DBTLS              string      `json:"db_tls,omitempty"`
+	DBMaxOpenConns     int         `json:"db_max_open_conns,omitempty"`
+	DBMaxIdleConns     int         `json:"db_max_idle_conns,omitempty"`
+	Mode               RuntimeMode `json:"-"`
+	DataDirExplicit    bool        `json:"-"`
+	MediaURI           string      `json:"media_uri,omitempty"`
+	MediaBaseURL       string      `json:"media_base_url,omitempty"`
+	S3Auth             string      `json:"s3_auth,omitempty"`
+	S3Endpoint         string      `json:"s3_endpoint,omitempty"`
+	S3Region           string      `json:"s3_region,omitempty"`
+	S3AccessKey        string      `json:"s3_access_key,omitempty"`
+	S3SecretKey        string      `json:"s3_secret_key,omitempty"`
+	S3PathStyle        bool        `json:"s3_path_style,omitempty"`
+	WorkDir            string      `json:"work_dir,omitempty"`
+	UpdateManifestURL  string      `json:"update_manifest_url,omitempty"`
+	UpdatePublicKey    string      `json:"update_public_key,omitempty"`
+	UpdatePublicKeys   []string    `json:"update_public_keys,omitempty"`
+	RegistryURL        string      `json:"registry_url,omitempty"`
+	RegistryPublicKeys []string    `json:"registry_public_keys,omitempty"`
+	TrustedProxies     []string    `json:"trusted_proxies,omitempty"`
+	RootDir            string      `json:"-"`
+	DataDir            string      `json:"data_dir,omitempty"`
+	PublicDir          string      `json:"public_dir,omitempty"`
+	ThemesDir          string      `json:"themes_dir,omitempty"`
+	PluginsDir         string      `json:"plugins_dir,omitempty"`
+	EmbedsDir          string      `json:"embeds_dir,omitempty"`
+	UploadMaxBytes     int64       `json:"upload_max_bytes,omitempty"`
+	SkipStartupInit    bool        `json:"skip_startup_init,omitempty"`
 }
 
 // pointerConfig is written to <RootDir>/config.json when secrets & full config live
@@ -91,6 +92,7 @@ func DefaultConfig(rootDir string) *Config {
 		}
 	}
 	return &Config{
+		Mode:           ModeStandard,
 		AppEnv:         "production",
 		AppDebug:       false,
 		AppURL:         "",
@@ -116,7 +118,13 @@ func DefaultConfig(rootDir string) *Config {
 //  4. Environment variable overrides
 //  5. <DataDir>/.secrets.json for AppKey / SessionSecret fallback
 func LoadConfig(rootDir, dataDirOverride string) (*Config, error) {
+	mode, err := ResolveRuntimeMode(os.LookupEnv)
+	if err != nil {
+		return nil, err
+	}
+
 	cfg := DefaultConfig(rootDir)
+	cfg.Mode = mode
 
 	explicitSQLitePath := false
 	tier2ExplicitSQLite := false
@@ -126,6 +134,9 @@ func LoadConfig(rootDir, dataDirOverride string) (*Config, error) {
 		primaryCfgPath = filepath.Join(cfg.RootDir, "config.json")
 	}
 	if raw, err := os.ReadFile(primaryCfgPath); err == nil {
+		if err := checkLegacyStatelessJSONKey(raw, primaryCfgPath); err != nil {
+			return nil, err
+		}
 		if err := json.Unmarshal(raw, cfg); err != nil {
 			return nil, err
 		}
@@ -136,12 +147,14 @@ func LoadConfig(rootDir, dataDirOverride string) (*Config, error) {
 
 	// Determine effective DataDir before checking <DataDir>/config.json
 	if dataDirOverride != "" {
+		cfg.DataDirExplicit = true
 		if absData, err := filepath.Abs(dataDirOverride); err == nil {
 			cfg.DataDir = absData
 		} else {
 			cfg.DataDir = dataDirOverride
 		}
 	} else if v := strings.TrimSpace(os.Getenv("TYPEDOCK_DATA_DIR")); v != "" {
+		cfg.DataDirExplicit = true
 		cfg.DataDir = v
 	}
 	if !filepath.IsAbs(cfg.DataDir) {
@@ -152,6 +165,9 @@ func LoadConfig(rootDir, dataDirOverride string) (*Config, error) {
 	dataCfgPath := filepath.Join(cfg.DataDir, "config.json")
 	if filepath.Clean(dataCfgPath) != filepath.Clean(primaryCfgPath) {
 		if raw, err := os.ReadFile(dataCfgPath); err == nil {
+			if err := checkLegacyStatelessJSONKey(raw, dataCfgPath); err != nil {
+				return nil, err
+			}
 			if err := json.Unmarshal(raw, cfg); err != nil {
 				return nil, fmt.Errorf("parse %s: %w", dataCfgPath, err)
 			}
@@ -169,6 +185,8 @@ func LoadConfig(rootDir, dataDirOverride string) (*Config, error) {
 			}
 		}
 	}
+	// Mode is controlled exclusively by environment variables, never by config.json.
+	cfg.Mode = mode
 
 	if dataDirOverride != "" && os.Getenv("DB_SQLITE_PATH") == "" && !tier2ExplicitSQLite {
 		cfg.DBSQLitePath = filepath.Join(cfg.DataDir, "cms.db")
@@ -249,9 +267,6 @@ func LoadConfig(rootDir, dataDirOverride string) (*Config, error) {
 		if n, err := strconv.Atoi(v); err == nil && n >= 0 {
 			cfg.DBMaxIdleConns = n
 		}
-	}
-	if v := strings.TrimSpace(os.Getenv("TYPEDOCK_STATELESS")); v != "" {
-		cfg.Stateless = parseEnvBool(v)
 	}
 	if v := strings.TrimSpace(os.Getenv("TYPEDOCK_MEDIA_URI")); v != "" {
 		cfg.MediaURI = v
@@ -344,7 +359,7 @@ func LoadConfig(rootDir, dataDirOverride string) (*Config, error) {
 		cfg.DBSQLitePath = filepath.Join(cfg.RootDir, cfg.DBSQLitePath)
 	}
 
-	if cfg.Stateless {
+	if cfg.UsesSeparateWorkDir() {
 		if cfg.WorkDir == "" {
 			cfg.WorkDir = filepath.Join(os.TempDir(), "typedock")
 		} else if !filepath.IsAbs(cfg.WorkDir) {
@@ -371,9 +386,9 @@ func LoadConfig(rootDir, dataDirOverride string) (*Config, error) {
 }
 
 // EffectiveWorkDir returns the ephemeral working directory for caches, temporary uploads,
-// and extracted runtime bundles in stateless mode, or DataDir in traditional mode.
+// and extracted runtime bundles in managed/stateless modes, or DataDir in standard mode.
 func (c *Config) EffectiveWorkDir() string {
-	if c != nil && c.Stateless {
+	if c != nil && c.UsesSeparateWorkDir() {
 		if strings.TrimSpace(c.WorkDir) != "" {
 			return c.WorkDir
 		}
@@ -385,8 +400,8 @@ func (c *Config) EffectiveWorkDir() string {
 	return c.DataDir
 }
 
-// EnsureWorkDirs creates ephemeral working directories needed in stateless mode without
-// touching the application root or public/uploads (supporting read-only root filesystems).
+// EnsureWorkDirs creates ephemeral working directories needed in managed and stateless modes
+// without touching the application root or public/uploads (supporting read-only root filesystems).
 func (c *Config) EnsureWorkDirs() error {
 	base := c.EffectiveWorkDir()
 	dirs := []string{
@@ -405,65 +420,15 @@ func (c *Config) EnsureWorkDirs() error {
 	return nil
 }
 
-// ValidateStateless verifies required settings before performing side effects in stateless mode.
-// Error messages never include secret values.
-func (c *Config) ValidateStateless(mode StatelessValidationMode) error {
-	if c == nil || !c.Stateless {
-		return nil
-	}
-	driver := strings.ToLower(strings.TrimSpace(c.DBDriver))
-	if driver == "" || driver == "sqlite" || driver == "sqlite3" {
-		return fmt.Errorf("stateless mode requires an external database driver (mysql, postgres, or libsql); sqlite is not supported")
-	}
-	if strings.TrimSpace(c.DBURL) != "" && strings.TrimSpace(c.DBSocket) != "" {
-		return fmt.Errorf("DB_URL and DB_SOCKET cannot be used together")
-	}
-	if strings.TrimSpace(c.DBURL) == "" && strings.TrimSpace(c.DBSocket) == "" && strings.TrimSpace(c.DBHost) == "" {
-		return fmt.Errorf("database connection settings (DB_URL, DB_SOCKET, or DB_HOST) are required in stateless mode")
-	}
-	if mode == StatelessValidateInitCLI {
-		return nil
-	}
-	if strings.TrimSpace(c.AppKey) == "" {
-		return fmt.Errorf("APP_KEY is required in stateless mode")
-	}
-	if strings.TrimSpace(c.SessionSecret) == "" {
-		return fmt.Errorf("SESSION_SECRET is required in stateless mode")
-	}
-	scheme, _, _, err := ParseMediaURI(c.MediaURI)
-	if err != nil {
-		return err
-	}
-	authMode := strings.ToLower(strings.TrimSpace(c.S3Auth))
-	if authMode == "" {
-		if scheme == "gs" {
-			authMode = "gcp-metadata"
-		} else {
-			authMode = "sigv4"
-		}
-	}
-	switch authMode {
-	case "sigv4":
-		if strings.TrimSpace(c.S3AccessKey) == "" || strings.TrimSpace(c.S3SecretKey) == "" {
-			return fmt.Errorf("S3_ACCESS_KEY and S3_SECRET_KEY are required when S3_AUTH=sigv4")
-		}
-	case "gcp-metadata":
-		if scheme != "gs" {
-			return fmt.Errorf("S3_AUTH=gcp-metadata requires a gs:// TYPEDOCK_MEDIA_URI")
-		}
-	case "aws-ecs":
-		if scheme != "s3" {
-			return fmt.Errorf("S3_AUTH=aws-ecs requires an s3:// TYPEDOCK_MEDIA_URI")
-		}
-	default:
-		return fmt.Errorf("unsupported S3_AUTH %q (supported: sigv4, gcp-metadata, aws-ecs)", c.S3Auth)
-	}
-	if c.MediaBaseURL != "" {
-		if _, err := NormalizeMediaBaseURL(c.MediaBaseURL, c.AppEnv); err != nil {
+// EnsureManagedDirs ensures the persistent DataDir and ephemeral WorkDir exist without creating
+// local uploads or local backup directories under the application root.
+func (c *Config) EnsureManagedDirs() error {
+	if strings.TrimSpace(c.DataDir) != "" {
+		if err := os.MkdirAll(c.DataDir, 0o700); err != nil {
 			return err
 		}
 	}
-	return nil
+	return c.EnsureWorkDirs()
 }
 
 func jsonHasNonEmptyString(raw []byte, key string) bool {

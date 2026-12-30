@@ -1677,15 +1677,15 @@ func (h *Handler) handleUserDelete(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) handleThemesIndex(w http.ResponseWriter, r *http.Request) {
 	themes, _ := h.ThemeLoader.List()
-	stateless := h.isStateless()
-	canUpload := stateless
-	if !stateless && h.Config != nil {
+	pkgManaged := h.usesPackageStore()
+	canUpload := pkgManaged
+	if !pkgManaged && h.Config != nil {
 		canUpload = core.CheckDirWritable(h.Config.ThemesDir)
 	}
 	h.render(w, r, "themes_index.html", "themes", map[string]any{
 		"themes":       themes,
 		"active_theme": h.Site.Info().ActiveTheme,
-		"stateless":    stateless,
+		"stateless":    pkgManaged,
 		"can_upload":   canUpload,
 	})
 }
@@ -1695,7 +1695,7 @@ func (h *Handler) handleThemeActivate(w http.ResponseWriter, r *http.Request) {
 	if _, err := h.ThemeLoader.Activate(slug, false); err != nil {
 		setFlash(w, r, "error", err.Error())
 	} else {
-		if h.Site != nil && h.isStateless() {
+		if h.Site != nil && h.usesPackageStore() {
 			h.Site.BumpSyncGen("packages")
 		}
 		if h.Embeds != nil {

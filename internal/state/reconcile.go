@@ -119,7 +119,7 @@ func (e *Engine) Apply(doc *Document, baseDir string, dryRun bool) (*Result, err
 		e.reconcileExternalSources(doc.ExternalSources, dryRun, res)
 	}
 
-	if !dryRun && e.Config != nil && e.Config.Stateless && e.Site != nil {
+	if !dryRun && e.Config != nil && e.Config.UsesPackageStore() && e.Site != nil {
 		var bumpContent, bumpExternal, bumpPackages bool
 		for _, ch := range res.Changes {
 			if ch.Action != ActionCreate && ch.Action != ActionUpdate && ch.Action != ActionDelete {

@@ -191,14 +191,14 @@ You can install and manage JavaScript plugins in four ways:
 
    Run `-cli packages install` (no arguments) to verify and install all listed plugins and write `typedock.lock` atomically, or `-cli packages update` to reconcile manifest version changes. Lock files never bypass catalog signature or revocation checks, and removing an entry from `typedock.json` never auto-deletes installed plugins. `remove` deletes only disabled managed (`registry` or CLI `-file`) plugins while preserving `plugin_kv` and plugin options.
 
-3. **CLI — Local ZIP archive (offline)** (works in both traditional and `TYPEDOCK_STATELESS=true` deployments):
+3. **CLI — Local ZIP archive (offline)** (works in `standard`, `managed`, and `stateless` modes):
 
    ```bash
    ./typedock -root /path/to/site -cli packages install -file ./form-2.0.1.zip
    ```
 
    - Global flags such as `-root` and `-data` must precede `-cli`. Relative `-file` paths are resolved from the current working directory.
-   - Reads a single local regular `.zip` file (no URLs or stdin), validates `plugin.json` and archive safety limits without executing plugin JavaScript, and installs the plugin in a **disabled** state (`filesystem` into `PluginsDir` / `TYPEDOCK_PLUGINS_DIR` in traditional mode, or `pkgstore` in stateless mode).
+   - Reads a single local regular `.zip` file (no URLs or stdin), validates `plugin.json` and archive safety limits without executing plugin JavaScript, and installs the plugin in a **disabled** state (`filesystem` into `PluginsDir` / `TYPEDOCK_PLUGINS_DIR` in `standard` mode, or `pkgstore` in `managed` and `stateless` modes).
    - Rejects existing bundled, local directory/symlink, active `pkgstore`, reserved native, and `plugins.enabled` conflicts without modifying existing files, settings, or KV data.
 
 4. **Admin UI ZIP upload / Filesystem drop-in**: Upload a plugin `.zip` under **Admin → Plugins** (supports manual in-place replacement), or drop a plugin directory into `plugins/<slug>/` (or `/app/plugins/<slug>` in Docker), then enable it under **Admin → Plugins**.

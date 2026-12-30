@@ -6,18 +6,6 @@ import (
 	"strings"
 )
 
-// StatelessValidationMode controls which settings are required when validating stateless configuration.
-type StatelessValidationMode int
-
-const (
-	// StatelessValidateWeb validates full web runtime requirements (DB, secrets, object storage, media base URL).
-	StatelessValidateWeb StatelessValidationMode = iota
-	// StatelessValidateInitCLI validates minimal requirements for init-only CLI commands (migrate, seed).
-	StatelessValidateInitCLI
-	// StatelessValidateWorkerCLI validates requirements for worker/state CLI commands (queue-work, apply, check, etc.).
-	StatelessValidateWorkerCLI
-)
-
 // NormalizeMediaBaseURL validates and normalizes TYPEDOCK_MEDIA_BASE_URL.
 // Empty input returns ("", nil). Non-empty values must be valid HTTP(S) URLs without
 // credentials, query strings, or fragments. In production (appEnv != "development" && != "test"),

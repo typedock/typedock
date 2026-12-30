@@ -79,6 +79,10 @@ type Queue struct {
 
 	tickMu      sync.Mutex
 	lastTickSec atomic.Int64
+
+	lifeMu   sync.Mutex
+	stopped  bool
+	activeWG sync.WaitGroup
 }
 
 func New(database *db.DB, logger *slog.Logger) *Queue {
@@ -440,7 +444,52 @@ func (q *Queue) Tick(ctx context.Context, maxJobs int) (TickResult, error) {
 	return res, nil
 }
 
-// StartBackgroundTicker periodically runs Tick in standalone HTTP mode until ctx is cancelled.
+func (q *Queue) tryStartAsync() bool {
+	if q == nil {
+		return false
+	}
+	q.lifeMu.Lock()
+	defer q.lifeMu.Unlock()
+	if q.stopped {
+		return false
+	}
+	q.activeWG.Add(1)
+	return true
+}
+
+// StopNewTicks prevents any new background ticker or piggyback ticks from starting.
+// Already-started ticks continue until completion and can be awaited with WaitInFlight.
+func (q *Queue) StopNewTicks() {
+	if q == nil {
+		return
+	}
+	q.lifeMu.Lock()
+	q.stopped = true
+	q.lifeMu.Unlock()
+}
+
+// WaitInFlight stops new ticks and waits until all already-started ticker and piggyback ticks
+// return, or returns ctx.Err() if ctx expires first.
+func (q *Queue) WaitInFlight(ctx context.Context) error {
+	if q == nil {
+		return nil
+	}
+	q.StopNewTicks()
+	done := make(chan struct{})
+	go func() {
+		q.activeWG.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// StartBackgroundTicker periodically runs Tick in standalone HTTP mode until ctx is cancelled
+// or StopNewTicks is called.
 func (q *Queue) StartBackgroundTicker(ctx context.Context, interval time.Duration) {
 	if interval <= 0 {
 		interval = 30 * time.Second
@@ -453,17 +502,28 @@ func (q *Queue) StartBackgroundTicker(ctx context.Context, interval time.Duratio
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				tickCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
-				_, _ = q.Tick(tickCtx, 20)
-				if q.auth != nil {
-					if err := q.auth.PruneExpiredSessions(); err != nil {
-						q.logger.Warn("prune expired sessions failed", "err", err)
-					}
-					if err := q.auth.PruneExpiredPasswordResetTokens(); err != nil {
-						q.logger.Warn("prune expired password reset tokens failed", "err", err)
-					}
+				if ctx.Err() != nil {
+					return
 				}
-				cancel()
+				if !q.tryStartAsync() {
+					return
+				}
+				func() {
+					defer q.activeWG.Done()
+					tickCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+					defer cancel()
+					if _, err := q.Tick(tickCtx, 20); err != nil {
+						q.logger.Warn("background queue tick failed", "err", err)
+					}
+					if q.auth != nil {
+						if err := q.auth.PruneExpiredSessions(); err != nil {
+							q.logger.Warn("prune expired sessions failed", "err", err)
+						}
+						if err := q.auth.PruneExpiredPasswordResetTokens(); err != nil {
+							q.logger.Warn("prune expired password reset tokens failed", "err", err)
+						}
+					}
+				}()
 			}
 		}
 	}()
@@ -484,11 +544,16 @@ func (q *Queue) PiggybackMiddleware(interval time.Duration) func(http.Handler) h
 			nowSec := time.Now().Unix()
 			last := q.lastTickSec.Load()
 			if nowSec-last >= intervalSec && q.lastTickSec.CompareAndSwap(last, nowSec) {
-				go func() {
-					ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-					defer cancel()
-					_, _ = q.Tick(ctx, 5)
-				}()
+				if q.tryStartAsync() {
+					go func() {
+						defer q.activeWG.Done()
+						ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+						defer cancel()
+						if _, err := q.Tick(ctx, 5); err != nil {
+							q.logger.Warn("piggyback queue tick failed", "err", err)
+						}
+					}()
+				}
 			}
 			next.ServeHTTP(w, r)
 		})

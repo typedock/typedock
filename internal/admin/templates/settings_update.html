@@ -15,7 +15,7 @@
     <div class="card-body text-sm" style="line-height:1.9">
         <div><strong>Version:</strong> <code>{{ current_version }}</code></div>
         <div><strong>Platform:</strong> <code>{{ platform }}</code></div>
-        <div><strong>Runtime Mode:</strong> <code>{{ runtime_mode }}</code></div>
+        <div><strong>Runtime Mode:</strong> <code>{{ runtime_mode }}</code> (<code>TYPEDOCK_MODE={{ typedock_mode }}</code>)</div>
         <div><strong>Database Driver:</strong> <code>{{ db_driver }}</code></div>
         <div><strong>Update Source:</strong> <code>{{ effective_source }}</code></div>
         <div>
@@ -28,7 +28,11 @@
             <span class="text-amber-700">No signingsigning public key configured (SHA-256 verification required)</span>
             {% endif %}
         </div>
-        {% if is_docker %}
+        {% if not allows_self_update %}
+        <div class="mt-3 p-3 rounded bg-blue-50 border border-blue-200 text-blue-900 text-xs">
+            In-place self-update and rollback are disabled in <code>{{ typedock_mode }}</code> mode. Deploy a new container image (and run <code>-cli migrate</code> when using external migrations) to update or roll back.
+        </div>
+        {% elif is_docker %}
         <div class="mt-3 p-3 rounded bg-amber-50 border border-amber-200 text-amber-900 text-xs">
             Running inside Docker. Updating the container image (e.g. <code>docker pull ghcr.io/typedock/typedock:latest</code>) is recommended over in-container binary replacement.
         </div>
@@ -76,6 +80,7 @@
         <pre class="mt-3 p-3 rounded bg-slate-50 border border-slate-200 text-xs whitespace-pre-wrap overflow-auto" style="max-height:16rem">{{ check_result.Notes }}</pre>
         {% endif %}
         {% if check_result.UpdateAvailable %}
+        {% if allows_self_update %}
         <form method="post" action="{{ url('/admin/settings/update/apply') }}" class="mt-4" onsubmit="return confirm('Download the verified release, backup DB/binary, and apply update?')">
             <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
             <input type="hidden" name="expected_version" value="{{ check_result.LatestVersion }}">
@@ -84,6 +89,11 @@
         <p class="mt-2 text-xs text-slate-500">
             Updates the binary and admin UI assets. Themes, plugins, uploads, config, and database are preserved (SQLite DB and previous binary are backed up automatically).
         </p>
+        {% else %}
+        <p class="mt-3 text-xs text-slate-600">
+            In-place self-update is disabled in <code>{{ typedock_mode }}</code> mode. Pull and deploy the <code>{{ check_result.LatestVersion }}</code> container image instead.
+        </p>
+        {% endif %}
         {% else %}
         <p class="mt-2 text-slate-500">You are already running the latest version.</p>
         {% endif %}

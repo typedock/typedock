@@ -584,8 +584,8 @@ func (h *Handler) listRecoveryHumanUsers() ([]recoveryUserOption, error) {
 }
 
 func (h *Handler) handleFileRecoveryGet(w http.ResponseWriter, r *http.Request) {
-	if h.isStateless() {
-		http.Error(w, "File-based .recovery is not supported in stateless mode. Use email password reset or run `-cli user` in a management job.", http.StatusForbidden)
+	if !h.allowsFileRecovery() {
+		http.Error(w, fmt.Sprintf("File-based .recovery is not supported in %s mode. Use email password reset or run `-cli user`.", h.runtimeModeName()), http.StatusForbidden)
 		return
 	}
 	dataDir := h.recoveryDataDir()
@@ -613,8 +613,8 @@ func (h *Handler) handleFileRecoveryGet(w http.ResponseWriter, r *http.Request) 
 }
 
 func (h *Handler) handleFileRecoveryVerify(w http.ResponseWriter, r *http.Request) {
-	if h.isStateless() {
-		http.Error(w, "File-based .recovery is not supported in stateless mode. Use email password reset or run `-cli user` in a management job.", http.StatusForbidden)
+	if !h.allowsFileRecovery() {
+		http.Error(w, fmt.Sprintf("File-based .recovery is not supported in %s mode. Use email password reset or run `-cli user`.", h.runtimeModeName()), http.StatusForbidden)
 		return
 	}
 	tr := h.reqTranslator(r)
@@ -704,8 +704,8 @@ func (h *Handler) handleFileRecoveryVerify(w http.ResponseWriter, r *http.Reques
 }
 
 func (h *Handler) handleFileRecoveryApply(w http.ResponseWriter, r *http.Request) {
-	if h.isStateless() {
-		http.Error(w, "File-based .recovery is not supported in stateless mode. Use email password reset or run `-cli user` in a management job.", http.StatusForbidden)
+	if !h.allowsFileRecovery() {
+		http.Error(w, fmt.Sprintf("File-based .recovery is not supported in %s mode. Use email password reset or run `-cli user`.", h.runtimeModeName()), http.StatusForbidden)
 		return
 	}
 	tr := h.reqTranslator(r)

@@ -102,9 +102,9 @@ func (h *Handler) handlePluginsIndex(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	stateless := h.isStateless()
+	pkgManaged := h.usesPackageStore()
 	hasMigratedBackupSchedule := false
-	if stateless && h.Site != nil {
+	if !h.allowsLocalBackup() && h.Site != nil {
 		rs := backup.LoadRemoteSettings(h.Site)
 		if rs.Schedule != "" && rs.Schedule != "off" {
 			hasMigratedBackupSchedule = true
@@ -116,7 +116,7 @@ func (h *Handler) handlePluginsIndex(w http.ResponseWriter, r *http.Request) {
 		"plugins":                      all,
 		"builtin_modules":              modules,
 		"dropin_plugins":               dropins,
-		"stateless":                    stateless,
+		"stateless":                    pkgManaged,
 		"has_migrated_backup_schedule": hasMigratedBackupSchedule,
 		"official_query":               strings.TrimSpace(r.URL.Query().Get("q")),
 		"official_just_installed":      strings.TrimSpace(r.URL.Query().Get("installed")),
