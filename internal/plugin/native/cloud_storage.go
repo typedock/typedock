@@ -26,6 +26,14 @@ func NewS3Client(cfg S3Config) *S3Client {
 	return s3client.New(cfg)
 }
 
+// IsCloudStorageEnabled resolves whether standard-mode S3/R2 media offloading is enabled.
+// Precedence:
+//  1. Explicit site option "plugin.cloud-storage.enabled" ("1"/"0", bool, or int).
+//  2. Legacy fallback: true if "cloud-storage" is present in "plugins.enabled", false otherwise.
+func IsCloudStorageEnabled(site *content.SiteService) bool {
+	return isCoreModuleEnabled(site, "cloud-storage")
+}
+
 // LoadCloudStorageConfig reads S3/R2 configuration from the legacy-compatible plugin.cloud-storage.* site_options keys.
 func LoadCloudStorageConfig(site *content.SiteService) S3Config {
 	if site == nil {
@@ -64,8 +72,12 @@ func (d *CloudStorageDriver) newClient(cfg S3Config) *S3Client {
 }
 
 // Put implements media.RemoteStorageDriver.
+// Returns ("", nil) when S3/R2 offloading is disabled or incomplete so media.Service stores locally.
 func (d *CloudStorageDriver) Put(relPath, contentType string, data []byte) (string, error) {
 	if d == nil || d.Site == nil {
+		return "", nil
+	}
+	if !IsCloudStorageEnabled(d.Site) {
 		return "", nil
 	}
 	cfg := LoadCloudStorageConfig(d.Site)
@@ -87,6 +99,9 @@ func (d *CloudStorageDriver) Put(relPath, contentType string, data []byte) (stri
 // Delete implements media.RemoteStorageDriver, best-effort deleting an offloaded object from S3/R2.
 func (d *CloudStorageDriver) Delete(storedPath string) error {
 	if d == nil || d.Site == nil {
+		return nil
+	}
+	if !IsCloudStorageEnabled(d.Site) {
 		return nil
 	}
 	cfg := LoadCloudStorageConfig(d.Site)

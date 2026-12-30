@@ -463,7 +463,26 @@ func TestC04StandardMediaSettingsS3SaveSecretPreservationTestAndOffload(t *testi
 	client := newAdminTestClient(t, true)
 	csrf := loginTestAdmin(t, client, base, "admin@example.com", "password12345")
 
-	// 1. Unconfigured S3 falls back harmlessly to local disk upload.
+	// 1. Upgrade compatibility: complete S3 credentials stored in DB while cloud-storage is
+	// absent from plugins.enabled (disabled prior to upgrade) must keep uploads local.
+	siteSvc := content.NewSiteService(database)
+	for k, v := range map[string]string{
+		"plugin.cloud-storage.endpoint":   fakeS3.URL,
+		"plugin.cloud-storage.region":     "auto",
+		"plugin.cloud-storage.bucket":     "media-bucket",
+		"plugin.cloud-storage.prefix":     "site-a",
+		"plugin.cloud-storage.access_key": "AKIA-PREEXISTING",
+		"plugin.cloud-storage.secret_key": "SECRET-PREEXISTING",
+		"plugin.cloud-storage.path_style": "1",
+	} {
+		if err := siteSvc.Set(k, v, "plugin:cloud-storage"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if native.IsCloudStorageEnabled(siteSvc) {
+		t.Fatal("C04: pre-existing disabled cloud-storage must remain disabled after upgrade")
+	}
+
 	pngBytes := makeMinimalPNG(t)
 	code, _, _ := postMultipartForm(t, client, base+"/admin/media/upload", map[string]string{
 		"_csrf_token": csrf,
@@ -476,20 +495,27 @@ func TestC04StandardMediaSettingsS3SaveSecretPreservationTestAndOffload(t *testi
 		t.Fatalf("query local fallback media: %v", err)
 	}
 	if strings.HasPrefix(localPath, "http") {
-		t.Fatalf("expected local relative path before S3 configured, got %q", localPath)
+		t.Fatalf("expected local relative path while cloud-storage is disabled, got %q", localPath)
+	}
+	mu.Lock()
+	preStoredCount := len(s3Stored)
+	mu.Unlock()
+	if preStoredCount != 0 {
+		t.Fatalf("disabled cloud-storage must not upload to S3; got %d object(s)", preStoredCount)
 	}
 
-	// 2. Save S3 configuration on /admin/settings/media.
+	// 2. Explicitly select S3/R2 storage driver on /admin/settings/media and save credentials.
 	resp, err := client.PostForm(base+"/admin/settings/media/storage", url.Values{
-		"_csrf_token": {csrf},
-		"endpoint":    {fakeS3.URL},
-		"region":      {"auto"},
-		"bucket":      {"media-bucket"},
-		"prefix":      {"site-a"},
-		"access_key":  {"AKIA-STANDARD"},
-		"secret_key":  {"SECRET-INITIAL-VALUE"},
-		"public_url":  {"https://cdn.example.com"},
-		"path_style":  {"1"},
+		"_csrf_token":    {csrf},
+		"storage_driver": {"s3"},
+		"endpoint":       {fakeS3.URL},
+		"region":         {"auto"},
+		"bucket":         {"media-bucket"},
+		"prefix":         {"site-a"},
+		"access_key":     {"AKIA-STANDARD"},
+		"secret_key":     {"SECRET-INITIAL-VALUE"},
+		"public_url":     {"https://cdn.example.com"},
+		"path_style":     {"1"},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -503,15 +529,16 @@ func TestC04StandardMediaSettingsS3SaveSecretPreservationTestAndOffload(t *testi
 
 	// 3. Re-save with blank secret_key must preserve existing secret key.
 	resp2, err := client.PostForm(base+"/admin/settings/media/storage", url.Values{
-		"_csrf_token": {csrf},
-		"endpoint":    {fakeS3.URL},
-		"region":      {"auto"},
-		"bucket":      {"media-bucket"},
-		"prefix":      {"site-a"},
-		"access_key":  {"AKIA-STANDARD"},
-		"secret_key":  {""},
-		"public_url":  {"https://cdn.example.com"},
-		"path_style":  {"1"},
+		"_csrf_token":    {csrf},
+		"storage_driver": {"s3"},
+		"endpoint":       {fakeS3.URL},
+		"region":         {"auto"},
+		"bucket":         {"media-bucket"},
+		"prefix":         {"site-a"},
+		"access_key":     {"AKIA-STANDARD"},
+		"secret_key":     {""},
+		"public_url":     {"https://cdn.example.com"},
+		"path_style":     {"1"},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -519,7 +546,7 @@ func TestC04StandardMediaSettingsS3SaveSecretPreservationTestAndOffload(t *testi
 	if err := resp2.Body.Close(); err != nil {
 		t.Fatal(err)
 	}
-	siteSvc := content.NewSiteService(database)
+	siteSvc.InvalidateCache()
 	if got := siteSvc.GetString("plugin.cloud-storage.secret_key", ""); got != "SECRET-INITIAL-VALUE" {
 		t.Fatalf("C04: blank secret_key overwrote stored secret; got %q", got)
 	}
@@ -567,6 +594,38 @@ func TestC04StandardMediaSettingsS3SaveSecretPreservationTestAndOffload(t *testi
 	mu.Unlock()
 	if storedCount != 1 {
 		t.Fatalf("C04: expected 1 object uploaded to mock S3, got %d", storedCount)
+	}
+
+	// 6. Switching storage_driver back to local preserves S3 credentials and keeps new uploads local.
+	resp4, err := client.PostForm(base+"/admin/settings/media/storage", url.Values{
+		"_csrf_token":    {csrf},
+		"storage_driver": {"local"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := resp4.Body.Close(); err != nil {
+		t.Fatal(err)
+	}
+	siteSvc.InvalidateCache()
+	if native.IsCloudStorageEnabled(siteSvc) {
+		t.Fatal("C04: expected cloud-storage disabled after switching back to local")
+	}
+	if got := siteSvc.GetString("plugin.cloud-storage.secret_key", ""); got != "SECRET-INITIAL-VALUE" {
+		t.Fatalf("C04: switching to local must preserve stored S3 secret, got %q", got)
+	}
+	code, _, _ = postMultipartForm(t, client, base+"/admin/media/upload", map[string]string{
+		"_csrf_token": csrf,
+	}, "file", "back-to-local.png", pngBytes)
+	if code != http.StatusOK {
+		t.Fatalf("back-to-local upload status = %d", code)
+	}
+	var backLocalPath string
+	if err := database.QueryRow(`SELECT path FROM media WHERE original_filename = 'back-to-local.png'`).Scan(&backLocalPath); err != nil {
+		t.Fatalf("query back-to-local media: %v", err)
+	}
+	if strings.HasPrefix(backLocalPath, "http") {
+		t.Fatalf("C04: expected local path after switching driver to local, got %q", backLocalPath)
 	}
 	_ = cfg
 }

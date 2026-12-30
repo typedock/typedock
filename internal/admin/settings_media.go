@@ -15,6 +15,8 @@ import (
 )
 
 type mediaStorageView struct {
+	Enabled      bool
+	Driver       string // "local" or "s3"
 	Endpoint     string
 	Region       string
 	Bucket       string
@@ -113,7 +115,14 @@ func (h *Handler) handleSettingsMediaGet(w http.ResponseWriter, r *http.Request)
 		data["env_storage"] = h.buildEnvMediaStorageView()
 	} else {
 		cfg := native.LoadCloudStorageConfig(h.Site)
+		enabled := native.IsCloudStorageEnabled(h.Site)
+		driver := "local"
+		if enabled {
+			driver = "s3"
+		}
 		data["storage"] = mediaStorageView{
+			Enabled:      enabled,
+			Driver:       driver,
 			Endpoint:     cfg.Endpoint,
 			Region:       cfg.Region,
 			Bucket:       cfg.Bucket,
@@ -122,7 +131,7 @@ func (h *Handler) handleSettingsMediaGet(w http.ResponseWriter, r *http.Request)
 			PublicURL:    cfg.PublicURL,
 			PathStyle:    cfg.PathStyle,
 			HasSecretKey: strings.TrimSpace(cfg.SecretKey) != "",
-			Configured:   cfg.IsConfigured(),
+			Configured:   enabled && cfg.IsConfigured(),
 		}
 	}
 	h.render(w, r, "settings_media.html", "settings-media", data)
@@ -138,37 +147,61 @@ func (h *Handler) handleSettingsMediaStoragePost(w http.ResponseWriter, r *http.
 		return
 	}
 	redirectTo := core.URL(r.Context(), "/admin/settings/media")
+	if err := r.ParseForm(); err != nil {
+		setFlash(w, r, "error", "Invalid form data.")
+		http.Redirect(w, r, redirectTo, http.StatusFound)
+		return
+	}
 
-	ps := "0"
-	if r.FormValue("path_style") == "1" {
-		ps = "1"
+	driver := strings.ToLower(strings.TrimSpace(r.FormValue("storage_driver")))
+	enabledVal := "0"
+	if driver == "s3" || (driver == "" && r.FormValue("enabled") == "1") {
+		enabledVal = "1"
 	}
-	items := []struct {
-		k, v string
-	}{
-		{"plugin.cloud-storage.endpoint", strings.TrimSpace(r.FormValue("endpoint"))},
-		{"plugin.cloud-storage.region", strings.TrimSpace(r.FormValue("region"))},
-		{"plugin.cloud-storage.bucket", strings.TrimSpace(r.FormValue("bucket"))},
-		{"plugin.cloud-storage.prefix", s3client.NormalizePrefix(r.FormValue("prefix"))},
-		{"plugin.cloud-storage.access_key", strings.TrimSpace(r.FormValue("access_key"))},
-		{"plugin.cloud-storage.public_url", strings.TrimSpace(r.FormValue("public_url"))},
-		{"plugin.cloud-storage.path_style", ps},
+	if err := h.Site.Set("plugin.cloud-storage.enabled", enabledVal, "plugin:cloud-storage"); err != nil {
+		setFlash(w, r, "error", "Failed to save storage driver setting: "+core.PublicError(h.Config, "database error", err))
+		http.Redirect(w, r, redirectTo, http.StatusFound)
+		return
 	}
-	for _, it := range items {
-		if err := h.Site.Set(it.k, it.v, "plugin:cloud-storage"); err != nil {
-			setFlash(w, r, "error", "Failed to save storage configuration: "+core.PublicError(h.Config, "database error", err))
-			http.Redirect(w, r, redirectTo, http.StatusFound)
-			return
+
+	// Preserve existing S3 credentials when switching to local storage without submitting S3 fields.
+	hasS3Fields := enabledVal == "1" ||
+		r.PostForm.Has("endpoint") ||
+		r.PostForm.Has("bucket") ||
+		r.PostForm.Has("access_key") ||
+		r.PostForm.Has("secret_key")
+	if hasS3Fields {
+		ps := "0"
+		if r.FormValue("path_style") == "1" {
+			ps = "1"
+		}
+		items := []struct {
+			k, v string
+		}{
+			{"plugin.cloud-storage.endpoint", strings.TrimSpace(r.FormValue("endpoint"))},
+			{"plugin.cloud-storage.region", strings.TrimSpace(r.FormValue("region"))},
+			{"plugin.cloud-storage.bucket", strings.TrimSpace(r.FormValue("bucket"))},
+			{"plugin.cloud-storage.prefix", s3client.NormalizePrefix(r.FormValue("prefix"))},
+			{"plugin.cloud-storage.access_key", strings.TrimSpace(r.FormValue("access_key"))},
+			{"plugin.cloud-storage.public_url", strings.TrimSpace(r.FormValue("public_url"))},
+			{"plugin.cloud-storage.path_style", ps},
+		}
+		for _, it := range items {
+			if err := h.Site.Set(it.k, it.v, "plugin:cloud-storage"); err != nil {
+				setFlash(w, r, "error", "Failed to save storage configuration: "+core.PublicError(h.Config, "database error", err))
+				http.Redirect(w, r, redirectTo, http.StatusFound)
+				return
+			}
+		}
+		if sec := strings.TrimSpace(r.FormValue("secret_key")); sec != "" {
+			if err := h.Site.Set("plugin.cloud-storage.secret_key", sec, "plugin:cloud-storage"); err != nil {
+				setFlash(w, r, "error", "Failed to save secret key: "+core.PublicError(h.Config, "database error", err))
+				http.Redirect(w, r, redirectTo, http.StatusFound)
+				return
+			}
 		}
 	}
-	if sec := strings.TrimSpace(r.FormValue("secret_key")); sec != "" {
-		if err := h.Site.Set("plugin.cloud-storage.secret_key", sec, "plugin:cloud-storage"); err != nil {
-			setFlash(w, r, "error", "Failed to save secret key: "+core.PublicError(h.Config, "database error", err))
-			http.Redirect(w, r, redirectTo, http.StatusFound)
-			return
-		}
-	}
-	setFlash(w, r, "success", "Object storage configuration saved.")
+	setFlash(w, r, "success", "Media storage settings saved.")
 	http.Redirect(w, r, redirectTo, http.StatusFound)
 }
 

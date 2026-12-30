@@ -369,10 +369,10 @@ func (p *BackupPlugin) cloudStorageActive() bool {
 	if p.ctx == nil || p.ctx.Site == nil {
 		return false
 	}
-	return strings.TrimSpace(p.ctx.Site.GetString("plugin.cloud-storage.endpoint", "")) != "" &&
-		strings.TrimSpace(p.ctx.Site.GetString("plugin.cloud-storage.bucket", "")) != "" &&
-		strings.TrimSpace(p.ctx.Site.GetString("plugin.cloud-storage.access_key", "")) != "" &&
-		strings.TrimSpace(p.ctx.Site.GetString("plugin.cloud-storage.secret_key", "")) != ""
+	if !IsCloudStorageEnabled(p.ctx.Site) {
+		return false
+	}
+	return LoadCloudStorageConfig(p.ctx.Site).IsConfigured()
 }
 
 func (p *BackupPlugin) handleIndex(w http.ResponseWriter, r *http.Request) {

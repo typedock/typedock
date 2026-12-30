@@ -553,3 +553,54 @@ func TestC08CoreModulesStateExportApplyCompatibility(t *testing.T) {
 		t.Fatalf("round-trip dry-run of exported core module settings expected 0 diff, got err=%v stdout=%s", err, rtOut.String())
 	}
 }
+
+func TestLegacyEnabledCoreModulesExportAndApplyToFreshDB(t *testing.T) {
+	// 1. Legacy database where image-optimizer & cloud-storage were enabled exclusively via plugins.enabled
+	//    with no explicit plugin.<slug>.enabled or other prefixed options.
+	legacyEng, legacyDir := newTestEngine(t, nil)
+	if err := legacyEng.Site.Set("plugins.enabled", []string{"image-optimizer", "cloud-storage"}, "plugins"); err != nil {
+		t.Fatal(err)
+	}
+	if !native.IsImageOptimizerEnabled(legacyEng.Site) || !native.IsCloudStorageEnabled(legacyEng.Site) {
+		t.Fatal("expected legacy plugins.enabled to activate both image-optimizer and cloud-storage")
+	}
+
+	// 2. Export state from legacy DB.
+	var exportOut, exportErr bytes.Buffer
+	if err := cli.RunExportState([]string{"-json"}, legacyEng, &exportOut, &exportErr); err != nil {
+		t.Fatalf("export-state from legacy DB failed: %v", err)
+	}
+	exported := exportOut.String()
+	if !strings.Contains(exported, `"image-optimizer"`) || !strings.Contains(exported, `"cloud-storage"`) {
+		t.Fatalf("expected exported state to preserve effective enabled state for image-optimizer & cloud-storage:\n%s", exported)
+	}
+	exportPath := filepath.Join(legacyDir, "legacy-export.json")
+	if err := os.WriteFile(exportPath, exportOut.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Dry-run back against the same legacy DB must report 0 changes.
+	var sameDryOut, sameDryErr bytes.Buffer
+	if err := cli.RunApply([]string{"-file", exportPath, "-dry-run", "-json"}, legacyEng, &sameDryOut, &sameDryErr); err != nil {
+		t.Fatalf("same-DB dry-run expected 0 diff, got err=%v stdout=%s", err, sameDryOut.String())
+	}
+
+	// 3. Apply exported state to a clean fresh database.
+	freshEng, _ := newTestEngine(t, nil)
+	if native.IsImageOptimizerEnabled(freshEng.Site) || native.IsCloudStorageEnabled(freshEng.Site) {
+		t.Fatal("fresh DB must start with image-optimizer and cloud-storage disabled")
+	}
+	var applyOut, applyErr bytes.Buffer
+	if err := cli.RunApply([]string{"-file", exportPath, "-json"}, freshEng, &applyOut, &applyErr); err != nil {
+		t.Fatalf("apply exported legacy state to fresh DB failed: %v; stdout=%s stderr=%s", err, applyOut.String(), applyErr.String())
+	}
+
+	// 4. Verify effective activation states are preserved in the clean database.
+	freshEng.Site.InvalidateCache()
+	if !native.IsImageOptimizerEnabled(freshEng.Site) {
+		t.Fatal("expected image-optimizer to remain enabled after applying exported legacy state to fresh DB")
+	}
+	if !native.IsCloudStorageEnabled(freshEng.Site) {
+		t.Fatal("expected cloud-storage to remain enabled after applying exported legacy state to fresh DB")
+	}
+}

@@ -150,6 +150,13 @@ func (e *Engine) Export() (*Document, error) {
 			}
 			prefix := "plugin." + slug + "."
 			settings := collectExportedPluginSettings(allOpts, prefix, redactedKeys)
+			if slug == "image-optimizer" || slug == "cloud-storage" {
+				if rawEnabled, hasExplicit := settings["enabled"]; !hasExplicit || strings.TrimSpace(rawEnabledString(rawEnabled)) == "" {
+					if isLegacyCoreSlugEnabled(allOpts, slug) {
+						settings["enabled"] = "1"
+					}
+				}
+			}
 			if len(settings) > 0 {
 				pluginSpecs[slug] = PluginSpec{Settings: settings}
 			}
@@ -336,6 +343,38 @@ func (e *Engine) Export() (*Document, error) {
 	}
 
 	return doc, nil
+}
+
+func rawEnabledString(v any) string {
+	if s, ok := v.(string); ok {
+		return s
+	}
+	if v == nil {
+		return ""
+	}
+	return "set"
+}
+
+func isLegacyCoreSlugEnabled(allOpts map[string]any, slug string) bool {
+	raw, ok := allOpts["plugins.enabled"]
+	if !ok || raw == nil {
+		return false
+	}
+	switch list := raw.(type) {
+	case []any:
+		for _, item := range list {
+			if s, ok := item.(string); ok && s == slug {
+				return true
+			}
+		}
+	case []string:
+		for _, s := range list {
+			if s == slug {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func collectExportedPluginSettings(allOpts map[string]any, prefix string, redactedKeys map[string]bool) map[string]any {

@@ -39,52 +39,63 @@
             <button type="submit" class="btn btn-sm">{{ t('native.cloud-storage.test') }}</button>
         </form>
         {% else %}
-        <form method="post" action="{{ url('/admin/settings/media/storage') }}">
+        <form method="post" action="{{ url('/admin/settings/media/storage') }}" id="media-storage-form">
             <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
 
             <div class="form-group">
-                <label>{{ t('native.cloud-storage.endpoint') }}</label>
-                <input type="url" name="endpoint" value="{{ storage.Endpoint }}" placeholder="https://&lt;account&gt;.r2.cloudflarestorage.com">
+                <label>{{ t('settings.media.storage_driver') }}</label>
+                <select name="storage_driver" id="media-storage-driver-select" style="max-width:420px">
+                    <option value="local" {% if storage.Driver != "s3" %}selected{% endif %}>{{ t('settings.media.driver.local') }}</option>
+                    <option value="s3" {% if storage.Driver == "s3" %}selected{% endif %}>{{ t('settings.media.driver.s3') }}</option>
+                </select>
+                <div class="text-xs text-slate-500 mt-1">{{ t('settings.media.storage_driver_hint') }}</div>
             </div>
 
-            <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px">
+            <div id="s3-storage-fields" style="margin-top:16px;padding-top:14px;border-top:1px solid #e2e8f0">
                 <div class="form-group">
-                    <label>{{ t('native.cloud-storage.region') }}</label>
-                    <input type="text" name="region" value="{{ storage.Region }}" placeholder="{{ t('native.cloud-storage.region_hint') }}">
+                    <label>{{ t('native.cloud-storage.endpoint') }}</label>
+                    <input type="url" name="endpoint" value="{{ storage.Endpoint }}" placeholder="https://&lt;account&gt;.r2.cloudflarestorage.com">
                 </div>
+
+                <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px">
+                    <div class="form-group">
+                        <label>{{ t('native.cloud-storage.region') }}</label>
+                        <input type="text" name="region" value="{{ storage.Region }}" placeholder="{{ t('native.cloud-storage.region_hint') }}">
+                    </div>
+                    <div class="form-group">
+                        <label>{{ t('native.cloud-storage.bucket') }}</label>
+                        <input type="text" name="bucket" value="{{ storage.Bucket }}" placeholder="typedock-media">
+                    </div>
+                </div>
+
                 <div class="form-group">
-                    <label>{{ t('native.cloud-storage.bucket') }}</label>
-                    <input type="text" name="bucket" value="{{ storage.Bucket }}" placeholder="typedock-media">
+                    <label>{{ t('native.cloud-storage.prefix') }}</label>
+                    <input type="text" name="prefix" value="{{ storage.Prefix }}" placeholder="e.g. media (optional)">
+                    <div class="text-xs text-slate-500 mt-1">{{ t('native.cloud-storage.prefix_hint') }}</div>
                 </div>
-            </div>
 
-            <div class="form-group">
-                <label>{{ t('native.cloud-storage.prefix') }}</label>
-                <input type="text" name="prefix" value="{{ storage.Prefix }}" placeholder="e.g. media (optional)">
-                <div class="text-xs text-slate-500 mt-1">{{ t('native.cloud-storage.prefix_hint') }}</div>
-            </div>
+                <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px">
+                    <div class="form-group">
+                        <label>{{ t('native.cloud-storage.access_key') }}</label>
+                        <input type="text" name="access_key" value="{{ storage.AccessKey }}" autocomplete="off">
+                    </div>
+                    <div class="form-group">
+                        <label>{{ t('native.cloud-storage.secret_key') }}</label>
+                        <input type="password" name="secret_key" value="" autocomplete="new-password" placeholder="{% if storage.HasSecretKey %}{{ t('native.cloud-storage.secret_keep') }}{% endif %}">
+                    </div>
+                </div>
 
-            <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px">
                 <div class="form-group">
-                    <label>{{ t('native.cloud-storage.access_key') }}</label>
-                    <input type="text" name="access_key" value="{{ storage.AccessKey }}" autocomplete="off">
+                    <label>{{ t('native.cloud-storage.public_url') }}</label>
+                    <input type="url" name="public_url" value="{{ storage.PublicURL }}" placeholder="https://cdn.example.com">
                 </div>
+
                 <div class="form-group">
-                    <label>{{ t('native.cloud-storage.secret_key') }}</label>
-                    <input type="password" name="secret_key" value="" autocomplete="new-password" placeholder="{% if storage.HasSecretKey %}{{ t('native.cloud-storage.secret_keep') }}{% endif %}">
+                    <label style="display:inline-flex;align-items:center;gap:8px;font-weight:400;cursor:pointer">
+                        <input type="checkbox" name="path_style" value="1" {% if storage.PathStyle %}checked{% endif %}>
+                        <span>{{ t('native.cloud-storage.path_style') }}</span>
+                    </label>
                 </div>
-            </div>
-
-            <div class="form-group">
-                <label>{{ t('native.cloud-storage.public_url') }}</label>
-                <input type="url" name="public_url" value="{{ storage.PublicURL }}" placeholder="https://cdn.example.com">
-            </div>
-
-            <div class="form-group">
-                <label style="display:inline-flex;align-items:center;gap:8px;font-weight:400;cursor:pointer">
-                    <input type="checkbox" name="path_style" value="1" {% if storage.PathStyle %}checked{% endif %}>
-                    <span>{{ t('native.cloud-storage.path_style') }}</span>
-                </label>
             </div>
 
             <div class="flex flex-wrap items-center gap-3 mt-4">
@@ -92,7 +103,7 @@
             </div>
         </form>
 
-        <form method="post" action="{{ url('/admin/settings/media/storage/test') }}" class="mt-3">
+        <form method="post" action="{{ url('/admin/settings/media/storage/test') }}" id="s3-storage-test-form" class="mt-3">
             <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
             <button type="submit" class="btn btn-sm">{{ t('native.cloud-storage.test') }}</button>
         </form>
@@ -148,4 +159,20 @@
         </div>
     </div>
 </div>
+
+{% if not env_managed_storage %}
+<script>
+(function(){
+  var sel = document.getElementById('media-storage-driver-select');
+  var s3Box = document.getElementById('s3-storage-fields');
+  var testForm = document.getElementById('s3-storage-test-form');
+  function sync() {
+    var isS3 = sel && sel.value === 's3';
+    if (s3Box) s3Box.style.display = isS3 ? 'block' : 'none';
+    if (testForm) testForm.style.display = isS3 ? 'block' : 'none';
+  }
+  if (sel) { sel.addEventListener('change', sync); sync(); }
+})();
+</script>
+{% endif %}
 {% endblock %}

@@ -486,9 +486,9 @@ func (e *Engine) reconcilePlugins(specs map[string]PluginSpec, dryRun bool, res 
 		var pendingOpts []pendingOpt
 		optErr := false
 		settingsMap := spec.Settings
-		// Legacy compatibility: allow top-level `plugins.image-optimizer.enabled` to set
-		// `plugin.image-optimizer.enabled` when not already present in `settings`.
-		if isCoreModule && slug == "image-optimizer" && wantEnabled != nil {
+		// Legacy compatibility: allow top-level `plugins.<slug>.enabled` to set
+		// `plugin.<slug>.enabled` when not already present in `settings`.
+		if isCoreModule && (slug == "image-optimizer" || slug == "cloud-storage") && wantEnabled != nil {
 			if _, hasExplicit := settingsMap["enabled"]; !hasExplicit {
 				copied := make(map[string]any, len(settingsMap)+1)
 				for k, v := range settingsMap {
@@ -512,6 +512,13 @@ func (e *Engine) reconcilePlugins(specs map[string]PluginSpec, dryRun bool, res 
 				rawVal := settingsMap[k]
 				optKey := "plugin." + slug + "." + k
 				curVal, _ := e.Site.Get(optKey)
+				if isCoreModule && (slug == "image-optimizer" || slug == "cloud-storage") && k == "enabled" && curVal == nil {
+					if e.Plugins != nil && e.Plugins.IsEnabled(slug) {
+						curVal = "1"
+					} else {
+						curVal = "0"
+					}
+				}
 				if IsSecretKey(k) {
 					strVal, ok := rawVal.(string)
 					if !ok {

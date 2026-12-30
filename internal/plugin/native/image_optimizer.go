@@ -37,15 +37,14 @@ type ImageOptimizerSettings struct {
 	JPEGQuality int
 }
 
-// IsImageOptimizerEnabled resolves whether automatic image optimization is enabled.
-// Precedence:
-//  1. Explicit site option "plugin.image-optimizer.enabled" ("1"/"0", bool, or int).
-//  2. Legacy fallback: true if "image-optimizer" is present in "plugins.enabled", false otherwise.
-func IsImageOptimizerEnabled(site *content.SiteService) bool {
-	if site == nil {
+// isCoreModuleEnabled resolves whether a migrated core module (image-optimizer or cloud-storage)
+// is enabled, preferring the explicit "plugin.<slug>.enabled" site option and falling back to
+// legacy presence of <slug> in "plugins.enabled".
+func isCoreModuleEnabled(site *content.SiteService, slug string) bool {
+	if site == nil || strings.TrimSpace(slug) == "" {
 		return false
 	}
-	if raw, ok := site.Get("plugin.image-optimizer.enabled"); ok && raw != nil {
+	if raw, ok := site.Get("plugin." + slug + ".enabled"); ok && raw != nil {
 		switch v := raw.(type) {
 		case bool:
 			return v
@@ -66,19 +65,27 @@ func IsImageOptimizerEnabled(site *content.SiteService) bool {
 		switch list := rawEnabled.(type) {
 		case []any:
 			for _, item := range list {
-				if s, ok := item.(string); ok && s == "image-optimizer" {
+				if s, ok := item.(string); ok && s == slug {
 					return true
 				}
 			}
 		case []string:
 			for _, s := range list {
-				if s == "image-optimizer" {
+				if s == slug {
 					return true
 				}
 			}
 		}
 	}
 	return false
+}
+
+// IsImageOptimizerEnabled resolves whether automatic image optimization is enabled.
+// Precedence:
+//  1. Explicit site option "plugin.image-optimizer.enabled" ("1"/"0", bool, or int).
+//  2. Legacy fallback: true if "image-optimizer" is present in "plugins.enabled", false otherwise.
+func IsImageOptimizerEnabled(site *content.SiteService) bool {
+	return isCoreModuleEnabled(site, "image-optimizer")
 }
 
 // LoadImageOptimizerSettings reads image optimizer settings with defaults and legacy fallback.

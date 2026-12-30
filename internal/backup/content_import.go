@@ -160,13 +160,14 @@ func ImportContentFromArchive(
 			fmt.Sprintf("Filesystem packages (%s) — install themes/plugins/embeds separately via Admin or -cli packages", strings.Join(skippedFileComps, ", ")))
 	}
 
-	// Snapshot pre-existing destination media IDs so they can be removed ONLY after the new content commits.
-	existingMediaIDs, err := loadExistingIDs(ctx, database, "media")
+	// Snapshot pre-existing destination media so existing records and files are preserved
+	// and can be reused by ID or path when the archive omits uploads/ or reuses remote URLs.
+	existingMediaByID, existingMediaByPath, err := loadExistingMediaIndex(ctx, database)
 	if err != nil {
 		return nil, fmt.Errorf("list existing media: %w", err)
 	}
 
-	// Phase 1: Parse db/media.jsonl and re-upload archive uploads/* through mediaSvc
+	// Phase 1: Parse db/media.jsonl and upload archive uploads/* through mediaSvc
 	// BEFORE starting the DB transaction (avoids SQLite write-lock deadlocks and remote I/O inside a tx).
 	mediaRecordsByPath, mediaRecordsList, err := parseBackupMediaJSONL(byPath["db/media.jsonl"])
 	if err != nil {
@@ -274,18 +275,40 @@ func ImportContentFromArchive(
 		}
 	}
 
-	// Track any media rows in db/media.jsonl that were NOT present in uploads/ (remote URLs vs missing local files).
+	// Reconcile media rows in db/media.jsonl that were NOT present in uploads/
+	// (e.g. remote S3/R2 URLs or metadata-only backups where existing local files remain intact).
 	var remoteMediaToInsert []*backupMediaRecord
 	for _, rec := range mediaRecordsList {
 		if handledOldMediaIDs[rec.ID] {
 			continue
 		}
 		if strings.HasPrefix(rec.Path, "http://") || strings.HasPrefix(rec.Path, "https://") {
+			if existingPath, ok := existingMediaByID[rec.ID]; ok && existingPath == rec.Path {
+				oldMediaIDToNew[rec.ID] = rec.ID
+				validNewMediaIDs[rec.ID] = true
+				continue
+			}
+			if existingID, ok := existingMediaByPath[rec.Path]; ok {
+				oldMediaIDToNew[rec.ID] = existingID
+				validNewMediaIDs[existingID] = true
+				continue
+			}
 			remoteMediaToInsert = append(remoteMediaToInsert, rec)
-		} else {
-			result.MediaSkipped++
-			result.Warnings = append(result.Warnings, fmt.Sprintf("Media file %q (%s) was not included in archive uploads/ and was skipped.", rec.OriginalFilename, rec.Path))
+			continue
 		}
+		normPath := normalizeMediaRelPath(rec.Path)
+		if existingPath, ok := existingMediaByID[rec.ID]; ok && normalizeMediaRelPath(existingPath) == normPath {
+			oldMediaIDToNew[rec.ID] = rec.ID
+			validNewMediaIDs[rec.ID] = true
+			continue
+		}
+		if existingID, ok := existingMediaByPath[normPath]; ok && normPath != "" {
+			oldMediaIDToNew[rec.ID] = existingID
+			validNewMediaIDs[existingID] = true
+			continue
+		}
+		result.MediaSkipped++
+		result.Warnings = append(result.Warnings, fmt.Sprintf("Media file %q (%s) was not included in archive uploads/ and was not found locally; skipped.", rec.OriginalFilename, rec.Path))
 	}
 
 	// Build ordered rewrite list: longest media paths first, then optional oldURL -> newURL.
@@ -463,8 +486,18 @@ func ImportContentFromArchive(
 		}
 	}
 
-	// Restore media_tags for newly imported media.
+	// Restore media_tags for imported or reused media (replace tags per target media_id safely).
 	if zf, ok := byPath["db/media_tags.jsonl"]; ok && len(oldMediaIDToNew) > 0 {
+		clearedTagMedia := map[string]bool{}
+		for _, newID := range oldMediaIDToNew {
+			if newID == "" || clearedTagMedia[newID] {
+				continue
+			}
+			clearedTagMedia[newID] = true
+			if _, delErr := tx.ExecContext(ctx, `DELETE FROM media_tags WHERE media_id = ?`, newID); delErr != nil {
+				return nil, fmt.Errorf("clear media_tags for %s: %w", newID, delErr)
+			}
+		}
 		n, rErr := restoreTableFromZip(ctx, tx, zf, tableSpec{Name: "media_tags", Component: ComponentMediaMeta}, func(cols []string, row []any) ([]any, bool, error) {
 			oldID := columnString(cols, row, "media_id")
 			newID, ok := oldMediaIDToNew[oldID]
@@ -496,17 +529,8 @@ func ImportContentFromArchive(
 	txCommitted = true
 	committed = true
 
-	// Phase 3: Remove pre-existing media records/files that were replaced by the overwrite.
-	if mediaSvc != nil && (manifest.HasComponent(ComponentUploads) || manifest.HasComponent(ComponentMediaMeta)) {
-		for oldID := range existingMediaIDs {
-			if validNewMediaIDs[oldID] {
-				continue
-			}
-			if delErr := mediaSvc.Delete(oldID); delErr != nil {
-				result.Warnings = append(result.Warnings, fmt.Sprintf("Could not remove previous media %s: %v", oldID, delErr))
-			}
-		}
-	}
+	// Existing media records, local files, and S3/R2 objects are intentionally never deleted
+	// during content import so partial backups and same-bucket restores cannot cause data loss.
 
 	// Refresh in-process and cross-instance caches.
 	if _, delErr := database.ExecContext(ctx, `DELETE FROM site_options WHERE key_name IN ('sync.content_gen', 'sync.packages_gen', 'sync.external_gen')`); delErr != nil {
@@ -517,6 +541,39 @@ func ImportContentFromArchive(
 	database.BumpTaxonomyGen()
 
 	return result, nil
+}
+
+func normalizeMediaRelPath(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if strings.HasPrefix(trimmed, "http://") || strings.HasPrefix(trimmed, "https://") {
+		return trimmed
+	}
+	return strings.TrimPrefix(strings.TrimLeft(strings.ReplaceAll(trimmed, `\`, "/"), "/"), "uploads/")
+}
+
+func loadExistingMediaIndex(ctx context.Context, database restoreDB) (byID map[string]string, byPath map[string]string, err error) {
+	byID = map[string]string{}
+	byPath = map[string]string{}
+	rows, err := database.QueryContext(ctx, `SELECT id, path FROM media`)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer func() {
+		err = errors.Join(err, rows.Close())
+	}()
+	for rows.Next() {
+		var id, p string
+		if scanErr := rows.Scan(&id, &p); scanErr != nil {
+			return nil, nil, scanErr
+		}
+		byID[id] = p
+		if norm := normalizeMediaRelPath(p); norm != "" {
+			if _, exists := byPath[norm]; !exists {
+				byPath[norm] = id
+			}
+		}
+	}
+	return byID, byPath, rows.Err()
 }
 
 func parseBackupMediaJSONL(zf *zip.File) (byPath map[string]*backupMediaRecord, list []*backupMediaRecord, err error) {
