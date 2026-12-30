@@ -6,6 +6,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-30
+
+### Added
+- **Unified Runtime Modes (`TYPEDOCK_MODE`: `standard` / `managed` / `stateless`) & Graceful HTTP Shutdown** (#55, `internal/core/mode.go`, `internal/core/config.go`, `internal/queue/queue.go`, `main.go`, `docs/getting-started/`):
+  - Replaced `TYPEDOCK_STATELESS` / `config.json` `"stateless"` with explicit environment-only `TYPEDOCK_MODE` (`standard` default, `managed` for persistent-volume single-process containers with SQLite or external DB + object storage + `pkgstore` + web jobs, and `stateless` for ephemeral multi-replica containers with external DB + object storage + `pkgstore` + external `-cli queue-work`), with clear migration errors when legacy flags are present and fail-closed startup validation before touching disk or generating secrets.
+  - Added generation-tracked graceful HTTP shutdown (`SIGINT`/`SIGTERM`, 10s budget) and reload draining across in-flight HTTP requests, background/piggyback queue ticks, and database closes, plus strict `/readyz` readiness checks covering active plugins and embeds.
+- **Core Admin Settings Consolidation (Settings → Media & Settings → Data) & TypeDock Backup ZIP Content Import** (#56, `internal/admin/settings_media.go`, `internal/admin/settings_data.go`, `internal/backup/content_import.go`, `internal/plugin/manager.go`, `internal/state/`, `main.go`):
+  - **Settings → Media (`/admin/settings/media`, `settings:manage`)**: Consolidated object storage and upload image optimization into a unified Settings tab. In `standard` mode, added a Local Disk vs. S3/Cloudflare R2 storage backend selector (`plugin.cloud-storage.enabled` with backward-compatible fallback to legacy `plugins.enabled`, preserving credentials when switching to local) and connection test; in `managed`/`stateless` modes, displays read-only environment storage status (never exposing secrets) plus connection testing while rejecting save/batch-optimize POSTs with `403`. Added an explicit ON/OFF toggle (`plugin.image-optimizer.enabled`) with legacy `plugins.enabled` fallback and `standard`-only batch local optimization.
+  - **Settings → Data (`/admin/settings/data`, `settings:manage`)**: Consolidated WordPress WXR import, a new **TypeDock Backup ZIP Content & Media Importer** (`backup.ImportContentFromArchive`), and `standard`-mode Site Backups & Scheduling into one tab. The backup ZIP content importer verifies archives via `VerifyArchive`, requires overwrite confirmation, uploads archive `uploads/` through `media.Service` (supporting direct `standard` → `managed`/`stateless` migration to R2/S3/GCS), rewrites body/OG/favicon references, preserves existing media files and S3/R2 objects non-destructively (reusing existing local/remote records when omitted from partial archives), and never touches users, sessions, API keys, `APP_KEY`, mail settings, storage secrets, or theme/plugin packages.
+
+### Changed
+- **Drop-in JS Plugins Only on `/admin/plugins`** (#56, `internal/admin/plugins.go`, `internal/admin/templates/plugins_index.html`, `internal/plugin/native/register.go`, `internal/state/export.go`, `internal/state/reconcile.go`): Removed the Built-in Modules section from `/admin/plugins`, added `302` redirects from legacy `/admin/plugins/{cloud-storage,image-optimizer,import-wordpress,backup}` URLs to the new Media and Data settings pages, preserved reserved slug protection against third-party plugin takeover, silently ignored legacy native slugs remaining in `plugins.enabled`, and preserved `-cli export-state` / `-cli apply` compatibility (including effective legacy activation states) for `plugin.cloud-storage.*`, `plugin.image-optimizer.*`, and `plugin.backup.*`.
+
 ## [0.9.0] - 2026-12-29
 
 ### Added
