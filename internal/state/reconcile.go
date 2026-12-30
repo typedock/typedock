@@ -461,16 +461,21 @@ func (e *Engine) reconcilePlugins(specs map[string]PluginSpec, dryRun bool, res 
 
 	for _, slug := range slugs {
 		spec := specs[slug]
-		if _, ok := discovered[slug]; !ok {
+		_, isDiscovered := discovered[slug]
+		isCoreModule := !isDiscovered && plugin.IsReservedNativeSlug(slug)
+		if !isDiscovered && !isCoreModule {
 			res.add(ChangeRecord{Action: ActionError, Resource: "plugin", Key: slug, Error: fmt.Sprintf("plugin %q not found", slug)})
 			continue
 		}
 		diff := map[string]any{}
 		wantEnabled := spec.Enabled
-		curEnabled := e.Plugins.IsEnabled(slug)
-		toggleChanged := wantEnabled != nil && *wantEnabled != curEnabled
-		if toggleChanged {
-			diff["enabled"] = map[string]any{"from": curEnabled, "to": *wantEnabled}
+		toggleChanged := false
+		if !isCoreModule {
+			curEnabled := e.Plugins.IsEnabled(slug)
+			toggleChanged = wantEnabled != nil && *wantEnabled != curEnabled
+			if toggleChanged {
+				diff["enabled"] = map[string]any{"from": curEnabled, "to": *wantEnabled}
+			}
 		}
 
 		type pendingOpt struct {
@@ -480,16 +485,40 @@ func (e *Engine) reconcilePlugins(specs map[string]PluginSpec, dryRun bool, res 
 		}
 		var pendingOpts []pendingOpt
 		optErr := false
-		if len(spec.Settings) > 0 {
-			keys := make([]string, 0, len(spec.Settings))
-			for k := range spec.Settings {
+		settingsMap := spec.Settings
+		// Legacy compatibility: allow top-level `plugins.<slug>.enabled` to set
+		// `plugin.<slug>.enabled` when not already present in `settings`.
+		if isCoreModule && (slug == "image-optimizer" || slug == "cloud-storage") && wantEnabled != nil {
+			if _, hasExplicit := settingsMap["enabled"]; !hasExplicit {
+				copied := make(map[string]any, len(settingsMap)+1)
+				for k, v := range settingsMap {
+					copied[k] = v
+				}
+				if *wantEnabled {
+					copied["enabled"] = "1"
+				} else {
+					copied["enabled"] = "0"
+				}
+				settingsMap = copied
+			}
+		}
+		if len(settingsMap) > 0 {
+			keys := make([]string, 0, len(settingsMap))
+			for k := range settingsMap {
 				keys = append(keys, k)
 			}
 			sort.Strings(keys)
 			for _, k := range keys {
-				rawVal := spec.Settings[k]
+				rawVal := settingsMap[k]
 				optKey := "plugin." + slug + "." + k
 				curVal, _ := e.Site.Get(optKey)
+				if isCoreModule && (slug == "image-optimizer" || slug == "cloud-storage") && k == "enabled" && curVal == nil {
+					if e.Plugins != nil && e.Plugins.IsEnabled(slug) {
+						curVal = "1"
+					} else {
+						curVal = "0"
+					}
+				}
 				if IsSecretKey(k) {
 					strVal, ok := rawVal.(string)
 					if !ok {

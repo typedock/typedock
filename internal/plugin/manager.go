@@ -31,6 +31,26 @@ import (
 
 const enabledPluginsOptionKey = "plugins.enabled"
 
+var reservedNativeSlugs = []string{
+	"backup",
+	"cloud-storage",
+	"image-optimizer",
+	"import-wordpress",
+}
+
+// ReservedNativeSlugs returns the slugs reserved by built-in core modules so third-party
+// JS plugins cannot hijack those slugs and legacy entries in plugins.enabled are ignored safely.
+func ReservedNativeSlugs() []string {
+	out := make([]string, len(reservedNativeSlugs))
+	copy(out, reservedNativeSlugs)
+	return out
+}
+
+// IsReservedNativeSlug reports whether slug is reserved by a built-in core module.
+func IsReservedNativeSlug(slug string) bool {
+	return slices.Contains(reservedNativeSlugs, strings.TrimSpace(slug))
+}
+
 type registeredRoute struct {
 	pluginSlug string
 	method     string
@@ -415,6 +435,13 @@ func (m *Manager) BootAll() {
 			// preserve existing DB configuration and history untouched.
 			continue
 		}
+		if IsReservedNativeSlug(slug) {
+			if _, isRegisteredNative := manifests[slug]; !isRegisteredNative {
+				// Legacy core module slugs left in plugins.enabled are now built-in core features;
+				// ignore silently without recording load errors.
+				continue
+			}
+		}
 		if m.PkgStore != nil {
 			if activeRel, relErr := m.PkgStore.GetActive(context.Background(), pkgstore.KindPlugin, slug); relErr == nil && activeRel != nil {
 				extractedDir, _, extErr := m.PkgStore.EnsureExtracted(context.Background(), pkgstore.KindPlugin, slug)
@@ -499,10 +526,17 @@ func (m *Manager) CheckReadiness(ctx context.Context) error {
 	for k, v := range m.bootedSlugs {
 		booted[k] = v
 	}
+	registeredNatives := make(map[string]bool, len(m.natives))
+	for k := range m.natives {
+		registeredNatives[k] = true
+	}
 	m.mu.RUnlock()
 
 	for _, slug := range enabled {
 		if !allowBackup && slug == "backup" {
+			continue
+		}
+		if IsReservedNativeSlug(slug) && !registeredNatives[slug] {
 			continue
 		}
 		if msg := loadErrs[slug]; msg != "" {
@@ -1206,6 +1240,12 @@ func (m *Manager) InstallZipBytes(rawZip []byte, createdBy string) (*Manifest, e
 	if err != nil {
 		return nil, err
 	}
+	m.mu.RLock()
+	_, isNative := m.natives[man.Slug]
+	m.mu.RUnlock()
+	if isNative || IsReservedNativeSlug(man.Slug) {
+		return nil, fmt.Errorf("%w: slug %q is reserved by a built-in core module", ErrPluginConflict, man.Slug)
+	}
 
 	ctx := context.Background()
 	unlock, err := m.acquirePluginSlugLock(ctx, man.Slug)
@@ -1299,8 +1339,8 @@ func (m *Manager) checkNewPluginInstallConflict(slug string) error {
 	m.mu.RLock()
 	_, isNative := m.natives[slug]
 	m.mu.RUnlock()
-	if isNative {
-		return fmt.Errorf("%w: slug %q is reserved by a built-in native module", ErrPluginConflict, slug)
+	if isNative || IsReservedNativeSlug(slug) {
+		return fmt.Errorf("%w: slug %q is reserved by a built-in core module", ErrPluginConflict, slug)
 	}
 
 	if m.Config != nil && strings.TrimSpace(m.Config.PluginsDir) != "" {

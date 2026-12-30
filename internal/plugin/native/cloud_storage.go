@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/typedock/typedock/internal/auth"
+	"github.com/typedock/typedock/internal/content"
 	"github.com/typedock/typedock/internal/core"
 	"github.com/typedock/typedock/internal/plugin"
 	"github.com/typedock/typedock/internal/s3client"
@@ -25,72 +26,67 @@ func NewS3Client(cfg S3Config) *S3Client {
 	return s3client.New(cfg)
 }
 
-// CloudStoragePlugin registers S3/R2 storage configuration and provides the "storage" capability.
-type CloudStoragePlugin struct {
-	ctx            *plugin.NativeContext
-	TestHTTPClient *http.Client // optional override for unit tests
+// IsCloudStorageEnabled resolves whether standard-mode S3/R2 media offloading is enabled.
+// Precedence:
+//  1. Explicit site option "plugin.cloud-storage.enabled" ("1"/"0", bool, or int).
+//  2. Legacy fallback: true if "cloud-storage" is present in "plugins.enabled", false otherwise.
+func IsCloudStorageEnabled(site *content.SiteService) bool {
+	return isCoreModuleEnabled(site, "cloud-storage")
 }
 
-func NewCloudStoragePlugin() *CloudStoragePlugin { return &CloudStoragePlugin{} }
-
-func (p *CloudStoragePlugin) Manifest() *plugin.Manifest {
-	return &plugin.Manifest{
-		Slug:        "cloud-storage",
-		Name:        "Cloud Storage (S3 / R2)",
-		Version:     "1.1.0",
-		Description: "Pure-Go AWS SigV4 client for S3, Cloudflare R2, and MinIO media offloading.",
-		Author:      "TypeDock",
-		Provides:    []string{"storage"},
-		Native:      true,
+// LoadCloudStorageConfig reads S3/R2 configuration from the legacy-compatible plugin.cloud-storage.* site_options keys.
+func LoadCloudStorageConfig(site *content.SiteService) S3Config {
+	if site == nil {
+		return S3Config{Region: "auto", PathStyle: true}
+	}
+	return S3Config{
+		Endpoint:  site.GetString("plugin.cloud-storage.endpoint", ""),
+		Region:    site.GetString("plugin.cloud-storage.region", "auto"),
+		Bucket:    site.GetString("plugin.cloud-storage.bucket", ""),
+		AccessKey: site.GetString("plugin.cloud-storage.access_key", ""),
+		SecretKey: site.GetString("plugin.cloud-storage.secret_key", ""),
+		PublicURL: site.GetString("plugin.cloud-storage.public_url", ""),
+		Prefix:    s3client.NormalizePrefix(site.GetString("plugin.cloud-storage.prefix", "")),
+		PathStyle: site.GetString("plugin.cloud-storage.path_style", "1") == "1",
 	}
 }
 
-func (p *CloudStoragePlugin) Init(ctx *plugin.NativeContext) error {
-	p.ctx = ctx
-	ctx.RegisterAdminMenu("Cloud Storage")
-	ctx.RegisterAdminRoute("GET", "/", p.handleIndex)
-	ctx.RegisterAdminRoute("POST", "/save", p.handleSave)
-	ctx.RegisterAdminRoute("POST", "/test", p.handleTest)
-	if ctx.Media != nil && (ctx.Config == nil || !ctx.Config.UsesObjectMedia()) {
-		ctx.Media.SetStorageDriver(p)
-	}
-	return nil
+// CloudStorageDriver implements media.RemoteStorageDriver backed by site_options (standard mode).
+// When S3/R2 credentials are not configured, Put returns ("", nil) so media.Service falls back to local disk.
+type CloudStorageDriver struct {
+	Site           *content.SiteService
+	TestHTTPClient *http.Client
 }
 
-func (p *CloudStoragePlugin) Shutdown() error {
-	if p.ctx != nil && p.ctx.Media != nil && (p.ctx.Config == nil || !p.ctx.Config.UsesObjectMedia()) {
-		p.ctx.Media.SetStorageDriver(nil)
-	}
-	return nil
+// NewCloudStorageDriver creates a standard-mode S3/R2 remote storage driver bound to site.
+func NewCloudStorageDriver(site *content.SiteService) *CloudStorageDriver {
+	return &CloudStorageDriver{Site: site}
 }
 
-func (p *CloudStoragePlugin) isConfigured(cfg S3Config) bool {
-	return cfg.IsConfigured()
-}
-
-func (p *CloudStoragePlugin) newClient(cfg S3Config) *S3Client {
+func (d *CloudStorageDriver) newClient(cfg S3Config) *S3Client {
 	client := NewS3Client(cfg)
-	if p.TestHTTPClient != nil {
-		client.HTTPClient = p.TestHTTPClient
+	if d != nil && d.TestHTTPClient != nil {
+		client.HTTPClient = d.TestHTTPClient
 	}
 	return client
 }
 
-// Put implements media.RemoteStorageDriver. If S3 credentials are not configured yet, it returns ("", nil)
-// so media.Service seamlessly falls back to local disk storage.
-// When Prefix is set, objects are stored under "<prefix>/<relPath>" in S3 while PublicURL (if set)
-// is joined directly with "<relPath>" so operators can use either a CDN origin path or a manual prefix in PublicURL.
-func (p *CloudStoragePlugin) Put(relPath, contentType string, data []byte) (string, error) {
-	if p.ctx == nil || p.ctx.Site == nil {
+// Put implements media.RemoteStorageDriver.
+// Returns ("", nil) when S3/R2 offloading is disabled or incomplete so media.Service stores locally.
+func (d *CloudStorageDriver) Put(relPath, contentType string, data []byte) (string, error) {
+	if d == nil || d.Site == nil {
 		return "", nil
 	}
-	cfg := p.loadConfig()
-	if !p.isConfigured(cfg) {
+	if !IsCloudStorageEnabled(d.Site) {
+		return "", nil
+	}
+	cfg := LoadCloudStorageConfig(d.Site)
+	if !cfg.IsConfigured() {
 		return "", nil
 	}
 	cleanRel := strings.TrimLeft(relPath, "/")
 	key := s3client.JoinKey(cfg.Prefix, cleanRel)
-	client := p.newClient(cfg)
+	client := d.newClient(cfg)
 	if err := client.PutObject(key, contentType, data); err != nil {
 		return "", err
 	}
@@ -101,22 +97,25 @@ func (p *CloudStoragePlugin) Put(relPath, contentType string, data []byte) (stri
 }
 
 // Delete implements media.RemoteStorageDriver, best-effort deleting an offloaded object from S3/R2.
-func (p *CloudStoragePlugin) Delete(storedPath string) error {
-	if p.ctx == nil || p.ctx.Site == nil {
+func (d *CloudStorageDriver) Delete(storedPath string) error {
+	if d == nil || d.Site == nil {
 		return nil
 	}
-	cfg := p.loadConfig()
-	if !p.isConfigured(cfg) {
+	if !IsCloudStorageEnabled(d.Site) {
 		return nil
 	}
-	key := p.extractKey(cfg, storedPath)
+	cfg := LoadCloudStorageConfig(d.Site)
+	if !cfg.IsConfigured() {
+		return nil
+	}
+	key := extractCloudStorageKey(cfg, storedPath)
 	if key == "" {
 		return nil
 	}
-	return p.newClient(cfg).DeleteObject(key)
+	return d.newClient(cfg).DeleteObject(key)
 }
 
-func (p *CloudStoragePlugin) extractKey(cfg S3Config, storedPath string) string {
+func extractCloudStorageKey(cfg S3Config, storedPath string) string {
 	storedPath = strings.TrimSpace(storedPath)
 	if storedPath == "" {
 		return ""
@@ -152,18 +151,84 @@ func (p *CloudStoragePlugin) extractKey(cfg S3Config, storedPath string) string 
 	return s3client.JoinKey(prefix, clean)
 }
 
-func (p *CloudStoragePlugin) loadConfig() S3Config {
-	s := p.ctx.Site
-	return S3Config{
-		Endpoint:  s.GetString("plugin.cloud-storage.endpoint", ""),
-		Region:    s.GetString("plugin.cloud-storage.region", "auto"),
-		Bucket:    s.GetString("plugin.cloud-storage.bucket", ""),
-		AccessKey: s.GetString("plugin.cloud-storage.access_key", ""),
-		SecretKey: s.GetString("plugin.cloud-storage.secret_key", ""),
-		PublicURL: s.GetString("plugin.cloud-storage.public_url", ""),
-		Prefix:    s3client.NormalizePrefix(s.GetString("plugin.cloud-storage.prefix", "")),
-		PathStyle: s.GetString("plugin.cloud-storage.path_style", "1") == "1",
+// CloudStoragePlugin registers S3/R2 storage configuration and provides the "storage" capability.
+type CloudStoragePlugin struct {
+	ctx            *plugin.NativeContext
+	TestHTTPClient *http.Client // optional override for unit tests
+}
+
+func NewCloudStoragePlugin() *CloudStoragePlugin { return &CloudStoragePlugin{} }
+
+func (p *CloudStoragePlugin) Manifest() *plugin.Manifest {
+	return &plugin.Manifest{
+		Slug:        "cloud-storage",
+		Name:        "Cloud Storage (S3 / R2)",
+		Version:     "1.1.0",
+		Description: "Pure-Go AWS SigV4 client for S3, Cloudflare R2, and MinIO media offloading.",
+		Author:      "TypeDock",
+		Native:      true,
 	}
+}
+
+func (p *CloudStoragePlugin) Init(ctx *plugin.NativeContext) error {
+	p.ctx = ctx
+	ctx.RegisterAdminMenu("Cloud Storage")
+	ctx.RegisterAdminRoute("GET", "/", p.handleIndex)
+	ctx.RegisterAdminRoute("POST", "/save", p.handleSave)
+	ctx.RegisterAdminRoute("POST", "/test", p.handleTest)
+	if ctx.Media != nil && (ctx.Config == nil || !ctx.Config.UsesObjectMedia()) {
+		ctx.Media.SetStorageDriver(p)
+	}
+	return nil
+}
+
+func (p *CloudStoragePlugin) Shutdown() error {
+	if p.ctx != nil && p.ctx.Media != nil && (p.ctx.Config == nil || !p.ctx.Config.UsesObjectMedia()) {
+		p.ctx.Media.SetStorageDriver(nil)
+	}
+	return nil
+}
+
+func (p *CloudStoragePlugin) isConfigured(cfg S3Config) bool {
+	return cfg.IsConfigured()
+}
+
+func (p *CloudStoragePlugin) newClient(cfg S3Config) *S3Client {
+	client := NewS3Client(cfg)
+	if p.TestHTTPClient != nil {
+		client.HTTPClient = p.TestHTTPClient
+	}
+	return client
+}
+
+func (p *CloudStoragePlugin) driver() *CloudStorageDriver {
+	if p.ctx == nil || p.ctx.Site == nil {
+		return nil
+	}
+	return &CloudStorageDriver{
+		Site:           p.ctx.Site,
+		TestHTTPClient: p.TestHTTPClient,
+	}
+}
+
+// Put implements media.RemoteStorageDriver. If S3 credentials are not configured yet, it returns ("", nil)
+// so media.Service seamlessly falls back to local disk storage.
+// When Prefix is set, objects are stored under "<prefix>/<relPath>" in S3 while PublicURL (if set)
+// is joined directly with "<relPath>" so operators can use either a CDN origin path or a manual prefix in PublicURL.
+func (p *CloudStoragePlugin) Put(relPath, contentType string, data []byte) (string, error) {
+	return p.driver().Put(relPath, contentType, data)
+}
+
+// Delete implements media.RemoteStorageDriver, best-effort deleting an offloaded object from S3/R2.
+func (p *CloudStoragePlugin) Delete(storedPath string) error {
+	return p.driver().Delete(storedPath)
+}
+
+func (p *CloudStoragePlugin) loadConfig() S3Config {
+	if p.ctx == nil {
+		return LoadCloudStorageConfig(nil)
+	}
+	return LoadCloudStorageConfig(p.ctx.Site)
 }
 
 func (p *CloudStoragePlugin) handleIndex(w http.ResponseWriter, r *http.Request) {

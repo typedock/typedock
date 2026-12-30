@@ -1,0 +1,443 @@
+{% extends "base.html" %}
+{% block title %}{{ t('settings.data.title') }}{% endblock %}
+{% block page_title %}{{ t('settings.data.title') }}{% endblock %}
+
+{% block content %}
+{% include "_settings_tabs.html" %}
+
+<div id="import" style="max-width:860px">
+    <div class="card mb-6">
+        <div class="card-header">
+            <div>
+                <h2 class="text-base font-semibold">{{ t('native.import-wordpress.title') }}</h2>
+                <p class="text-xs text-slate-500 mt-1">{{ t('native.import-wordpress.instructions') }}</p>
+            </div>
+        </div>
+        <div class="card-body">
+            <form method="post" action="{{ url('/admin/settings/data/import/wordpress') }}" enctype="multipart/form-data">
+                <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
+                <div class="form-group">
+                    <input type="file" name="wxr_file" accept=".xml,text/xml,application/xml" required class="form-input" style="max-width:420px">
+                </div>
+                <div class="form-group">
+                    <label style="display:inline-flex;align-items:center;gap:8px;font-weight:400;cursor:pointer">
+                        <input type="checkbox" name="download_media" value="1" checked>
+                        <span>{{ t('native.import-wordpress.download_media') }}</span>
+                    </label>
+                </div>
+                <button type="submit" class="btn btn-primary btn-sm">{{ t('native.import-wordpress.submit') }}</button>
+            </form>
+
+            {% if wp_report %}
+            <div class="mt-4 p-4 rounded" style="border:1px solid #e2e8f0;background:#f8fafc">
+                <h3 class="text-sm font-semibold mb-2">
+                    {{ t('native.import-wordpress.report') }}
+                    {% if wp_report.SourceName %}<span class="text-xs text-slate-500 font-normal">({{ wp_report.SourceName }})</span>{% endif %}
+                </h3>
+                <p class="text-xs text-slate-700">
+                    Imported: <strong>{{ wp_report.Imported }}</strong> &middot;
+                    Skipped: <strong>{{ wp_report.Skipped }}</strong> &middot;
+                    Media imported: <strong>{{ wp_report.MediaImported }}</strong>
+                    (reused: {{ wp_report.MediaReused }}, failed: {{ wp_report.MediaFailed }}) &middot;
+                    Errors: <strong>{{ wp_report.Errors|length }}</strong>
+                </p>
+                {% if wp_report.SkippedTypes %}
+                <div class="mt-2 p-2 rounded text-xs" style="background:#fef9c3;color:#854d0e">
+                    <strong>{{ t('native.import-wordpress.types') }}</strong>
+                    {% for st in wp_report.SkippedTypes %}<code>{{ st.Name }}</code> ({{ st.Count }}){% if not forloop.Last %}, {% endif %}{% endfor %}
+                </div>
+                {% endif %}
+                {% if wp_report.ShortcodeWarnings %}
+                <div class="mt-2 p-2 rounded text-xs" style="background:#fef9c3;color:#854d0e">
+                    <strong>{{ t('native.import-wordpress.shortcodes') }}</strong>
+                    <ul style="margin:4px 0 0 18px;padding:0">
+                        {% for w in wp_report.ShortcodeWarnings %}<li>{{ w }}</li>{% endfor %}
+                    </ul>
+                </div>
+                {% endif %}
+                {% if wp_report.Warnings %}
+                <div class="mt-2 p-2 rounded text-xs" style="background:#fef9c3;color:#854d0e">
+                    <strong>{{ t('native.import-wordpress.warnings') }}</strong>
+                    <ul style="margin:4px 0 0 18px;padding:0">
+                        {% for w in wp_report.Warnings %}<li>{{ w }}</li>{% endfor %}
+                        {% if wp_report.ExtraWarnings %}<li>... and {{ wp_report.ExtraWarnings }} more warnings</li>{% endif %}
+                    </ul>
+                </div>
+                {% endif %}
+                {% if wp_report.Errors %}
+                <div class="mt-2 p-2 rounded text-xs" style="background:#fee2e2;color:#991b1b">
+                    <strong>{{ t('native.import-wordpress.errors') }}</strong>
+                    <ul style="margin:4px 0 0 18px;padding:0">
+                        {% for e in wp_report.Errors %}<li>{{ e }}</li>{% endfor %}
+                    </ul>
+                </div>
+                {% endif %}
+            </div>
+            {% endif %}
+        </div>
+    </div>
+
+    <div class="card mb-6" id="import-backup">
+        <div class="card-header">
+            <div>
+                <h2 class="text-base font-semibold">{{ t('settings.data.backup_import_title') }}</h2>
+                <p class="text-xs text-slate-500 mt-1">{{ t('settings.data.backup_import_desc') }}</p>
+            </div>
+        </div>
+        <div class="card-body">
+            <div class="mb-4 p-3 rounded text-xs" style="background:#fffbeb;border:1px solid #fcd34d;color:#92400e;line-height:1.6">
+                <strong>{{ t('settings.data.backup_import_warning_title') }}</strong><br>
+                {{ t('settings.data.backup_import_warning_body') }}
+            </div>
+
+            <form method="post" action="{{ url('/admin/settings/data/import/backup') }}" enctype="multipart/form-data" onsubmit="return confirm('{{ t('settings.data.backup_import_confirm_js') }}')">
+                <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
+                <div class="form-group">
+                    <label>{{ t('settings.data.backup_import_file') }}</label>
+                    <input type="file" name="backup_zip" accept=".zip,application/zip" required class="form-input" style="max-width:420px">
+                </div>
+                <div class="form-group">
+                    <label style="display:inline-flex;align-items:center;gap:8px;font-weight:400;cursor:pointer">
+                        <input type="checkbox" name="rewrite_urls" value="1" checked>
+                        <span>{{ t('settings.data.backup_import_rewrite_urls') }}</span>
+                    </label>
+                </div>
+                <div class="form-group">
+                    <label style="display:inline-flex;align-items:center;gap:8px;cursor:pointer">
+                        <input type="checkbox" name="confirm_overwrite" value="1" required>
+                        <span>{{ t('settings.data.backup_import_confirm_label') }}</span>
+                    </label>
+                </div>
+                <button type="submit" class="btn btn-primary btn-sm">{{ t('settings.data.backup_import_submit') }}</button>
+            </form>
+
+            {% if backup_import_report %}
+            <div class="mt-4 p-4 rounded" style="border:1px solid #e2e8f0;background:#f8fafc">
+                <h3 class="text-sm font-semibold mb-2">
+                    {{ t('settings.data.backup_import_report') }}
+                    {% if backup_import_report.SourceName %}<span class="text-xs text-slate-500 font-normal">({{ backup_import_report.SourceName }})</span>{% endif %}
+                </h3>
+                <p class="text-xs text-slate-700">
+                    Posts: <strong>{{ backup_import_report.PostsImported }}</strong> &middot;
+                    Pages: <strong>{{ backup_import_report.PagesImported }}</strong> &middot;
+                    Categories: <strong>{{ backup_import_report.Categories }}</strong> &middot;
+                    Tags: <strong>{{ backup_import_report.Tags }}</strong> &middot;
+                    Menus: <strong>{{ backup_import_report.Menus }}</strong> &middot;
+                    Slots: <strong>{{ backup_import_report.Slots }}</strong> &middot;
+                    Settings: <strong>{{ backup_import_report.SettingsImported }}</strong> &middot;
+                    Media imported: <strong>{{ backup_import_report.MediaImported }}</strong> (skipped: {{ backup_import_report.MediaSkipped }})
+                </p>
+                {% if backup_import_report.SkippedItems %}
+                <div class="mt-2 p-2 rounded text-xs" style="background:#eff6ff;color:#1e3a8a">
+                    <strong>{{ t('settings.data.backup_import_preserved') }}</strong>
+                    <ul style="margin:4px 0 0 18px;padding:0">
+                        {% for item in backup_import_report.SkippedItems %}<li>{{ item }}</li>{% endfor %}
+                    </ul>
+                </div>
+                {% endif %}
+                {% if backup_import_report.Warnings %}
+                <div class="mt-2 p-2 rounded text-xs" style="background:#fef9c3;color:#854d0e">
+                    <strong>{{ t('native.import-wordpress.warnings') }}</strong>
+                    <ul style="margin:4px 0 0 18px;padding:0">
+                        {% for w in backup_import_report.Warnings %}<li>{{ w }}</li>{% endfor %}
+                    </ul>
+                </div>
+                {% endif %}
+            </div>
+            {% endif %}
+        </div>
+    </div>
+</div>
+
+<div id="backup" style="max-width:860px">
+    {% if not allows_local_backup %}
+    <div class="card">
+        <div class="card-header">
+            <div>
+                <h2 class="text-base font-semibold">{{ t('settings.data.backup_section_title') }}</h2>
+            </div>
+        </div>
+        <div class="card-body">
+            <div class="alert" style="background:#eff6ff;border:1px solid #bfdbfe;color:#1e3a8a;padding:12px 16px;border-radius:8px;font-size:13px;line-height:1.6">
+                {{ t('settings.data.backup_disabled_mode') }} (<code>TYPEDOCK_MODE={{ runtime_mode }}</code>).
+                {{ t('stateless.backup_operator_notice') }}
+                {% if has_migrated_backup_schedule %}
+                <div class="mt-2 font-medium">{{ t('stateless.backup_schedule_paused') }}</div>
+                {% endif %}
+            </div>
+        </div>
+    </div>
+    {% else %}
+    <div class="card mb-6">
+        <div class="card-header">
+            <div>
+                <h2 class="text-base font-semibold">{{ t('settings.data.backup_create_title') }}</h2>
+                <p class="text-xs text-slate-500 mt-1">{{ t('settings.data.backup_create_desc') }}</p>
+            </div>
+        </div>
+        <div class="card-body">
+            <form method="post" action="{{ url('/admin/settings/data/backup/create') }}">
+                <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
+
+                <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:8px;margin-bottom:12px">
+                    {% for comp in backup.ManualComponents %}
+                    <label style="display:block;border:1px solid #e2e8f0;border-radius:8px;padding:8px 10px;font-size:13px;cursor:pointer">
+                        <input type="checkbox" name="components" value="{{ comp.ID }}" {% if comp.Checked %}checked{% endif %}>
+                        <strong>{{ comp.Label }}</strong>
+                        {% if comp.CloudStorageNote %}<span class="badge badge-info" style="margin-left:4px">Cloud Storage active</span>{% endif %}
+                        <span class="block text-xs text-slate-500 mt-1">{{ comp.Description }}</span>
+                    </label>
+                    {% endfor %}
+                </div>
+
+                <div class="form-group">
+                    <label style="display:inline-flex;align-items:center;gap:8px;font-weight:400;cursor:pointer">
+                        <input type="checkbox" name="exclude_bundled" value="1" checked>
+                        <span>{{ t('settings.data.backup_exclude_bundled') }}</span>
+                    </label>
+                </div>
+
+                <div class="mb-4 p-3 rounded text-xs" style="background:#fffbeb;border:1px solid #fcd34d;color:#92400e">
+                    <label style="cursor:pointer;display:flex;align-items:flex-start;gap:8px">
+                        <input type="checkbox" name="include_secrets" value="1" style="margin-top:2px">
+                        <span>
+                            <strong>{{ t('settings.data.backup_include_secrets') }}</strong><br>
+                            {{ t('settings.data.backup_include_secrets_hint') }}
+                        </span>
+                    </label>
+                </div>
+
+                <div class="flex flex-wrap items-center gap-2">
+                    <input type="text" name="note" placeholder="{{ t('native.backup.note_hint') }}" class="form-input" style="max-width:280px">
+                    <button type="submit" name="action" value="download" class="btn btn-primary btn-sm">{{ t('settings.data.backup_btn_download') }}</button>
+                    <button type="submit" name="action" value="local" class="btn btn-sm">{{ t('settings.data.backup_btn_local') }}</button>
+                    {% if backup.S3Ready %}
+                    <button type="submit" name="action" value="s3" class="btn btn-sm">{{ t('settings.data.backup_btn_s3') }}</button>
+                    {% endif %}
+                </div>
+            </form>
+        </div>
+    </div>
+
+    <div class="card mb-6">
+        <div class="card-header">
+            <div>
+                <h2 class="text-base font-semibold">{{ t('settings.data.backup_schedule_title') }}</h2>
+                {% if backup.LastScheduledAt %}
+                <p class="text-xs text-slate-500 mt-1">
+                    Last scheduled run: <code>{{ backup.LastScheduledAt }}</code>
+                    {% if backup.LastError %} &mdash; <span class="text-red-700">Error: {{ backup.LastError }}</span>{% endif %}
+                </p>
+                {% endif %}
+            </div>
+        </div>
+        <div class="card-body">
+            <form method="post" action="{{ url('/admin/settings/data/backup/settings') }}">
+                <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
+
+                <div class="form-group">
+                    <label>{{ t('settings.data.backup_s3_dest') }}</label>
+                    <select name="s3_mode" style="max-width:420px">
+                        <option value="off" {% if backup.S3Mode == "off" or not backup.S3Mode %}selected{% endif %}>Disabled (local only)</option>
+                        <option value="cloud-storage" {% if backup.S3Mode == "cloud-storage" %}selected{% endif %}>Reuse Object Storage settings</option>
+                        <option value="custom" {% if backup.S3Mode == "custom" %}selected{% endif %}>Custom S3 / R2 bucket for backups</option>
+                    </select>
+                </div>
+
+                <div class="form-group">
+                    <label>{{ t('settings.data.backup_s3_prefix') }}</label>
+                    <input type="text" name="s3_prefix" value="{{ backup.S3Prefix }}" placeholder="e.g. backups/20261222-a1b2c3d4e5f6" style="max-width:420px">
+                </div>
+
+                <details class="mb-4" {% if backup.S3Mode == "custom" %}open{% endif %}>
+                    <summary class="text-sm font-semibold" style="cursor:pointer">{{ t('settings.data.backup_s3_custom') }}</summary>
+                    <div class="mt-3" style="max-width:540px">
+                        <div class="form-group">
+                            <label>{{ t('native.cloud-storage.endpoint') }}</label>
+                            <input type="url" name="s3_endpoint" value="{{ backup.CustomEndpoint }}" placeholder="https://&lt;account&gt;.r2.cloudflarestorage.com">
+                        </div>
+                        <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px">
+                            <div class="form-group">
+                                <label>{{ t('native.cloud-storage.region') }}</label>
+                                <input type="text" name="s3_region" value="{{ backup.CustomRegion }}" placeholder="auto">
+                            </div>
+                            <div class="form-group">
+                                <label>{{ t('native.cloud-storage.bucket') }}</label>
+                                <input type="text" name="s3_bucket" value="{{ backup.CustomBucket }}">
+                            </div>
+                        </div>
+                        <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px">
+                            <div class="form-group">
+                                <label>{{ t('native.cloud-storage.access_key') }}</label>
+                                <input type="text" name="s3_access_key" value="{{ backup.CustomAccessKey }}" autocomplete="off">
+                            </div>
+                            <div class="form-group">
+                                <label>{{ t('native.cloud-storage.secret_key') }}</label>
+                                <input type="password" name="s3_secret_key" value="" autocomplete="new-password" placeholder="{% if backup.CustomHasSecret %}{{ t('native.cloud-storage.secret_keep') }}{% endif %}">
+                            </div>
+                        </div>
+                        <div class="form-group">
+                            <label style="display:inline-flex;align-items:center;gap:8px;font-weight:400;cursor:pointer">
+                                <input type="checkbox" name="s3_path_style" value="1" {% if backup.CustomPathStyle %}checked{% endif %}>
+                                <span>{{ t('native.cloud-storage.path_style') }}</span>
+                            </label>
+                        </div>
+                    </div>
+                </details>
+
+                <div class="pt-4 mt-4" style="border-top:1px solid #e2e8f0">
+                    <div class="form-group">
+                        <label>{{ t('settings.data.backup_auto_schedule') }}</label>
+                        <div class="flex flex-wrap items-center gap-2">
+                            <select name="schedule" style="max-width:160px">
+                                <option value="off" {% if backup.Schedule == "off" or not backup.Schedule %}selected{% endif %}>Disabled</option>
+                                <option value="daily" {% if backup.Schedule == "daily" %}selected{% endif %}>Daily</option>
+                                <option value="weekly" {% if backup.Schedule == "weekly" %}selected{% endif %}>Weekly</option>
+                            </select>
+                            <select name="schedule_weekday" style="max-width:150px">
+                                {% for wd in backup.Weekdays %}
+                                <option value="{{ wd.Value }}" {% if wd.Selected %}selected{% endif %}>{{ wd.Label }}</option>
+                                {% endfor %}
+                            </select>
+                            <select name="schedule_hour_utc" style="max-width:150px">
+                                {% for hr in backup.Hours %}
+                                <option value="{{ hr.Value }}" {% if hr.Selected %}selected{% endif %}>{{ hr.Label }}</option>
+                                {% endfor %}
+                            </select>
+                        </div>
+                    </div>
+
+                    <div class="form-group">
+                        <label>{{ t('settings.data.backup_sched_components') }}</label>
+                        <div class="flex flex-wrap gap-3 text-sm">
+                            {% for comp in backup.ScheduleComponents %}
+                            <label style="display:inline-flex;align-items:center;gap:6px;font-weight:400;cursor:pointer">
+                                <input type="checkbox" name="schedule_components" value="{{ comp.ID }}" {% if comp.Checked %}checked{% endif %}>
+                                <span>{{ comp.Label }}</span>
+                            </label>
+                            {% endfor %}
+                        </div>
+                    </div>
+
+                    <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;max-width:420px">
+                        <div class="form-group">
+                            <label>{{ t('settings.data.backup_local_retention') }}</label>
+                            <input type="number" name="local_retention" min="0" max="1000" value="{{ backup.LocalRetention }}">
+                        </div>
+                        <div class="form-group">
+                            <label>{{ t('settings.data.backup_remote_retention') }}</label>
+                            <input type="number" name="remote_retention" min="0" max="1000" value="{{ backup.RemoteRetention }}">
+                        </div>
+                    </div>
+
+                    <div class="form-group">
+                        <label style="display:inline-flex;align-items:center;gap:8px;font-weight:400;cursor:pointer">
+                            <input type="checkbox" name="notify_on_failure" value="1" {% if backup.NotifyOnFailure %}checked{% endif %}>
+                            <span>{{ t('settings.data.backup_notify_failure') }}</span>
+                        </label>
+                    </div>
+                </div>
+
+                <div class="mt-4">
+                    <button type="submit" class="btn btn-primary btn-sm">{{ t('settings.data.backup_save_settings') }}</button>
+                </div>
+            </form>
+
+            <form method="post" action="{{ url('/admin/settings/data/backup/test-s3') }}" class="mt-3">
+                <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
+                <button type="submit" class="btn btn-sm">{{ t('settings.data.backup_test_s3') }}</button>
+            </form>
+        </div>
+    </div>
+
+    <div class="card mb-6">
+        <div class="card-header">
+            <h2 class="text-base font-semibold">{{ t('settings.data.backup_local_list') }}</h2>
+        </div>
+        <div class="card-body p-0" style="overflow-x:auto">
+            <table class="table">
+                <thead>
+                    <tr>
+                        <th>{{ t('native.backup.archive') }}</th>
+                        <th>{{ t('native.backup.size') }}</th>
+                        <th>{{ t('native.backup.note') }}</th>
+                        <th>{{ t('native.backup.created') }}</th>
+                        <th style="text-align:right">{{ t('native.backup.actions') }}</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    {% if backup.LocalBackups %}
+                    {% for b in backup.LocalBackups %}
+                    <tr>
+                        <td>
+                            <code>{{ b.Filename }}</code>
+                            <div class="text-xs text-slate-400">{{ b.Kind }}</div>
+                        </td>
+                        <td>{{ b.SizeLabel }}</td>
+                        <td>{{ b.Note }}</td>
+                        <td>{{ b.CreatedAt }}</td>
+                        <td style="text-align:right;white-space:nowrap">
+                            <a class="btn btn-ghost btn-sm" href="{{ url('/admin/settings/data/backup/download?id=' + b.ID) }}">{{ t('native.backup.download') }}</a>
+                            <form method="post" action="{{ url('/admin/settings/data/backup/delete') }}" style="display:inline">
+                                <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
+                                <input type="hidden" name="id" value="{{ b.ID }}">
+                                <button type="submit" class="btn btn-danger btn-sm">{{ t('native.backup.delete') }}</button>
+                            </form>
+                        </td>
+                    </tr>
+                    {% endfor %}
+                    {% else %}
+                    <tr><td colspan="5" class="text-sm text-slate-500">{{ t('native.backup.empty') }}</td></tr>
+                    {% endif %}
+                </tbody>
+            </table>
+        </div>
+    </div>
+
+    {% if backup.S3Ready %}
+    <div class="card">
+        <div class="card-header">
+            <h2 class="text-base font-semibold">{{ t('settings.data.backup_remote_list') }} <code>{{ backup.S3TargetLabel }}</code></h2>
+        </div>
+        <div class="card-body p-0" style="overflow-x:auto">
+            {% if backup.RemoteListError %}
+            <div class="p-4 text-sm text-red-700">Failed to list S3 backups: {{ backup.RemoteListError }}</div>
+            {% else %}
+            <table class="table">
+                <thead>
+                    <tr>
+                        <th>S3 Key</th>
+                        <th>{{ t('native.backup.size') }}</th>
+                        <th>Modified (UTC)</th>
+                        <th style="text-align:right">{{ t('native.backup.actions') }}</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    {% if backup.RemoteBackups %}
+                    {% for o in backup.RemoteBackups %}
+                    <tr>
+                        <td><code>{{ o.Key }}</code></td>
+                        <td>{{ o.SizeLabel }}</td>
+                        <td>{{ o.LastModified }}</td>
+                        <td style="text-align:right;white-space:nowrap">
+                            <a class="btn btn-ghost btn-sm" href="{{ url('/admin/settings/data/backup/remote/download?key=' + o.EscapedKey) }}">{{ t('native.backup.download') }}</a>
+                            <form method="post" action="{{ url('/admin/settings/data/backup/remote/delete') }}" style="display:inline">
+                                <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
+                                <input type="hidden" name="key" value="{{ o.Key }}">
+                                <button type="submit" class="btn btn-danger btn-sm">{{ t('native.backup.delete') }}</button>
+                            </form>
+                        </td>
+                    </tr>
+                    {% endfor %}
+                    {% else %}
+                    <tr><td colspan="4" class="text-sm text-slate-500">No backups in S3 yet.</td></tr>
+                    {% endif %}
+                </tbody>
+            </table>
+            {% endif %}
+        </div>
+    </div>
+    {% endif %}
+    {% endif %}
+</div>
+{% endblock %}

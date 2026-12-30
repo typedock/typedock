@@ -17,7 +17,9 @@ import (
 
 	"github.com/typedock/typedock/internal/auth"
 	"github.com/typedock/typedock/internal/backup"
+	"github.com/typedock/typedock/internal/content"
 	"github.com/typedock/typedock/internal/core"
+	"github.com/typedock/typedock/internal/db"
 	"github.com/typedock/typedock/internal/mail"
 	"github.com/typedock/typedock/internal/plugin"
 	"github.com/typedock/typedock/internal/s3client"
@@ -37,6 +39,7 @@ type BackupRecord struct {
 // optional S3/R2 offsite storage, and scheduled automated backups.
 type BackupPlugin struct {
 	ctx            *plugin.NativeContext
+	mailSvc        *mail.Service
 	TestHTTPClient *http.Client // optional override for unit tests
 	schedMu        sync.Mutex
 	stopCtx        context.Context
@@ -45,6 +48,23 @@ type BackupPlugin struct {
 }
 
 func NewBackupPlugin() *BackupPlugin { return &BackupPlugin{} }
+
+// NewCoreBackupService creates a BackupPlugin initialized for direct core/admin use
+// without registering it as a toggleable plugin in plugin.Manager.
+func NewCoreBackupService(cfg *core.Config, database *db.DB, site *content.SiteService, mailSvc *mail.Service) *BackupPlugin {
+	stopCtx, stopCancel := context.WithCancel(context.Background())
+	return &BackupPlugin{
+		ctx: &plugin.NativeContext{
+			Slug:   "backup",
+			Config: cfg,
+			DB:     database,
+			Site:   site,
+		},
+		mailSvc:    mailSvc,
+		stopCtx:    stopCtx,
+		stopCancel: stopCancel,
+	}
+}
 
 func (p *BackupPlugin) Manifest() *plugin.Manifest {
 	return &plugin.Manifest{
@@ -87,9 +107,13 @@ func (p *BackupPlugin) Shutdown() error {
 	return nil
 }
 
-// handlePeriodicTick runs scheduled backups synchronously when given a generous deadline
+// HandlePeriodicTick runs scheduled backups synchronously when given a generous deadline
 // (e.g. CLI queue-work cron) or asynchronously with a 10-minute bounded budget when called
 // from a short-lived ticker/piggyback context so large uploads do not time out prematurely.
+func (p *BackupPlugin) HandlePeriodicTick(ctx context.Context) error {
+	return p.handlePeriodicTick(ctx)
+}
+
 func (p *BackupPlugin) handlePeriodicTick(ctx context.Context) error {
 	if p.ctx == nil || p.ctx.Site == nil {
 		return nil
@@ -275,10 +299,14 @@ func (p *BackupPlugin) recordScheduleFailure(ctx context.Context, rs backup.Remo
 	if err := p.ctx.Site.Set("plugin.backup.last_error", core.TruncateUTF8Bytes(msg, 500), "plugin:backup"); err != nil {
 		return
 	}
-	if !rs.NotifyOnFailure || p.ctx.Manager == nil || p.ctx.Manager.Mail == nil {
+	mSvc := p.mailSvc
+	if mSvc == nil && p.ctx.Manager != nil {
+		mSvc = p.ctx.Manager.Mail
+	}
+	if !rs.NotifyOnFailure || mSvc == nil {
 		return
 	}
-	st := p.ctx.Manager.Mail.LoadSettings()
+	st := mSvc.LoadSettings()
 	to := strings.TrimSpace(st.NotifyEmail)
 	if to == "" {
 		to = strings.TrimSpace(st.FromEmail)
@@ -289,7 +317,7 @@ func (p *BackupPlugin) recordScheduleFailure(ctx context.Context, rs backup.Remo
 	siteName := p.ctx.Site.GetString("site.name", "TypeDock")
 	notifyCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 	defer cancel()
-	if mailErr := p.ctx.Manager.Mail.SendContext(notifyCtx, mail.Message{
+	if mailErr := mSvc.SendContext(notifyCtx, mail.Message{
 		To:      []string{to},
 		Subject: fmt.Sprintf("[%s] Scheduled backup failed", siteName),
 		Body:    fmt.Sprintf("Scheduled backup failed at %s:\n\n%s\n", core.NowUTC(), msg),
@@ -332,14 +360,19 @@ func (p *BackupPlugin) DeleteBackup(id string) error {
 	return err
 }
 
+// CloudStorageActive reports whether standard-mode S3/R2 cloud storage credentials are configured.
+func (p *BackupPlugin) CloudStorageActive() bool {
+	return p.cloudStorageActive()
+}
+
 func (p *BackupPlugin) cloudStorageActive() bool {
 	if p.ctx == nil || p.ctx.Site == nil {
 		return false
 	}
-	return strings.TrimSpace(p.ctx.Site.GetString("plugin.cloud-storage.endpoint", "")) != "" &&
-		strings.TrimSpace(p.ctx.Site.GetString("plugin.cloud-storage.bucket", "")) != "" &&
-		strings.TrimSpace(p.ctx.Site.GetString("plugin.cloud-storage.access_key", "")) != "" &&
-		strings.TrimSpace(p.ctx.Site.GetString("plugin.cloud-storage.secret_key", "")) != ""
+	if !IsCloudStorageEnabled(p.ctx.Site) {
+		return false
+	}
+	return LoadCloudStorageConfig(p.ctx.Site).IsConfigured()
 }
 
 func (p *BackupPlugin) handleIndex(w http.ResponseWriter, r *http.Request) {
@@ -664,7 +697,8 @@ td.act{white-space:nowrap}
 	}
 }
 
-func parseFormComponents(r *http.Request, fieldName string) []backup.Component {
+// ParseBackupFormComponents parses a comma/multi-value backup component form field, falling back to defaults.
+func ParseBackupFormComponents(r *http.Request, fieldName string) []backup.Component {
 	rawVals := r.Form[fieldName]
 	if len(rawVals) == 0 {
 		return backup.DefaultComponents()
@@ -686,7 +720,7 @@ func (p *BackupPlugin) handleCreate(w http.ResponseWriter, r *http.Request) {
 	if action == "" {
 		action = "local"
 	}
-	comps := parseFormComponents(r, "components")
+	comps := ParseBackupFormComponents(r, "components")
 	includeSecrets := r.FormValue("include_secrets") == "1"
 	excludeBundled := r.FormValue("exclude_bundled") == "1" || len(r.Form["components"]) == 0
 	note := strings.TrimSpace(r.FormValue("note"))
@@ -794,16 +828,16 @@ func (p *BackupPlugin) handleSaveSettings(w http.ResponseWriter, r *http.Request
 	if sched != "daily" && sched != "weekly" {
 		sched = "off"
 	}
-	hour := parseFormIntDefault(r.FormValue("schedule_hour_utc"), 3)
-	weekday := parseFormIntDefault(r.FormValue("schedule_weekday"), 0)
-	localRet := parseFormIntDefault(r.FormValue("local_retention"), 3)
-	remoteRet := parseFormIntDefault(r.FormValue("remote_retention"), 14)
+	hour := ParseFormIntDefault(r.FormValue("schedule_hour_utc"), 3)
+	weekday := ParseFormIntDefault(r.FormValue("schedule_weekday"), 0)
+	localRet := ParseFormIntDefault(r.FormValue("local_retention"), 3)
+	remoteRet := ParseFormIntDefault(r.FormValue("remote_retention"), 14)
 	if s3Mode == backup.S3ModeOff && localRet < 1 {
 		redirectWithMsg(w, r, base, "err", "Local retention must be at least 1 when S3 offsite storage is disabled.")
 		return
 	}
 
-	schedComps := parseFormComponents(r, "schedule_components")
+	schedComps := ParseBackupFormComponents(r, "schedule_components")
 	var safeSched []string
 	for _, c := range schedComps {
 		if c != backup.ComponentSecrets {
@@ -821,14 +855,14 @@ func (p *BackupPlugin) handleSaveSettings(w http.ResponseWriter, r *http.Request
 		{"plugin.backup.s3_region", strings.TrimSpace(r.FormValue("s3_region"))},
 		{"plugin.backup.s3_bucket", strings.TrimSpace(r.FormValue("s3_bucket"))},
 		{"plugin.backup.s3_access_key", strings.TrimSpace(r.FormValue("s3_access_key"))},
-		{"plugin.backup.s3_path_style", boolFlagStr(r.FormValue("s3_path_style") == "1")},
+		{"plugin.backup.s3_path_style", BoolFlagStr(r.FormValue("s3_path_style") == "1")},
 		{"plugin.backup.schedule", sched},
 		{"plugin.backup.schedule_hour_utc", hour},
 		{"plugin.backup.schedule_weekday", weekday},
 		{"plugin.backup.schedule_components", strings.Join(safeSched, ",")},
 		{"plugin.backup.local_retention", localRet},
 		{"plugin.backup.remote_retention", remoteRet},
-		{"plugin.backup.notify_on_failure", boolFlagStr(r.FormValue("notify_on_failure") == "1")},
+		{"plugin.backup.notify_on_failure", BoolFlagStr(r.FormValue("notify_on_failure") == "1")},
 	}
 	for _, item := range sets {
 		if err := p.ctx.Site.Set(item.k, item.v, "plugin:backup"); err != nil {
@@ -887,6 +921,11 @@ func (p *BackupPlugin) handleDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	redirectWithMsg(w, r, base, "msg", "Backup deleted")
+}
+
+// ValidateRemoteKey checks that key is safely scoped under rs.S3Prefix.
+func (p *BackupPlugin) ValidateRemoteKey(rs backup.RemoteSettings, key string) (string, error) {
+	return p.validateRemoteKey(rs, key)
 }
 
 func (p *BackupPlugin) validateRemoteKey(rs backup.RemoteSettings, key string) (string, error) {
@@ -957,14 +996,16 @@ func (p *BackupPlugin) handleRemoteDelete(w http.ResponseWriter, r *http.Request
 	redirectWithMsg(w, r, base, "msg", "Remote S3 backup deleted")
 }
 
-func boolFlagStr(v bool) string {
+// BoolFlagStr converts a boolean flag to the "1"/"0" site_options string convention.
+func BoolFlagStr(v bool) string {
 	if v {
 		return "1"
 	}
 	return "0"
 }
 
-func parseFormIntDefault(raw string, def int) int {
+// ParseFormIntDefault parses a trimmed integer form value or returns def.
+func ParseFormIntDefault(raw string, def int) int {
 	v, err := strconv.Atoi(strings.TrimSpace(raw))
 	if err != nil {
 		return def
