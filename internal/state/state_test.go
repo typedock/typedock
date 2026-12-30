@@ -56,6 +56,16 @@ func newTestEngine(t *testing.T, env map[string]string) (*state.Engine, string) 
 	if err := os.MkdirAll(pluginsDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
+	demoPlugDir := filepath.Join(pluginsDir, "demo-plugin")
+	if err := os.MkdirAll(demoPlugDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(demoPlugDir, "plugin.json"), []byte(`{"slug":"demo-plugin","name":"Demo Plugin","version":"1.0.0","entry":"plugin.js"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(demoPlugDir, "plugin.js"), []byte(`function boot(ctx) {}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
 
 	cfg := &core.Config{
 		RootDir:        rootDir,
@@ -162,7 +172,7 @@ func TestApplyIdempotentDryRunPruneAndExportRoundTrip(t *testing.T) {
     }
   },
   "plugins": {
-    "backup": {
+    "demo-plugin": {
       "enabled": true,
       "settings": {
         "retention_days": 14,
@@ -272,10 +282,10 @@ func TestApplyIdempotentDryRunPruneAndExportRoundTrip(t *testing.T) {
 	if err != nil || introPage == nil || introPage.ParentID == "" {
 		t.Fatalf("expected hierarchical page docs/intro, got %+v err=%v", introPage, err)
 	}
-	if !eng.Plugins.IsEnabled("backup") {
-		t.Fatal("expected plugin backup to be enabled")
+	if !eng.Plugins.IsEnabled("demo-plugin") {
+		t.Fatal("expected demo-plugin to be enabled")
 	}
-	if got := eng.Site.GetString("plugin.backup.webhook_secret", ""); got != "plugin-secret-value" {
+	if got := eng.Site.GetString("plugin.demo-plugin.webhook_secret", ""); got != "plugin-secret-value" {
 		t.Fatalf("expected plugin secret stored, got %q", got)
 	}
 
@@ -460,5 +470,86 @@ func TestStateLocaleGuardsAndExportWarning(t *testing.T) {
 	if !strings.Contains(stderr.String(), "only the default public language") ||
 		!json.Valid(stdout.Bytes()) || strings.Contains(stdout.String(), "Keep Japanese") {
 		t.Fatalf("export warning or JSON is incorrect: stderr=%s stdout=%s", &stderr, &stdout)
+	}
+}
+
+func TestC08CoreModulesStateExportApplyCompatibility(t *testing.T) {
+	env := map[string]string{
+		"TYPEDOCK_SECRET_R2_ACCESS_KEY": "ak-demo-secret",
+		"TYPEDOCK_SECRET_R2_KEY":        "r2-super-secret-value",
+	}
+	eng, workDir := newTestEngine(t, env)
+
+	stateJSON := `{
+  "apiVersion": "typedock/v1",
+  "plugins": {
+    "cloud-storage": {
+      "enabled": true,
+      "settings": {
+        "endpoint": "https://acct.r2.cloudflarestorage.com",
+        "region": "auto",
+        "bucket": "typedock-media",
+        "access_key": "${env:TYPEDOCK_SECRET_R2_ACCESS_KEY}",
+        "secret_key": "${env:TYPEDOCK_SECRET_R2_KEY}",
+        "path_style": "1"
+      }
+    },
+    "image-optimizer": {
+      "enabled": true,
+      "settings": {
+        "max_width": 1600,
+        "jpeg_quality": 85
+      }
+    }
+  }
+}`
+	statePath := filepath.Join(workDir, "core-modules.json")
+	if err := os.WriteFile(statePath, []byte(stateJSON), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var applyOut, applyErr bytes.Buffer
+	if err := cli.RunApply([]string{"-file", statePath, "-json"}, eng, &applyOut, &applyErr); err != nil {
+		t.Fatalf("apply core module keys failed: %v; stdout=%s stderr=%s", err, applyOut.String(), applyErr.String())
+	}
+
+	if got := eng.Site.GetString("plugin.cloud-storage.bucket", ""); got != "typedock-media" {
+		t.Fatalf("cloud-storage bucket = %q, want typedock-media", got)
+	}
+	if got := eng.Site.GetString("plugin.cloud-storage.secret_key", ""); got != "r2-super-secret-value" {
+		t.Fatalf("cloud-storage secret_key = %q, want r2-super-secret-value", got)
+	}
+	if !native.IsImageOptimizerEnabled(eng.Site) {
+		t.Fatal("expected image-optimizer enabled via legacy plugins.image-optimizer.enabled")
+	}
+	if got := eng.Site.GetInt("plugin.image-optimizer.max_width", 0); got != 1600 {
+		t.Fatalf("image-optimizer max_width = %d, want 1600", got)
+	}
+
+	// Re-applying identical state file must be a 0-diff noop.
+	var reDryOut, reDryErr bytes.Buffer
+	if err := cli.RunApply([]string{"-file", statePath, "-dry-run", "-json"}, eng, &reDryOut, &reDryErr); err != nil {
+		t.Fatalf("re-apply dry-run expected 0 diff, got err=%v stdout=%s", err, reDryOut.String())
+	}
+
+	// Export must include plugin.cloud-storage.* and plugin.image-optimizer.*, mask secret_key, and round-trip cleanly.
+	var exportOut, exportErr bytes.Buffer
+	if err := cli.RunExportState([]string{"-json"}, eng, &exportOut, &exportErr); err != nil {
+		t.Fatalf("export-state failed: %v", err)
+	}
+	exported := exportOut.String()
+	if strings.Contains(exported, "r2-super-secret-value") {
+		t.Fatalf("export-state leaked cloud-storage secret_key:\n%s", exported)
+	}
+	if !strings.Contains(exported, `"cloud-storage"`) || !strings.Contains(exported, `"image-optimizer"`) || !strings.Contains(exported, state.RedactedPlaceholder) {
+		t.Fatalf("expected cloud-storage & image-optimizer settings with redacted secret in export:\n%s", exported)
+	}
+	exportPath := filepath.Join(workDir, "exported-core.json")
+	if err := os.WriteFile(exportPath, exportOut.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var rtOut, rtErr bytes.Buffer
+	if err := cli.RunApply([]string{"-file", exportPath, "-dry-run", "-json"}, eng, &rtOut, &rtErr); err != nil {
+		t.Fatalf("round-trip dry-run of exported core module settings expected 0 diff, got err=%v stdout=%s", err, rtOut.String())
 	}
 }

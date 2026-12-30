@@ -2,7 +2,7 @@
 
 TypeDock provides two complementary ways to migrate from WordPress without bundling fragile theme- or plugin-specific parsers into the CMS core:
 
-1. **Built-in WordPress WXR Importer (`import-wordpress`)** — Best for standard WordPress sites (`post`, `page`, categories, tags, hierarchical pages, multilingual slugs, featured images, and standard Gutenberg blocks). Upload your `.xml` export in Admin with one click.
+1. **Built-in WordPress WXR Importer (Admin → Settings → Data)** — Best for standard WordPress sites (`post`, `page`, categories, tags, hierarchical pages, multilingual slugs, featured images, and standard Gutenberg blocks). Upload your `.xml` export in Admin with one click.
 2. **AI-Assisted Migration via REST API v1** — Best for sites with **custom post types** (e.g., documentation suites like BetterDocs, FAQs, portfolios, events) or **theme-specific blocks and shortcodes** (e.g., Elementor, Divi, SWELL).
 
 Give this guide and your WordPress WXR export (`.xml`) to an AI coding agent so it can build and run a clean, idempotent migration script against TypeDock's REST API v1 — with full Tiptap 3 compatibility, media optimization, and zero direct database writes.
@@ -11,7 +11,7 @@ Give this guide and your WordPress WXR export (`.xml`) to an AI coding agent so 
 
 ## Hard Rules (Contract for AI Agents)
 
-1. **Always use `/api/v1/*` — never write directly to the database**: Using the REST API guarantees valid Tiptap 3 JSON ASTs, page hierarchy slug cascading, revision history, SEO metadata sync, RBAC enforcement, and media plugin hooks (`image-optimizer`, `cloud-storage`).
+1. **Always use `/api/v1/*` — never write directly to the database**: Using the REST API guarantees valid Tiptap 3 JSON ASTs, page hierarchy slug cascading, revision history, SEO metadata sync, RBAC enforcement, and core media pipelines (image optimization and S3/R2/GCS object storage).
 2. **Make every write idempotent**: Always include `external_source` (e.g., `"wordpress"`) and `external_id` (the WordPress `<wp:post_id>`) when creating posts, pages, and media. Re-running the migration updates existing items in place (`200 OK`, `"upserted": true`) instead of creating duplicates.
 3. **Import media first, then rewrite URLs**: Download images through `POST /api/v1/media/import` (or upload local files via `POST /api/v1/media`), build a `source_url -> local_url` map, and replace old image URLs in HTML before creating posts or pages.
 4. **Convert proprietary blocks into semantic HTML or TypeDock components**: Rewrite theme-specific callouts, accordions, steps, or boxes into clean HTML or TypeDock's `<div data-td-component="..." data-td-params='{...}'></div>` bridge syntax instead of dumping raw vendor markup.
@@ -23,7 +23,7 @@ Give this guide and your WordPress WXR export (`.xml`) to an AI coding agent so 
 
 1. **Create an API key**: In Admin → **API Keys**, create a Bearer token with the required permissions (`posts:*`, `pages:*`, `categories:manage`, `tags:manage`, `media:upload`, `media:read`).
 2. **Configure extra embed hosts (if needed)**: If migrated content embeds third-party iframes beyond the built-in defaults (e.g., SlideShare/Docswell/custom video hosts), add those hostnames under **Admin → Settings → General → Additional Embed Allowed Hosts** (`content.embed_allowed_hosts`).
-3. **Enable media plugins first (optional)**: If you use `image-optimizer` or `cloud-storage` (S3/R2), enable and configure them *before* importing media — `POST /api/v1/media/import` automatically runs through the upload pipeline.
+3. **Configure media settings first (optional)**: If you use image optimization or S3/R2 object storage (in `standard` mode), configure them under **Admin → Settings → Media** *before* importing media — `POST /api/v1/media/import` automatically runs through the upload pipeline.
 
 ---
 

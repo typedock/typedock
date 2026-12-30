@@ -1,9 +1,9 @@
 # Plugin Development Guide
 
-TypeDock uses a **two-tier plugin architecture**:
+TypeDock extends core features through **Drop-in JavaScript Plugins** (`plugins/<slug>/`, installed via bundled defaults, the official catalog, or ZIP upload):
 
-1. **Native Go Core Modules** (bundled in the binary, toggled from Admin): high-I/O modules such as `backup`, `import-wordpress`, `image-optimizer`, and `cloud-storage`.
-2. **Drop-in JavaScript Plugins** (`plugins/<slug>/`): executed inside an isolated [`goja`](https://github.com/dop251/goja) ES sandbox with strict two-layer execution timeouts (**200ms** JS CPU budget + **15s** hard total wall-clock ceiling across JS, KV, HTTP, mail, and event dispatch; **2s** CPU / **60s** wall-clock for External Source providers), exception isolation, and no Go recompilation required.
+- Executed inside an isolated [`goja`](https://github.com/dop251/goja) ES sandbox with strict two-layer execution timeouts (**200ms** JS CPU budget + **15s** hard total wall-clock ceiling across JS, KV, HTTP, mail, and event dispatch; **2s** CPU / **60s** wall-clock for External Source providers), exception isolation, and no Go recompilation required.
+- Built-in media and data operations (S3/R2 object storage, image optimization, WordPress WXR import, TypeDock backup ZIP import, and `standard`-mode site backups) are always-available core features configured under **Admin → Settings → Media** and **Admin → Settings → Data**. Their former slugs (`cloud-storage`, `image-optimizer`, `import-wordpress`, `backup`) remain reserved and cannot be claimed by third-party plugins.
 
 ## Directory Structure
 

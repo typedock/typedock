@@ -105,7 +105,7 @@
             </a>
             {% endif %}
             {% if can('settings:manage') %}
-            <a href="{{ url('/admin/settings/general') }}" class="menu-item {% if active_nav == 'settings' or active_nav == 'mail' or active_nav == 'seo' or active_nav == 'api' or active_nav == 'update' %}is-active{% endif %}">
+            <a href="{{ url('/admin/settings/general') }}" class="menu-item {% if active_nav == 'settings' or active_nav == 'mail' or active_nav == 'settings-media' or active_nav == 'seo' or active_nav == 'api' or active_nav == 'settings-data' or active_nav == 'update' %}is-active{% endif %}">
                 <span>{{ t('nav.settings') }}</span>
             </a>
             {% endif %}

@@ -7,12 +7,26 @@ import (
 	"net/url"
 	"strings"
 
-	"github.com/typedock/typedock/internal/backup"
 	"github.com/typedock/typedock/internal/core"
 	"github.com/typedock/typedock/internal/i18n"
 	"github.com/typedock/typedock/internal/plugin"
 	"github.com/typedock/typedock/internal/registry"
 )
+
+func legacyNativePluginRedirect(slug string) (string, bool) {
+	switch strings.TrimSpace(slug) {
+	case "cloud-storage":
+		return "/admin/settings/media", true
+	case "image-optimizer":
+		return "/admin/settings/media#image-optimizer", true
+	case "import-wordpress":
+		return "/admin/settings/data#import", true
+	case "backup":
+		return "/admin/settings/data#backup", true
+	default:
+		return "", false
+	}
+}
 
 func (h *Handler) registerPluginRoutes(
 	mux *http.ServeMux,
@@ -89,37 +103,23 @@ func (h *Handler) handlePluginsIndex(w http.ResponseWriter, r *http.Request) {
 		view = "installed"
 	}
 
-	var all []plugin.PluginInfo
-	var modules []plugin.PluginInfo
 	var dropins []plugin.PluginInfo
 	if h.Plugins != nil {
-		all = h.Plugins.List()
-		for _, item := range all {
-			if item.Manifest.Native {
-				modules = append(modules, item)
-			} else {
+		for _, item := range h.Plugins.List() {
+			if !item.Manifest.Native {
 				dropins = append(dropins, item)
 			}
 		}
 	}
 	pkgManaged := h.usesPackageStore()
-	hasMigratedBackupSchedule := false
-	if !h.allowsLocalBackup() && h.Site != nil {
-		rs := backup.LoadRemoteSettings(h.Site)
-		if rs.Schedule != "" && rs.Schedule != "off" {
-			hasMigratedBackupSchedule = true
-		}
-	}
 
 	data := map[string]any{
-		"view":                         view,
-		"plugins":                      all,
-		"builtin_modules":              modules,
-		"dropin_plugins":               dropins,
-		"stateless":                    pkgManaged,
-		"has_migrated_backup_schedule": hasMigratedBackupSchedule,
-		"official_query":               strings.TrimSpace(r.URL.Query().Get("q")),
-		"official_just_installed":      strings.TrimSpace(r.URL.Query().Get("installed")),
+		"view":                    view,
+		"plugins":                 dropins,
+		"dropin_plugins":          dropins,
+		"stateless":               pkgManaged,
+		"official_query":          strings.TrimSpace(r.URL.Query().Get("q")),
+		"official_just_installed": strings.TrimSpace(r.URL.Query().Get("installed")),
 	}
 
 	// Only contact the verified registry when the admin explicitly opens the Official Plugins tab.
@@ -438,14 +438,18 @@ func (h *Handler) handlePluginUpload(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handlePluginShell(w http.ResponseWriter, r *http.Request) {
+	slug := r.PathValue("slug")
+	if target, ok := legacyNativePluginRedirect(slug); ok {
+		http.Redirect(w, r, core.URL(r.Context(), target), http.StatusFound)
+		return
+	}
 	if h.Plugins == nil {
 		http.NotFound(w, r)
 		return
 	}
-	slug := r.PathValue("slug")
 	man := h.Plugins.ManifestBySlug(slug)
 	if man == nil || !h.Plugins.IsEnabled(slug) {
-		setFlash(w, r, "error", "Module/Plugin \""+slug+"\" is not enabled.")
+		setFlash(w, r, "error", "Plugin \""+slug+"\" is not enabled.")
 		http.Redirect(w, r, core.URL(r.Context(), "/admin/plugins"), http.StatusFound)
 		return
 	}
@@ -457,6 +461,13 @@ func (h *Handler) handlePluginShell(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handlePluginFrame(w http.ResponseWriter, r *http.Request) {
+	slug := r.PathValue("slug")
+	if r.Method == http.MethodGet {
+		if target, ok := legacyNativePluginRedirect(slug); ok {
+			http.Redirect(w, r, core.URL(r.Context(), target), http.StatusFound)
+			return
+		}
+	}
 	if h.Plugins == nil {
 		http.NotFound(w, r)
 		return

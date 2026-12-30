@@ -63,7 +63,7 @@ TypeDock defaults to zero-config embedded SQLite (WAL mode + busy timeout).
 
 | Mode | Typical Use | Database | Media & Packages | In-Process Web Jobs | FastCGI / CGI |
 |---|---|---|---|---|---|
-| `standard` *(default)* | Shared hosting, traditional VPS, local-volume Docker | SQLite or external DB | Local disk / `cloud-storage` plugin / direct files | Entrypoint default | Supported |
+| `standard` *(default)* | Shared hosting, traditional VPS, local-volume Docker | SQLite or external DB | Local disk / Settings → Media (S3/R2) / direct files | Entrypoint default | Supported |
 | `managed` | Persistent-volume container (1 process + SQLite or external DB + R2/S3) | SQLite (on persistent `TYPEDOCK_DATA_DIR`) or external DB | Environment object storage (`TYPEDOCK_MEDIA_URI`) + `pkgstore` | Enabled in HTTP | Rejected |
 | `stateless` | Ephemeral containers (Cloud Run, ECS Express) | External DB required (`mysql`, `postgres`, `libsql`) | Environment object storage (`TYPEDOCK_MEDIA_URI`) + `pkgstore` | Disabled (run external `-cli queue-work`) | Rejected |
 

@@ -710,6 +710,7 @@ func buildApp(
 	}
 
 	mailSvc := mail.NewService(siteSvc, cfg.AppKey)
+	wireCoreModules(cfg, database, siteSvc, mediaSvc, queueSvc, mailSvc)
 	pluginMgr := plugin.NewManager(cfg, database, siteSvc, postSvc, catSvc, tagSvc, mediaSvc, compRegistry, logger)
 	pluginMgr.PkgStore = pStore
 	if cfg.UsesPackageStore() {
@@ -753,29 +754,31 @@ func buildApp(
 	}
 
 	adminHandler, err := admin.NewHandler(admin.Handler{
-		Config:         cfg,
-		DB:             database,
-		Auth:           authSvc,
-		Site:           siteSvc,
-		Posts:          postSvc,
-		Categories:     catSvc,
-		Tags:           tagSvc,
-		Menus:          menuSvc,
-		Media:          mediaSvc,
-		ThemeLoader:    themeLoader,
-		ThemeSettings:  themeSettings,
-		Components:     compRegistry,
-		Slots:          slotSvc,
-		Plugins:        pluginMgr,
-		Registry:       regClient,
-		Reader:         readerSvc,
-		External:       extSvc,
-		Embeds:         embedSvc,
-		EmbedLoader:    embedLoader,
-		HTTPFetcher:    httpFetcher,
-		Queue:          queueSvc,
-		Mail:           mailSvc,
-		OnConfigReload: onReload,
+		Config:            cfg,
+		DB:                database,
+		Auth:              authSvc,
+		Site:              siteSvc,
+		Posts:             postSvc,
+		Categories:        catSvc,
+		Tags:              tagSvc,
+		Menus:             menuSvc,
+		Media:             mediaSvc,
+		ThemeLoader:       themeLoader,
+		ThemeSettings:     themeSettings,
+		Components:        compRegistry,
+		Slots:             slotSvc,
+		Plugins:           pluginMgr,
+		Registry:          regClient,
+		Reader:            readerSvc,
+		External:          extSvc,
+		Embeds:            embedSvc,
+		EmbedLoader:       embedLoader,
+		HTTPFetcher:       httpFetcher,
+		Queue:             queueSvc,
+		Mail:              mailSvc,
+		OnConfigReload:    onReload,
+		StorageHTTPClient: mediaStorageHTTPClientOverride,
+		ImportHTTPClient:  importHTTPClientOverride,
 	})
 	if err != nil {
 		return nil, nil, nil, err
@@ -1126,6 +1129,7 @@ func runCLI(cmd string, args []string, cfg *core.Config, database *db.DB) error 
 		q.ExternalRefresh = extSvc.RefreshDueSources
 
 		mailSvc := mail.NewService(siteSvc, cfg.AppKey)
+		wireCoreModules(cfg, database, siteSvc, mediaSvc, q, mailSvc)
 		pluginMgr := plugin.NewManager(cfg, database, siteSvc, postSvc, catSvc, tagSvc, mediaSvc, component.NewRegistry(), slog.Default())
 		pluginMgr.PkgStore = pStore
 		if cfg.UsesPackageStore() {
@@ -1209,6 +1213,38 @@ func runCLI(cmd string, args []string, cfg *core.Config, database *db.DB) error 
 	}
 }
 
+// wireCoreModules binds built-in core media and backup services that were previously
+// toggled as native plugins:
+//   - Standard-mode S3/R2 storage driver on mediaSvc (falls back to local disk when unconfigured)
+//   - Upload image optimizer hook on mediaSvc (all modes; respects enabled toggle + legacy fallback)
+//   - Scheduled backup periodic job on queueSvc (standard mode only)
+func wireCoreModules(
+	cfg *core.Config,
+	database *db.DB,
+	siteSvc *content.SiteService,
+	mediaSvc *media.Service,
+	queueSvc *queue.Queue,
+	mailSvc *mail.Service,
+) {
+	if mediaSvc != nil && siteSvc != nil {
+		if cfg == nil || !cfg.UsesObjectMedia() {
+			drv := native.NewCloudStorageDriver(siteSvc)
+			if mediaStorageHTTPClientOverride != nil {
+				drv.TestHTTPClient = mediaStorageHTTPClientOverride
+			}
+			mediaSvc.SetStorageDriver(drv)
+		}
+		mediaSvc.SetOptimizerHook(native.NewImageOptimizerHook(siteSvc))
+	}
+	if queueSvc != nil && (cfg == nil || cfg.AllowsLocalBackup()) {
+		backupRunner := native.NewCoreBackupService(cfg, database, siteSvc, mailSvc)
+		if mediaStorageHTTPClientOverride != nil {
+			backupRunner.TestHTTPClient = mediaStorageHTTPClientOverride
+		}
+		queueSvc.RegisterPeriodic("backup:scheduled", backupRunner.HandlePeriodicTick)
+	}
+}
+
 func buildObjectStorage(cfg *core.Config) (media.KeyedStorageDriver, error) {
 	if statelessStorageOverride != nil {
 		return statelessStorageOverride, nil
@@ -1276,8 +1312,10 @@ func skipStatelessPackageSyncPath(p string) bool {
 }
 
 var (
-	externalHTTPClientOverride    *http.Client
-	statelessStorageOverride      media.KeyedStorageDriver
-	statelessSyncIntervalOverride time.Duration
-	registryClientOverride        *registry.Client
+	externalHTTPClientOverride     *http.Client
+	statelessStorageOverride       media.KeyedStorageDriver
+	statelessSyncIntervalOverride  time.Duration
+	registryClientOverride         *registry.Client
+	mediaStorageHTTPClientOverride *http.Client
+	importHTTPClientOverride       *http.Client
 )

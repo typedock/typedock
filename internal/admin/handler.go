@@ -58,6 +58,8 @@ type Handler struct {
 	Queue                   *queue.Queue
 	Mail                    *mail.Service
 	OnConfigReload          func() (*auth.Service, error)
+	StorageHTTPClient       *http.Client // optional override for S3/R2 tests
+	ImportHTTPClient        *http.Client // optional override for WXR media import tests
 	tpl                     *templateEngine
 	locales                 *adminCatalog
 	authLimiter             *core.RateLimiter
@@ -238,10 +240,12 @@ func (h *Handler) Register(mux *http.ServeMux) {
 	h.registerPluginRoutes(mux, requirePerm)
 	h.registerReaderScopeRoutes(mux, requirePerm)
 
-	// 2FA Security, API Keys & SEO
+	// 2FA Security, API Keys, SEO, Mail, Media & Data
 	h.registerSecurityAndAPIRoutes(mux, wrap, authed, requirePerm)
 	h.registerSEORoutes(mux, requirePerm)
 	h.registerMailRoutes(mux, requirePerm)
+	h.registerSettingsMediaRoutes(mux, requirePerm)
+	h.registerSettingsDataRoutes(mux, requirePerm)
 	h.registerExternalSourceRoutes(mux, requirePerm)
 	h.registerEmbedRoutes(mux, requirePerm)
 	h.registerQueueRoutes(mux, authed, requirePerm)

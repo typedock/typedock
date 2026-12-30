@@ -2,12 +2,14 @@ package native
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"html"
 	"image"
 	"image/color"
 	"image/jpeg"
 	"image/png"
+	"log/slog"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -15,7 +17,10 @@ import (
 	"strings"
 
 	"github.com/typedock/typedock/internal/auth"
+	"github.com/typedock/typedock/internal/content"
 	"github.com/typedock/typedock/internal/core"
+	"github.com/typedock/typedock/internal/db"
+	"github.com/typedock/typedock/internal/media"
 	"github.com/typedock/typedock/internal/plugin"
 )
 
@@ -24,6 +29,145 @@ const (
 	maxImageDimension = 16384
 	maxImagePixels    = 40_000_000 // 40 megapixels (~160 MiB RGBA peak)
 )
+
+// ImageOptimizerSettings holds persisted configuration for automatic upload image optimization.
+type ImageOptimizerSettings struct {
+	Enabled     bool
+	MaxWidth    int
+	JPEGQuality int
+}
+
+// IsImageOptimizerEnabled resolves whether automatic image optimization is enabled.
+// Precedence:
+//  1. Explicit site option "plugin.image-optimizer.enabled" ("1"/"0", bool, or int).
+//  2. Legacy fallback: true if "image-optimizer" is present in "plugins.enabled", false otherwise.
+func IsImageOptimizerEnabled(site *content.SiteService) bool {
+	if site == nil {
+		return false
+	}
+	if raw, ok := site.Get("plugin.image-optimizer.enabled"); ok && raw != nil {
+		switch v := raw.(type) {
+		case bool:
+			return v
+		case float64:
+			return v != 0
+		case int:
+			return v != 0
+		case int64:
+			return v != 0
+		case string:
+			trimmed := strings.TrimSpace(strings.ToLower(v))
+			if trimmed != "" {
+				return trimmed == "1" || trimmed == "true" || trimmed == "yes" || trimmed == "on"
+			}
+		}
+	}
+	if rawEnabled, ok := site.Get("plugins.enabled"); ok && rawEnabled != nil {
+		switch list := rawEnabled.(type) {
+		case []any:
+			for _, item := range list {
+				if s, ok := item.(string); ok && s == "image-optimizer" {
+					return true
+				}
+			}
+		case []string:
+			for _, s := range list {
+				if s == "image-optimizer" {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// LoadImageOptimizerSettings reads image optimizer settings with defaults and legacy fallback.
+func LoadImageOptimizerSettings(site *content.SiteService) ImageOptimizerSettings {
+	st := ImageOptimizerSettings{
+		Enabled:     IsImageOptimizerEnabled(site),
+		MaxWidth:    1920,
+		JPEGQuality: 82,
+	}
+	if site != nil {
+		if v := site.GetInt("plugin.image-optimizer.max_width", 1920); v >= 200 && v <= 8000 {
+			st.MaxWidth = v
+		}
+		if v := site.GetInt("plugin.image-optimizer.jpeg_quality", 82); v >= 30 && v <= 100 {
+			st.JPEGQuality = v
+		}
+	}
+	return st
+}
+
+// NewImageOptimizerHook returns a media.ImageOptimizerHook always wired into media.Service.
+// When optimization is disabled, the hook returns immediately without modifying the file.
+func NewImageOptimizerHook(site *content.SiteService) media.ImageOptimizerHook {
+	return func(filePath, _ string) (int, int, int64, bool, error) {
+		st := LoadImageOptimizerSettings(site)
+		if !st.Enabled {
+			return 0, 0, 0, false, nil
+		}
+		w, h, _, modified, err := OptimizeFile(filePath, st.MaxWidth, st.JPEGQuality)
+		if err != nil || !modified {
+			return w, h, 0, false, err
+		}
+		var size int64
+		if fi, statErr := os.Stat(filePath); statErr == nil {
+			size = fi.Size()
+		}
+		return w, h, size, true, nil
+	}
+}
+
+// OptimizeAllLocalMedia scans locally stored JPEG/PNG files in the media table and optimizes them in place.
+func OptimizeAllLocalMedia(database *db.DB, cfg *core.Config, site *content.SiteService) (stats *OptimizeStats, err error) {
+	if database == nil || cfg == nil {
+		return nil, fmt.Errorf("image-optimizer not initialized")
+	}
+	st := LoadImageOptimizerSettings(site)
+	rows, err := database.Query(`SELECT id, path, mime_type FROM media WHERE mime_type IN ('image/jpeg', 'image/png')`)
+	if err != nil {
+		return nil, err
+	}
+	type item struct {
+		id       string
+		filePath string
+	}
+	var items []item
+	for rows.Next() {
+		var it item
+		var mime string
+		if scanErr := rows.Scan(&it.id, &it.filePath, &mime); scanErr == nil {
+			items = append(items, it)
+		}
+	}
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		return nil, err
+	}
+
+	stats = &OptimizeStats{}
+	uploadsDir := cfg.UploadsDir()
+	for _, it := range items {
+		if strings.HasPrefix(it.filePath, "http://") || strings.HasPrefix(it.filePath, "https://") {
+			continue
+		}
+		stats.Scanned++
+		rel := strings.TrimPrefix(it.filePath, "/uploads/")
+		fullPath := filepath.Join(uploadsDir, filepath.FromSlash(rel))
+		w, h, saved, modified, optErr := OptimizeFile(fullPath, st.MaxWidth, st.JPEGQuality)
+		if optErr != nil || !modified {
+			continue
+		}
+		stats.Optimized++
+		stats.BytesSaved += saved
+		if fi, statErr := os.Stat(fullPath); statErr == nil {
+			if _, updErr := database.Exec(`UPDATE media SET width = ?, height = ?, file_size = ? WHERE id = ?`, w, h, fi.Size(), it.id); updErr != nil {
+				slog.Warn("update optimized media metadata failed", "id", it.id, "err", updErr)
+			}
+		}
+	}
+	return stats, nil
+}
 
 // OptimizeStats reports the outcome of a batch image optimization run.
 type OptimizeStats struct {
@@ -175,45 +319,7 @@ func (p *ImageOptimizerPlugin) OptimizeAll() (*OptimizeStats, error) {
 	if p.ctx == nil || p.ctx.DB == nil || p.ctx.Config == nil {
 		return nil, fmt.Errorf("image-optimizer not initialized")
 	}
-	maxWidth, quality := p.settings()
-	rows, err := p.ctx.DB.Query(`SELECT id, path, mime_type FROM media WHERE mime_type IN ('image/jpeg', 'image/png')`)
-	if err != nil {
-		return nil, err
-	}
-	type item struct {
-		id       string
-		filePath string
-	}
-	var items []item
-	for rows.Next() {
-		var it item
-		var mime string
-		if err := rows.Scan(&it.id, &it.filePath, &mime); err == nil {
-			items = append(items, it)
-		}
-	}
-	rows.Close()
-
-	stats := &OptimizeStats{}
-	uploadsDir := p.ctx.Config.UploadsDir()
-	for _, it := range items {
-		if strings.HasPrefix(it.filePath, "http://") || strings.HasPrefix(it.filePath, "https://") {
-			continue
-		}
-		stats.Scanned++
-		rel := strings.TrimPrefix(it.filePath, "/uploads/")
-		fullPath := filepath.Join(uploadsDir, filepath.FromSlash(rel))
-		w, h, saved, modified, err := OptimizeFile(fullPath, maxWidth, quality)
-		if err != nil || !modified {
-			continue
-		}
-		stats.Optimized++
-		stats.BytesSaved += saved
-		if fi, err := os.Stat(fullPath); err == nil {
-			_, _ = p.ctx.DB.Exec(`UPDATE media SET width = ?, height = ?, file_size = ? WHERE id = ?`, w, h, fi.Size(), it.id)
-		}
-	}
-	return stats, nil
+	return OptimizeAllLocalMedia(p.ctx.DB, p.ctx.Config, p.ctx.Site)
 }
 
 // resizeBilinear performs pure-Go bilinear image resizing.

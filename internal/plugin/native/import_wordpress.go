@@ -19,6 +19,7 @@ import (
 	"github.com/typedock/typedock/internal/auth"
 	"github.com/typedock/typedock/internal/content"
 	"github.com/typedock/typedock/internal/core"
+	"github.com/typedock/typedock/internal/db"
 	"github.com/typedock/typedock/internal/media"
 	"github.com/typedock/typedock/internal/plugin"
 )
@@ -54,6 +55,31 @@ type WordPressImportPlugin struct {
 }
 
 func NewWordPressImportPlugin() *WordPressImportPlugin { return &WordPressImportPlugin{} }
+
+// NewCoreWordPressImporter creates a WordPressImportPlugin wired directly to core services
+// for use from Admin Settings -> Data without plugin registration.
+func NewCoreWordPressImporter(
+	cfg *core.Config,
+	database *db.DB,
+	site *content.SiteService,
+	posts *content.PostService,
+	cats *content.CategoryService,
+	tags *content.TagService,
+	med *media.Service,
+) *WordPressImportPlugin {
+	return &WordPressImportPlugin{
+		ctx: &plugin.NativeContext{
+			Slug:       "import-wordpress",
+			Config:     cfg,
+			DB:         database,
+			Site:       site,
+			Posts:      posts,
+			Categories: cats,
+			Tags:       tags,
+			Media:      med,
+		},
+	}
+}
 
 func (p *WordPressImportPlugin) Manifest() *plugin.Manifest {
 	return &plugin.Manifest{
@@ -440,6 +466,11 @@ func (p *WordPressImportPlugin) saveImportBatch(report *WordPressImportReport, o
 	`, report.BatchID, core.NullIfBlank(opts.SourceName), status, report.Imported, string(optBytes), string(summaryBytes), core.NullIfBlank(authorID), now, now); err != nil {
 		log.Printf("import-wordpress: save import batch %s: %v", report.BatchID, err)
 	}
+}
+
+// LatestReport returns the most recent persisted WordPress WXR import report and filename, if any.
+func (p *WordPressImportPlugin) LatestReport() (*WordPressImportReport, string) {
+	return p.latestReport()
 }
 
 func (p *WordPressImportPlugin) latestReport() (*WordPressImportReport, string) {

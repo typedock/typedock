@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/typedock/typedock/internal/content"
+	"github.com/typedock/typedock/internal/plugin"
 )
 
 const redactedKeysOption = "state.redacted_keys"
@@ -123,33 +124,35 @@ func (e *Engine) Export() (*Document, error) {
 		doc.Theme = themeSpec
 	}
 
-	// 3. Plugins (discovered state + plugin.<slug>.* options with secret masking)
-	if e.Plugins != nil {
+	// 3. Plugins (discovered JS plugins + legacy core module plugin.<slug>.* options with secret masking)
+	if e.Plugins != nil || e.Site != nil {
 		allOpts := map[string]any{}
 		if e.Site != nil {
 			allOpts = e.Site.All()
 		}
 		pluginSpecs := map[string]PluginSpec{}
-		for _, m := range e.Plugins.Discover() {
-			ps := PluginSpec{
-				Enabled: boolPtr(e.Plugins.IsEnabled(m.Slug)),
-			}
-			prefix := "plugin." + m.Slug + "."
-			settings := map[string]any{}
-			for k, v := range allOpts {
-				if strings.HasPrefix(k, prefix) {
-					shortKey := strings.TrimPrefix(k, prefix)
-					if IsSecretKey(shortKey) || redactedKeys[k] {
-						settings[shortKey] = RedactedPlaceholder
-					} else {
-						settings[shortKey] = v
-					}
+		if e.Plugins != nil {
+			for _, m := range e.Plugins.Discover() {
+				ps := PluginSpec{
+					Enabled: boolPtr(e.Plugins.IsEnabled(m.Slug)),
 				}
+				prefix := "plugin." + m.Slug + "."
+				settings := collectExportedPluginSettings(allOpts, prefix, redactedKeys)
+				if len(settings) > 0 {
+					ps.Settings = settings
+				}
+				pluginSpecs[m.Slug] = ps
 			}
+		}
+		for _, slug := range plugin.ReservedNativeSlugs() {
+			if _, exists := pluginSpecs[slug]; exists {
+				continue
+			}
+			prefix := "plugin." + slug + "."
+			settings := collectExportedPluginSettings(allOpts, prefix, redactedKeys)
 			if len(settings) > 0 {
-				ps.Settings = settings
+				pluginSpecs[slug] = PluginSpec{Settings: settings}
 			}
-			pluginSpecs[m.Slug] = ps
 		}
 		if len(pluginSpecs) > 0 {
 			doc.Plugins = pluginSpecs
@@ -333,6 +336,21 @@ func (e *Engine) Export() (*Document, error) {
 	}
 
 	return doc, nil
+}
+
+func collectExportedPluginSettings(allOpts map[string]any, prefix string, redactedKeys map[string]bool) map[string]any {
+	settings := map[string]any{}
+	for k, v := range allOpts {
+		if strings.HasPrefix(k, prefix) {
+			shortKey := strings.TrimPrefix(k, prefix)
+			if IsSecretKey(shortKey) || redactedKeys[k] {
+				settings[shortKey] = RedactedPlaceholder
+			} else {
+				settings[shortKey] = v
+			}
+		}
+	}
+	return settings
 }
 
 func externalConfigRedactKey(slug, key string) string {

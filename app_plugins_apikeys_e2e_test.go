@@ -90,8 +90,11 @@ func TestPluginsAPIKeysAndUsersE2E(t *testing.T) {
 	}
 	plugHTML, _ := io.ReadAll(resp.Body)
 	resp.Body.Close()
-	if !strings.Contains(string(plugHTML), "URL Redirects") || !strings.Contains(string(plugHTML), "Backup &amp; Export") {
-		t.Fatalf("expected both JS and Go native plugins listed on /admin/plugins")
+	if !strings.Contains(string(plugHTML), "URL Redirects") {
+		t.Fatalf("expected drop-in JS plugins listed on /admin/plugins")
+	}
+	if strings.Contains(string(plugHTML), "Backup &amp; Export") || strings.Contains(string(plugHTML), "Cloud Storage (S3 / R2)") {
+		t.Fatalf("former native core modules must not be listed on /admin/plugins")
 	}
 	csrf = extractCSRF(t, string(plugHTML))
 
