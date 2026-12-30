@@ -110,18 +110,18 @@ func (h *Handler) handleEmbedsIndex(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 
-	stateless := h.isStateless()
+	pkgManaged := h.usesPackageStore()
 	canUploadTemplates := false
 	if u := auth.CurrentUser(r.Context()); auth.Can(u, "settings:manage") {
-		canUploadTemplates = stateless
-		if !stateless && h.Config != nil {
+		canUploadTemplates = pkgManaged
+		if !pkgManaged && h.Config != nil {
 			canUploadTemplates = core.CheckDirWritable(h.Config.EmbedsDir)
 		}
 	}
 	h.render(w, r, "embeds_index.html", "embeds", map[string]any{
 		"embed_rows":           rows,
 		"templates":            templates,
-		"stateless":            stateless,
+		"stateless":            pkgManaged,
 		"can_upload_templates": canUploadTemplates,
 	})
 }

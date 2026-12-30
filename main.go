@@ -48,6 +48,14 @@ import (
 	"github.com/typedock/typedock/internal/update"
 )
 
+const httpShutdownTimeout = 10 * time.Second
+
+type retiredApp struct {
+	q      *queue.Queue
+	db     *db.DB
+	closed bool
+}
+
 // reloadableApp wraps the live http.Handler and *db.DB so the installer can
 // reconfigure storage/database (writing config.json) and swap in-process without restart.
 type reloadableApp struct {
@@ -57,11 +65,23 @@ type reloadableApp struct {
 	isTicker         bool
 	disablePiggyback bool
 
-	mu        sync.Mutex
-	currentDB *db.DB
-	currentQ  *queue.Queue
-	stopTick  context.CancelFunc
-	handler   atomic.Pointer[http.Handler]
+	mu         sync.Mutex
+	closing    bool
+	lockedMode core.RuntimeMode
+	currentDB  *db.DB
+	currentQ   *queue.Queue
+	stopTick   context.CancelFunc
+	retired    []*retiredApp
+	handler    atomic.Pointer[http.Handler]
+}
+
+func (ra *reloadableApp) Mode() core.RuntimeMode {
+	ra.mu.Lock()
+	defer ra.mu.Unlock()
+	if ra.lockedMode == "" {
+		return core.ModeStandard
+	}
+	return ra.lockedMode
 }
 
 func newReloadableApp(rootDir, dataDir string, logger *slog.Logger) (*reloadableApp, error) {
@@ -93,20 +113,34 @@ func (ra *reloadableApp) Reload() (*auth.Service, error) {
 	ra.mu.Lock()
 	defer ra.mu.Unlock()
 
+	if ra.closing {
+		return nil, errors.New("application is shutting down")
+	}
+
 	cfg, err := core.LoadConfig(ra.rootDir, ra.dataDir)
 	if err != nil {
 		return nil, fmt.Errorf("load config: %w", err)
 	}
-	if cfg.Stateless {
-		if err := cfg.ValidateStateless(core.StatelessValidateWeb); err != nil {
-			return nil, fmt.Errorf("invalid stateless configuration: %w", err)
-		}
+	if ra.lockedMode != "" && cfg.EffectiveMode() != ra.lockedMode {
+		return nil, fmt.Errorf("runtime mode change from %q to %q is not allowed while running; restart process to change TYPEDOCK_MODE", ra.lockedMode, cfg.EffectiveMode())
+	}
+	if err := cfg.ValidateRuntime(core.RuntimeValidateWeb); err != nil {
+		return nil, fmt.Errorf("invalid %s configuration: %w", cfg.EffectiveMode(), err)
+	}
+	switch cfg.EffectiveMode() {
+	case core.ModeStateless:
 		if err := cfg.EnsureWorkDirs(); err != nil {
 			return nil, fmt.Errorf("ensure work dirs: %w", err)
 		}
-	} else if !cfg.SkipStartupInit {
-		if err := cfg.EnsureDirs(); err != nil {
-			return nil, fmt.Errorf("ensure dirs: %w", err)
+	case core.ModeManaged:
+		if err := cfg.EnsureManagedDirs(); err != nil {
+			return nil, fmt.Errorf("ensure managed dirs: %w", err)
+		}
+	default:
+		if !cfg.SkipStartupInit {
+			if err := cfg.EnsureDirs(); err != nil {
+				return nil, fmt.Errorf("ensure dirs: %w", err)
+			}
 		}
 	}
 	database, err := db.Open(cfg)
@@ -116,7 +150,7 @@ func (ra *reloadableApp) Reload() (*auth.Service, error) {
 	if err := database.CheckSchemaCompatibility(); err != nil {
 		return nil, fmt.Errorf("schema compatibility check failed: %w", errors.Join(err, database.Close()))
 	}
-	if !cfg.Stateless && !cfg.SkipStartupInit {
+	if cfg.RunsStartupInit() {
 		if _, err := database.MigrateWithLock(); err != nil {
 			_ = database.Close()
 			return nil, fmt.Errorf("migrate db: %w", err)
@@ -130,7 +164,7 @@ func (ra *reloadableApp) Reload() (*auth.Service, error) {
 		}
 	}
 
-	effectiveDisablePiggyback := ra.disablePiggyback || cfg.Stateless
+	effectiveDisablePiggyback := !cfg.RunsWebJobs(ra.disablePiggyback)
 	h, q, authSvc, err := buildApp(cfg, database, ra.logger, ra.Reload, effectiveDisablePiggyback)
 	if err != nil {
 		_ = database.Close()
@@ -138,53 +172,166 @@ func (ra *reloadableApp) Reload() (*auth.Service, error) {
 	}
 
 	oldDB := ra.currentDB
+	oldQ := ra.currentQ
 	if ra.stopTick != nil {
 		ra.stopTick()
 		ra.stopTick = nil
 	}
+	if oldQ != nil {
+		oldQ.StopNewTicks()
+	}
 
+	ra.lockedMode = cfg.EffectiveMode()
 	ra.currentDB = database
 	ra.currentQ = q
 	ra.handler.Store(&h)
 
-	if ra.isTicker && q != nil && !cfg.Stateless {
+	if ra.isTicker && q != nil && cfg.RunsWebJobs(false) {
 		tickCtx, cancel := context.WithCancel(context.Background())
 		ra.stopTick = cancel
 		q.StartBackgroundTicker(tickCtx, 30*time.Second)
 	}
 
-	if oldDB != nil {
-		go func(d *db.DB) {
-			time.Sleep(500 * time.Millisecond)
-			_ = d.Close()
-		}(oldDB)
+	if oldQ != nil || oldDB != nil {
+		ret := &retiredApp{q: oldQ, db: oldDB}
+		ra.retired = append(ra.retired, ret)
+		go ra.retireEntry(ret)
 	}
 
 	return authSvc, nil
 }
 
+func (ra *reloadableApp) retireEntry(ret *retiredApp) {
+	if ret.q != nil {
+		waitCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		if err := ret.q.WaitInFlight(waitCtx); err != nil && ra.logger != nil {
+			ra.logger.Warn("wait for pre-reload queue ticks failed", "err", err)
+		}
+		cancel()
+	}
+	if err := ra.closeRetiredEntry(ret); err != nil && ra.logger != nil {
+		ra.logger.Warn("close pre-reload database failed", "err", err)
+	}
+}
+
+func (ra *reloadableApp) closeRetiredEntry(ret *retiredApp) error {
+	ra.mu.Lock()
+	defer ra.mu.Unlock()
+	if ret.closed {
+		return nil
+	}
+	ret.closed = true
+	for i, existing := range ra.retired {
+		if existing == ret {
+			ra.retired = append(ra.retired[:i], ra.retired[i+1:]...)
+			break
+		}
+	}
+	if ret.db != nil {
+		return ret.db.Close()
+	}
+	return nil
+}
+
 func (ra *reloadableApp) StartTicker() {
 	ra.mu.Lock()
 	defer ra.mu.Unlock()
+	if ra.closing {
+		return
+	}
 	ra.isTicker = true
-	if ra.stopTick == nil && ra.currentQ != nil {
+	if ra.stopTick == nil && ra.currentQ != nil && ra.lockedMode != core.ModeStateless {
 		tickCtx, cancel := context.WithCancel(context.Background())
 		ra.stopTick = cancel
 		ra.currentQ.StartBackgroundTicker(tickCtx, 30*time.Second)
 	}
 }
 
-func (ra *reloadableApp) Close() {
+// StopNewJobs stops any new background ticker or piggyback ticks from starting across both
+// the current and any previously reloaded instances.
+func (ra *reloadableApp) StopNewJobs() {
 	ra.mu.Lock()
 	defer ra.mu.Unlock()
+	ra.closing = true
 	if ra.stopTick != nil {
 		ra.stopTick()
 		ra.stopTick = nil
 	}
-	if ra.currentDB != nil {
-		_ = ra.currentDB.Close()
-		ra.currentDB = nil
+	if ra.currentQ != nil {
+		ra.currentQ.StopNewTicks()
 	}
+	for _, ret := range ra.retired {
+		if ret.q != nil {
+			ret.q.StopNewTicks()
+		}
+	}
+}
+
+// Shutdown stops new jobs, waits within ctx for all in-flight queue ticks (including ticks
+// started before a Reload) to return, and closes all open databases.
+func (ra *reloadableApp) Shutdown(ctx context.Context) error {
+	ra.StopNewJobs()
+
+	ra.mu.Lock()
+	curQ := ra.currentQ
+	retired := append([]*retiredApp(nil), ra.retired...)
+	ra.mu.Unlock()
+
+	for _, ret := range retired {
+		if ret.q != nil {
+			if err := ret.q.WaitInFlight(ctx); err != nil {
+				return fmt.Errorf("wait for pre-reload queue ticks: %w", err)
+			}
+		}
+	}
+	if curQ != nil {
+		if err := curQ.WaitInFlight(ctx); err != nil {
+			return fmt.Errorf("wait for queue ticks: %w", err)
+		}
+	}
+
+	var errs []error
+	for _, ret := range retired {
+		if err := ra.closeRetiredEntry(ret); err != nil {
+			errs = append(errs, fmt.Errorf("close pre-reload database: %w", err))
+		}
+	}
+	ra.mu.Lock()
+	curDB := ra.currentDB
+	ra.currentDB = nil
+	ra.mu.Unlock()
+	if curDB != nil {
+		if err := curDB.Close(); err != nil {
+			errs = append(errs, fmt.Errorf("close database: %w", err))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func (ra *reloadableApp) Close() {
+	ctx, cancel := context.WithTimeout(context.Background(), httpShutdownTimeout)
+	defer cancel()
+	if err := ra.Shutdown(ctx); err != nil && ra.logger != nil {
+		ra.logger.Warn("application close failed", "err", err)
+	}
+}
+
+func gracefulShutdownHTTP(ctx context.Context, srv *http.Server, app *reloadableApp) error {
+	if app != nil {
+		app.StopNewJobs()
+	}
+	var errs []error
+	if srv != nil {
+		if err := srv.Shutdown(ctx); err != nil {
+			errs = append(errs, fmt.Errorf("http shutdown: %w", err))
+		}
+	}
+	if app != nil {
+		if err := app.Shutdown(ctx); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
 }
 
 func main() {
@@ -234,14 +381,21 @@ func main() {
 			fmt.Fprintf(os.Stderr, "failed to load config: %v\n", err)
 			os.Exit(1)
 		}
-		if cfg.Stateless {
-			if err := validateStatelessCLICommand(cliCmd, cfg); err != nil {
+		if !cfg.IsStandard() {
+			if err := validateContainerCLICommand(cliCmd, cfg); err != nil {
 				fmt.Fprintf(os.Stderr, "cli error: %s\n", err.Error())
 				os.Exit(cli.ExitCode(err))
 			}
-			if err := cfg.EnsureWorkDirs(); err != nil {
-				fmt.Fprintf(os.Stderr, "failed to create stateless work directories: %v\n", err)
-				os.Exit(1)
+			if cfg.IsManaged() {
+				if err := cfg.EnsureManagedDirs(); err != nil {
+					fmt.Fprintf(os.Stderr, "failed to create managed runtime directories: %v\n", err)
+					os.Exit(1)
+				}
+			} else {
+				if err := cfg.EnsureWorkDirs(); err != nil {
+					fmt.Fprintf(os.Stderr, "failed to create stateless work directories: %v\n", err)
+					os.Exit(1)
+				}
 			}
 		} else {
 			if err := cfg.EnsureDirs(); err != nil {
@@ -277,11 +431,14 @@ func main() {
 
 	isFCGI := *forceFCGI || (!*forceCGI && core.IsFastCGI())
 	isCGI := !isFCGI && (*forceCGI || core.IsCGI())
-	if isFCGI || isCGI {
-		if preCfg, preErr := core.LoadConfig(resolvedRoot, *dataDir); preErr == nil && preCfg.Stateless {
-			fmt.Fprintln(os.Stderr, "failed to initialize application: TYPEDOCK_STATELESS=true is not supported under FastCGI or CGI; use standalone HTTP container mode or unset TYPEDOCK_STATELESS")
-			os.Exit(1)
-		}
+	resolvedMode, modeErr := core.ResolveRuntimeMode(os.LookupEnv)
+	if modeErr != nil {
+		fmt.Fprintf(os.Stderr, "failed to initialize application: %v\n", modeErr)
+		os.Exit(1)
+	}
+	if (isFCGI || isCGI) && !resolvedMode.AllowsFastCGICGI() {
+		fmt.Fprintf(os.Stderr, "failed to initialize application: TYPEDOCK_MODE=%s is not supported under FastCGI or CGI; use standalone HTTP mode or unset TYPEDOCK_MODE (or set TYPEDOCK_MODE=standard)\n", resolvedMode)
+		os.Exit(1)
 	}
 	if isCGI {
 		// Limit OS threads per CGI process to respect shared hosting RLimitNPROC / LVE limits.
@@ -293,9 +450,9 @@ func main() {
 		fmt.Fprintf(os.Stderr, "failed to initialize application: %v\n", err)
 		os.Exit(1)
 	}
-	defer app.Close()
 
 	if isFCGI {
+		defer app.Close()
 		if err := fcgi.Serve(nil, app); err != nil {
 			logger.Error("fcgi serve error", "err", err)
 			os.Exit(1)
@@ -303,6 +460,7 @@ func main() {
 		return
 	}
 	if isCGI {
+		defer app.Close()
 		if err := cgi.Serve(app); err != nil {
 			logger.Error("cgi serve error", "err", err)
 			os.Exit(1)
@@ -310,7 +468,7 @@ func main() {
 		return
 	}
 
-	if !parseEnvBool(os.Getenv("TYPEDOCK_STATELESS")) {
+	if app.Mode() != core.ModeStateless {
 		app.StartTicker()
 	}
 
@@ -335,9 +493,13 @@ func main() {
 	}()
 
 	<-ctx.Done()
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	_ = srv.Shutdown(shutdownCtx)
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), httpShutdownTimeout)
+	shutdownErr := gracefulShutdownHTTP(shutdownCtx, srv, app)
+	cancel()
+	if shutdownErr != nil {
+		logger.Error("graceful shutdown failed", "err", shutdownErr)
+		os.Exit(1)
+	}
 }
 
 func buildAppHandler(cfg *core.Config, database *db.DB, logger *slog.Logger) (http.Handler, error) {
@@ -363,10 +525,10 @@ func buildApp(
 	authSvc.SetEncryptionKey(cfg.AppKey)
 	mediaSvc := media.NewService(database, cfg.UploadsDir(), cfg.UploadMaxBytes)
 	var pStore *pkgstore.Store
-	if cfg.Stateless {
-		storageDrv, err := buildStatelessStorage(cfg)
+	if cfg.UsesObjectMedia() {
+		storageDrv, err := buildObjectStorage(cfg)
 		if err != nil {
-			return nil, nil, nil, fmt.Errorf("init stateless object storage: %w", err)
+			return nil, nil, nil, fmt.Errorf("init object storage: %w", err)
 		}
 		mediaSvc.ConfigureStateless(storageDrv, filepath.Join(cfg.EffectiveWorkDir(), "tmp"), cfg.MediaBaseURL)
 		pStore = pkgstore.NewStore(database, storageDrv, cfg.EffectiveWorkDir())
@@ -429,7 +591,7 @@ func buildApp(
 		if searchSvc != nil {
 			searchSvc.Invalidate()
 		}
-		if cfg.Stateless {
+		if cfg.UsesPackageStore() {
 			siteSvc.BumpSyncGen("content")
 		}
 	}
@@ -444,7 +606,7 @@ func buildApp(
 	mailSvc := mail.NewService(siteSvc, cfg.AppKey)
 	pluginMgr := plugin.NewManager(cfg, database, siteSvc, postSvc, catSvc, tagSvc, mediaSvc, compRegistry, logger)
 	pluginMgr.PkgStore = pStore
-	if cfg.Stateless {
+	if cfg.UsesPackageStore() {
 		pluginMgr.Cache.SetMaxTTL(5 * time.Minute)
 		if statelessSyncIntervalOverride > 0 {
 			pluginMgr.SyncInterval = statelessSyncIntervalOverride
@@ -567,7 +729,7 @@ func buildApp(
 			writeReady(http.StatusServiceUnavailable, `{"status":"not_ready","reason":"database_unavailable"}`)
 			return
 		}
-		if cfg.Stateless {
+		if cfg.UsesPackageStore() {
 			st, err := database.MigrationStatus()
 			if err != nil || !st.UpToDate {
 				writeReady(http.StatusServiceUnavailable, `{"status":"not_ready","reason":"schema_not_ready"}`)
@@ -575,6 +737,14 @@ func buildApp(
 			}
 			if _, err := themeLoader.LoadActiveStrict(); err != nil {
 				writeReady(http.StatusServiceUnavailable, `{"status":"not_ready","reason":"active_theme_unavailable"}`)
+				return
+			}
+			if err := pluginMgr.CheckReadiness(r.Context()); err != nil {
+				writeReady(http.StatusServiceUnavailable, `{"status":"not_ready","reason":"active_plugin_unavailable"}`)
+				return
+			}
+			if err := embedLoader.CheckActivePackagesReady(r.Context()); err != nil {
+				writeReady(http.StatusServiceUnavailable, `{"status":"not_ready","reason":"active_embed_unavailable"}`)
 				return
 			}
 		}
@@ -617,11 +787,11 @@ func buildApp(
 	frontendHandler.Register(mux)
 
 	var handler http.Handler = mux
-	if !disablePiggyback && !cfg.Stateless {
+	if cfg.RunsWebJobs(disablePiggyback) {
 		handler = queueSvc.PiggybackMiddleware(60 * time.Second)(handler)
 	}
 	handler = pluginMgr.RedirectMiddleware()(handler)
-	if cfg.Stateless {
+	if cfg.UsesPackageStore() {
 		handler = statelessPackageSyncMiddleware(syncPackages)(handler)
 	}
 	handler = core.GzipMiddleware()(handler)
@@ -634,7 +804,7 @@ func buildApp(
 }
 
 func ensureSchemaForCLI(cfg *core.Config, database *db.DB) error {
-	if cfg != nil && cfg.Stateless {
+	if cfg != nil && cfg.IsStateless() {
 		if err := database.CheckSchemaCompatibility(); err != nil {
 			return err
 		}
@@ -651,18 +821,19 @@ func ensureSchemaForCLI(cfg *core.Config, database *db.DB) error {
 	return err
 }
 
-func validateStatelessCLICommand(cmd string, cfg *core.Config) error {
+func validateContainerCLICommand(cmd string, cfg *core.Config) error {
+	modeName := cfg.EffectiveMode()
 	switch cmd {
 	case "backup", "restore":
-		return fmt.Errorf("`-cli %s` is disabled in stateless mode; use managed database snapshots and object storage retention", cmd)
+		return fmt.Errorf("`-cli %s` is disabled in %s mode; use external database snapshots and object storage retention", cmd, modeName)
 	case "update", "rollback":
-		return fmt.Errorf("`-cli %s` is disabled in stateless mode; deploy a new container image and run `-cli migrate`", cmd)
+		return fmt.Errorf("`-cli %s` is disabled in %s mode; deploy a new container image to update or roll back", cmd, modeName)
 	case "migrate", "seed":
-		return cfg.ValidateStateless(core.StatelessValidateInitCLI)
+		return cfg.ValidateRuntime(core.RuntimeValidateInitCLI)
 	case "doctor":
 		return nil
 	default:
-		return cfg.ValidateStateless(core.StatelessValidateWorkerCLI)
+		return cfg.ValidateRuntime(core.RuntimeValidateWorkerCLI)
 	}
 }
 
@@ -728,8 +899,8 @@ func runCLI(cmd string, args []string, cfg *core.Config, database *db.DB) error 
 				pass = os.Getenv("TYPEDOCK_ADMIN_PASSWORD")
 			}
 			if pass == "" {
-				if cfg != nil && cfg.Stateless {
-					return fmt.Errorf("TYPEDOCK_ADMIN_PASSWORD (or -password) is required for initial admin creation in stateless mode")
+				if cfg != nil && cfg.RequiresExplicitSeedPassword() {
+					return fmt.Errorf("TYPEDOCK_ADMIN_PASSWORD (or -password) is required for initial admin creation in %s mode", cfg.EffectiveMode())
 				}
 				pass = core.GenerateKey()[:24]
 				generatedPass = true
@@ -795,7 +966,7 @@ func runCLI(cmd string, args []string, cfg *core.Config, database *db.DB) error 
 				return ensureSchemaForCLI(cfg, database)
 			},
 			BuildStorage: func() (media.KeyedStorageDriver, error) {
-				return buildStatelessStorage(cfg)
+				return buildObjectStorage(cfg)
 			},
 			RegisterNative: native.RegisterAll,
 		}, os.Stdout, os.Stderr)
@@ -804,8 +975,8 @@ func runCLI(cmd string, args []string, cfg *core.Config, database *db.DB) error 
 	case "plugin":
 		return cli.RunPlugin(args, cfg, os.Stdout, os.Stderr)
 	case "backup":
-		if cfg != nil && cfg.Stateless {
-			return fmt.Errorf("`-cli backup` is disabled in stateless mode; use managed database snapshots and object storage retention")
+		if cfg != nil && !cfg.AllowsLocalBackup() {
+			return fmt.Errorf("`-cli backup` is disabled in %s mode; use external database snapshots and object storage retention", cfg.EffectiveMode())
 		}
 		if err := ensureSchemaForCLI(cfg, database); err != nil {
 			return err
@@ -823,10 +994,10 @@ func runCLI(cmd string, args []string, cfg *core.Config, database *db.DB) error 
 		mediaSvc := media.NewService(database, cfg.UploadsDir(), cfg.UploadMaxBytes)
 
 		var pStore *pkgstore.Store
-		if cfg.Stateless {
-			drv, err := buildStatelessStorage(cfg)
+		if cfg.UsesObjectMedia() {
+			drv, err := buildObjectStorage(cfg)
 			if err != nil {
-				return fmt.Errorf("init stateless object storage: %w", err)
+				return fmt.Errorf("init object storage: %w", err)
 			}
 			mediaSvc.ConfigureStateless(drv, filepath.Join(cfg.EffectiveWorkDir(), "tmp"), cfg.MediaBaseURL)
 			pStore = pkgstore.NewStore(database, drv, cfg.EffectiveWorkDir())
@@ -843,7 +1014,7 @@ func runCLI(cmd string, args []string, cfg *core.Config, database *db.DB) error 
 		mailSvc := mail.NewService(siteSvc, cfg.AppKey)
 		pluginMgr := plugin.NewManager(cfg, database, siteSvc, postSvc, catSvc, tagSvc, mediaSvc, component.NewRegistry(), slog.Default())
 		pluginMgr.PkgStore = pStore
-		if cfg.Stateless {
+		if cfg.UsesPackageStore() {
 			pluginMgr.Cache.SetMaxTTL(5 * time.Minute)
 		}
 		postSvc.OnLifecycle = pluginMgr.HandlePostLifecycle
@@ -859,7 +1030,7 @@ func runCLI(cmd string, args []string, cfg *core.Config, database *db.DB) error 
 		if err != nil {
 			return err
 		}
-		if res.PublishedScheduled > 0 && cfg.Stateless {
+		if res.PublishedScheduled > 0 && cfg.UsesPackageStore() {
 			siteSvc.BumpSyncGen("content")
 		}
 		if err := authSvc.PruneExpiredSessions(); err != nil {
@@ -886,8 +1057,8 @@ func runCLI(cmd string, args []string, cfg *core.Config, database *db.DB) error 
 			chk.CurrentVersion, chk.LatestVersion, chk.UpdateAvailable, chk.Platform)
 		return nil
 	case "update":
-		if cfg != nil && cfg.Stateless {
-			return fmt.Errorf("`-cli update` is disabled in stateless mode; deploy a new container image and run `-cli migrate`")
+		if cfg != nil && !cfg.AllowsSelfUpdate() {
+			return fmt.Errorf("`-cli update` is disabled in %s mode; deploy a new container image to update", cfg.EffectiveMode())
 		}
 		if err := ensureSchemaForCLI(cfg, database); err != nil {
 			return err
@@ -911,8 +1082,8 @@ func runCLI(cmd string, args []string, cfg *core.Config, database *db.DB) error 
 			res.Version, res.TargetBinary, res.DBBackupPath, res.Verification, res.AssetsUpdated)
 		return nil
 	case "rollback":
-		if cfg != nil && cfg.Stateless {
-			return fmt.Errorf("`-cli rollback` is disabled in stateless mode; switch back to the previous container revision in your orchestrator")
+		if cfg != nil && !cfg.AllowsSelfUpdate() {
+			return fmt.Errorf("`-cli rollback` is disabled in %s mode; switch back to the previous container image in your deployment", cfg.EffectiveMode())
 		}
 		if err := update.NewUpdater(cfg).Rollback(""); err != nil {
 			return err
@@ -924,7 +1095,7 @@ func runCLI(cmd string, args []string, cfg *core.Config, database *db.DB) error 
 	}
 }
 
-func buildStatelessStorage(cfg *core.Config) (media.KeyedStorageDriver, error) {
+func buildObjectStorage(cfg *core.Config) (media.KeyedStorageDriver, error) {
 	if statelessStorageOverride != nil {
 		return statelessStorageOverride, nil
 	}

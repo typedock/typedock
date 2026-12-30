@@ -318,10 +318,10 @@ func (l *Loader) InstallZip(rawZip []byte, explicitSlug string, replaceOnly bool
 	return l.Load(slug)
 }
 
-// Rollback reverts a stateless embed template to its previous stored release.
+// Rollback reverts a pkgstore embed template to its previous stored release.
 func (l *Loader) Rollback(slug string) (*Manifest, error) {
 	if l.PkgStore == nil {
-		return nil, fmt.Errorf("release rollback is only available in stateless mode")
+		return nil, fmt.Errorf("release rollback is only available in managed and stateless modes")
 	}
 	if _, err := l.PkgStore.RollbackToPrevious(context.Background(), pkgstore.KindEmbed, slug); err != nil {
 		return nil, err
@@ -330,10 +330,10 @@ func (l *Loader) Rollback(slug string) (*Manifest, error) {
 	return l.Load(slug)
 }
 
-// RestoreBundled deactivates stateless DB overrides for slug so the image-bundled template is used.
+// RestoreBundled deactivates pkgstore DB overrides for slug so the image-bundled template is used.
 func (l *Loader) RestoreBundled(slug string) (*Manifest, error) {
 	if l.PkgStore == nil {
-		return nil, fmt.Errorf("bundled restore is only available in stateless mode")
+		return nil, fmt.Errorf("bundled restore is only available in managed and stateless modes")
 	}
 	if !l.hasBundled(slug) {
 		return nil, fmt.Errorf("embed template %q has no bundled image version to restore", slug)
@@ -343,4 +343,25 @@ func (l *Loader) RestoreBundled(slug string) (*Manifest, error) {
 	}
 	l.InvalidateCache()
 	return l.Load(slug)
+}
+
+// CheckActivePackagesReady verifies that all active pkgstore embed templates are restored
+// and valid in WorkDir without scanning remote object storage.
+func (l *Loader) CheckActivePackagesReady(ctx context.Context) error {
+	if l == nil || l.PkgStore == nil {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	active, err := l.PkgStore.ListActive(ctx, pkgstore.KindEmbed)
+	if err != nil {
+		return fmt.Errorf("list active embed releases: %w", err)
+	}
+	for _, rel := range active {
+		if _, err := l.Load(rel.Slug); err != nil {
+			return fmt.Errorf("restore active embed template %q: %w", rel.Slug, err)
+		}
+	}
+	return nil
 }

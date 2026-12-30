@@ -14,7 +14,7 @@ TypeDock narrows the attack surface by design:
 - **Declarative themes with zero code execution** — Themes are Pongo2 templates, CSS, and a typed `theme.json` manifest (`settings`, `menus`, `slots`, declarative `fetch`). Coding agents can scaffold custom client themes safely against an explicit contract.
 - **Sandboxed drop-in JavaScript plugins** — Third-party and custom plugins run inside a [`goja`](https://github.com/dop251/goja) ES sandbox with strict execution timeouts, exception isolation, manifest-declared capabilities (`provides`), and iframe-isolated admin UIs.
 - **Structured content & Markdown output** — Posts and pages are stored as Tiptap 3 JSON ASTs, rendered safely on the server to HTML and clean Markdown (`/{postsSlug}/{slug}.md`).
-- **Deploy anywhere** — Runs as a standalone HTTP server, an Apache `mod_fcgid` FastCGI binary on shared hosting (Linux & FreeBSD, with a standard CGI fallback), a zero-touch Docker container, or a **Stateless container** on Google Cloud Run / AWS ECS Express Mode (`TYPEDOCK_STATELESS=true` with managed SQL + GCS/S3).
+- **Deploy anywhere** — Runs as a standalone HTTP server, an Apache `mod_fcgid` FastCGI binary on shared hosting (Linux & FreeBSD, with a standard CGI fallback), a zero-touch Docker container (`standard` or `managed` with SQLite + S3/R2), or a **Stateless container** on Google Cloud Run / AWS ECS Express Mode (`TYPEDOCK_MODE=stateless` with managed SQL + GCS/S3).
 - **Bring your own database** — Starts zero-config with embedded SQLite (WAL mode) and scales to MySQL, PostgreSQL, or libSQL/Turso.
 
 ## Core Capabilities

@@ -376,7 +376,7 @@ func TestInstallNewZipBytesValidationAndReadErrors(t *testing.T) {
 
 func TestInstallNewZipBytesStatelessPreAndPostPublishFailures(t *testing.T) {
 	mgr, cfg, database := setupPluginTestEnv(t)
-	cfg.Stateless = true
+	cfg.Mode = core.ModeStateless
 	cfg.WorkDir = filepath.Join(t.TempDir(), "work")
 	if err := cfg.EnsureWorkDirs(); err != nil {
 		t.Fatalf("EnsureWorkDirs: %v", err)

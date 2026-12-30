@@ -42,24 +42,58 @@ volumes:
 
 ---
 
-## 1b. Stateless Containers (Cloud Run & AWS ECS Express Mode)
+## 1b. Choosing a Container Runtime Mode (`standard` / `managed` / `stateless`)
 
-For managed container platforms with ephemeral filesystems and horizontal scaling, enable **`TYPEDOCK_STATELESS=true`**. TypeDock keeps the exact same single pure-Go binary (`CGO_ENABLED=0`) with no cloud SDK bloat:
+Choose the mode based on whether your container has a persistent volume and whether you manage files locally or in object storage:
+
+- **`standard`** (leave `TYPEDOCK_MODE` unset, or set `TYPEDOCK_MODE=standard`): Traditional local volumes for SQLite, uploads, themes, and plugins.
+- **`managed`** (`TYPEDOCK_MODE=managed`): Single-process container with a persistent volume (SQLite or external DB) plus environment-managed object storage (R2/S3/GCS) and `pkgstore` for ZIP-installed themes/plugins/embeds. In-process web jobs (scheduled posts, webhooks, periodic hooks) stay active; container replacement preserves media and packages automatically.
+- **`stateless`** (`TYPEDOCK_MODE=stateless`): Ephemeral horizontally-scaled containers (Cloud Run, AWS ECS Express) with no persistent disk, external SQL DB required, object storage + `pkgstore`, and external `-cli queue-work`.
+
+### Managed Mode Example (Persistent Volume + SQLite + Cloudflare R2)
+
+Mount a writable persistent volume at `/app/storage` and inject `APP_KEY`, `SESSION_SECRET`, `S3_ACCESS_KEY`, and `S3_SECRET_KEY` via your secret store:
+
+```dotenv
+TYPEDOCK_MODE=managed
+APP_ENV=production
+APP_URL=https://www.example.com
+TYPEDOCK_DATA_DIR=/app/storage
+TYPEDOCK_WORK_DIR=/tmp/typedock
+DB_DRIVER=sqlite
+DB_SQLITE_PATH=/app/storage/cms.db
+TYPEDOCK_MEDIA_URI=s3://example-private/
+S3_AUTH=sigv4
+S3_ENDPOINT=https://ACCOUNT_ID.r2.cloudflarestorage.com
+S3_REGION=auto
+S3_PATH_STYLE=true
+# Optional public CDN URL (only if CDN exposes public media/assets and NOT private packages/.../source.zip)
+# TYPEDOCK_MEDIA_BASE_URL=https://media.example.com
+```
+
+Initialize on first boot using `TYPEDOCK_ADMIN_EMAIL` + `TYPEDOCK_ADMIN_PASSWORD` (headless bootstrap) or run `-cli migrate` and `-cli seed`.
+
+---
+
+## 1c. Stateless Containers (Cloud Run & AWS ECS Express Mode)
+
+For container platforms with ephemeral filesystems and horizontal scaling, set **`TYPEDOCK_MODE=stateless`**. TypeDock keeps the exact same single pure-Go binary (`CGO_ENABLED=0`) with no cloud SDK bloat:
 
 - **Database** (`mysql`, `postgres`, or `libsql`) stores posts, settings, sessions, plugin KV, and lightweight `runtime.zip` bundles for custom themes/plugins/embeds.
 - **Object Storage** (`gs://` via GCS XML API or `s3://` via S3 API) stores uploaded media, public package `assets/` (CSS/JS/images/fonts), and unmodified `source.zip` originals.
 - **Cold-start speed**: Only the lightweight `runtime.zip` (templates, manifests, server JS — no heavy images/fonts) is extracted to `/tmp/typedock` on boot.
 - **Multi-instance cache sync**: Content and package mutations advance `sync.*_gen` tokens in `site_options`, keeping Embed, Search, and package state aligned across instances within seconds.
-- **Health checks**: Use `/healthz` for liveness and `/readyz` for readiness (verifies DB reachability, up-to-date schema migrations, and active theme restoration).
+- **Health checks**: Use `/healthz` for liveness and `/readyz` for readiness (verifies DB reachability, up-to-date schema migrations, active theme, active plugins, and active embed templates without scanning remote object storage).
 
 ### Option A: Google Cloud Run + Cloud SQL for MySQL + GCS
 
 1. Provision a private Cloud SQL for MySQL instance, a private GCS bucket, and a service account with Cloud SQL Client, Secret Manager Accessor, and bucket object read/write permissions.
 2. Configure environment variables (inject `APP_KEY`, `SESSION_SECRET`, and `DB_URL` from Secret Manager):
    ```dotenv
+   TYPEDOCK_MODE=stateless
    APP_ENV=production
    APP_URL=https://www.example.com
-   TYPEDOCK_STATELESS=true
+   TYPEDOCK_WORK_DIR=/tmp/typedock
    TYPEDOCK_MEDIA_URI=gs://example-private/site-a/
    S3_AUTH=gcp-metadata
    # Optional CDN base URL (omit to stream /uploads/ and /assets/ through Cloud Run)
@@ -67,6 +101,7 @@ For managed container platforms with ephemeral filesystems and horizontal scalin
    DB_DRIVER=mysql
    DB_MAX_OPEN_CONNS=5
    DB_MAX_IDLE_CONNS=2
+   TYPEDOCK_SKIP_STARTUP_INIT=true
    ```
    Example `DB_URL`: `user:password@unix(/cloudsql/PROJECT:REGION:INSTANCE)/typedock?charset=utf8mb4` (or set `DB_SOCKET=/cloudsql/PROJECT:REGION:INSTANCE` with `DB_USERNAME`, `DB_PASSWORD`, `DB_DATABASE`).
 3. Run one-shot initialization using **Cloud Run Jobs** with the same image:
@@ -88,9 +123,10 @@ For managed container platforms with ephemeral filesystems and horizontal scalin
 2. Grant the **ECS Task IAM Role** scoped `s3:GetObject`, `s3:PutObject`, `s3:DeleteObject`, and `s3:ListBucket` permissions on the bucket prefix.
 3. Configure environment variables (inject `APP_KEY`, `SESSION_SECRET`, and `DB_URL` from AWS Secrets Manager):
    ```dotenv
+   TYPEDOCK_MODE=stateless
    APP_ENV=production
    APP_URL=https://www.example.com
-   TYPEDOCK_STATELESS=true
+   TYPEDOCK_WORK_DIR=/tmp/typedock
    TYPEDOCK_MEDIA_URI=s3://example-private/site-a/
    S3_AUTH=aws-ecs
    S3_REGION=ap-northeast-1
@@ -100,22 +136,31 @@ For managed container platforms with ephemeral filesystems and horizontal scalin
    DB_DRIVER=mysql
    DB_MAX_OPEN_CONNS=5
    DB_MAX_IDLE_CONNS=2
+   TYPEDOCK_SKIP_STARTUP_INIT=true
    ```
    Example `DB_URL`: `user:password@tcp(cluster.example.ap-northeast-1.rds.amazonaws.com:3306)/typedock?charset=utf8mb4&tls=true` (or `sslmode=require` for PostgreSQL).
 4. Run initial migration and admin creation via one-shot `aws ecs run-task` overriding the command to `-root /app -cli migrate` and `-root /app -cli seed -email admin@example.com -demo=false`.
 5. Schedule `-root /app -cli queue-work` with EventBridge Scheduler → ECS `RunTask` when background queue features are used.
 
-### Upgrades, Backups & Account Recovery in Stateless Mode
+### Upgrades, Migration, Backups & Recovery (`managed` & `stateless`)
 
-- **Zero-downtime upgrades**:
+- **Migrating from legacy `TYPEDOCK_STATELESS`**:
+  - Replace `TYPEDOCK_STATELESS=true` with `TYPEDOCK_MODE=stateless` across the web service and all scheduled/one-shot jobs on the same release.
+  - Remove `TYPEDOCK_STATELESS=false` (and any `"stateless"` key in `config.json`) to run in `standard` mode. Never set both `TYPEDOCK_STATELESS` and `TYPEDOCK_MODE` together.
+  - Moving an existing `standard` site to `managed` is a planned migration (audit local uploads, migrate media keys, reinstall custom ZIP packages into `pkgstore`, and verify settings/KV on a staging copy). Changing environment variables alone does not move existing local files into R2/S3.
+- **SQLite planned backup & restore (`managed` mode)**:
+  1. Stop the TypeDock process cleanly and verify exit code `0` (TypeDock drains active HTTP requests and in-flight queue ticks within 10s before closing SQLite; abort automated cutover if the process exited non-zero or was force-killed).
+  2. Snapshot the stopped volume or take a consistent SQLite copy after checkpointing WAL (never copy only `cms.db` while uncheckpointed `-wal` files remain active). Record the matching object storage objects, secret key versions (`APP_KEY`, `SESSION_SECRET`), and container image digest.
+  3. Restore into a clean volume and empty `TYPEDOCK_WORK_DIR`, keeping old writers stopped until DB integrity, posts, media, form submissions/KV, and package releases are verified.
+- **Zero-downtime upgrades (`stateless` mode)**:
   1. Take a managed database snapshot.
   2. Run `-cli migrate -status` and `-cli migrate` in a one-shot job using the **new** container image.
   3. If a major release updates the `runtime.zip` schema, run `-cli packages rebuild` to regenerate runtime bundles from the `source.zip` originals in object storage.
   4. Roll out the new image to the Web service (orchestrator waits for `/readyz`) **and update the scheduled `queue-work` job image at the same time**.
-- **Backups**: The built-in `Backup & Export` plugin and `-cli backup` are disabled in stateless mode (existing DB config/history is preserved). Protect the site using managed DB point-in-time recovery, object storage versioning/replication, and secret key backups.
-- **Admin recovery**: File-based `<DataDir>/.recovery` is disabled on ephemeral filesystems. Use email password reset (`/admin/forgot-password`) or run `-cli user reset-password / unlock / disable-2fa` in a management job.
+- **Backups**: The built-in `Backup & Export` plugin and `-cli backup` are disabled in `managed` and `stateless` modes (existing DB config/history is preserved). Protect the site using database/volume snapshots, object storage versioning/replication, and secret key backups.
+- **Admin recovery**: File-based `<DataDir>/.recovery` and the interactive web installer are disabled in `managed` and `stateless` modes. Use email password reset (`/admin/forgot-password`) or run `-cli user reset-password / unlock / disable-2fa`.
 - **Theme / package ZIP limits**: Admin ZIP uploads are subject to runtime HTTP limits (e.g. 32 MiB on Cloud Run HTTP/1). For media-heavy themes exceeding this limit, host large static media directly on your CDN and reference those URLs in the theme.
-- **CLI plugin installation**: You can manage JavaScript plugins in `pkgstore` from a one-shot job using `-cli packages list`, `-cli packages install -file /path/to/plugin.zip`, `-cli packages install plugin/<slug>[@<version>]`, `-cli packages enable|disable|update|remove plugin/<slug>`, or declarative `typedock.json` / `typedock.lock` runs (`-cli packages install` / `update`). Existing active releases, bundled plugins, reserved native modules, and entries still present in `plugins.enabled` are rejected without modifying state.
+- **CLI plugin installation**: You can manage JavaScript plugins in `pkgstore` using `-cli packages list`, `-cli packages install -file /path/to/plugin.zip`, `-cli packages install plugin/<slug>[@<version>]`, `-cli packages enable|disable|update|remove plugin/<slug>`, or declarative `typedock.json` / `typedock.lock` runs (`-cli packages install` / `update`). Existing active releases, bundled plugins, reserved native modules, and entries still present in `plugins.enabled` are rejected without modifying state.
 
 ---
 

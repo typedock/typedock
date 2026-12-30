@@ -174,22 +174,25 @@ func RunDoctor(args []string, cfg *core.Config, database *db.DB, authSvc *auth.S
 		}
 	}
 
-	// 3. Writable runtime directories (distinguish stateless ephemeral work_dir vs traditional persistent dirs)
+	// 3. Writable runtime directories (distinguish container modes with WorkDir vs standard mode)
 	var doctorPkgStore *pkgstore.Store
-	if cfg != nil && cfg.Stateless {
+	if cfg != nil && cfg.UsesSeparateWorkDir() {
+		if cfg.IsManaged() {
+			checkWritableDir(rep, "storage.data_dir", cfg.DataDir)
+		}
 		checkWritableDir(rep, "storage.work_dir", cfg.EffectiveWorkDir())
-		if valErr := cfg.ValidateStateless(core.StatelessValidateWeb); valErr != nil {
+		if valErr := cfg.ValidateRuntime(core.RuntimeValidateWeb); valErr != nil {
 			rep.add(CheckItem{
-				ID:      "stateless.config",
+				ID:      "runtime.config",
 				Status:  StatusError,
 				Message: valErr.Error(),
-				FixHint: "Set required stateless environment variables (DB_DRIVER, APP_KEY, SESSION_SECRET, TYPEDOCK_MEDIA_URI, S3_AUTH).",
+				FixHint: fmt.Sprintf("Set required %s environment variables (TYPEDOCK_MODE, DB_DRIVER, APP_KEY, SESSION_SECRET, TYPEDOCK_MEDIA_URI, S3_AUTH).", cfg.EffectiveMode()),
 			})
 		} else {
 			rep.add(CheckItem{
-				ID:      "stateless.config",
+				ID:      "runtime.config",
 				Status:  StatusOK,
-				Message: "Stateless runtime configuration valid",
+				Message: fmt.Sprintf("Runtime configuration valid (TYPEDOCK_MODE=%s)", cfg.EffectiveMode()),
 			})
 			if client, drvName, err := s3client.NewFromCoreConfig(cfg); err != nil {
 				rep.add(CheckItem{
@@ -225,7 +228,7 @@ func RunDoctor(args []string, cfg *core.Config, database *db.DB, authSvc *auth.S
 				ID:      "security.init_password",
 				Status:  StatusWarn,
 				Message: "TYPEDOCK_ADMIN_PASSWORD is set in environment",
-				FixHint: "Supply TYPEDOCK_ADMIN_PASSWORD only to the one-shot `-cli seed` job and remove it from web service configuration.",
+				FixHint: "Supply TYPEDOCK_ADMIN_PASSWORD only for initial bootstrap / `-cli seed` and remove it from steady-state web service configuration.",
 			})
 		}
 	} else {

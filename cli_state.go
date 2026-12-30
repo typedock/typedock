@@ -30,15 +30,15 @@ func buildStateEngine(cfg *core.Config, database *db.DB) *state.Engine {
 	mediaSvc := media.NewService(database, cfg.UploadsDir(), cfg.UploadMaxBytes)
 
 	var pStore *pkgstore.Store
-	if cfg != nil && cfg.Stateless {
-		if drv, err := buildStatelessStorage(cfg); err == nil && drv != nil {
+	if cfg != nil && cfg.UsesObjectMedia() {
+		if drv, err := buildObjectStorage(cfg); err == nil && drv != nil {
 			mediaSvc.ConfigureStateless(drv, filepath.Join(cfg.EffectiveWorkDir(), "tmp"), cfg.MediaBaseURL)
 			pStore = pkgstore.NewStore(database, drv, cfg.EffectiveWorkDir())
 			pStore.SyncGenFunc = func() string { return siteSvc.SyncGen("packages") }
 		}
 	}
 	postSvc.OnChange = func() {
-		if cfg != nil && cfg.Stateless {
+		if cfg != nil && cfg.UsesPackageStore() {
 			siteSvc.BumpSyncGen("content")
 		}
 	}

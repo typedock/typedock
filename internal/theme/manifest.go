@@ -407,10 +407,10 @@ func (l *Loader) validateThemeTemplates(slug string, files map[string][]byte) er
 	return nil
 }
 
-// Rollback reverts a stateless theme to its previous stored release.
+// Rollback reverts a pkgstore theme to its previous stored release.
 func (l *Loader) Rollback(slug string) (*Manifest, error) {
 	if l.PkgStore == nil {
-		return nil, fmt.Errorf("release rollback is only available in stateless mode")
+		return nil, fmt.Errorf("release rollback is only available in managed and stateless modes")
 	}
 	if _, err := l.PkgStore.RollbackToPrevious(context.Background(), pkgstore.KindTheme, slug); err != nil {
 		return nil, err
@@ -422,10 +422,10 @@ func (l *Loader) Rollback(slug string) (*Manifest, error) {
 	return l.Load(slug)
 }
 
-// RestoreBundled deactivates stateless DB overrides for slug so the image-bundled theme is used.
+// RestoreBundled deactivates pkgstore DB overrides for slug so the image-bundled theme is used.
 func (l *Loader) RestoreBundled(slug string) (*Manifest, error) {
 	if l.PkgStore == nil {
-		return nil, fmt.Errorf("bundled restore is only available in stateless mode")
+		return nil, fmt.Errorf("bundled restore is only available in managed and stateless modes")
 	}
 	if !l.hasBundled(slug) {
 		return nil, fmt.Errorf("theme %q has no bundled image version to restore", slug)

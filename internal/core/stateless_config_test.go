@@ -82,7 +82,7 @@ func TestMediaPublicURLAndAbsolute(t *testing.T) {
 
 func TestStatelessConfigValidationAndNoAutoSecrets(t *testing.T) {
 	tmp := t.TempDir()
-	t.Setenv("TYPEDOCK_STATELESS", "true")
+	t.Setenv("TYPEDOCK_MODE", "stateless")
 	t.Setenv("DB_DRIVER", "mysql")
 	t.Setenv("DB_SOCKET", "/cloudsql/proj:region:inst")
 	t.Setenv("DB_URL", "")
@@ -95,8 +95,8 @@ func TestStatelessConfigValidationAndNoAutoSecrets(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadConfig: %v", err)
 	}
-	if !cfg.Stateless {
-		t.Fatal("expected cfg.Stateless = true")
+	if !cfg.IsStateless() {
+		t.Fatal("expected cfg.IsStateless() = true")
 	}
 	if cfg.AppKey != "" || cfg.SessionSecret != "" {
 		t.Fatal("stateless mode must not auto-generate APP_KEY or SESSION_SECRET")
@@ -104,11 +104,11 @@ func TestStatelessConfigValidationAndNoAutoSecrets(t *testing.T) {
 	if _, statErr := os.Stat(filepath.Join(cfg.DataDir, ".secrets.json")); !os.IsNotExist(statErr) {
 		t.Fatal("stateless mode must not persist .secrets.json")
 	}
-	if err := cfg.ValidateStateless(StatelessValidateInitCLI); err != nil {
-		t.Fatalf("ValidateStateless(InitCLI) should pass without APP_KEY/SESSION_SECRET: %v", err)
+	if err := cfg.ValidateRuntime(RuntimeValidateInitCLI); err != nil {
+		t.Fatalf("ValidateRuntime(InitCLI) should pass without APP_KEY/SESSION_SECRET: %v", err)
 	}
-	if err := cfg.ValidateStateless(StatelessValidateWeb); err == nil {
-		t.Fatal("ValidateStateless(Web) should fail when APP_KEY is missing")
+	if err := cfg.ValidateRuntime(RuntimeValidateWeb); err == nil {
+		t.Fatal("ValidateRuntime(Web) should fail when APP_KEY is missing")
 	}
 
 	// Valid full stateless config for ECS + S3
@@ -116,13 +116,13 @@ func TestStatelessConfigValidationAndNoAutoSecrets(t *testing.T) {
 	cfg.SessionSecret = "base64:fedcba9876543210fedcba9876543210"
 	cfg.MediaURI = "s3://prod-bucket/site-b/"
 	cfg.S3Auth = "aws-ecs"
-	if err := cfg.ValidateStateless(StatelessValidateWeb); err != nil {
+	if err := cfg.ValidateRuntime(RuntimeValidateWeb); err != nil {
 		t.Fatalf("expected valid aws-ecs stateless config, got: %v", err)
 	}
 
 	// DB_URL + DB_SOCKET conflict must be rejected
 	cfg.DBURL = "user:pass@tcp(127.0.0.1:3306)/db"
-	if err := cfg.ValidateStateless(StatelessValidateWeb); err == nil {
+	if err := cfg.ValidateRuntime(RuntimeValidateWeb); err == nil {
 		t.Fatal("expected DB_URL + DB_SOCKET conflict error")
 	}
 }

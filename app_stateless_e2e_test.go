@@ -151,7 +151,7 @@ func TestStatelessMultiInstanceJourneyCDNAndCacheSync(t *testing.T) {
 		cfg := core.DefaultConfig(rootDir)
 		cfg.DBDriver = "sqlite"
 		cfg.DBSQLitePath = sharedDBPath
-		cfg.Stateless = true
+		cfg.Mode = core.ModeStateless
 		cfg.WorkDir = filepath.Join(sharedDir, workName)
 		cfg.AppURL = "https://cms.example.com"
 		cfg.AppKey = "base64:0123456789abcdef0123456789abcdef"
@@ -579,7 +579,7 @@ func TestStatelessReviewRegressions(t *testing.T) {
 		cfg := core.DefaultConfig(rootDir)
 		cfg.DBDriver = "sqlite"
 		cfg.DBSQLitePath = sharedDBPath
-		cfg.Stateless = true
+		cfg.Mode = core.ModeStateless
 		cfg.WorkDir = filepath.Join(sharedDir, workName)
 		cfg.AppURL = "https://cms.example.com"
 		cfg.AppKey = "base64:0123456789abcdef0123456789abcdef"

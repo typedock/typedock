@@ -35,7 +35,7 @@ If secrets remain inside a web-accessible `<root>/config.json`, TypeDock display
 | `TYPEDOCK_THEMES_DIR` | `<root>/themes` | Themes directory. |
 | `TYPEDOCK_PLUGINS_DIR` | `<root>/plugins` | Drop-in JS plugins directory. |
 | `TYPEDOCK_EMBEDS_DIR` | `<root>/embeds` | Embed templates directory. |
-| `TYPEDOCK_WORK_DIR` | `<tmp>/typedock` (stateless) | Ephemeral working directory for caches, temporary upload processing, and extracted `runtime.zip` bundles in stateless mode. |
+| `TYPEDOCK_WORK_DIR` | `<tmp>/typedock` (`managed` / `stateless`) | Ephemeral working directory for caches, temporary upload processing, and extracted `runtime.zip` bundles in `managed` and `stateless` modes. Must be separate from `TYPEDOCK_DATA_DIR`. |
 
 ## Database Configuration
 
@@ -57,20 +57,31 @@ TypeDock defaults to zero-config embedded SQLite (WAL mode + busy timeout).
 | `DB_MAX_IDLE_CONNS` | `5` | Maximum idle connections in the MySQL/PostgreSQL pool. |
 | `DB_AUTH_TOKEN` | `""` | Auth token for libSQL / Turso HTTP transport. |
 
-## Stateless Container Mode (Cloud Run / ECS Express)
+## Runtime Modes (`TYPEDOCK_MODE`)
 
-Enable `TYPEDOCK_STATELESS=true` for ephemeral container environments without persistent local volumes. In stateless mode, secrets (`APP_KEY`, `SESSION_SECRET`), an external database (`mysql`, `postgres`, or `libsql`), and object storage (`TYPEDOCK_MEDIA_URI`) are strictly validated on startup; web startup never runs implicit migrations, auto-seed, or the web installer.
+`TYPEDOCK_MODE` selects how TypeDock persists data, media, packages, and background jobs. Mode is controlled strictly via environment variable (never inferred from Docker, `PORT`, DB driver, or storage URI, and never editable from the Admin UI or `config.json`).
+
+| Mode | Typical Use | Database | Media & Packages | In-Process Web Jobs | FastCGI / CGI |
+|---|---|---|---|---|---|
+| `standard` *(default)* | Shared hosting, traditional VPS, local-volume Docker | SQLite or external DB | Local disk / `cloud-storage` plugin / direct files | Entrypoint default | Supported |
+| `managed` | Persistent-volume container (1 process + SQLite or external DB + R2/S3) | SQLite (on persistent `TYPEDOCK_DATA_DIR`) or external DB | Environment object storage (`TYPEDOCK_MEDIA_URI`) + `pkgstore` | Enabled in HTTP | Rejected |
+| `stateless` | Ephemeral containers (Cloud Run, ECS Express) | External DB required (`mysql`, `postgres`, `libsql`) | Environment object storage (`TYPEDOCK_MEDIA_URI`) + `pkgstore` | Disabled (run external `-cli queue-work`) | Rejected |
+
+**Resolution & migration rules:**
+- Unset `TYPEDOCK_MODE` defaults to `standard`.
+- When set, `TYPEDOCK_MODE` trims surrounding whitespace and requires an exact lowercase match (`standard`, `managed`, or `stateless`). Empty, uppercase, boolean, or unknown values exit non-zero before generating keys or touching files.
+- Legacy `TYPEDOCK_STATELESS` (any value, including `false` or empty) and legacy `"stateless"` keys in `config.json` are rejected with migration instructions: replace `TYPEDOCK_STATELESS=true` with `TYPEDOCK_MODE=stateless`, or remove `TYPEDOCK_STATELESS` / `"stateless": false` to use `standard`.
 
 | Variable | Default | Description |
 |---|---|---|
-| `TYPEDOCK_STATELESS` | `false` | Opt in to stateless external persistence (never inferred from Docker, `PORT`, or DB driver). Rejected under FastCGI/CGI. |
-| `TYPEDOCK_MEDIA_URI` | `""` | Required in stateless mode. Object storage bucket and optional site prefix (`gs://bucket/prefix/` or `s3://bucket/prefix/`). |
+| `TYPEDOCK_MODE` | `standard` | Runtime mode: `standard`, `managed`, or `stateless`. `managed` and `stateless` are rejected under FastCGI/CGI and disable web installer, `.recovery`, self-update/rollback, and built-in Backup & Export. |
+| `TYPEDOCK_MEDIA_URI` | `""` | Required in `managed` and `stateless` modes. Object storage bucket and optional site prefix (`gs://bucket/prefix/` or `s3://bucket/prefix/`). |
 | `TYPEDOCK_MEDIA_BASE_URL` | `""` | Optional public CDN base URL (e.g. `https://cdn.example.com/site-a/`). Must be HTTPS in production. When blank, `/uploads/` and `/assets/` are streamed directly from TypeDock. |
 | `S3_AUTH` | `gcp-metadata` for `gs://`, `sigv4` for `s3://` | Object storage auth provider: `gcp-metadata` (Cloud Run service account token via GCS XML API), `aws-ecs` (ECS Fargate Task Role via `AWS_CONTAINER_CREDENTIALS_RELATIVE_URI` + SigV4 `X-Amz-Security-Token`), or `sigv4` (static keys). |
-| `S3_ENDPOINT` | auto (`storage.googleapis.com` or `s3.<region>.amazonaws.com`) | Custom S3-compatible endpoint URL. |
-| `S3_REGION` | `AWS_REGION` / `us-east-1` / `auto` | AWS/S3 signing region. |
-| `S3_ACCESS_KEY` / `S3_SECRET_KEY` | `""` | Static credentials required only when `S3_AUTH=sigv4`. |
-| `S3_PATH_STYLE` | `true` for `gs://`, `false` for `s3://` | Force path-style S3 URLs (`true` / `1`). |
+| `S3_ENDPOINT` | auto (`storage.googleapis.com` or `s3.<region>.amazonaws.com`) | Custom S3-compatible endpoint URL (e.g. Cloudflare R2 `https://<ACCOUNT_ID>.r2.cloudflarestorage.com`). |
+| `S3_REGION` | `AWS_REGION` / `us-east-1` / `auto` | AWS/S3 signing region (`auto` for Cloudflare R2). |
+| `S3_ACCESS_KEY` / `S3_SECRET_KEY` | `""` | Static credentials required when `S3_AUTH=sigv4`. |
+| `S3_PATH_STYLE` | `true` for `gs://`, `false` for `s3://` | Force path-style S3 URLs (`true` / `1`; recommended for R2 and MinIO). |
 
 ## Zero-Touch Headless Bootstrap (Docker / CI)
 

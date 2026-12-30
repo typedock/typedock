@@ -579,7 +579,7 @@ func openMySQL(cfg *core.Config) (*DB, error) {
 	}
 	applyPoolConfig(sqlDB, cfg, 10, 5)
 	attempts := 1
-	if cfg != nil && cfg.Stateless {
+	if cfg != nil && cfg.UsesDBPingRetry() {
 		attempts = 3
 	}
 	if err := pingWithRetry(sqlDB, attempts); err != nil {
@@ -625,7 +625,7 @@ func openPostgres(cfg *core.Config) (*DB, error) {
 	}
 	applyPoolConfig(sqlDB, cfg, 10, 5)
 	attempts := 1
-	if cfg != nil && cfg.Stateless {
+	if cfg != nil && cfg.UsesDBPingRetry() {
 		attempts = 3
 	}
 	if err := pingWithRetry(sqlDB, attempts); err != nil {

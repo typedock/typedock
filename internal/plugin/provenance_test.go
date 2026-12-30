@@ -13,6 +13,7 @@ import (
 
 	"github.com/typedock/typedock/internal/component"
 	"github.com/typedock/typedock/internal/content"
+	"github.com/typedock/typedock/internal/core"
 	"github.com/typedock/typedock/internal/pkgstore"
 )
 
@@ -180,7 +181,7 @@ func TestProvenanceUpdateRemoveAndTamperProtectionFilesystem(t *testing.T) {
 
 func TestProvenanceStatelessRemovePostSaveErrorAndConcurrency(t *testing.T) {
 	mgr, cfg, database := setupPluginTestEnv(t)
-	cfg.Stateless = true
+	cfg.Mode = core.ModeStateless
 	cfg.WorkDir = filepath.Join(t.TempDir(), "work")
 	if err := cfg.EnsureWorkDirs(); err != nil {
 		t.Fatalf("EnsureWorkDirs: %v", err)
@@ -265,7 +266,7 @@ func TestProvenanceStatelessRemovePostSaveErrorAndConcurrency(t *testing.T) {
 
 func TestStatelessRemoveAndReinstallPreservesSharedObjects(t *testing.T) {
 	mgrA, cfgA, database := setupPluginTestEnv(t)
-	cfgA.Stateless = true
+	cfgA.Mode = core.ModeStateless
 	cfgA.WorkDir = filepath.Join(t.TempDir(), "work-a")
 	if err := cfgA.EnsureWorkDirs(); err != nil {
 		t.Fatalf("EnsureWorkDirs A: %v", err)
@@ -330,7 +331,7 @@ func TestStatelessRemoveAndReinstallPreservesSharedObjects(t *testing.T) {
 
 func TestStatelessIndependentManagersConcurrentProvenanceAndActivation(t *testing.T) {
 	mgrA, cfgA, database := setupPluginTestEnv(t)
-	cfgA.Stateless = true
+	cfgA.Mode = core.ModeStateless
 	cfgA.WorkDir = filepath.Join(t.TempDir(), "work-a")
 	if err := cfgA.EnsureWorkDirs(); err != nil {
 		t.Fatalf("EnsureWorkDirs A: %v", err)
