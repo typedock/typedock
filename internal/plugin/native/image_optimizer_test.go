@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"hash/crc32"
 	"image"
 	"image/color"
 	"image/jpeg"
@@ -219,5 +220,116 @@ func TestBatchOptimizePreservesExistingURLsAndGeneratesWebPThumbnails(t *testing
 	// Generated variants should be WebP (400w, 800w).
 	if len(updated.Variants) != 2 || updated.Variants[0].MimeType != "image/webp" || updated.Variants[1].MimeType != "image/webp" {
 		t.Fatalf("expected 2 WebP variants from batch optimize, got %+v", updated.Variants)
+	}
+}
+
+func makeTwoFrameAPNG(t *testing.T, w, h int) []byte {
+	t.Helper()
+	im := image.NewNRGBA(image.Rect(0, 0, w, h))
+	im.SetNRGBA(0, 0, color.NRGBA{R: 255, G: 0, B: 0, A: 255})
+	var base bytes.Buffer
+	if err := png.Encode(&base, im); err != nil {
+		t.Fatalf("png.Encode: %v", err)
+	}
+	raw := base.Bytes()
+
+	writeChunk := func(dst *bytes.Buffer, typ string, payload []byte) {
+		_ = binary.Write(dst, binary.BigEndian, uint32(len(payload)))
+		dst.WriteString(typ)
+		dst.Write(payload)
+		crc := crc32.NewIEEE()
+		_, _ = crc.Write([]byte(typ))
+		_, _ = crc.Write(payload)
+		_ = binary.Write(dst, binary.BigEndian, crc.Sum32())
+	}
+
+	// Copy PNG signature + IHDR, inject acTL + fcTL before IDAT, and append second fcTL + fdAT before IEND.
+	var out bytes.Buffer
+	out.Write(raw[:8])
+	pos := 8
+	var idatPayload []byte
+	for pos+12 <= len(raw) {
+		clen := int(binary.BigEndian.Uint32(raw[pos : pos+4]))
+		ctype := string(raw[pos+4 : pos+8])
+		payload := raw[pos+8 : pos+8+clen]
+		next := pos + 12 + clen
+
+		switch ctype {
+		case "IHDR":
+			writeChunk(&out, ctype, payload)
+			var actl [8]byte
+			binary.BigEndian.PutUint32(actl[0:4], 2) // 2 frames
+			binary.BigEndian.PutUint32(actl[4:8], 0) // infinite loop
+			writeChunk(&out, "acTL", actl[:])
+		case "IDAT":
+			idatPayload = append(idatPayload, payload...)
+			var fctl0 [26]byte
+			binary.BigEndian.PutUint32(fctl0[0:4], 0) // seq 0
+			binary.BigEndian.PutUint32(fctl0[4:8], uint32(w))
+			binary.BigEndian.PutUint32(fctl0[8:12], uint32(h))
+			binary.BigEndian.PutUint16(fctl0[20:22], 1)
+			binary.BigEndian.PutUint16(fctl0[22:24], 10)
+			writeChunk(&out, "fcTL", fctl0[:])
+			writeChunk(&out, ctype, payload)
+		case "IEND":
+			var fctl1 [26]byte
+			binary.BigEndian.PutUint32(fctl1[0:4], 1) // seq 1
+			binary.BigEndian.PutUint32(fctl1[4:8], uint32(w))
+			binary.BigEndian.PutUint32(fctl1[8:12], uint32(h))
+			binary.BigEndian.PutUint16(fctl1[20:22], 1)
+			binary.BigEndian.PutUint16(fctl1[22:24], 10)
+			writeChunk(&out, "fcTL", fctl1[:])
+			var fdat bytes.Buffer
+			_ = binary.Write(&fdat, binary.BigEndian, uint32(2)) // seq 2
+			fdat.Write(idatPayload)
+			writeChunk(&out, "fdAT", fdat.Bytes())
+			writeChunk(&out, ctype, payload)
+		default:
+			writeChunk(&out, ctype, payload)
+		}
+		pos = next
+	}
+	return out.Bytes()
+}
+
+func TestImageOptimizerPreservesAPNGOnUploadAndBatchOptimize(t *testing.T) {
+	mgr, cfg, database, _, med := setupNativeTestEnv(t)
+	med.SetOptimizerHook(NewImageOptimizerHook(mgr.Site))
+
+	// Default settings: Enabled=true, ConvertWebP=true, GenerateThumbnails=true
+	apngBytes := makeTwoFrameAPNG(t, 600, 300)
+	item, err := med.Upload("spinner.png", bytes.NewReader(apngBytes), "", "")
+	if err != nil {
+		t.Fatalf("Upload APNG: %v", err)
+	}
+	if item.MimeType != "image/png" || !strings.HasSuffix(item.Path, ".png") {
+		t.Fatalf("expected APNG preserved as image/png, got mime=%q path=%q", item.MimeType, item.Path)
+	}
+	diskPath := filepath.Join(cfg.UploadsDir(), filepath.FromSlash(item.Path))
+	storedAfterUpload, err := os.ReadFile(diskPath)
+	if err != nil {
+		t.Fatalf("read stored APNG: %v", err)
+	}
+	if !bytes.Equal(storedAfterUpload, apngBytes) {
+		t.Fatal("APNG bytes were mutated during upload")
+	}
+
+	// Batch optimization must also leave the APNG intact.
+	stats, err := OptimizeAllLocalMedia(database, cfg, mgr.Site)
+	if err != nil {
+		t.Fatalf("OptimizeAllLocalMedia: %v", err)
+	}
+	if stats.Optimized != 0 {
+		t.Fatalf("expected batch optimize to skip APNG, got stats=%+v", stats)
+	}
+	storedAfterBatch, err := os.ReadFile(diskPath)
+	if err != nil {
+		t.Fatalf("read APNG after batch: %v", err)
+	}
+	if !bytes.Equal(storedAfterBatch, apngBytes) {
+		t.Fatal("APNG bytes were overwritten during batch optimization")
+	}
+	if anim, frames, inspectErr := media.InspectAPNG(storedAfterBatch, 600, 300); inspectErr != nil || !anim || frames != 2 {
+		t.Fatalf("expected 2-frame APNG intact after batch, got anim=%v frames=%d err=%v", anim, frames, inspectErr)
 	}
 }

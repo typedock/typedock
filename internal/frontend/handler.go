@@ -873,20 +873,24 @@ func (h *Handler) buildPostViews(posts []*content.Post, rc *component.RenderCont
 	if rc != nil {
 		bp = rc.BasePath
 	}
+	mediaBaseURL := ""
+	if h.Config != nil {
+		mediaBaseURL = h.Config.MediaBaseURL
+	}
 	var thumbByRel map[string]string
 	if h.Media != nil && len(posts) > 0 {
 		rels := make([]string, 0, len(posts))
 		for _, p := range posts {
-			if rel, ok := uploadRelFromURL(p.OGImageURL, bp); ok {
-				rels = append(rels, rel)
+			if ref, ok := uploadRefFromURL(p.OGImageURL, mediaBaseURL, bp); ok {
+				rels = append(rels, ref)
 			}
 		}
 		if len(rels) > 0 {
 			if resolved, err := h.Media.FindByRelPaths(rels, bp); err == nil && len(resolved) > 0 {
 				thumbByRel = make(map[string]string, len(resolved))
-				for rel, it := range resolved {
+				for ref, it := range resolved {
 					if best := it.BestVariantURL(400); best != "" {
-						thumbByRel[rel] = best
+						thumbByRel[ref] = best
 					}
 				}
 			}
@@ -905,8 +909,8 @@ func (h *Handler) buildPostViews(posts []*content.Post, rc *component.RenderCont
 		}
 		thumb := p.OGImageURL
 		if thumbByRel != nil {
-			if rel, ok := uploadRelFromURL(thumb, bp); ok {
-				if best, found := thumbByRel[rel]; found {
+			if ref, ok := uploadRefFromURL(thumb, mediaBaseURL, bp); ok {
+				if best, found := thumbByRel[ref]; found {
 					thumb = best
 				}
 			}
@@ -931,9 +935,22 @@ func (h *Handler) buildPostViews(posts []*content.Post, rc *component.RenderCont
 	return out
 }
 
-func uploadRelFromURL(raw, basePath string) (string, bool) {
+func uploadRefFromURL(raw, mediaBaseURL, basePath string) (string, bool) {
 	v := strings.TrimSpace(raw)
-	if v == "" || strings.HasPrefix(v, "http://") || strings.HasPrefix(v, "https://") || strings.HasPrefix(v, "//") {
+	if v == "" || strings.HasPrefix(v, "//") {
+		return "", false
+	}
+	if base := strings.TrimRight(strings.TrimSpace(mediaBaseURL), "/"); base != "" && strings.HasPrefix(v, base+"/uploads/") {
+		rel := strings.TrimPrefix(v, base+"/uploads/")
+		if rel != "" && !strings.Contains(rel, "..") {
+			return rel, true
+		}
+		return "", false
+	}
+	if strings.HasPrefix(v, "http://") || strings.HasPrefix(v, "https://") {
+		if strings.Contains(v, "/uploads/") && !strings.Contains(v, "..") {
+			return v, true
+		}
 		return "", false
 	}
 	bp := core.NormalizeBasePath(basePath)

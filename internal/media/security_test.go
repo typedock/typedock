@@ -440,3 +440,164 @@ func TestStatelessVariantsProxyAndDelete(t *testing.T) {
 		t.Fatal("UploadError Unwrap failed")
 	}
 }
+
+func buildAnimatedWebPFixture(t *testing.T, frame1, frame2 []byte, w, h int) []byte {
+	t.Helper()
+	extractVP8Chunk := func(singleWebP []byte) []byte {
+		// Standard simple WebP: "RIFF" (4) + size (4) + "WEBP" (4) + chunk ("VP8 "/"VP8L" + size + data)
+		if len(singleWebP) < 20 {
+			t.Fatalf("unexpected webp length %d", len(singleWebP))
+		}
+		return singleWebP[12:]
+	}
+	makeANMF := func(subChunk []byte) []byte {
+		var payload bytes.Buffer
+		var hdr [16]byte
+		// X=0, Y=0, W-1, H-1, Duration=100ms, Flags=0
+		putUint24LE(hdr[6:9], w-1)
+		putUint24LE(hdr[9:12], h-1)
+		putUint24LE(hdr[12:15], 100)
+		payload.Write(hdr[:])
+		payload.Write(subChunk)
+		var chunk bytes.Buffer
+		chunk.WriteString("ANMF")
+		_ = binary.Write(&chunk, binary.LittleEndian, uint32(payload.Len()))
+		chunk.Write(payload.Bytes())
+		if payload.Len()%2 == 1 {
+			chunk.WriteByte(0)
+		}
+		return chunk.Bytes()
+	}
+
+	var body bytes.Buffer
+	body.WriteString("WEBP")
+	// VP8X chunk with Animation flag (0x02)
+	var vp8x [18]byte
+	copy(vp8x[0:4], "VP8X")
+	binary.LittleEndian.PutUint32(vp8x[4:8], 10)
+	vp8x[8] = 0x02
+	putUint24LE(vp8x[12:15], w-1)
+	putUint24LE(vp8x[15:18], h-1)
+	body.Write(vp8x[:])
+	// ANIM chunk (6 bytes: BGRA background + loop count)
+	var anim [14]byte
+	copy(anim[0:4], "ANIM")
+	binary.LittleEndian.PutUint32(anim[4:8], 6)
+	body.Write(anim[:])
+	body.Write(makeANMF(extractVP8Chunk(frame1)))
+	body.Write(makeANMF(extractVP8Chunk(frame2)))
+
+	var out bytes.Buffer
+	out.WriteString("RIFF")
+	_ = binary.Write(&out, binary.LittleEndian, uint32(body.Len()))
+	out.Write(body.Bytes())
+	return out.Bytes()
+}
+
+func TestAnimatedFrameValidationRejectsCorruptSecondFrame(t *testing.T) {
+	svc, _, uploadsDir := setupTestMediaService(t, 2<<20)
+
+	// 1. Corrupt second frame in a 2-frame animated GIF -> 400 Bad Request, zero persisted rows/files.
+	validGIF := buildMultiFrameGIF(t, 2)
+	// Walk GIF blocks accurately to locate the second Image Descriptor (0x2C) and corrupt its
+	// LZW minimum code size byte (frame 1 remains intact while frame 2 fails gif.DecodeAll).
+	corruptGIF := append([]byte(nil), validGIF...)
+	pos := 13
+	if corruptGIF[10]&0x80 != 0 {
+		pos += 3 * (1 << ((corruptGIF[10] & 0x07) + 1))
+	}
+	frameIdx := 0
+	corrupted := false
+	for pos < len(corruptGIF) && !corrupted {
+		block := corruptGIF[pos]
+		pos++
+		switch block {
+		case 0x3B:
+			pos = len(corruptGIF)
+		case 0x21:
+			pos++ // extension label
+			var skipErr error
+			pos, skipErr = skipGIFSubBlocks(corruptGIF, pos)
+			if skipErr != nil {
+				t.Fatalf("walk GIF extension: %v", skipErr)
+			}
+		case 0x2C:
+			imgPacked := corruptGIF[pos+8]
+			pos += 9
+			if imgPacked&0x80 != 0 {
+				pos += 3 * (1 << ((imgPacked & 0x07) + 1))
+			}
+			frameIdx++
+			if frameIdx == 2 {
+				corruptGIF[pos] = 0xFF // invalid LZW literal width on frame 2
+				corrupted = true
+				break
+			}
+			pos++ // LZW min code size
+			var skipErr error
+			pos, skipErr = skipGIFSubBlocks(corruptGIF, pos)
+			if skipErr != nil {
+				t.Fatalf("walk GIF frame 1: %v", skipErr)
+			}
+		default:
+			t.Fatalf("unexpected GIF block 0x%02x at %d", block, pos-1)
+		}
+	}
+	if !corrupted {
+		t.Fatal("failed to locate second GIF frame")
+	}
+
+	if _, err := svc.Upload("corrupt-frame2.gif", bytes.NewReader(corruptGIF), "", ""); err == nil || UploadStatusCode(err) != http.StatusBadRequest {
+		t.Fatalf("corrupt GIF frame 2: got err=%v status=%d, want 400", err, UploadStatusCode(err))
+	}
+	if svc.Count() != 0 {
+		t.Fatalf("expected 0 DB rows after corrupt GIF, got %d", svc.Count())
+	}
+
+	// 2. Valid 2-frame animated WebP succeeds, whereas corrupting frame 2's VP8 bitstream -> 400.
+	encodeFrame := func(c color.NRGBA) []byte {
+		im := image.NewNRGBA(image.Rect(0, 0, 8, 8))
+		for y := 0; y < 8; y++ {
+			for x := 0; x < 8; x++ {
+				im.SetNRGBA(x, y, c)
+			}
+		}
+		opts, err := encoder.NewLossyEncoderOptions(encoder.PresetDefault, 80)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var b bytes.Buffer
+		if err := webp.Encode(&b, im, opts); err != nil {
+			t.Fatal(err)
+		}
+		return b.Bytes()
+	}
+	f1 := encodeFrame(color.NRGBA{R: 255, G: 0, B: 0, A: 255})
+	f2 := encodeFrame(color.NRGBA{R: 0, G: 0, B: 255, A: 255})
+
+	// Corrupt frame 2 bitstream by replacing its VP8 payload bytes with invalid garbage.
+	badF2 := append([]byte(nil), f2...)
+	for i := 20; i < len(badF2); i++ {
+		badF2[i] = 0xFF
+	}
+	corruptAnimWebP := buildAnimatedWebPFixture(t, f1, badF2, 8, 8)
+	if _, err := svc.Upload("corrupt-frame2.webp", bytes.NewReader(corruptAnimWebP), "", ""); err == nil || UploadStatusCode(err) != http.StatusBadRequest {
+		t.Fatalf("corrupt WebP frame 2: got err=%v status=%d, want 400", err, UploadStatusCode(err))
+	}
+	if svc.Count() != 0 {
+		t.Fatalf("expected 0 DB rows after corrupt animated WebP, got %d", svc.Count())
+	}
+	if entries, readErr := os.ReadDir(uploadsDir); readErr == nil && len(entries) > 0 {
+		t.Fatalf("expected 0 stored files after rejected animated uploads, got %d", len(entries))
+	}
+
+	// Valid 2-frame animated WebP passes full-frame validation.
+	goodAnimWebP := buildAnimatedWebPFixture(t, f1, f2, 8, 8)
+	item, err := svc.Upload("valid-anim.webp", bytes.NewReader(goodAnimWebP), "", "")
+	if err != nil {
+		t.Fatalf("valid animated WebP upload failed: %v", err)
+	}
+	if item.Width != 8 || item.Height != 8 || item.MimeType != "image/webp" {
+		t.Fatalf("unexpected animated WebP metadata: %+v", item)
+	}
+}

@@ -227,6 +227,16 @@ func OptimizeImageBytes(ctx context.Context, raw []byte, mimeType string, st Ima
 			Message:    fmt.Sprintf("image dimensions %dx%d exceed safety limits", cfgW, cfgH),
 		}
 	}
+	// Preserve animated PNGs (APNG) untouched during both upload conversion and batch optimization.
+	if mimeType == "image/png" {
+		animated, _, apngErr := media.InspectAPNG(raw, cfgW, cfgH)
+		if apngErr != nil {
+			return nil, apngErr
+		}
+		if animated {
+			return nil, nil
+		}
+	}
 
 	release, err := media.AcquireImageSlot(ctx)
 	if err != nil {

@@ -22,7 +22,7 @@ const (
 	// Hard upper bounds enforced before decoding pixels to defend against decompression bombs (OOM DoS).
 	MaxImageDimension      = 16384
 	MaxImagePixels         = 40_000_000  // 40 megapixels (~160 MiB RGBA peak)
-	MaxAnimatedFrames      = 300         // Max frames in animated GIF / WebP
+	MaxAnimatedFrames      = 300         // Max frames in animated GIF / WebP / APNG
 	MaxAnimatedTotalPixels = 100_000_000 // Max cumulative pixels across animated frames
 
 	// DefaultImageProcessTimeout bounds per-image decode/encode work.
@@ -179,6 +179,102 @@ func validateICOData(data []byte) (*ImageValidation, error) {
 	return &ImageValidation{Width: w, Height: h}, nil
 }
 
+// InspectAPNG inspects PNG chunks for an APNG animation control chunk (acTL) and validates
+// frame count and frame control bounds before pixel decoding.
+func InspectAPNG(data []byte, canvasW, canvasH int) (animated bool, numFrames int, err error) {
+	if len(data) < 8 || !bytes.Equal(data[:8], []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1A, '\n'}) {
+		return false, 0, nil
+	}
+	pos := 8
+	hasACTL := false
+	seenIDAT := false
+	var totalPixels int64
+
+	for pos+12 <= len(data) {
+		chunkLen := int(binary.BigEndian.Uint32(data[pos : pos+4]))
+		chunkType := string(data[pos+4 : pos+8])
+		payloadStart := pos + 8
+		payloadEnd := payloadStart + chunkLen
+		next := payloadEnd + 4
+		if chunkLen < 0 || next > len(data) {
+			return false, 0, &UploadError{
+				StatusCode: http.StatusBadRequest,
+				Message:    "corrupted or truncated PNG chunk",
+			}
+		}
+		payload := data[payloadStart:payloadEnd]
+
+		switch chunkType {
+		case "acTL":
+			if seenIDAT || hasACTL || chunkLen != 8 {
+				return false, 0, &UploadError{
+					StatusCode: http.StatusBadRequest,
+					Message:    "invalid APNG acTL chunk",
+				}
+			}
+			frames := int(binary.BigEndian.Uint32(payload[0:4]))
+			if frames <= 0 {
+				return false, 0, &UploadError{
+					StatusCode: http.StatusBadRequest,
+					Message:    "APNG contains zero frames",
+				}
+			}
+			if frames > MaxAnimatedFrames {
+				return false, 0, &UploadError{
+					StatusCode: http.StatusUnprocessableEntity,
+					Message:    fmt.Sprintf("animated PNG exceeds frame safety limits (%d frames)", frames),
+				}
+			}
+			if canvasW > 0 && canvasH > 0 && int64(frames)*int64(canvasW)*int64(canvasH) > MaxAnimatedTotalPixels {
+				return false, 0, &UploadError{
+					StatusCode: http.StatusUnprocessableEntity,
+					Message:    fmt.Sprintf("animated PNG exceeds pixel safety limits (%d frames)", frames),
+				}
+			}
+			hasACTL = true
+			numFrames = frames
+		case "fcTL":
+			if chunkLen != 26 {
+				return false, 0, &UploadError{
+					StatusCode: http.StatusBadRequest,
+					Message:    "invalid APNG fcTL chunk",
+				}
+			}
+			fw := int(binary.BigEndian.Uint32(payload[4:8]))
+			fh := int(binary.BigEndian.Uint32(payload[8:12]))
+			fx := int(binary.BigEndian.Uint32(payload[12:16]))
+			fy := int(binary.BigEndian.Uint32(payload[16:20]))
+			if fw <= 0 || fh <= 0 || fx < 0 || fy < 0 ||
+				(canvasW > 0 && fx+fw > canvasW) || (canvasH > 0 && fy+fh > canvasH) {
+				return false, 0, &UploadError{
+					StatusCode: http.StatusBadRequest,
+					Message:    "APNG frame dimensions exceed canvas bounds",
+				}
+			}
+			totalPixels += int64(fw) * int64(fh)
+			if totalPixels > MaxAnimatedTotalPixels {
+				return false, 0, &UploadError{
+					StatusCode: http.StatusUnprocessableEntity,
+					Message:    "animated PNG exceeds cumulative pixel safety limits",
+				}
+			}
+		case "fdAT":
+			if chunkLen < 4 {
+				return false, 0, &UploadError{
+					StatusCode: http.StatusBadRequest,
+					Message:    "invalid APNG fdAT chunk",
+				}
+			}
+		case "IDAT":
+			seenIDAT = true
+		case "IEND":
+			return hasACTL && numFrames > 1, numFrames, nil
+		}
+		pos = next
+	}
+	return hasACTL && numFrames > 1, numFrames, nil
+}
+
 func validateRasterData(ctx context.Context, mimeType string, data []byte) (*ImageValidation, error) {
 	cfg, format, err := image.DecodeConfig(bytes.NewReader(data))
 	if err != nil {
@@ -199,6 +295,15 @@ func validateRasterData(ctx context.Context, mimeType string, data []byte) (*Ima
 		return nil, err
 	}
 
+	animated := false
+	if mimeType == "image/png" {
+		var apngErr error
+		animated, _, apngErr = InspectAPNG(data, cfg.Width, cfg.Height)
+		if apngErr != nil {
+			return nil, apngErr
+		}
+	}
+
 	release, err := AcquireImageSlot(ctx)
 	if err != nil {
 		return nil, err
@@ -212,7 +317,7 @@ func validateRasterData(ctx context.Context, mimeType string, data []byte) (*Ima
 			Err:        err,
 		}
 	}
-	return &ImageValidation{Width: cfg.Width, Height: cfg.Height}, nil
+	return &ImageValidation{Width: cfg.Width, Height: cfg.Height, Animated: animated}, nil
 }
 
 func validateWebPData(ctx context.Context, data []byte) (*ImageValidation, error) {
@@ -229,18 +334,30 @@ func validateWebPData(ctx context.Context, data []byte) (*ImageValidation, error
 	}
 
 	if features.HasAnimation {
-		frames, frameErr := countWebPAnimationFrames(data)
+		framePayloads, frameErr := extractWebPAnimationFrames(data, features.Width, features.Height)
 		if frameErr != nil {
-			return nil, &UploadError{
-				StatusCode: http.StatusBadRequest,
-				Message:    "invalid or corrupted animated WebP image",
-				Err:        frameErr,
-			}
+			return nil, frameErr
 		}
-		if frames > MaxAnimatedFrames || int64(frames)*int64(features.Width)*int64(features.Height) > MaxAnimatedTotalPixels {
-			return nil, &UploadError{
-				StatusCode: http.StatusUnprocessableEntity,
-				Message:    fmt.Sprintf("animated WebP exceeds frame safety limits (%d frames)", frames),
+		release, err := AcquireImageSlot(ctx)
+		if err != nil {
+			return nil, err
+		}
+		defer release()
+
+		for i, frameWebP := range framePayloads {
+			if _, decErr := webp.DecodeContext(ctx, bytes.NewReader(frameWebP), &decoder.Options{}); decErr != nil {
+				if errors.Is(decErr, context.DeadlineExceeded) || errors.Is(decErr, context.Canceled) {
+					return nil, &UploadError{
+						StatusCode: http.StatusRequestTimeout,
+						Message:    "animated WebP decoding timed out",
+						Err:        decErr,
+					}
+				}
+				return nil, &UploadError{
+					StatusCode: http.StatusBadRequest,
+					Message:    fmt.Sprintf("corrupted animated WebP frame %d", i+1),
+					Err:        decErr,
+				}
 			}
 		}
 		return &ImageValidation{Width: features.Width, Height: features.Height, Animated: true}, nil
@@ -309,7 +426,10 @@ func validateGIFData(ctx context.Context, data []byte) (*ImageValidation, error)
 	}
 	defer release()
 
-	if _, err := gif.Decode(bytes.NewReader(data)); err != nil {
+	// Decode all frames within the pre-validated frame & cumulative pixel budget so corrupted
+	// subsequent frames are caught before persisting.
+	decoded, err := gif.DecodeAll(bytes.NewReader(data))
+	if err != nil || decoded == nil || len(decoded.Image) == 0 {
 		return nil, &UploadError{
 			StatusCode: http.StatusBadRequest,
 			Message:    "corrupted or truncated GIF image",
@@ -319,7 +439,7 @@ func validateGIFData(ctx context.Context, data []byte) (*ImageValidation, error)
 	return &ImageValidation{
 		Width:    cfg.Width,
 		Height:   cfg.Height,
-		Animated: frames > 1,
+		Animated: len(decoded.Image) > 1,
 	}, nil
 }
 
@@ -415,37 +535,138 @@ func skipGIFSubBlocks(data []byte, pos int) (int, error) {
 	}
 }
 
-// countWebPAnimationFrames walks RIFF/WEBP top-level chunks and counts ANMF frame chunks.
-func countWebPAnimationFrames(data []byte) (int, error) {
+func readUint24LE(b []byte) int {
+	return int(b[0]) | int(b[1])<<8 | int(b[2])<<16
+}
+
+func putUint24LE(b []byte, v int) {
+	b[0] = byte(v)
+	b[1] = byte(v >> 8)
+	b[2] = byte(v >> 16)
+}
+
+// extractWebPAnimationFrames walks RIFF/WEBP top-level chunks, enforces frame-count and
+// cumulative pixel limits before decoding, and wraps each ANMF frame bitstream into a
+// standalone WebP image for full per-frame decode validation.
+func extractWebPAnimationFrames(data []byte, canvasW, canvasH int) ([][]byte, error) {
 	if len(data) < 12 || string(data[0:4]) != "RIFF" || string(data[8:12]) != "WEBP" {
-		return 0, errors.New("invalid riff/webp header")
+		return nil, &UploadError{StatusCode: http.StatusBadRequest, Message: "invalid riff/webp header"}
 	}
 	riffSize := int(binary.LittleEndian.Uint32(data[4:8]))
-	limit := 8 + riffSize
-	if limit > len(data) {
-		limit = len(data)
+	if riffSize < 4 || 8+riffSize > len(data) {
+		return nil, &UploadError{StatusCode: http.StatusBadRequest, Message: "truncated animated WebP container"}
 	}
+	limit := 8 + riffSize
 	pos := 12
-	frames := 0
+	var frames [][]byte
+	var totalPixels int64
+
 	for pos+8 <= limit {
 		fourCC := string(data[pos : pos+4])
 		chunkSize := int(binary.LittleEndian.Uint32(data[pos+4 : pos+8]))
 		pos += 8
-		if chunkSize < 0 || pos+chunkSize > len(data) {
-			return 0, errors.New("truncated webp chunk")
+		if chunkSize < 0 || pos+chunkSize > limit {
+			return nil, &UploadError{StatusCode: http.StatusBadRequest, Message: "truncated animated WebP chunk"}
 		}
 		if fourCC == "ANMF" {
-			frames++
-			if frames > MaxAnimatedFrames {
-				return frames, nil
+			if len(frames)+1 > MaxAnimatedFrames {
+				return nil, &UploadError{
+					StatusCode: http.StatusUnprocessableEntity,
+					Message:    fmt.Sprintf("animated WebP exceeds frame safety limits (>%d frames)", MaxAnimatedFrames),
+				}
 			}
+			payload := data[pos : pos+chunkSize]
+			if len(payload) < 16 {
+				return nil, &UploadError{StatusCode: http.StatusBadRequest, Message: "truncated animated WebP ANMF header"}
+			}
+			fx := readUint24LE(payload[0:3]) * 2
+			fy := readUint24LE(payload[3:6]) * 2
+			fw := readUint24LE(payload[6:9]) + 1
+			fh := readUint24LE(payload[9:12]) + 1
+			if fw <= 0 || fh <= 0 || fw > MaxImageDimension || fh > MaxImageDimension {
+				return nil, &UploadError{StatusCode: http.StatusUnprocessableEntity, Message: "animated WebP frame dimensions exceed safety limits"}
+			}
+			if fx+fw > canvasW || fy+fh > canvasH {
+				return nil, &UploadError{StatusCode: http.StatusBadRequest, Message: "animated WebP frame exceeds canvas bounds"}
+			}
+			totalPixels += int64(fw) * int64(fh)
+			if totalPixels > MaxAnimatedTotalPixels || int64(len(frames)+1)*int64(canvasW)*int64(canvasH) > MaxAnimatedTotalPixels {
+				return nil, &UploadError{
+					StatusCode: http.StatusUnprocessableEntity,
+					Message:    "animated WebP exceeds cumulative pixel safety limits",
+				}
+			}
+			standalone, err := buildStandaloneWebPFrame(payload[16:], fw, fh)
+			if err != nil {
+				return nil, err
+			}
+			frames = append(frames, standalone)
 		}
 		pos += chunkSize
-		if chunkSize%2 == 1 && pos < len(data) {
+		if chunkSize%2 == 1 && pos < limit {
 			pos++ // RIFF chunks are padded to even sizes
 		}
 	}
+	if len(frames) == 0 {
+		return nil, &UploadError{StatusCode: http.StatusBadRequest, Message: "animated WebP contains no frames"}
+	}
 	return frames, nil
+}
+
+// buildStandaloneWebPFrame packages an ANMF frame's sub-chunks (optional ALPH + VP8/VP8L)
+// into a standalone single-frame WebP container so go-webp can fully decode and validate it.
+func buildStandaloneWebPFrame(subData []byte, fw, fh int) ([]byte, error) {
+	pos := 0
+	var alphChunk []byte
+	var imgChunk []byte
+	var imgType string
+
+	for pos+8 <= len(subData) {
+		fourCC := string(subData[pos : pos+4])
+		sz := int(binary.LittleEndian.Uint32(subData[pos+4 : pos+8]))
+		end := pos + 8 + sz
+		if sz < 0 || end > len(subData) {
+			return nil, &UploadError{StatusCode: http.StatusBadRequest, Message: "truncated animated WebP frame sub-chunk"}
+		}
+		chunkRaw := subData[pos:end]
+		if sz%2 == 1 {
+			chunkRaw = append(append([]byte(nil), chunkRaw...), 0)
+			end++
+		}
+		switch fourCC {
+		case "ALPH":
+			alphChunk = chunkRaw
+		case "VP8 ", "VP8L":
+			imgType = fourCC
+			imgChunk = chunkRaw
+		}
+		pos = end
+	}
+	if len(imgChunk) == 0 {
+		return nil, &UploadError{StatusCode: http.StatusBadRequest, Message: "animated WebP frame missing VP8/VP8L bitstream"}
+	}
+
+	var body bytes.Buffer
+	body.WriteString("WEBP")
+	if len(alphChunk) > 0 && imgType == "VP8 " {
+		var vp8x [18]byte
+		copy(vp8x[0:4], "VP8X")
+		binary.LittleEndian.PutUint32(vp8x[4:8], 10)
+		vp8x[8] = 0x10 // Alpha flag
+		putUint24LE(vp8x[12:15], fw-1)
+		putUint24LE(vp8x[15:18], fh-1)
+		body.Write(vp8x[:])
+		body.Write(alphChunk)
+	}
+	body.Write(imgChunk)
+
+	var out bytes.Buffer
+	out.WriteString("RIFF")
+	var riffLen [4]byte
+	binary.LittleEndian.PutUint32(riffLen[:], uint32(body.Len()))
+	out.Write(riffLen[:])
+	out.Write(body.Bytes())
+	return out.Bytes(), nil
 }
 
 // HasImageMetadata reports whether a JPEG, PNG, or WebP payload carries metadata chunks

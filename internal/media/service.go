@@ -574,24 +574,41 @@ func (s *Service) FindByRelPath(relPath, basePath string) (*Item, error) {
 	return it, err
 }
 
-// FindByRelPaths batch-resolves registered media records for a slice of relative upload paths
-// (e.g. "2026/12/<id>.webp") using indexed primary-key lookups to avoid N+1 queries at render time.
+// FindByRelPaths batch-resolves registered media records for a slice of upload references:
+// either relative upload paths (e.g. "2026/12/<id>.webp") or standard-mode S3/R2 remote URLs
+// (e.g. "https://cdn.example.com/uploads/2026/12/<id>.webp"). Uses indexed primary-key lookups
+// to avoid N+1 queries and ignores unrelated external URLs.
 func (s *Service) FindByRelPaths(relPaths []string, basePath string) (map[string]*Item, error) {
 	result := make(map[string]*Item)
 	if len(relPaths) == 0 {
 		return result, nil
 	}
 
-	wantPaths := make(map[string]struct{}, len(relPaths))
+	wantRel := make(map[string]struct{}, len(relPaths))
+	wantAbs := make(map[string]struct{}, len(relPaths))
 	idSet := make(map[string]struct{}, len(relPaths))
 	ids := make([]string, 0, len(relPaths))
 	for _, raw := range relPaths {
-		clean := strings.TrimLeft(strings.ReplaceAll(strings.TrimSpace(raw), `\`, "/"), "/")
-		clean = strings.TrimPrefix(clean, "uploads/")
-		if clean == "" || strings.Contains(clean, "..") {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" || strings.Contains(trimmed, "..") {
 			continue
 		}
-		wantPaths[clean] = struct{}{}
+		if strings.HasPrefix(trimmed, "http://") || strings.HasPrefix(trimmed, "https://") {
+			wantAbs[trimmed] = struct{}{}
+			if candidateID, _ := ExtractMediaIDFromRelPath(trimmed); candidateID != "" {
+				if _, seen := idSet[candidateID]; !seen {
+					idSet[candidateID] = struct{}{}
+					ids = append(ids, candidateID)
+				}
+			}
+			continue
+		}
+		clean := strings.TrimLeft(strings.ReplaceAll(trimmed, `\`, "/"), "/")
+		clean = strings.TrimPrefix(clean, "uploads/")
+		if clean == "" {
+			continue
+		}
+		wantRel[clean] = struct{}{}
 		if candidateID, _ := ExtractMediaIDFromRelPath(clean); candidateID != "" {
 			if _, seen := idSet[candidateID]; !seen {
 				idSet[candidateID] = struct{}{}
@@ -603,6 +620,7 @@ func (s *Service) FindByRelPaths(relPaths []string, basePath string) (map[string
 		return result, nil
 	}
 
+	mediaBaseURL := s.MediaBaseURL()
 	const batchSize = 100
 	for start := 0; start < len(ids); start += batchSize {
 		end := min(start+batchSize, len(ids))
@@ -625,8 +643,20 @@ func (s *Service) FindByRelPaths(relPaths []string, basePath string) (map[string
 			if scanErr != nil {
 				return nil, errors.Join(scanErr, rows.Close())
 			}
+			if strings.HasPrefix(it.Path, "http://") || strings.HasPrefix(it.Path, "https://") {
+				if _, ok := wantAbs[it.Path]; ok {
+					result[it.Path] = it
+				}
+				if mediaBaseURL != "" && strings.HasPrefix(it.Path, mediaBaseURL+"/uploads/") {
+					rel := strings.TrimPrefix(it.Path, mediaBaseURL+"/uploads/")
+					if _, ok := wantRel[rel]; ok {
+						result[rel] = it
+					}
+				}
+				continue
+			}
 			storedRel := strings.TrimLeft(it.Path, "/")
-			if _, ok := wantPaths[storedRel]; ok {
+			if _, ok := wantRel[storedRel]; ok {
 				result[storedRel] = it
 			}
 		}

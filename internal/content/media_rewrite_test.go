@@ -75,4 +75,26 @@ func TestEnhanceMediaImagesWithBasePathAndCDN(t *testing.T) {
 	if !strings.Contains(enhanced, `srcset="https://cdn.example.com/uploads/2027/01/pic-400w.webp 400w, https://cdn.example.com/uploads/2027/01/pic.webp 1200w"`) {
 		t.Fatalf("unexpected CDN enhanced HTML:\n%s", enhanced)
 	}
+
+	// Standard-mode S3/R2 remote URL when MediaBaseURL is empty: managed URL matches, unrelated external stays untouched.
+	s3HTML := `<p><img src="https://r2.example.com/uploads/2027/01/s3id.webp"><img src="https://other.example.com/uploads/external.jpg"></p>`
+	s3Refs := ExtractUploadImagePaths(s3HTML, "", "")
+	if len(s3Refs) != 2 {
+		t.Fatalf("expected both /uploads/ URLs extracted for DB verification, got %v", s3Refs)
+	}
+	s3Enhanced := EnhanceMediaImages(s3HTML, "", "", map[string]MediaImageMeta{
+		"https://r2.example.com/uploads/2027/01/s3id.webp": {
+			Width:  1600,
+			Height: 800,
+			Variants: []MediaImageVariant{
+				{URL: "https://r2.example.com/uploads/2027/01/s3id-400w.webp", Width: 400, Height: 200},
+			},
+		},
+	})
+	if !strings.Contains(s3Enhanced, `srcset="https://r2.example.com/uploads/2027/01/s3id-400w.webp 400w, https://r2.example.com/uploads/2027/01/s3id.webp 1600w"`) {
+		t.Fatalf("expected standard-mode S3/R2 srcset injected, got:\n%s", s3Enhanced)
+	}
+	if strings.Contains(s3Enhanced, `external.jpg" srcset=`) || !strings.Contains(s3Enhanced, `<img src="https://other.example.com/uploads/external.jpg">`) {
+		t.Fatalf("unrelated external image must remain untouched:\n%s", s3Enhanced)
+	}
 }

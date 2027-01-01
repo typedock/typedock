@@ -58,6 +58,7 @@ type backupMediaRecord struct {
 	AltText          string
 	Caption          string
 	Folder           string
+	Thumbnails       string
 	StorageDriver    string
 	StorageKey       string
 	CreatedAt        string
@@ -220,6 +221,31 @@ func ImportContentFromArchive(
 		}
 	}
 
+	// Build a set of known generated thumbnail/variant paths from archived media.thumbnails
+	// (plus a fallback parent-ID check when uploads/ contains variants alongside their original)
+	// so generated derivatives are never imported as independent media library entries.
+	variantPaths := map[string]bool{}
+	parentIDs := map[string]bool{}
+	for _, rec := range mediaRecordsList {
+		if rec.ID != "" {
+			parentIDs[rec.ID] = true
+		}
+		for _, v := range media.UnmarshalVariants(rec.Thumbnails, "", "") {
+			if normV := normalizeMediaRelPath(v.Path); normV != "" {
+				variantPaths[normV] = true
+			}
+		}
+	}
+	for _, zf := range zr.File {
+		if !strings.HasPrefix(zf.Name, "uploads/") || zf.FileInfo().IsDir() {
+			continue
+		}
+		rel := strings.TrimPrefix(zf.Name, "uploads/")
+		if cid, isVar := media.ExtractMediaIDFromRelPath(rel); cid != "" && !isVar {
+			parentIDs[cid] = true
+		}
+	}
+
 	if mediaSvc != nil {
 		for _, zf := range zr.File {
 			if !strings.HasPrefix(zf.Name, "uploads/") || zf.FileInfo().IsDir() {
@@ -231,6 +257,13 @@ func ImportContentFromArchive(
 			rel := strings.TrimPrefix(zf.Name, "uploads/")
 			if err := validateZipEntryPath(rel); err != nil {
 				return nil, err
+			}
+			normRel := normalizeMediaRelPath(rel)
+			if variantPaths[normRel] {
+				continue
+			}
+			if cid, isVar := media.ExtractMediaIDFromRelPath(normRel); isVar && parentIDs[cid] && findBackupMediaRecord(mediaRecordsByPath, rel) == nil {
+				continue
 			}
 			rawBytes, rErr := readZipFileBytes(zf)
 			if rErr != nil {
@@ -382,10 +415,14 @@ func ImportContentFromArchive(
 		if rec.Height > 0 {
 			hArg = rec.Height
 		}
+		var thumbsArg any
+		if strings.TrimSpace(rec.Thumbnails) != "" {
+			thumbsArg = rec.Thumbnails
+		}
 		if _, err := tx.ExecContext(ctx, `
-			INSERT INTO media (id, path, original_filename, mime_type, file_size, width, height, alt_text, caption, folder, uploaded_by, storage_driver, storage_key, created_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'remote_url', '', ?)
-		`, newID, rec.Path, rec.OriginalFilename, rec.MimeType, rec.FileSize, wArg, hArg, rec.AltText, rec.Caption, folder, authorArg, createdAt); err != nil {
+			INSERT INTO media (id, path, original_filename, mime_type, file_size, width, height, alt_text, caption, folder, thumbnails, uploaded_by, storage_driver, storage_key, created_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'remote_url', '', ?)
+		`, newID, rec.Path, rec.OriginalFilename, rec.MimeType, rec.FileSize, wArg, hArg, rec.AltText, rec.Caption, folder, thumbsArg, authorArg, createdAt); err != nil {
 			return nil, fmt.Errorf("insert remote media record %q: %w", rec.OriginalFilename, err)
 		}
 		oldMediaIDToNew[rec.ID] = newID
@@ -632,6 +669,7 @@ func parseBackupMediaJSONL(zf *zip.File) (byPath map[string]*backupMediaRecord, 
 			AltText:          columnString(hdr.Columns, row, "alt_text"),
 			Caption:          columnString(hdr.Columns, row, "caption"),
 			Folder:           columnString(hdr.Columns, row, "folder"),
+			Thumbnails:       columnString(hdr.Columns, row, "thumbnails"),
 			StorageDriver:    columnString(hdr.Columns, row, "storage_driver"),
 			StorageKey:       columnString(hdr.Columns, row, "storage_key"),
 			CreatedAt:        columnString(hdr.Columns, row, "created_at"),

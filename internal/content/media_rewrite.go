@@ -197,7 +197,15 @@ func extractUploadRelPath(rawSrc, mediaBaseURL, basePath string) (string, bool) 
 		}
 		return "", false
 	}
-	if strings.HasPrefix(v, "http://") || strings.HasPrefix(v, "https://") || strings.HasPrefix(v, "//") {
+	if strings.HasPrefix(v, "http://") || strings.HasPrefix(v, "https://") {
+		// Support standard-mode S3/R2 public URLs (e.g. https://cdn.example.com/uploads/2027/01/<id>.webp).
+		// Unrelated external URLs are filtered out during exact DB path matching in FindByRelPaths.
+		if parsed, err := url.Parse(v); err == nil && strings.Contains(parsed.Path, "/uploads/") && !strings.Contains(parsed.Path, "..") {
+			return v, true
+		}
+		return "", false
+	}
+	if strings.HasPrefix(v, "//") {
 		return "", false
 	}
 	bp := core.NormalizeBasePath(basePath)
