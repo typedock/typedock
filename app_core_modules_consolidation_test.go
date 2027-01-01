@@ -320,9 +320,10 @@ func TestC03ImageOptimizerToggleAndLegacyFallback(t *testing.T) {
 	_, cfg, database, base := setupStandardCoreTestServer(t, "")
 	siteSvc := content.NewSiteService(database)
 
-	// 1. Fresh site: image-optimizer defaults to OFF.
-	if native.IsImageOptimizerEnabled(siteSvc) {
-		t.Fatal("C03: expected image-optimizer OFF by default on fresh site")
+	// 1. Fresh site: image-optimizer defaults to ON (including WebP & responsive thumbnails).
+	stDefault := native.LoadImageOptimizerSettings(siteSvc)
+	if !stDefault.Enabled || !stDefault.ConvertWebP || !stDefault.GenerateThumbnails {
+		t.Fatalf("C03: expected image-optimizer defaults ON on fresh site, got %+v", stDefault)
 	}
 
 	mediaSvc := media.NewService(database, cfg.UploadsDir(), cfg.UploadMaxBytes)
@@ -336,23 +337,23 @@ func TestC03ImageOptimizerToggleAndLegacyFallback(t *testing.T) {
 	if err != nil {
 		t.Fatalf("upload 1: %v", err)
 	}
-	if it1.Width != 1200 {
-		t.Fatalf("C03: expected unresized 1200px when optimizer OFF, got %d", it1.Width)
+	if it1.Width != 400 || it1.MimeType != "image/webp" {
+		t.Fatalf("C03: expected resized 400px WebP by default, got width=%d mime=%q", it1.Width, it1.MimeType)
 	}
 
-	// 2. Legacy fallback: adding "image-optimizer" to plugins.enabled without explicit enabled key turns it ON.
+	// 2. Legacy plugins.enabled containing "image-optimizer" remains ON until explicitly disabled.
 	if err := siteSvc.Set("plugins.enabled", []string{"image-optimizer"}, "plugins"); err != nil {
 		t.Fatal(err)
 	}
 	if !native.IsImageOptimizerEnabled(siteSvc) {
-		t.Fatal("C03: expected legacy plugins.enabled fallback to enable image-optimizer")
+		t.Fatal("C03: expected image-optimizer enabled with legacy plugins.enabled")
 	}
 	it2, err := mediaSvc.Upload("orig2.jpg", bytes.NewReader(largeJPG), "", "")
 	if err != nil {
 		t.Fatalf("upload 2: %v", err)
 	}
 	if it2.Width != 400 {
-		t.Fatalf("C03: expected resized 400px with legacy fallback ON, got %d", it2.Width)
+		t.Fatalf("C03: expected resized 400px while enabled, got %d", it2.Width)
 	}
 
 	// 3. Explicit toggle OFF via admin form overrides legacy plugins.enabled.

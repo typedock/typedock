@@ -54,7 +54,7 @@ func (s *Service) FindBySourceURL(sourceURL, basePath string) (*Item, error) {
 	}
 	hash := SourceURLHash(sourceURL)
 	row := s.db.QueryRow(`
-		SELECT id, path, original_filename, mime_type, file_size, width, height, alt_text, caption, folder, uploaded_by, storage_driver, storage_key, created_at
+		SELECT `+mediaSelectCols+`
 		FROM media WHERE source_hash = ? LIMIT 1
 	`, hash)
 	it, err := s.scanMedia(row, basePath)
@@ -72,7 +72,7 @@ func (s *Service) FindByExternalID(externalSource, externalID, basePath string) 
 		return nil, nil
 	}
 	row := s.db.QueryRow(`
-		SELECT id, path, original_filename, mime_type, file_size, width, height, alt_text, caption, folder, uploaded_by, storage_driver, storage_key, created_at
+		SELECT `+mediaSelectCols+`
 		FROM media WHERE external_source = ? AND external_id = ? LIMIT 1
 	`, externalSource, externalID)
 	it, err := s.scanMedia(row, basePath)
@@ -152,7 +152,7 @@ func (s *Service) ImportFromURL(ctx context.Context, opts ImportURLOptions) (*Im
 		filename = base
 	}
 
-	item, err := s.Upload(filename, io.LimitReader(resp.Body, s.maxBytes+1), opts.UploadedBy, opts.BasePath)
+	item, err := s.UploadContext(ctx, filename, io.LimitReader(resp.Body, s.maxBytes+1), opts.UploadedBy, opts.BasePath)
 	if err != nil {
 		return nil, err
 	}

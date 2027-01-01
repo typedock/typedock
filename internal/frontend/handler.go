@@ -663,13 +663,18 @@ func (h *Handler) renderLayout(w http.ResponseWriter, r *http.Request, layout st
 		http.Error(w, core.PublicError(h.Config, "Failed to render page", err), http.StatusInternalServerError)
 		return
 	}
-	if h.Config != nil && h.Config.MediaBaseURL != "" {
-		bp := ""
-		if rc != nil {
-			bp = rc.BasePath
-		}
-		out = content.RewriteMediaURLs(out, h.Config.MediaBaseURL, bp)
+	bp := ""
+	if rc != nil {
+		bp = rc.BasePath
 	}
+	mediaBaseURL := ""
+	if h.Config != nil {
+		mediaBaseURL = h.Config.MediaBaseURL
+	}
+	if mediaBaseURL != "" {
+		out = content.RewriteMediaURLs(out, mediaBaseURL, bp)
+	}
+	out = h.enhanceRenderedMediaImages(out, mediaBaseURL, bp)
 	if isPreview, _ := data["preview_mode"].(bool); isPreview && rc != nil && rc.Post != nil {
 		w.Header().Set("X-Robots-Tag", "noindex, nofollow")
 		w.Header().Set("Cache-Control", "no-store")
@@ -822,7 +827,76 @@ func (h *Handler) buildPostView(p *content.Post, rc *component.RenderContext) ma
 	}
 }
 
+func (h *Handler) enhanceRenderedMediaImages(rawHTML, mediaBaseURL, basePath string) string {
+	if h.Media == nil || !strings.Contains(rawHTML, "/uploads/") {
+		return rawHTML
+	}
+	rels := content.ExtractUploadImagePaths(rawHTML, mediaBaseURL, basePath)
+	if len(rels) == 0 {
+		return rawHTML
+	}
+	items, err := h.Media.FindByRelPaths(rels, basePath)
+	if err != nil || len(items) == 0 {
+		return rawHTML
+	}
+	metaMap := make(map[string]content.MediaImageMeta, len(items))
+	for rel, it := range items {
+		if it == nil || (len(it.Variants) == 0 && (it.Width <= 0 || it.Height <= 0)) {
+			continue
+		}
+		m := content.MediaImageMeta{
+			Width:  it.Width,
+			Height: it.Height,
+		}
+		if len(it.Variants) > 0 {
+			m.Variants = make([]content.MediaImageVariant, 0, len(it.Variants))
+			for _, v := range it.Variants {
+				if v.URL != "" && v.Width > 0 {
+					m.Variants = append(m.Variants, content.MediaImageVariant{
+						URL:    v.URL,
+						Width:  v.Width,
+						Height: v.Height,
+					})
+				}
+			}
+		}
+		metaMap[rel] = m
+	}
+	if len(metaMap) == 0 {
+		return rawHTML
+	}
+	return content.EnhanceMediaImages(rawHTML, mediaBaseURL, basePath, metaMap)
+}
+
 func (h *Handler) buildPostViews(posts []*content.Post, rc *component.RenderContext) []map[string]any {
+	bp := ""
+	if rc != nil {
+		bp = rc.BasePath
+	}
+	mediaBaseURL := ""
+	if h.Config != nil {
+		mediaBaseURL = h.Config.MediaBaseURL
+	}
+	var thumbByRel map[string]string
+	if h.Media != nil && len(posts) > 0 {
+		rels := make([]string, 0, len(posts))
+		for _, p := range posts {
+			if ref, ok := uploadRefFromURL(p.OGImageURL, mediaBaseURL, bp); ok {
+				rels = append(rels, ref)
+			}
+		}
+		if len(rels) > 0 {
+			if resolved, err := h.Media.FindByRelPaths(rels, bp); err == nil && len(resolved) > 0 {
+				thumbByRel = make(map[string]string, len(resolved))
+				for ref, it := range resolved {
+					if best := it.BestVariantURL(400); best != "" {
+						thumbByRel[ref] = best
+					}
+				}
+			}
+		}
+	}
+
 	out := make([]map[string]any, 0, len(posts))
 	for _, p := range posts {
 		pubDate := p.PublishedAt
@@ -834,7 +908,14 @@ func (h *Handler) buildPostViews(posts []*content.Post, rc *component.RenderCont
 			shortDate = shortDate[:10]
 		}
 		thumb := p.OGImageURL
-		if thumb != "" && strings.HasPrefix(thumb, "/") {
+		if thumbByRel != nil {
+			if ref, ok := uploadRefFromURL(thumb, mediaBaseURL, bp); ok {
+				if best, found := thumbByRel[ref]; found {
+					thumb = best
+				}
+			}
+		}
+		if thumb != "" && strings.HasPrefix(thumb, "/") && (bp == "" || !strings.HasPrefix(thumb, bp+"/")) {
 			thumb = rc.URL(thumb)
 		}
 		out = append(out, map[string]any{
@@ -852,6 +933,38 @@ func (h *Handler) buildPostViews(posts []*content.Post, rc *component.RenderCont
 		})
 	}
 	return out
+}
+
+func uploadRefFromURL(raw, mediaBaseURL, basePath string) (string, bool) {
+	v := strings.TrimSpace(raw)
+	if v == "" || strings.HasPrefix(v, "//") {
+		return "", false
+	}
+	if base := strings.TrimRight(strings.TrimSpace(mediaBaseURL), "/"); base != "" && strings.HasPrefix(v, base+"/uploads/") {
+		rel := strings.TrimPrefix(v, base+"/uploads/")
+		if rel != "" && !strings.Contains(rel, "..") {
+			return rel, true
+		}
+		return "", false
+	}
+	if strings.HasPrefix(v, "http://") || strings.HasPrefix(v, "https://") {
+		if strings.Contains(v, "/uploads/") && !strings.Contains(v, "..") {
+			return v, true
+		}
+		return "", false
+	}
+	bp := core.NormalizeBasePath(basePath)
+	if bp != "" && strings.HasPrefix(v, bp+"/uploads/") {
+		v = strings.TrimPrefix(v, bp)
+	}
+	if !strings.HasPrefix(v, "/uploads/") {
+		return "", false
+	}
+	rel := strings.TrimPrefix(v, "/uploads/")
+	if rel == "" || strings.Contains(rel, "..") {
+		return "", false
+	}
+	return rel, true
 }
 
 func (h *Handler) serveThemeAsset(w http.ResponseWriter, r *http.Request) {

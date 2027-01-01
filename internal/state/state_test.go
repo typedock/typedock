@@ -587,8 +587,11 @@ func TestLegacyEnabledCoreModulesExportAndApplyToFreshDB(t *testing.T) {
 
 	// 3. Apply exported state to a clean fresh database.
 	freshEng, _ := newTestEngine(t, nil)
-	if native.IsImageOptimizerEnabled(freshEng.Site) || native.IsCloudStorageEnabled(freshEng.Site) {
-		t.Fatal("fresh DB must start with image-optimizer and cloud-storage disabled")
+	if !native.IsImageOptimizerEnabled(freshEng.Site) {
+		t.Fatal("fresh DB must start with image-optimizer enabled by default")
+	}
+	if native.IsCloudStorageEnabled(freshEng.Site) {
+		t.Fatal("fresh DB must start with cloud-storage disabled")
 	}
 	var applyOut, applyErr bytes.Buffer
 	if err := cli.RunApply([]string{"-file", exportPath, "-json"}, freshEng, &applyOut, &applyErr); err != nil {
@@ -602,5 +605,20 @@ func TestLegacyEnabledCoreModulesExportAndApplyToFreshDB(t *testing.T) {
 	}
 	if !native.IsCloudStorageEnabled(freshEng.Site) {
 		t.Fatal("expected cloud-storage to remain enabled after applying exported legacy state to fresh DB")
+	}
+
+	// 5. Explicitly disabling image-optimizer via state apply turns it OFF on a fresh DB.
+	disabledEng, disabledDir := newTestEngine(t, nil)
+	disablePath := filepath.Join(disabledDir, "disable-optimizer.json")
+	if err := os.WriteFile(disablePath, []byte(`{"apiVersion":"typedock/v1","plugins":{"image-optimizer":{"settings":{"enabled":"0"}}}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var disOut, disErr bytes.Buffer
+	if err := cli.RunApply([]string{"-file", disablePath, "-json"}, disabledEng, &disOut, &disErr); err != nil {
+		t.Fatalf("apply explicit image-optimizer disable failed: %v; stdout=%s stderr=%s", err, disOut.String(), disErr.String())
+	}
+	disabledEng.Site.InvalidateCache()
+	if native.IsImageOptimizerEnabled(disabledEng.Site) {
+		t.Fatal("expected explicit enabled=0 in state apply to disable image-optimizer")
 	}
 }

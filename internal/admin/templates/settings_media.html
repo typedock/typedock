@@ -127,6 +127,23 @@
                     <input type="checkbox" name="enabled" value="1" {% if optimizer.Enabled %}checked{% endif %}>
                     <span>{{ t('settings.media.optimizer_enable') }}</span>
                 </label>
+                <div class="text-xs text-slate-500 mt-1">{{ t('settings.media.optimizer_exif_hint') }}</div>
+            </div>
+
+            <div class="form-group">
+                <label style="display:inline-flex;align-items:center;gap:8px;cursor:pointer">
+                    <input type="checkbox" name="convert_webp" value="1" {% if optimizer.ConvertWebP %}checked{% endif %}>
+                    <span>{{ t('settings.media.optimizer_webp') }}</span>
+                </label>
+                <div class="text-xs text-slate-500 mt-1">{{ t('settings.media.optimizer_webp_hint') }}</div>
+            </div>
+
+            <div class="form-group">
+                <label style="display:inline-flex;align-items:center;gap:8px;cursor:pointer">
+                    <input type="checkbox" name="generate_thumbnails" value="1" {% if optimizer.GenerateThumbnails %}checked{% endif %}>
+                    <span>{{ t('settings.media.optimizer_thumbnails') }}</span>
+                </label>
+                <div class="text-xs text-slate-500 mt-1">{{ t('settings.media.optimizer_thumbnails_hint') }}</div>
             </div>
 
             <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;max-width:420px">

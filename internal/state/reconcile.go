@@ -513,7 +513,9 @@ func (e *Engine) reconcilePlugins(specs map[string]PluginSpec, dryRun bool, res 
 				optKey := "plugin." + slug + "." + k
 				curVal, _ := e.Site.Get(optKey)
 				if isCoreModule && (slug == "image-optimizer" || slug == "cloud-storage") && k == "enabled" && curVal == nil {
-					if e.Plugins != nil && e.Plugins.IsEnabled(slug) {
+					if slug == "image-optimizer" {
+						curVal = "1"
+					} else if e.Plugins != nil && e.Plugins.IsEnabled(slug) {
 						curVal = "1"
 					} else {
 						curVal = "0"
