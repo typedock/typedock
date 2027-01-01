@@ -468,9 +468,9 @@ func TestUpdateInvalidManifestInvalidatesHTTPCacheAfterCooldown(t *testing.T) {
 }
 
 func TestUpdateApplyRejectsVersionChangeAndRefreshesCache(t *testing.T) {
-	versionAPublished := time.Date(2026, 12, 18, 0, 0, 0, 0, time.UTC)
-	versionBPublished := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
-	currentNow := versionBPublished.Add(10 * time.Minute)
+	currentNow := time.Now().UTC().Truncate(time.Second)
+	versionAPublished := currentNow.Add(-5 * 24 * time.Hour)
+	versionBPublished := currentNow.Add(-10 * time.Minute)
 
 	var serveVersionB atomic.Bool
 	var artifactHits atomic.Int32
