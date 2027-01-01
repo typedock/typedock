@@ -1305,9 +1305,17 @@ func (h *Handler) handleMediaGet(w http.ResponseWriter, r *http.Request, u *auth
 }
 
 func (h *Handler) handleMediaUpload(w http.ResponseWriter, r *http.Request, u *auth.User, k *auth.APIKey) {
-	const maxBody = (32 << 20) + (1 << 20)
-	r.Body = http.MaxBytesReader(w, r.Body, maxBody)
+	maxBytes := int64(16 << 20)
+	if h.Config != nil && h.Config.UploadMaxBytes > 0 {
+		maxBytes = h.Config.UploadMaxBytes
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxBytes+(1<<20))
 	if err := r.ParseMultipartForm(8 << 20); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeJSONError(w, http.StatusRequestEntityTooLarge, "upload exceeds maximum allowed size")
+			return
+		}
 		writeJSONError(w, http.StatusBadRequest, "multipart form required")
 		return
 	}
@@ -1327,8 +1335,12 @@ func (h *Handler) handleMediaUpload(w http.ResponseWriter, r *http.Request, u *a
 		return
 	}
 
-	item, err := h.Media.Upload(hdr.Filename, f, u.ID, core.BasePath(r.Context()))
+	item, err := h.Media.UploadContext(r.Context(), hdr.Filename, f, u.ID, core.BasePath(r.Context()))
 	if err != nil {
+		if media.IsClientUploadError(err) {
+			writeJSONError(w, media.UploadStatusCode(err), err.Error())
+			return
+		}
 		h.writeInternalError(w, http.StatusBadRequest, "media upload failed", err)
 		return
 	}

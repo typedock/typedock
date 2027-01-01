@@ -75,24 +75,35 @@ type RevisionDTO struct {
 	CreatedAt    string `json:"created_at"`
 }
 
+// MediaVariantDTO is the public representation of a generated media variant/thumbnail.
+type MediaVariantDTO struct {
+	Name     string `json:"name"`
+	URL      string `json:"url"`
+	MimeType string `json:"mime_type"`
+	Width    int    `json:"width"`
+	Height   int    `json:"height"`
+	FileSize int64  `json:"file_size"`
+}
+
 // MediaDTO is the stable snake_case REST API v1 representation of a media item.
 // Internal storage fields (path, storage_driver, storage_key) are omitted.
 type MediaDTO struct {
-	ID               string   `json:"id"`
-	URL              string   `json:"url"`
-	CanonicalURL     string   `json:"canonical_url,omitempty"`
-	ThumbnailURL     string   `json:"thumbnail_url"`
-	OriginalFilename string   `json:"original_filename"`
-	MimeType         string   `json:"mime_type"`
-	FileSize         int64    `json:"file_size"`
-	Width            int      `json:"width"`
-	Height           int      `json:"height"`
-	AltText          string   `json:"alt_text"`
-	Caption          string   `json:"caption"`
-	Folder           string   `json:"folder"`
-	Tags             []string `json:"tags,omitempty"`
-	UploadedBy       string   `json:"uploaded_by"`
-	CreatedAt        string   `json:"created_at"`
+	ID               string            `json:"id"`
+	URL              string            `json:"url"`
+	CanonicalURL     string            `json:"canonical_url,omitempty"`
+	ThumbnailURL     string            `json:"thumbnail_url"`
+	Variants         []MediaVariantDTO `json:"variants,omitempty"`
+	OriginalFilename string            `json:"original_filename"`
+	MimeType         string            `json:"mime_type"`
+	FileSize         int64             `json:"file_size"`
+	Width            int               `json:"width"`
+	Height           int               `json:"height"`
+	AltText          string            `json:"alt_text"`
+	Caption          string            `json:"caption"`
+	Folder           string            `json:"folder"`
+	Tags             []string          `json:"tags,omitempty"`
+	UploadedBy       string            `json:"uploaded_by"`
+	CreatedAt        string            `json:"created_at"`
 }
 
 func toPostDTO(p *content.Post) *PostDTO {
@@ -239,7 +250,7 @@ func toMediaDTO(m *media.Item) *MediaDTO {
 	if m == nil {
 		return nil
 	}
-	return &MediaDTO{
+	dto := &MediaDTO{
 		ID:               m.ID,
 		URL:              m.URL,
 		CanonicalURL:     m.CanonicalURL,
@@ -256,6 +267,20 @@ func toMediaDTO(m *media.Item) *MediaDTO {
 		UploadedBy:       m.UploadedBy,
 		CreatedAt:        m.CreatedAt,
 	}
+	if len(m.Variants) > 0 {
+		dto.Variants = make([]MediaVariantDTO, 0, len(m.Variants))
+		for _, v := range m.Variants {
+			dto.Variants = append(dto.Variants, MediaVariantDTO{
+				Name:     v.Name,
+				URL:      v.URL,
+				MimeType: v.MimeType,
+				Width:    v.Width,
+				Height:   v.Height,
+				FileSize: v.FileSize,
+			})
+		}
+	}
+	return dto
 }
 
 func toMediaDTOs(list []*media.Item) []*MediaDTO {

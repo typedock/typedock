@@ -26,6 +26,11 @@ func (h *Handler) handleAPIMediaUpload(w http.ResponseWriter, r *http.Request) {
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, maxBytes+(1<<20))
 	if err := r.ParseMultipartForm(8 << 20); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{"ok": false, "error": "upload exceeds maximum allowed size"})
+			return
+		}
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid multipart upload"})
 		return
 	}
@@ -52,9 +57,14 @@ func (h *Handler) handleAPIMediaUpload(w http.ResponseWriter, r *http.Request) {
 	if u != nil {
 		userID = u.ID
 	}
-	item, err := h.Media.Upload(header.Filename, file, userID, core.BasePath(r.Context()))
+	item, err := h.Media.UploadContext(r.Context(), header.Filename, file, userID, core.BasePath(r.Context()))
 	if err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
+		status := media.UploadStatusCode(err)
+		msg := core.PublicError(h.Config, "media upload failed", err)
+		if media.IsClientUploadError(err) {
+			msg = err.Error()
+		}
+		writeJSON(w, status, map[string]any{"ok": false, "error": msg})
 		return
 	}
 	response := map[string]any{"ok": true, "media": item}

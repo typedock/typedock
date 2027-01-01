@@ -271,10 +271,28 @@ func (h *Handler) handleSettingsMediaOptimizerPost(w http.ResponseWriter, r *htt
 	if r.FormValue("enabled") == "1" {
 		enabledVal = "1"
 	}
-	if err := h.Site.Set("plugin.image-optimizer.enabled", enabledVal, "plugin:image-optimizer"); err != nil {
-		setFlash(w, r, "error", "Failed to save image optimizer settings: "+core.PublicError(h.Config, "database error", err))
-		http.Redirect(w, r, redirectTo, http.StatusFound)
-		return
+	convertWebPVal := "0"
+	if r.FormValue("convert_webp") == "1" {
+		convertWebPVal = "1"
+	}
+	genThumbsVal := "0"
+	if r.FormValue("generate_thumbnails") == "1" {
+		genThumbsVal = "1"
+	}
+	boolFields := []struct {
+		key string
+		val string
+	}{
+		{"plugin.image-optimizer.enabled", enabledVal},
+		{"plugin.image-optimizer.convert_webp", convertWebPVal},
+		{"plugin.image-optimizer.generate_thumbnails", genThumbsVal},
+	}
+	for _, bf := range boolFields {
+		if err := h.Site.Set(bf.key, bf.val, "plugin:image-optimizer"); err != nil {
+			setFlash(w, r, "error", "Failed to save image optimizer settings: "+core.PublicError(h.Config, "database error", err))
+			http.Redirect(w, r, redirectTo, http.StatusFound)
+			return
+		}
 	}
 
 	intFields := []struct {
@@ -322,6 +340,10 @@ func (h *Handler) handleSettingsMediaOptimizeAll(w http.ResponseWriter, r *http.
 		http.Redirect(w, r, redirectTo, http.StatusFound)
 		return
 	}
-	setFlash(w, r, "success", fmt.Sprintf("Optimized %d/%d images (saved %.1f KB).", stats.Optimized, stats.Scanned, float64(stats.BytesSaved)/1024.0))
+	msg := fmt.Sprintf("Optimized %d/%d images (saved %.1f KB).", stats.Optimized, stats.Scanned, float64(stats.BytesSaved)/1024.0)
+	if stats.VariantsGenerated > 0 {
+		msg = fmt.Sprintf("Optimized %d/%d images and generated %d thumbnails (saved %.1f KB).", stats.Optimized, stats.Scanned, stats.VariantsGenerated, float64(stats.BytesSaved)/1024.0)
+	}
+	setFlash(w, r, "success", msg)
 	http.Redirect(w, r, redirectTo, http.StatusFound)
 }

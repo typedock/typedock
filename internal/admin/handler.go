@@ -1033,7 +1033,12 @@ func (h *Handler) handleMediaUploadForm(w http.ResponseWriter, r *http.Request) 
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, maxBytes+(1<<20))
 	if err := r.ParseMultipartForm(8 << 20); err != nil {
-		setFlash(w, r, "error", "Failed to read upload.")
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			setFlash(w, r, "error", "Upload exceeds maximum allowed size.")
+		} else {
+			setFlash(w, r, "error", "Failed to read upload.")
+		}
 		http.Redirect(w, r, core.URL(r.Context(), "/admin/media"), http.StatusFound)
 		return
 	}
@@ -1048,8 +1053,12 @@ func (h *Handler) handleMediaUploadForm(w http.ResponseWriter, r *http.Request) 
 	}
 	defer file.Close()
 	u := auth.CurrentUser(r.Context())
-	if _, err := h.Media.Upload(hdr.Filename, file, u.ID, core.BasePath(r.Context())); err != nil {
-		setFlash(w, r, "error", err.Error())
+	if _, err := h.Media.UploadContext(r.Context(), hdr.Filename, file, u.ID, core.BasePath(r.Context())); err != nil {
+		msg := core.PublicError(h.Config, "Failed to upload file.", err)
+		if media.IsClientUploadError(err) {
+			msg = err.Error()
+		}
+		setFlash(w, r, "error", msg)
 	} else {
 		setFlash(w, r, "success", "File uploaded.")
 	}

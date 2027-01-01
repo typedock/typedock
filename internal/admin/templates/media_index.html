@@ -55,7 +55,7 @@ dialog.media-dialog::backdrop { background: rgba(15, 23, 42, 0.55); }
                 data-delete-url="{{ url('/admin/media/' + item.ID + '/delete') }}"
                 title="{{ item.OriginalFilename }}">
             {% if item.MimeType|slice:":6" == "image/" %}
-                <img src="{{ item.URL }}" alt="{{ item.OriginalFilename }}" style="max-width:100%;max-height:100%;object-fit:cover">
+                <img src="{{ item.ThumbnailURL|default:item.URL }}" alt="{{ item.OriginalFilename }}" loading="lazy" decoding="async" style="max-width:100%;max-height:100%;object-fit:cover">
             {% else %}
                 <span style="font-size:.75rem;color:#64748b">{{ item.MimeType }}</span>
             {% endif %}
