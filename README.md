@@ -31,6 +31,17 @@
 
 TypeDock is an open-source, single-binary CMS written in pure Go (`CGO_ENABLED=0`). It is designed for agencies, teams, and site builders who want a fast, low-maintenance CMS that runs anywhere — from `$5` shared hosting (Apache FastCGI) to zero-touch Docker containers and stateless Cloud Run / AWS ECS deployments.
 
+<p align="center">
+  <img src="docs/assets/readme-editor.webp" alt="TypeDock Admin — Tiptap 3 Block Editor" width="100%">
+</p>
+
+<details>
+<summary>More screenshots: Sandboxed JS Plugins &amp; Capabilities UI</summary>
+<p align="center">
+  <img src="docs/assets/readme-plugins.webp" alt="TypeDock Admin — Sandboxed Goja JavaScript Plugins" width="100%">
+</p>
+</details>
+
 ## Why TypeDock
 
 WordPress themes execute arbitrary PHP and plugins can reach anywhere in the runtime. In an era of automated vulnerability scanning and AI-assisted attacks, maintaining that surface for client sites is expensive and fragile.
