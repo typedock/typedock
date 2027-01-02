@@ -358,11 +358,13 @@ time {
     .site-header-inner {
         flex-wrap: wrap;
     }
-    .menu-toggle {
+    /* Progressive enhancement: keep navigation, search, and language switcher
+       accessible without JS; only collapse behind the toggle once main.js binds. */
+    .site-header.has-js-nav .menu-toggle {
         display: inline-flex;
     }
     .site-nav-panel {
-        display: none;
+        display: flex;
         flex-basis: 100%;
         flex-direction: column;
         align-items: stretch;
@@ -371,8 +373,8 @@ time {
         margin-top: 0.5rem;
         border-top: 1px solid var(--td-border);
     }
-    .site-nav-panel.is-open {
-        display: flex;
+    .site-header.has-js-nav .site-nav-panel:not(.is-open) {
+        display: none;
     }
     .site-nav .menu-list {
         flex-direction: column;

@@ -1,9 +1,10 @@
 (function () {
     "use strict";
 
+    var header = document.querySelector(".site-header");
     var toggle = document.querySelector(".menu-toggle");
     var nav = document.querySelector("#primary-navigation");
-    if (toggle && nav) {
+    if (header && toggle && nav) {
         toggle.addEventListener("click", function () {
             var expanded = toggle.getAttribute("aria-expanded") === "true";
             toggle.setAttribute("aria-expanded", expanded ? "false" : "true");
@@ -16,5 +17,6 @@
                 toggle.focus();
             }
         });
+        header.classList.add("has-js-nav");
     }
 })();

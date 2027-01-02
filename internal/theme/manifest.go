@@ -440,7 +440,30 @@ func (l *Loader) RestoreBundled(slug string) (*Manifest, error) {
 	return l.Load(slug)
 }
 
-// LoadActiveStrict loads the configured active theme without falling back to "default".
+// retiredBundledThemes lists themes previously shipped in the core image that
+// have been moved out to the official registry. Existing sites still configured
+// for one of these without a separately installed package fall back to "default"
+// instead of failing readiness checks after an upgrade.
+var retiredBundledThemes = map[string]bool{
+	"kinari": true,
+}
+
+func (l *Loader) canFallbackRetiredBundledTheme(slug string) bool {
+	if !retiredBundledThemes[slug] {
+		return false
+	}
+	if l.PkgStore != nil {
+		activeRel, relErr := l.PkgStore.GetActive(context.Background(), pkgstore.KindTheme, slug)
+		if relErr != nil || activeRel != nil {
+			// Fail closed on DB read errors or when a user-installed package exists but failed to restore.
+			return false
+		}
+	}
+	return true
+}
+
+// LoadActiveStrict loads the configured active theme without falling back to "default",
+// except for retired bundled themes when no separately installed package exists.
 // Stateless readiness checks use this so missing or broken configured themes return 503.
 func (l *Loader) LoadActiveStrict() (*Manifest, error) {
 	slug := "default"
@@ -449,7 +472,11 @@ func (l *Loader) LoadActiveStrict() (*Manifest, error) {
 			slug = s
 		}
 	}
-	return l.Load(slug)
+	m, err := l.Load(slug)
+	if err != nil && l.canFallbackRetiredBundledTheme(slug) {
+		return l.Load("default")
+	}
+	return m, err
 }
 
 // Active returns the currently active theme manifest (falling back to "default" only if not a stateless restore error).
@@ -461,8 +488,9 @@ func (l *Loader) Active() (*Manifest, error) {
 	m, err := l.Load(slug)
 	if err != nil && slug != "default" {
 		if l.PkgStore != nil {
-			if activeRel, relErr := l.PkgStore.GetActive(context.Background(), pkgstore.KindTheme, slug); relErr == nil && activeRel != nil {
-				// Never silently fall back to bundled default when an active stateless release failed to restore.
+			activeRel, relErr := l.PkgStore.GetActive(context.Background(), pkgstore.KindTheme, slug)
+			if relErr != nil || activeRel != nil {
+				// Never silently fall back to bundled default when an active stateless release failed to restore or DB read failed.
 				return nil, err
 			}
 		}
