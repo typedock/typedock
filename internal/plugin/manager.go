@@ -381,6 +381,28 @@ func (m *Manager) List() []PluginInfo {
 	for _, r := range m.adminRoutes {
 		adminHasRoute[r.pluginSlug] = true
 	}
+	adminHasMenu := map[string]bool{}
+	for _, menu := range m.adminMenus {
+		adminHasMenu[menu.PluginSlug] = true
+	}
+	publicHasRoute := map[string]bool{}
+	for _, r := range m.publicRoutes {
+		publicHasRoute[r.pluginSlug] = true
+	}
+	redirectHasSlug := map[string]bool{}
+	for _, rr := range m.redirects {
+		redirectHasSlug[rr.pluginSlug] = true
+	}
+	readerHasSlug := map[string]bool{}
+	for _, s := range m.pluginReaderResolvers {
+		readerHasSlug[s] = true
+	}
+	eventHasSlug := map[string]bool{}
+	for _, listeners := range m.eventListeners {
+		for _, l := range listeners {
+			eventHasSlug[l.pluginSlug] = true
+		}
+	}
 
 	out := make([]PluginInfo, 0, len(manifests))
 	allowBackup := m.allowsLocalBackup()
@@ -398,11 +420,42 @@ func (m *Manager) List() []PluginInfo {
 		} else if objMedia && man.Slug == "cloud-storage" {
 			disabledReason = fmt.Sprintf("Object storage is managed via TYPEDOCK_MEDIA_URI in %s mode.", modeName)
 		}
+		caps := InspectManifestCapabilities(man)
+		if isEnabled {
+			if liveProvs := m.pluginSourceProviders[man.Slug]; len(liveProvs) > 0 {
+				caps.HasSource = true
+				for _, k := range liveProvs {
+					caps.SourceProviders = appendUniqueSorted(caps.SourceProviders, k)
+				}
+			}
+			if liveComps := m.pluginCompKeys[man.Slug]; len(liveComps) > 0 {
+				caps.HasBlocks = true
+				for _, k := range liveComps {
+					caps.Components = appendUniqueSorted(caps.Components, k)
+				}
+			}
+			if redirectHasSlug[man.Slug] {
+				caps.HasRedirect = true
+			}
+			if readerHasSlug[man.Slug] {
+				caps.HasReaderAuth = true
+			}
+			if publicHasRoute[man.Slug] {
+				caps.HasPublicRoute = true
+			}
+			if adminHasRoute[man.Slug] || adminHasMenu[man.Slug] {
+				caps.HasAdminUI = true
+			}
+			if eventHasSlug[man.Slug] {
+				caps.HasEventHooks = true
+			}
+		}
 		info := PluginInfo{
 			Manifest:                man,
 			Enabled:                 isEnabled,
 			LoadError:               m.loadErrors[man.Slug],
 			StatelessDisabledReason: disabledReason,
+			Capabilities:            caps,
 		}
 		if info.Enabled && adminHasRoute[man.Slug] {
 			info.AdminEntry = "/admin/plugins/" + man.Slug

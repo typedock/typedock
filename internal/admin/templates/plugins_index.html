@@ -3,6 +3,102 @@
 {% block page_title %}{{ t('plugins.page_title') }}{% endblock %}
 
 {% block content %}
+<style>
+.plugins-table {
+    width: 100%;
+    border: 0;
+    box-shadow: none;
+    border-radius: 0;
+}
+.plugins-table th,
+.plugins-table td {
+    padding: 16px 20px;
+    vertical-align: top;
+}
+.plugins-table th {
+    padding-top: 11px;
+    padding-bottom: 11px;
+    white-space: nowrap;
+}
+.plugins-table .badge {
+    white-space: nowrap;
+}
+.plugin-row-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+}
+.plugin-row-name {
+    font-weight: 600;
+    color: var(--color-td-ink);
+}
+.plugin-row-ver {
+    font-size: 0.75rem;
+    color: var(--color-slate-400);
+    font-variant-numeric: tabular-nums;
+}
+.plugin-row-slug {
+    font-size: 0.72rem;
+    color: var(--color-slate-500);
+}
+.plugin-row-desc {
+    margin-top: 6px;
+    font-size: 0.75rem;
+    line-height: 1.55;
+    color: var(--color-slate-500);
+    max-width: 68ch;
+}
+.plugin-row-meta {
+    margin-top: 6px;
+    font-size: 0.75rem;
+    color: var(--color-slate-400);
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+}
+.plugins-col-official-plugin {
+    min-width: 260px;
+}
+.plugins-col-disclosures {
+    font-size: 0.75rem;
+    line-height: 1.55;
+    min-width: 240px;
+}
+.plugins-col-version {
+    font-size: 0.75rem;
+    white-space: nowrap;
+    font-variant-numeric: tabular-nums;
+    vertical-align: middle !important;
+}
+.plugin-caps-list {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+}
+.plugins-col-caps {
+    min-width: 170px;
+}
+.plugins-col-status {
+    white-space: nowrap;
+    width: 1%;
+    vertical-align: middle !important;
+}
+.plugins-col-actions {
+    white-space: nowrap;
+    text-align: right;
+    width: 1%;
+    vertical-align: middle !important;
+}
+.plugins-actions-group {
+    display: inline-flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 6px;
+}
+</style>
+
 <div class="flex items-center gap-2 mb-4" role="tablist" aria-label="{{ t('plugins.page_title') }}">
     <a href="{{ url('/admin/plugins') }}" role="tab" aria-selected="{% if view != 'official' %}true{% else %}false{% endif %}" class="btn btn-sm {% if view != 'official' %}btn-primary{% else %}btn-ghost{% endif %}">
         {{ t('plugins.tab.installed') }}
@@ -34,31 +130,37 @@
         <div class="alert alert-error mb-4" role="alert">{{ official_error }}</div>
         {% elif official_plugins %}
         <div style="overflow-x:auto">
-        <table class="table">
+        <table class="data-table plugins-table">
             <thead>
                 <tr>
-                    <th>{{ t('plugins.official.col.plugin') }}</th>
+                    <th class="plugins-col-official-plugin">{{ t('plugins.official.col.plugin') }}</th>
                     <th>{{ t('plugins.official.col.disclosures') }}</th>
                     <th>{{ t('plugins.official.col.version') }}</th>
-                    <th style="text-align:right">{{ t('plugins.official.col.action') }}</th>
+                    <th class="plugins-col-actions">{{ t('plugins.official.col.action') }}</th>
                 </tr>
             </thead>
             <tbody>
                 {% for item in official_plugins %}
                 <tr>
-                    <td>
-                        <div class="font-medium">{{ item.Name }}</div>
-                        <div class="text-xs text-slate-500 mt-1">{{ item.Summary }}</div>
-                        {% if item.Description %}
-                        <div class="text-xs text-slate-500 mt-1">{{ item.Description }}</div>
+                    <td class="plugins-col-official-plugin">
+                        <div class="plugin-row-head">
+                            <span class="plugin-row-name">{{ item.Name }}</span>
+                            <code class="plugin-row-slug">{{ item.Slug }}</code>
+                        </div>
+                        {% if item.Summary %}
+                        <div class="plugin-row-desc">{{ item.Summary }}</div>
                         {% endif %}
-                        <div class="text-xs text-slate-400 mt-1">
-                            <code>{{ item.Slug }}</code>
-                            {% if item.Author %} &middot; {{ item.Author }}{% endif %}
+                        {% if item.Description %}
+                        <div class="plugin-row-desc">{{ item.Description }}</div>
+                        {% endif %}
+                        {% if item.Author or item.Tags %}
+                        <div class="plugin-row-meta">
+                            {% if item.Author %}<span>{{ t('plugins.author_label') }} {{ item.Author }}</span>{% endif %}
                             {% for tag in item.Tags %}
-                            <span class="badge" style="margin-left:4px">{{ tag }}</span>
+                            <span class="badge badge-muted">{{ tag }}</span>
                             {% endfor %}
                         </div>
+                        {% endif %}
                         {% if item.InstalledRevoked %}
                         <div class="alert alert-error mt-2" role="alert" style="padding:6px 10px;font-size:12px">
                             <strong>{{ t('plugins.official.badge.revoked') }}</strong> (v{{ item.InstalledVersion }}): {{ item.RevokedReason }}{% if item.RevokedAction %} &mdash; {{ item.RevokedAction }}{% endif %}
@@ -71,7 +173,7 @@
                         <div class="text-xs text-red-700 mt-1">{{ item.UnavailableReason }}</div>
                         {% endif %}
                     </td>
-                    <td style="font-size:12px;min-width:220px">
+                    <td class="plugins-col-disclosures">
                         {% if item.State == 'update_available' and item.DisclosureChanged %}
                         <div class="mb-2" style="padding:6px 8px;background:#f8fafc;border:1px solid #e2e8f0;border-radius:6px">
                             <div class="font-medium text-slate-600 mb-1">{{ t('plugins.official.disclosure.before') }} (v{{ item.InstalledVersion }})</div>
@@ -100,7 +202,7 @@
                         </div>
                         {% endif %}
                     </td>
-                    <td style="font-size:12px;white-space:nowrap">
+                    <td class="plugins-col-version">
                         {% if item.LatestVersion %}
                         <div>{{ t('plugins.official.latest_version') }} <strong>v{{ item.LatestVersion }}</strong></div>
                         {% endif %}
@@ -111,7 +213,8 @@
                         <div class="text-slate-400 mt-1">{{ t('plugins.official.tested_up_to') }} {{ item.TestedUpTo }}</div>
                         {% endif %}
                     </td>
-                    <td style="text-align:right;white-space:nowrap">
+                    <td class="plugins-col-actions">
+                        <div class="plugins-actions-group">
                         {% if item.State == 'available' %}
                         <form method="post" action="{{ url('/admin/plugins/registry/install') }}" data-submit-once="1" style="display:inline">
                             <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
@@ -123,37 +226,38 @@
                             <button type="submit" class="btn btn-primary btn-sm">{{ t('plugins.official.btn.install') }}</button>
                         </form>
                         {% elif item.State == 'just_installed' %}
-                        <span class="badge badge-success" style="margin-right:6px">{{ t('plugins.official.badge.installed') }}</span>
+                        <span class="badge badge-success">{{ t('plugins.official.badge.installed') }}</span>
                         <form method="post" action="{{ url('/admin/plugins/' + item.Slug + '/enable') }}" data-submit-once="1" style="display:inline">
                             <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
                             <button type="submit" class="btn btn-primary btn-sm">{{ t('plugins.btn.enable') }}</button>
                         </form>
                         {% elif item.State == 'bundled_disabled' %}
-                        <span class="badge badge-info" style="margin-right:6px">{{ t('plugins.official.badge.bundled') }}</span>
+                        <span class="badge badge-muted">{{ t('plugins.official.badge.bundled') }}</span>
                         <form method="post" action="{{ url('/admin/plugins/' + item.Slug + '/enable') }}" data-submit-once="1" style="display:inline">
                             <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
                             <button type="submit" class="btn btn-primary btn-sm">{{ t('plugins.btn.enable') }}</button>
                         </form>
                         {% elif item.State == 'installed_enabled' %}
-                        <span class="badge badge-success" style="margin-right:6px">{{ t('plugins.status.enabled') }}</span>
+                        <span class="badge badge-success">{{ t('plugins.status.enabled') }}</span>
                         {% if item.AdminEntry %}
                         <a href="{{ url(item.AdminEntry) }}" class="btn btn-ghost btn-sm">{{ t('plugins.btn.configure') }}</a>
                         {% endif %}
                         {% elif item.State == 'installed_disabled' %}
-                        <span class="badge" style="margin-right:6px">{{ t('plugins.status.disabled') }}</span>
+                        <span class="badge badge-muted">{{ t('plugins.status.disabled') }}</span>
                         <form method="post" action="{{ url('/admin/plugins/' + item.Slug + '/enable') }}" data-submit-once="1" style="display:inline">
                             <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
                             <button type="submit" class="btn btn-primary btn-sm">{{ t('plugins.btn.enable') }}</button>
                         </form>
                         {% elif item.State == 'update_available' %}
+                            <div style="display:inline-flex;flex-direction:column;align-items:flex-end;gap:4px">
                             {% if item.DisclosureChanged %}
-                            <div class="text-xs text-amber-800 mb-1" style="white-space:normal;text-align:left;max-width:240px">{{ t('plugins.official.disclosure_changed') }}</div>
+                            <div class="text-xs text-amber-800" style="white-space:normal;text-align:left;max-width:240px">{{ t('plugins.official.disclosure_changed') }}</div>
                             {% endif %}
                             {% if item.UpdateNeedsDisable %}
-                            <div class="text-xs text-slate-500 mb-1">{{ t('plugins.official.disable_before_update') }}</div>
+                            <div class="text-xs text-slate-500">{{ t('plugins.official.disable_before_update') }}</div>
                             <form method="post" action="{{ url('/admin/plugins/' + item.Slug + '/disable') }}" data-submit-once="1" style="display:inline">
                                 <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
-                                <button type="submit" class="btn btn-sm">{{ t('plugins.btn.disable') }}</button>
+                                <button type="submit" class="btn btn-secondary btn-sm">{{ t('plugins.btn.disable') }}</button>
                             </form>
                             {% else %}
                             <form method="post" action="{{ url('/admin/plugins/registry/update') }}" data-submit-once="1" style="display:inline-flex;flex-direction:column;align-items:flex-end;gap:4px">
@@ -170,11 +274,13 @@
                                 <button type="submit" class="btn btn-primary btn-sm">{{ t('plugins.official.btn.update') }} (v{{ item.InstalledVersion }} &rarr; v{{ item.LatestVersion }})</button>
                             </form>
                             {% endif %}
+                            </div>
                         {% elif item.State == 'unmanaged_conflict' %}
-                        <span class="badge">{{ t('plugins.official.badge.unmanaged') }}</span>
+                        <span class="badge badge-muted">{{ t('plugins.official.badge.unmanaged') }}</span>
                         {% else %}
-                        <span class="badge">{{ t('plugins.official.badge.incompatible') }}</span>
+                        <span class="badge badge-muted">{{ t('plugins.official.badge.incompatible') }}</span>
                         {% endif %}
+                        </div>
                     </td>
                 </tr>
                 {% endfor %}
@@ -208,26 +314,31 @@
     </div>
     <div class="card-body p-0">
         {% if dropin_plugins %}
-        <table class="table">
+        <div style="overflow-x:auto">
+        <table class="data-table plugins-table">
             <thead>
                 <tr>
                     <th>{{ t('plugins.dropin_col') }}</th>
-                    <th>{{ t('plugins.col.capabilities') }}</th>
-                    <th>{{ t('plugins.col.status') }}</th>
-                    <th style="text-align:right">{{ t('plugins.col.actions') }}</th>
+                    <th class="plugins-col-caps">{{ t('plugins.col.capabilities') }}</th>
+                    <th class="plugins-col-status">{{ t('plugins.col.status') }}</th>
+                    <th class="plugins-col-actions">{{ t('plugins.col.actions') }}</th>
                 </tr>
             </thead>
             <tbody>
                 {% for item in dropin_plugins %}
                 <tr>
                     <td>
-                        <div class="font-medium">
-                            {{ item.Manifest.Name }}
-                            <span class="text-xs text-slate-400">v{{ item.Manifest.Version }}</span>
-                            <span class="badge badge-secondary" style="margin-left:4px">{{ t('plugins.badge.js') }}</span>
+                        <div class="plugin-row-head">
+                            <span class="plugin-row-name">{{ item.Manifest.Name }}</span>
+                            <span class="plugin-row-ver">v{{ item.Manifest.Version }}</span>
+                            <code class="plugin-row-slug">{{ item.Manifest.Slug }}</code>
                         </div>
-                        <div class="text-xs text-slate-500">{{ item.Manifest.Description }}</div>
-                        <div class="text-xs text-slate-400"><code>{{ item.Manifest.Slug }}</code></div>
+                        {% if item.Manifest.Description %}
+                        <div class="plugin-row-desc">{{ item.Manifest.Description }}</div>
+                        {% endif %}
+                        {% if item.Manifest.Author %}
+                        <div class="plugin-row-meta">{{ t('plugins.author_label') }} {{ item.Manifest.Author }}</div>
+                        {% endif %}
                         {% if item.LoadError %}
                         <div class="alert alert-error mt-2" style="padding:6px 10px;font-size:12px">{{ item.LoadError }}</div>
                         {% endif %}
@@ -235,26 +346,26 @@
                         <div class="text-xs text-slate-500 mt-1">{{ item.StatelessDisabledReason }}</div>
                         {% endif %}
                     </td>
-                    <td>
-                        {% if item.Manifest.Provides or item.Manifest.ReaderScopes %}
-                            {% for cap in item.Manifest.Provides %}
-                                <span class="badge">{{ cap }}</span>
+                    <td class="plugins-col-caps">
+                        {% if item.FeatureBadges %}
+                        <div class="plugin-caps-list">
+                            {% for feat in item.FeatureBadges %}
+                            <span class="badge {{ feat.Class }}"{% if feat.Title %} title="{{ feat.Title }}"{% endif %}>{{ feat.Label }}</span>
                             {% endfor %}
-                            {% for sc in item.Manifest.ReaderScopes %}
-                                <span class="badge badge-info" title="Allowed reader_scopes">scope: {{ sc }}</span>
-                            {% endfor %}
+                        </div>
                         {% else %}
                             <span class="text-xs text-slate-400">&mdash;</span>
                         {% endif %}
                     </td>
-                    <td>
+                    <td class="plugins-col-status">
                         {% if item.Enabled %}
                             <span class="badge badge-success">{{ t('plugins.status.enabled') }}</span>
                         {% else %}
-                            <span class="badge">{{ t('plugins.status.disabled') }}</span>
+                            <span class="badge badge-muted">{{ t('plugins.status.disabled') }}</span>
                         {% endif %}
                     </td>
-                    <td style="text-align:right;white-space:nowrap">
+                    <td class="plugins-col-actions">
+                        <div class="plugins-actions-group">
                         {% if stateless %}
                             {% if item.Manifest.HasPrevious %}
                             <form method="post" action="{{ url('/admin/plugins/' + item.Manifest.Slug + '/rollback') }}" style="display:inline">
@@ -275,7 +386,7 @@
                         {% if item.Enabled %}
                         <form method="post" action="{{ url('/admin/plugins/' + item.Manifest.Slug + '/disable') }}" style="display:inline">
                             <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
-                            <button type="submit" class="btn btn-sm">{{ t('plugins.btn.disable') }}</button>
+                            <button type="submit" class="btn btn-secondary btn-sm">{{ t('plugins.btn.disable') }}</button>
                         </form>
                         {% else %}
                         <form method="post" action="{{ url('/admin/plugins/' + item.Manifest.Slug + '/enable') }}" style="display:inline">
@@ -283,11 +394,13 @@
                             <button type="submit" class="btn btn-primary btn-sm">{{ t('plugins.btn.enable') }}</button>
                         </form>
                         {% endif %}
+                        </div>
                     </td>
                 </tr>
                 {% endfor %}
             </tbody>
         </table>
+        </div>
         {% else %}
         <div class="p-6 text-sm text-slate-500">{{ t('plugins.empty_plugins') }}</div>
         {% endif %}
