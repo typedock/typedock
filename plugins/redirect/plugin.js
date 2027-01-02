@@ -106,8 +106,20 @@ function boot(ctx) {
     return rows;
   }
 
+  function compareCreatedAtAsc(a, b) {
+    var ta = a.created_at ? String(a.created_at) : "";
+    var tb = b.created_at ? String(b.created_at) : "";
+    return ta < tb ? -1 : (ta > tb ? 1 : 0);
+  }
+
+  function compareCreatedAtDesc(a, b) {
+    var ta = a.created_at ? String(a.created_at) : "";
+    var tb = b.created_at ? String(b.created_at) : "";
+    return tb < ta ? -1 : (tb > ta ? 1 : 0);
+  }
+
   function csvCell(val) {
-    var s = String(val === null || val === undefined ? "" : val);
+    var s = val === null || val === undefined ? "" : String(val);
     if (s.indexOf('"') >= 0 || s.indexOf(",") >= 0 || s.indexOf("\n") >= 0 || s.indexOf("\r") >= 0) {
       return '"' + s.replace(/"/g, '""') + '"';
     }
@@ -186,9 +198,7 @@ function boot(ctx) {
         regexRules.push(rules[j]);
       }
     }
-    regexRules.sort(function (a, b) {
-      return String(a.created_at || "").localeCompare(String(b.created_at || ""));
-    });
+    regexRules.sort(compareCreatedAtAsc);
     for (var k = 0; k < regexRules.length; k++) {
       var rr = regexRules[k];
       try {
@@ -210,9 +220,7 @@ function boot(ctx) {
 
   ctx.registerAdminRoute("GET", "/", function (req) {
     var rules = loadRules();
-    rules.sort(function (a, b) {
-      return String(b.created_at || "").localeCompare(String(a.created_at || ""));
-    });
+    rules.sort(compareCreatedAtDesc);
     var base = (req.basePath || "") + "/admin/plugins/redirect/_frame";
     var rowsHtml = "";
     for (var i = 0; i < rules.length; i++) {
@@ -394,18 +402,16 @@ function boot(ctx) {
 
   ctx.registerAdminRoute("GET", "/export.csv", function (req) {
     var rules = loadRules();
-    rules.sort(function (a, b) {
-      return String(b.created_at || "").localeCompare(String(a.created_at || ""));
-    });
-    var lines = ["source_path,target_url,status_code,is_regex"];
+    rules.sort(compareCreatedAtDesc);
+    var lines = new Array(rules.length + 1);
+    lines[0] = "source_path,target_url,status_code,is_regex";
     for (var i = 0; i < rules.length; i++) {
       var r = rules[i];
-      lines.push([
-        r.source_path,
-        r.target_url,
-        r.status_code || 301,
-        r.is_regex ? "1" : "0"
-      ].map(csvCell).join(","));
+      lines[i + 1] =
+        csvCell(r.source_path) + "," +
+        csvCell(r.target_url) + "," +
+        (r.status_code || 301) + "," +
+        (r.is_regex ? "1" : "0");
     }
     return {
       status: 200,
