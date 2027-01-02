@@ -6,6 +6,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.10.1] - 2027-01-02
+
+### Added
+- **Upload Security Hardening, Pure-Go WebP Conversion & Responsive Thumbnails** (#58, `internal/media/`, `internal/plugin/native/image_optimizer.go`, `internal/content/media_rewrite.go`, `internal/frontend/handler.go`, `internal/admin/`):
+  - Hardened media upload validation (strict format/frame checks preserving APNGs, EXIF orientation normalization, and metadata stripping).
+  - Added pure-Go WebP conversion (`CGO_ENABLED=0`) and responsive thumbnail generation with `srcset` rewriting across local disk and S3/R2/GCS object storage while skipping backup thumbnail duplication.
+
+### Changed
+- **OSS Documentation, Screenshots & Contribution Policies** (#60, `README.md`, `docs/assets/`, `SECURITY.md`, `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, `.github/`):
+  - Overhauled `README.md` with light/dark logo header, status badges, Retina WebP admin screenshots, architecture diagram, comparison table, intentional non-goals, and measured footprint metrics.
+  - Updated `SECURITY.md` supported versions to `0.10.x`, added `CODE_OF_CONDUCT.md`, documented issue-first and AI-assisted contribution guidelines in `CONTRIBUTING.md` and `.github/PULL_REQUEST_TEMPLATE.md`, and added `.github/ISSUE_TEMPLATE/config.yml`.
+
+### Fixed
+- **Admin Plugins List Layout & Live Capability Inspection** (#59, `internal/admin/plugins.go`, `internal/admin/templates/plugins_index.html`, `internal/plugin/inspect.go`, `internal/plugin/manager.go`): Improved plugins list table layout, overflow containment, capability badges, and status alignment; preferred live plugin capabilities and released locks before inspection.
+- **Redirect CSV Export & `ctx.kv.list()` CPU Timeout Prevention** (#61, `plugins/redirect/plugin.js`, `plugins/redirect/plugin.json`, `internal/plugin/sandbox.go`): Replaced `localeCompare` sorting and per-row array/closure allocations in `plugins/redirect` (bumped to `2.0.1`) and switched `ctx.kv.list()` to return native Goja JS arrays/objects, preventing `200ms` JS CPU timeouts when exporting 500+ redirect rules.
+- **Tiptap 3 & `parse5` npm Security Updates** (#62, `package.json`, `package-lock.json`, `public/admin/dist/editor.bundle.js`): Upgraded all `@tiptap/*` packages to `^3.35.4` (resolving `GHSA-j95f-988m-3j2f` and `GHSA-cp6q-959q-f8rh`), resolved `parse5` (`GHSA-wp8c-jm64-5g84`), and rebuilt the tracked editor bundle.
+
 ## [0.10.0] - 2026-12-30
 
 ### Added
