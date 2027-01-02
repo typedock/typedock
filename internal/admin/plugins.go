@@ -97,40 +97,152 @@ func (h *Handler) registryClient() (*registry.Client, error) {
 	return c, nil
 }
 
+type pluginFeatureBadge struct {
+	Label string
+	Class string
+	Title string
+}
+
+type installedPluginRow struct {
+	plugin.PluginInfo
+	FeatureBadges []pluginFeatureBadge
+}
+
+func buildInstalledPluginRow(tr i18n.Translator, info plugin.PluginInfo) installedPluginRow {
+	var badges []pluginFeatureBadge
+
+	if info.Manifest != nil {
+		for _, capName := range info.Manifest.Provides {
+			c := strings.TrimSpace(capName)
+			if c != "" {
+				badges = append(badges, pluginFeatureBadge{
+					Label: c,
+					Class: "badge-muted",
+				})
+			}
+		}
+		for _, sc := range info.Manifest.ReaderScopes {
+			s := strings.TrimSpace(sc)
+			if s != "" {
+				badges = append(badges, pluginFeatureBadge{
+					Label: "scope: " + s,
+					Class: "badge-muted",
+					Title: "Allowed reader_scopes",
+				})
+			}
+		}
+	}
+
+	caps := info.Capabilities
+	if len(caps.SourceProviders) > 0 {
+		for _, key := range caps.SourceProviders {
+			badges = append(badges, pluginFeatureBadge{
+				Label: "source: " + key,
+				Class: "badge-muted",
+				Title: tr.Text("plugins.cap.external_source", nil),
+			})
+		}
+	} else if caps.HasSource {
+		badges = append(badges, pluginFeatureBadge{
+			Label: tr.Text("plugins.cap.external_source", nil),
+			Class: "badge-muted",
+		})
+	}
+
+	if caps.HasReaderAuth && (info.Manifest == nil || len(info.Manifest.ReaderScopes) == 0) {
+		badges = append(badges, pluginFeatureBadge{
+			Label: tr.Text("plugins.cap.reader_auth", nil),
+			Class: "badge-muted",
+		})
+	}
+
+	if caps.HasBlocks {
+		label := tr.Text("plugins.cap.blocks", nil)
+		title := ""
+		if len(caps.Components) > 1 {
+			label = fmt.Sprintf("%s ×%d", label, len(caps.Components))
+			title = strings.Join(caps.Components, ", ")
+		} else if len(caps.Components) == 1 {
+			title = caps.Components[0]
+		}
+		badges = append(badges, pluginFeatureBadge{
+			Label: label,
+			Class: "badge-muted",
+			Title: title,
+		})
+	}
+
+	if caps.HasRedirect {
+		badges = append(badges, pluginFeatureBadge{
+			Label: tr.Text("plugins.cap.redirect", nil),
+			Class: "badge-muted",
+		})
+	}
+
+	if caps.HasPublicRoute {
+		badges = append(badges, pluginFeatureBadge{
+			Label: tr.Text("plugins.cap.routes", nil),
+			Class: "badge-muted",
+		})
+	}
+
+	if caps.HasEventHooks {
+		badges = append(badges, pluginFeatureBadge{
+			Label: tr.Text("plugins.cap.hooks", nil),
+			Class: "badge-muted",
+		})
+	}
+
+	if caps.HasAdminUI {
+		badges = append(badges, pluginFeatureBadge{
+			Label: tr.Text("plugins.cap.admin_ui", nil),
+			Class: "badge-muted",
+		})
+	}
+
+	return installedPluginRow{
+		PluginInfo:    info,
+		FeatureBadges: badges,
+	}
+}
+
 func (h *Handler) handlePluginsIndex(w http.ResponseWriter, r *http.Request) {
 	view := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("view")))
 	if view != "official" {
 		view = "installed"
 	}
 
-	var dropins []plugin.PluginInfo
-	if h.Plugins != nil {
-		for _, item := range h.Plugins.List() {
-			if !item.Manifest.Native {
-				dropins = append(dropins, item)
-			}
-		}
-	}
+	locale := h.adminLanguage(r)
 	pkgManaged := h.usesPackageStore()
 
 	data := map[string]any{
 		"view":                    view,
-		"plugins":                 dropins,
-		"dropin_plugins":          dropins,
 		"stateless":               pkgManaged,
 		"official_query":          strings.TrimSpace(r.URL.Query().Get("q")),
 		"official_just_installed": strings.TrimSpace(r.URL.Query().Get("installed")),
 	}
 
-	// Only contact the verified registry when the admin explicitly opens the Official Plugins tab.
 	if view == "official" {
+		// Only contact the verified registry when the admin explicitly opens the Official Plugins tab,
+		// and skip installed-plugin filesystem inspection since this tab does not render dropin_plugins.
 		q := strings.TrimSpace(r.URL.Query().Get("q"))
 		justInstalled := strings.TrimSpace(r.URL.Query().Get("installed"))
-		locale := h.adminLanguage(r)
 		rows, catalogErr, catalogGen := h.buildOfficialPluginRows(r, locale, q, justInstalled)
 		data["official_plugins"] = rows
 		data["official_error"] = catalogErr
 		data["official_catalog_gen"] = catalogGen
+	} else {
+		tr := h.locales.translator(locale)
+		var dropins []installedPluginRow
+		if h.Plugins != nil {
+			for _, item := range h.Plugins.List() {
+				if !item.Manifest.Native {
+					dropins = append(dropins, buildInstalledPluginRow(tr, item))
+				}
+			}
+		}
+		data["plugins"] = dropins
+		data["dropin_plugins"] = dropins
 	}
 
 	h.render(w, r, "plugins_index.html", "plugins", data)

@@ -56,6 +56,20 @@ type RedirectMatch struct {
 // RedirectResolver inspects an incoming request path and optionally returns a redirect target.
 type RedirectResolver func(path string, r *http.Request) *RedirectMatch
 
+// PluginCapabilities summarizes the extension points provided by a plugin,
+// derived from its manifest, live registrations (when enabled), and static entry inspection.
+type PluginCapabilities struct {
+	SourceProviders []string
+	Components      []string
+	HasSource       bool
+	HasBlocks       bool
+	HasRedirect     bool
+	HasReaderAuth   bool
+	HasPublicRoute  bool
+	HasAdminUI      bool
+	HasEventHooks   bool
+}
+
 // PluginInfo summarizes an installed plugin (JS drop-in or Go native) for the admin UI.
 type PluginInfo struct {
 	Manifest                *Manifest
@@ -63,6 +77,7 @@ type PluginInfo struct {
 	LoadError               string
 	AdminEntry              string // e.g. /admin/plugins/<slug>
 	StatelessDisabledReason string // non-empty when disabled/managed by stateless runtime
+	Capabilities            PluginCapabilities
 }
 
 // NativePlugin is implemented by bundled Go modules (backup, import-wordpress, image-optimizer, cloud-storage).

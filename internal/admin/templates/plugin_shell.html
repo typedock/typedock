@@ -3,11 +3,7 @@
 {% block page_title %}
     {{ plugin.Name }}
     <span class="text-xs text-slate-400">v{{ plugin.Version }}</span>
-    {% if plugin.Native %}
-    <span class="badge badge-info" style="margin-left:6px">{{ t('plugins.badge.builtin') }}</span>
-    {% else %}
-    <span class="badge badge-secondary" style="margin-left:6px">{{ t('plugins.badge.js') }}</span>
-    {% endif %}
+    <code class="text-xs" style="margin-left:6px">{{ plugin.Slug }}</code>
 {% endblock %}
 
 {% block content %}
