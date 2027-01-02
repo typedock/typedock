@@ -664,7 +664,7 @@ func (rt *JSRuntime) buildContextObject() *goja.Object {
 		},
 		"delete": kvDelete,
 		"del":    kvDelete,
-		"list": func(args ...any) []map[string]any {
+		"list": func(args ...any) goja.Value {
 			opts := KVListOptions{Limit: DefaultKVLimit}
 			applyListOpts := func(m map[string]any) {
 				if v, ok := m["prefix"]; ok && v != nil {
@@ -710,20 +710,26 @@ func (rt *JSRuntime) buildContextObject() *goja.Object {
 				entries, err = rt.kv.ListWithOptions(dbCtx, opts)
 			})
 			if rt.interrupted.Load() {
-				return []map[string]any{}
+				return rt.vm.NewArray()
 			}
 			if err != nil {
 				panic(rt.vm.NewGoError(err))
 			}
-			out := make([]map[string]any, 0, len(entries))
-			for _, e := range entries {
-				out = append(out, map[string]any{
-					"key":        e.Key,
-					"value":      e.Value,
-					"updated_at": e.UpdatedAt,
-				})
+			vals := make([]any, len(entries))
+			for i, e := range entries {
+				item := rt.vm.NewObject()
+				if setErr := item.Set("key", e.Key); setErr != nil {
+					panic(rt.vm.NewGoError(setErr))
+				}
+				if setErr := item.Set("value", e.Value); setErr != nil {
+					panic(rt.vm.NewGoError(setErr))
+				}
+				if setErr := item.Set("updated_at", e.UpdatedAt); setErr != nil {
+					panic(rt.vm.NewGoError(setErr))
+				}
+				vals[i] = item
 			}
-			return out
+			return rt.vm.NewArray(vals...)
 		},
 	}); err != nil {
 		slog.Warn("failed to bind ctx.kv", "plugin", slug, "err", err)
