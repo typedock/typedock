@@ -10,7 +10,7 @@ A clear and concise description of what the bug is.
 
 ## Environment
 - TypeDock version (`typedock -cli version`):
-- Deployment mode: Standalone HTTP / Docker / FastCGI (Shared Hosting)
+- Runtime / Deployment mode: Standalone HTTP / Docker (`standard` | `managed` | `stateless`) / FastCGI (Shared Hosting) / CGI
 - OS & Architecture: (e.g. Linux amd64, FreeBSD amd64, macOS arm64)
 - Database driver: SQLite / MySQL / PostgreSQL / libSQL
 

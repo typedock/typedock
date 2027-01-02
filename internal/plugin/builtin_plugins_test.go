@@ -603,7 +603,7 @@ func TestRedirectPluginPreservesMoreThan500LegacyRules(t *testing.T) {
 	rec := httptest.NewRecorder()
 	mgr.HandleAdminFrame(rec, httptest.NewRequest(http.MethodGet, "/admin/plugins/redirect/_frame/export.csv", nil))
 	if rec.Code != http.StatusOK {
-		t.Fatalf("export.csv status=%d", rec.Code)
+		t.Fatalf("export.csv status=%d body=%q", rec.Code, rec.Body.String())
 	}
 	lines := strings.Split(strings.TrimSpace(rec.Body.String()), "\r\n")
 	if len(lines) != 502 {
