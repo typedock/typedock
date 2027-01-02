@@ -8,6 +8,8 @@ import (
 	"strings"
 
 	"golang.org/x/crypto/bcrypt"
+
+	"github.com/typedock/typedock/internal/core"
 )
 
 // ErrNestedReaderGate is returned when a reader_gate block is nested inside another block (e.g. blockquote or list).
@@ -152,7 +154,7 @@ func PrepareBodyForSave(rawBody, existingBody string) (string, bool, error) {
 				}
 				params["passcode_ver"] = existingVer
 			} else {
-				hashBytes, err := bcrypt.GenerateFromPassword([]byte(plain), bcrypt.DefaultCost)
+				hashBytes, err := bcrypt.GenerateFromPassword([]byte(plain), core.BcryptCost())
 				if err != nil {
 					return "", true, err
 				}

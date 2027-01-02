@@ -119,7 +119,7 @@ func (d *DB) SeedInitial(opts SeedOptions) (string, error) {
 
 	var adminID string
 	if opts.AdminEmail != "" && opts.AdminPassword != "" {
-		hash, err := bcrypt.GenerateFromPassword([]byte(opts.AdminPassword), bcrypt.DefaultCost)
+		hash, err := bcrypt.GenerateFromPassword([]byte(opts.AdminPassword), core.BcryptCost())
 		if err != nil {
 			return "", err
 		}

@@ -349,7 +349,7 @@ func (s *ScopeService) Create(in ScopeInput) (*Scope, error) {
 		if plain == "" {
 			return nil, errors.New("passcode is required for passcode unlock type")
 		}
-		b, err := bcrypt.GenerateFromPassword([]byte(plain), bcrypt.DefaultCost)
+		b, err := bcrypt.GenerateFromPassword([]byte(plain), core.BcryptCost())
 		if err != nil {
 			return nil, err
 		}
@@ -422,7 +422,7 @@ func (s *ScopeService) Update(id string, in ScopeInput) (*Scope, error) {
 					verStr = randomVerHex()
 				}
 			} else {
-				b, err := bcrypt.GenerateFromPassword([]byte(plain), bcrypt.DefaultCost)
+				b, err := bcrypt.GenerateFromPassword([]byte(plain), core.BcryptCost())
 				if err != nil {
 					return nil, err
 				}
