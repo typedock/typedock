@@ -213,34 +213,36 @@ func (h *Handler) handlePluginsIndex(w http.ResponseWriter, r *http.Request) {
 	}
 
 	locale := h.adminLanguage(r)
-	tr := h.locales.translator(locale)
-	var dropins []installedPluginRow
-	if h.Plugins != nil {
-		for _, item := range h.Plugins.List() {
-			if !item.Manifest.Native {
-				dropins = append(dropins, buildInstalledPluginRow(tr, item))
-			}
-		}
-	}
 	pkgManaged := h.usesPackageStore()
 
 	data := map[string]any{
 		"view":                    view,
-		"plugins":                 dropins,
-		"dropin_plugins":          dropins,
 		"stateless":               pkgManaged,
 		"official_query":          strings.TrimSpace(r.URL.Query().Get("q")),
 		"official_just_installed": strings.TrimSpace(r.URL.Query().Get("installed")),
 	}
 
-	// Only contact the verified registry when the admin explicitly opens the Official Plugins tab.
 	if view == "official" {
+		// Only contact the verified registry when the admin explicitly opens the Official Plugins tab,
+		// and skip installed-plugin filesystem inspection since this tab does not render dropin_plugins.
 		q := strings.TrimSpace(r.URL.Query().Get("q"))
 		justInstalled := strings.TrimSpace(r.URL.Query().Get("installed"))
 		rows, catalogErr, catalogGen := h.buildOfficialPluginRows(r, locale, q, justInstalled)
 		data["official_plugins"] = rows
 		data["official_error"] = catalogErr
 		data["official_catalog_gen"] = catalogGen
+	} else {
+		tr := h.locales.translator(locale)
+		var dropins []installedPluginRow
+		if h.Plugins != nil {
+			for _, item := range h.Plugins.List() {
+				if !item.Manifest.Native {
+					dropins = append(dropins, buildInstalledPluginRow(tr, item))
+				}
+			}
+		}
+		data["plugins"] = dropins
+		data["dropin_plugins"] = dropins
 	}
 
 	h.render(w, r, "plugins_index.html", "plugins", data)

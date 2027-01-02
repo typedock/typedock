@@ -5,7 +5,6 @@ import (
 	"io"
 	"os"
 	"regexp"
-	"slices"
 	"sort"
 	"strings"
 )
@@ -25,7 +24,7 @@ var (
 )
 
 // InspectManifestCapabilities inspects a plugin's manifest and (when available) its JS entry file
-// to infer its extension points even before the plugin is enabled.
+// to infer its extension points when live runtime registrations are not available (e.g. disabled).
 func InspectManifestCapabilities(man *Manifest) PluginCapabilities {
 	var caps PluginCapabilities
 	if man == nil {
@@ -41,22 +40,26 @@ func InspectManifestCapabilities(man *Manifest) PluginCapabilities {
 				text := string(src)
 				if matches := reSourceProviderCall.FindAllStringSubmatch(text, -1); len(matches) > 0 {
 					caps.HasSource = true
+					keys := make([]string, 0, len(matches))
 					for _, m := range matches {
 						if len(m) > 1 {
-							caps.SourceProviders = appendUniqueSorted(caps.SourceProviders, m[1])
+							keys = append(keys, m[1])
 						}
 					}
+					caps.SourceProviders = uniqueSortedStrings(keys)
 				} else if reSourceProviderAny.MatchString(text) {
 					caps.HasSource = true
 				}
 
 				if matches := reBlockCall.FindAllStringSubmatch(text, -1); len(matches) > 0 {
 					caps.HasBlocks = true
+					keys := make([]string, 0, len(matches))
 					for _, m := range matches {
 						if len(m) > 1 {
-							caps.Components = appendUniqueSorted(caps.Components, m[1])
+							keys = append(keys, m[1])
 						}
 					}
+					caps.Components = uniqueSortedStrings(keys)
 				} else if reBlockAny.MatchString(text) {
 					caps.HasBlocks = true
 				}
@@ -83,14 +86,25 @@ func InspectManifestCapabilities(man *Manifest) PluginCapabilities {
 	return caps
 }
 
-func appendUniqueSorted(list []string, item string) []string {
-	item = strings.TrimSpace(item)
-	if item == "" || slices.Contains(list, item) {
-		return list
+func uniqueSortedStrings(items []string) []string {
+	if len(items) == 0 {
+		return nil
 	}
-	list = append(list, item)
-	sort.Strings(list)
-	return list
+	seen := make(map[string]struct{}, len(items))
+	out := make([]string, 0, len(items))
+	for _, raw := range items {
+		item := strings.TrimSpace(raw)
+		if item == "" {
+			continue
+		}
+		if _, dup := seen[item]; dup {
+			continue
+		}
+		seen[item] = struct{}{}
+		out = append(out, item)
+	}
+	sort.Strings(out)
+	return out
 }
 
 func readLimitedFile(path string, maxBytes int64) (data []byte, err error) {

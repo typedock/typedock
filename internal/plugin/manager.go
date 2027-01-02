@@ -374,35 +374,55 @@ func (m *Manager) List() []PluginInfo {
 	manifests := m.Discover()
 	enabled := m.EnabledSlugs()
 
+	// Snapshot live runtime state under the read lock, then release before any filesystem inspection.
 	m.mu.RLock()
-	defer m.mu.RUnlock()
-
-	adminHasRoute := map[string]bool{}
+	bootedSlugs := make(map[string]bool, len(m.bootedSlugs))
+	for k, v := range m.bootedSlugs {
+		bootedSlugs[k] = v
+	}
+	loadErrors := make(map[string]string, len(m.loadErrors))
+	for k, v := range m.loadErrors {
+		loadErrors[k] = v
+	}
+	adminHasRoute := make(map[string]bool, len(m.adminRoutes))
 	for _, r := range m.adminRoutes {
 		adminHasRoute[r.pluginSlug] = true
 	}
-	adminHasMenu := map[string]bool{}
+	adminHasMenu := make(map[string]bool, len(m.adminMenus))
 	for _, menu := range m.adminMenus {
 		adminHasMenu[menu.PluginSlug] = true
 	}
-	publicHasRoute := map[string]bool{}
+	publicHasRoute := make(map[string]bool, len(m.publicRoutes))
 	for _, r := range m.publicRoutes {
 		publicHasRoute[r.pluginSlug] = true
 	}
-	redirectHasSlug := map[string]bool{}
+	redirectHasSlug := make(map[string]bool, len(m.redirects))
 	for _, rr := range m.redirects {
 		redirectHasSlug[rr.pluginSlug] = true
 	}
-	readerHasSlug := map[string]bool{}
+	readerHasSlug := make(map[string]bool, len(m.pluginReaderResolvers))
 	for _, s := range m.pluginReaderResolvers {
 		readerHasSlug[s] = true
 	}
-	eventHasSlug := map[string]bool{}
+	eventHasSlug := make(map[string]bool)
 	for _, listeners := range m.eventListeners {
 		for _, l := range listeners {
 			eventHasSlug[l.pluginSlug] = true
 		}
 	}
+	liveSourceProviders := make(map[string][]string, len(m.pluginSourceProviders))
+	for slug, provs := range m.pluginSourceProviders {
+		if len(provs) > 0 {
+			liveSourceProviders[slug] = append([]string(nil), provs...)
+		}
+	}
+	liveCompKeys := make(map[string][]string, len(m.pluginCompKeys))
+	for slug, comps := range m.pluginCompKeys {
+		if len(comps) > 0 {
+			liveCompKeys[slug] = append([]string(nil), comps...)
+		}
+	}
+	m.mu.RUnlock()
 
 	out := make([]PluginInfo, 0, len(manifests))
 	allowBackup := m.allowsLocalBackup()
@@ -420,25 +440,25 @@ func (m *Manager) List() []PluginInfo {
 		} else if objMedia && man.Slug == "cloud-storage" {
 			disabledReason = fmt.Sprintf("Object storage is managed via TYPEDOCK_MEDIA_URI in %s mode.", modeName)
 		}
-		caps := InspectManifestCapabilities(man)
-		if isEnabled {
-			if liveProvs := m.pluginSourceProviders[man.Slug]; len(liveProvs) > 0 {
-				caps.HasSource = true
-				for _, k := range liveProvs {
-					caps.SourceProviders = appendUniqueSorted(caps.SourceProviders, k)
-				}
+		loadErr := loadErrors[man.Slug]
+
+		var caps PluginCapabilities
+		if isEnabled && bootedSlugs[man.Slug] && loadErr == "" {
+			// Prefer exact live runtime registrations for successfully booted plugins so
+			// conditional or commented-out calls in JS never overstate active capabilities.
+			if len(man.ReaderScopes) > 0 || readerHasSlug[man.Slug] {
+				caps.HasReaderAuth = true
 			}
-			if liveComps := m.pluginCompKeys[man.Slug]; len(liveComps) > 0 {
+			if provs := uniqueSortedStrings(liveSourceProviders[man.Slug]); len(provs) > 0 {
+				caps.HasSource = true
+				caps.SourceProviders = provs
+			}
+			if comps := uniqueSortedStrings(liveCompKeys[man.Slug]); len(comps) > 0 {
 				caps.HasBlocks = true
-				for _, k := range liveComps {
-					caps.Components = appendUniqueSorted(caps.Components, k)
-				}
+				caps.Components = comps
 			}
 			if redirectHasSlug[man.Slug] {
 				caps.HasRedirect = true
-			}
-			if readerHasSlug[man.Slug] {
-				caps.HasReaderAuth = true
 			}
 			if publicHasRoute[man.Slug] {
 				caps.HasPublicRoute = true
@@ -449,11 +469,14 @@ func (m *Manager) List() []PluginInfo {
 			if eventHasSlug[man.Slug] {
 				caps.HasEventHooks = true
 			}
+		} else {
+			caps = InspectManifestCapabilities(man)
 		}
+
 		info := PluginInfo{
 			Manifest:                man,
 			Enabled:                 isEnabled,
-			LoadError:               m.loadErrors[man.Slug],
+			LoadError:               loadErr,
 			StatelessDisabledReason: disabledReason,
 			Capabilities:            caps,
 		}
