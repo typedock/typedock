@@ -342,7 +342,7 @@ func RegisterCoreComponents(reg *Registry, deps ProviderDeps) {
 		},
 	})
 
-	// 10. link_list (used in kinari footer defaults and custom slots)
+	// 10. link_list (used in theme footer defaults and custom slots)
 	reg.Register(&Definition{
 		Type:        "link_list",
 		Label:       "Link List",

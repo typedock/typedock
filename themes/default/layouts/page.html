@@ -3,14 +3,18 @@
 {% block description %}{% if seo and seo.description %}{{ seo.description }}{% else %}{{ page.meta_description|default:page.excerpt }}{% endif %}{% endblock %}
 {% block content %}
 <div class="container">
-    {% include "../partials/breadcrumb.html" %}
-    <article class="page"{% if is_fallback %} lang="{{ fallback_from }}" dir="{{ fallback_dir }}"{% endif %}>
-        <header class="page-header">
-            <h1 class="page-title">{{ page.title }}</h1>
-        </header>
-        <div class="page-body">
-            {{ page.rendered_body|safe }}
-        </div>
-    </article>
+    <div class="content-area content-area--page">
+        {% include "../partials/breadcrumb.html" %}
+        <article class="page"{% if is_fallback %} lang="{{ fallback_from }}" dir="{{ fallback_dir }}"{% endif %}>
+            <header class="page-header">
+                <h1 class="page-title">{{ page.title }}</h1>
+                {% if page.excerpt %}<p class="entry-lede">{{ page.excerpt }}</p>{% endif %}
+            </header>
+            <div class="slot-before-content">{{ slot("before_content") }}</div>
+            <div class="page-body entry-content">
+                {{ page.rendered_body|safe }}
+            </div>
+        </article>
+    </div>
 </div>
 {% endblock %}

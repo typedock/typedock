@@ -63,9 +63,9 @@ func TestRenderDefaultAndKinariThemes(t *testing.T) {
 	})
 	compRenderer := component.NewRenderer(reg, slotSvc, engine)
 
-	// 1. Discover both themes
+	// 1. Discover bundled default theme
 	themes, err := loader.List()
-	if err != nil || len(themes) < 2 {
+	if err != nil || len(themes) < 1 {
 		t.Fatalf("List() = %d themes, err=%v", len(themes), err)
 	}
 
@@ -98,31 +98,31 @@ func TestRenderDefaultAndKinariThemes(t *testing.T) {
 		t.Errorf("default sidebar slot missing core components:\n%s", htmlDefault)
 	}
 
-	// 3. Activate kinari, save custom accent color, verify --td-colors-accent CSS variable & home.html
-	mKinari, err := loader.Activate("kinari", true)
+	// 3. Save custom accent color on default theme, verify --td-colors-accent CSS variable & home.html
+	mDefault, err := loader.Activate("default", true)
 	if err != nil {
-		t.Fatalf("Activate(kinari): %v", err)
+		t.Fatalf("Activate(default): %v", err)
 	}
-	_ = settingsSvc.Save("kinari", map[string]map[string]any{
+	_ = settingsSvc.Save("default", map[string]map[string]any{
 		"colors":   {"accent": "#114488; body{display:none}"},
 		"advanced": {"custom_css": ".box > p { color: red; }</style><script>alert(1)</script>"},
 	})
-	merged := settingsSvc.All(mKinari)
-	cssVars := RenderCSSVariables(mKinari, merged)
+	merged := settingsSvc.All(mDefault)
+	cssVars := RenderCSSVariables(mDefault, merged)
 	if strings.Contains(cssVars, "display:none") || strings.Contains(cssVars, "--td-colors-accent:") {
 		t.Errorf("malicious CSS value should be rejected:\n%s", cssVars)
 	}
-	_ = settingsSvc.Save("kinari", map[string]map[string]any{
+	_ = settingsSvc.Save("default", map[string]map[string]any{
 		"colors":   {"accent": "#114488"},
 		"advanced": {"custom_css": ".box > p { color: red; }</style><script>alert(1)</script>"},
 	})
-	merged = settingsSvc.All(mKinari)
-	cssVars = RenderCSSVariables(mKinari, merged)
+	merged = settingsSvc.All(mDefault)
+	cssVars = RenderCSSVariables(mDefault, merged)
 	if !strings.Contains(cssVars, "--td-colors-accent: #114488;") {
 		t.Errorf("valid CSS variable output unexpected:\n%s", cssVars)
 	}
 
-	htmlKinari, err := engine.RenderLayout("home.html", map[string]any{
+	htmlHome, err := engine.RenderLayout("home.html", map[string]any{
 		"posts": []map[string]any{
 			{
 				"title":       posts[0].Title,
@@ -134,13 +134,13 @@ func TestRenderDefaultAndKinariThemes(t *testing.T) {
 		},
 	}, compRenderer, &component.RenderContext{PageType: "home", PostsArchiveSlug: "posts"})
 	if err != nil {
-		t.Fatalf("RenderLayout(kinari home): %v", err)
+		t.Fatalf("RenderLayout(default home): %v", err)
 	}
-	if !strings.Contains(htmlKinari, "--td-colors-accent: #114488;") || !strings.Contains(htmlKinari, "Latest stories") {
-		t.Errorf("kinari home render unexpected:\n%s", htmlKinari)
+	if !strings.Contains(htmlHome, "--td-colors-accent: #114488;") || !strings.Contains(htmlHome, "Latest stories") {
+		t.Errorf("default home render unexpected:\n%s", htmlHome)
 	}
-	if strings.Contains(htmlKinari, "<script>alert(1)") {
-		t.Errorf("custom_css </style> breakout was not sanitized:\n%s", htmlKinari)
+	if strings.Contains(htmlHome, "<script>alert(1)") {
+		t.Errorf("custom_css </style> breakout was not sanitized:\n%s", htmlHome)
 	}
 
 	searchHTML, err := engine.RenderLayout("search.html", map[string]any{
@@ -249,8 +249,8 @@ func TestExcerptFilterAndKinariLedeBehavior(t *testing.T) {
 	}
 	siteSvc := content.NewSiteService(database)
 	loader := NewLoader(themesDir, siteSvc, nil)
-	if _, err := loader.Activate("kinari", false); err != nil {
-		t.Fatalf("Activate(kinari): %v", err)
+	if _, err := loader.Activate("default", false); err != nil {
+		t.Fatalf("Activate(default): %v", err)
 	}
 	engine := NewEngine(loader, NewSettingsService(siteSvc), nil, siteSvc)
 

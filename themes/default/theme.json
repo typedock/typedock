@@ -1,21 +1,115 @@
 {
-    "name": "Default Theme",
-    "version": "1.0.0",
-    "description": "TypeDock Default Theme",
+    "name": "Default",
+    "version": "2.0.0",
+    "description": "A crisp, editorial-first default theme with declarative color, typography, layout, and slot controls — zero external font dependencies.",
     "author": "TypeDock",
     "templates": {
         "page-docs": "Documentation"
     },
+    "settings": {
+        "colors": {
+            "label": "Colors",
+            "fields": {
+                "accent":      { "type": "color", "label": "Accent", "default": "#0b7a63", "hint": "Used sparingly for interactive links, active states, and focus accents." },
+                "accent_dark": { "type": "color", "label": "Accent (hover)", "default": "#085e4c" },
+                "body_bg":     { "type": "color", "label": "Page background", "default": "#fafaf8" },
+                "surface_bg":  { "type": "color", "label": "Surface background", "default": "#ffffff" },
+                "body_text":   { "type": "color", "label": "Body text", "default": "#141413" },
+                "border":      { "type": "color", "label": "Hairline border", "default": "#e4e2dc" }
+            }
+        },
+        "typography": {
+            "label": "Typography",
+            "fields": {
+                "font_family": {
+                    "type": "select",
+                    "label": "Font voice",
+                    "hint": "Switches heading and body voice using zero-latency system typography. Load custom webfonts via Advanced -> Custom CSS.",
+                    "options": {
+                        "sans":  "Editorial Sans (default)",
+                        "serif": "Book Serif + Sans",
+                        "mono":  "Technical Mono + Sans"
+                    },
+                    "default": "sans"
+                },
+                "font_size_base": {
+                    "type": "select",
+                    "label": "Base font size",
+                    "options": { "15": "Compact (15px)", "16": "Standard (16px)", "18": "Generous (18px)" },
+                    "default": "16"
+                }
+            }
+        },
+        "layout": {
+            "label": "Layout",
+            "fields": {
+                "sidebar": {
+                    "type": "select",
+                    "label": "Sidebar",
+                    "options": { "right": "Right", "left": "Left", "none": "None (single column)" },
+                    "default": "right"
+                },
+                "content_width": {
+                    "type": "select",
+                    "label": "Content width",
+                    "options": { "narrow": "Narrow (700px)", "normal": "Normal (780px)", "wide": "Wide (940px)" },
+                    "default": "normal"
+                }
+            }
+        },
+        "header": {
+            "label": "Header",
+            "fields": {
+                "sticky": { "type": "boolean", "label": "Stick to top on scroll", "default": true },
+                "layout": {
+                    "type": "select",
+                    "label": "Alignment",
+                    "options": { "left": "Left", "center": "Center" },
+                    "default": "left"
+                }
+            }
+        },
+        "advanced": {
+            "label": "Advanced",
+            "fields": {
+                "custom_css": {
+                    "type": "textarea",
+                    "label": "Custom CSS",
+                    "hint": "Appended to every page — override --td-* custom properties or load regional webfonts.",
+                    "default": ""
+                }
+            }
+        }
+    },
     "menus": {
         "header": {
             "label": "Header Navigation",
-            "description": "Main navigation shown in the header on every page."
+            "description": "Primary navigation shown in the site header."
+        },
+        "footer": {
+            "label": "Footer Links",
+            "description": "Secondary links displayed in the site footer."
         }
     },
     "slots": {
         "translation_fallback": {
             "label": "Translation Fallback",
             "context": ["all"],
+            "defaults": []
+        },
+        "home_hero": {
+            "label": "Home — Masthead",
+            "context": ["home"],
+            "defaults": []
+        },
+        "home_bottom": {
+            "label": "Home — Bottom",
+            "context": ["home"],
+            "defaults": []
+        },
+        "before_content": {
+            "label": "Before Content",
+            "context": ["post", "page"],
             "defaults": []
         },
         "sidebar": {
@@ -25,15 +119,15 @@
                 {"component": "search_form"},
                 {"component": "latest_posts", "params": {"count": 5}},
                 {"component": "category_list"},
-                {"component": "tag_cloud", "params": {"limit": 20}}
+                {"component": "tag_cloud", "params": {"limit": 18}}
             ]
         },
         "after_content": {
             "label": "After Content",
             "context": ["post"],
             "defaults": [
-                {"component": "related_posts", "params": {"count": 6}},
-                {"component": "author_profile"}
+                {"component": "author_profile"},
+                {"component": "related_posts", "params": {"count": 6}}
             ]
         },
         "footer_widgets": {

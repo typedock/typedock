@@ -6,7 +6,7 @@ Themes reload automatically via file `mtime` caching — edit a template and ref
 
 ## Directory Structure
 
-Use `themes/default/` or `themes/kinari/` as living reference implementations:
+Use `themes/default/` as the living reference implementation:
 
 ```text
 themes/<slug>/
@@ -17,6 +17,7 @@ themes/<slug>/
 │   └── screenshot.svg         # Optional admin preview image (svg or png)
 ├── layouts/
 │   ├── base.html              # Master layout
+│   ├── home.html              # Optional dedicated homepage layout
 │   ├── archive.html           # Home / post list / category / tag archive
 │   ├── single.html            # Single post view
 │   ├── page.html              # Static / hierarchical / hub page

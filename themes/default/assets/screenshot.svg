@@ -1,0 +1,47 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 500" width="800" height="500">
+  <rect width="800" height="500" fill="#fafaf8"/>
+  <!-- Top editorial bar -->
+  <rect width="800" height="56" fill="#fafaf8"/>
+  <line x1="0" y1="56" x2="800" y2="56" stroke="#e4e2dc" stroke-width="1"/>
+  <circle cx="54" cy="28" r="4" fill="#0b7a63"/>
+  <rect x="66" y="22" width="96" height="12" rx="2" fill="#141413"/>
+  <rect x="550" y="24" width="44" height="8" rx="2" fill="#5a5854"/>
+  <rect x="610" y="24" width="44" height="8" rx="2" fill="#5a5854"/>
+  <rect x="670" y="24" width="44" height="8" rx="2" fill="#5a5854"/>
+  <circle cx="744" cy="28" r="6" fill="none" stroke="#5a5854" stroke-width="1.5"/>
+
+  <!-- Masthead -->
+  <rect x="48" y="92" width="320" height="28" rx="3" fill="#141413"/>
+  <rect x="48" y="132" width="420" height="11" rx="2" fill="#5a5854"/>
+  <line x1="48" y1="168" x2="752" y2="168" stroke="#e4e2dc" stroke-width="1"/>
+
+  <!-- Lead story + sidebar -->
+  <rect x="48" y="196" width="84" height="8" rx="2" fill="#5a5854"/>
+  <rect x="48" y="216" width="430" height="22" rx="3" fill="#141413"/>
+  <rect x="48" y="246" width="360" height="22" rx="3" fill="#141413"/>
+  <rect x="48" y="282" width="445" height="9" rx="2" fill="#5a5854"/>
+  <rect x="48" y="299" width="390" height="9" rx="2" fill="#5a5854"/>
+  <rect x="48" y="324" width="68" height="9" rx="2" fill="#0b7a63"/>
+
+  <line x1="48" y1="358" x2="520" y2="358" stroke="#e4e2dc" stroke-width="1"/>
+
+  <!-- Second story row -->
+  <rect x="48" y="382" width="76" height="8" rx="2" fill="#5a5854"/>
+  <rect x="48" y="400" width="360" height="16" rx="2" fill="#141413"/>
+  <rect x="48" y="426" width="420" height="9" rx="2" fill="#5a5854"/>
+
+  <!-- Sidebar column -->
+  <line x1="556" y1="192" x2="556" y2="456" stroke="#e4e2dc" stroke-width="1"/>
+  <rect x="582" y="196" width="170" height="30" rx="6" fill="#ffffff" stroke="#e4e2dc" stroke-width="1"/>
+  <rect x="582" y="250" width="80" height="9" rx="2" fill="#141413"/>
+  <line x1="582" y1="268" x2="752" y2="268" stroke="#e4e2dc" stroke-width="1"/>
+  <rect x="582" y="282" width="150" height="9" rx="2" fill="#5a5854"/>
+  <rect x="582" y="304" width="132" height="9" rx="2" fill="#5a5854"/>
+  <rect x="582" y="326" width="144" height="9" rx="2" fill="#5a5854"/>
+
+  <rect x="582" y="366" width="72" height="9" rx="2" fill="#141413"/>
+  <line x1="582" y1="384" x2="752" y2="384" stroke="#e4e2dc" stroke-width="1"/>
+  <rect x="582" y="398" width="54" height="20" rx="10" fill="#ffffff" stroke="#e4e2dc" stroke-width="1"/>
+  <rect x="644" y="398" width="66" height="20" rx="10" fill="#ffffff" stroke="#e4e2dc" stroke-width="1"/>
+  <rect x="582" y="426" width="78" height="20" rx="10" fill="#ffffff" stroke="#e4e2dc" stroke-width="1"/>
+</svg>

@@ -762,3 +762,98 @@ func TestStatelessReviewRegressions(t *testing.T) {
 		t.Fatalf("/readyz with missing active theme = %d %q, want 503 active_theme_unavailable", recReadyFail.Code, recReadyFail.Body.String())
 	}
 }
+
+func TestRetiredBundledKinariUpgradeReadinessE2E(t *testing.T) {
+	rootDir, err := filepath.Abs(".")
+	if err != nil {
+		t.Fatalf("abs root: %v", err)
+	}
+	sharedDir := t.TempDir()
+	dbPath := filepath.Join(sharedDir, "cms.db")
+
+	storage := newFakeStatelessStorage()
+	oldOverride := statelessStorageOverride
+	statelessStorageOverride = storage
+	defer func() { statelessStorageOverride = oldOverride }()
+
+	cfg := core.DefaultConfig(rootDir)
+	cfg.DBDriver = "sqlite"
+	cfg.DBSQLitePath = dbPath
+	cfg.Mode = core.ModeStateless
+	cfg.WorkDir = filepath.Join(sharedDir, "work")
+	cfg.AppURL = "https://cms.example.com"
+	cfg.AppKey = "base64:0123456789abcdef0123456789abcdef"
+	cfg.SessionSecret = "base64:fedcba9876543210fedcba9876543210"
+	cfg.MediaURI = "gs://priv-bucket/site-a/"
+	cfg.S3Auth = "gcp-metadata"
+	if err := cfg.EnsureWorkDirs(); err != nil {
+		t.Fatalf("EnsureWorkDirs: %v", err)
+	}
+
+	database, err := db.Open(cfg)
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer func() {
+		if cErr := database.Close(); cErr != nil {
+			t.Errorf("close db: %v", cErr)
+		}
+	}()
+	if _, err := database.MigrateWithLock(); err != nil {
+		t.Fatalf("MigrateWithLock: %v", err)
+	}
+	if err := runCLI("seed", []string{"-email", "admin@example.com", "-password", "super-secret-pass", "-demo=true"}, cfg, database); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+
+	// Simulate an existing installation upgraded from an older image where bundled kinari was active.
+	siteSvc := content.NewSiteService(database)
+	if err := siteSvc.Set("theme.active", "kinari", "theme"); err != nil {
+		t.Fatalf("set theme.active=kinari: %v", err)
+	}
+
+	h, err := buildAppHandler(cfg, database, slog.Default())
+	if err != nil {
+		t.Fatalf("buildAppHandler: %v", err)
+	}
+
+	// 1. /readyz stays HTTP 200 (safe fallback to default) and homepage renders HTTP 200.
+	recReady := httptest.NewRecorder()
+	h.ServeHTTP(recReady, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+	if recReady.Code != http.StatusOK {
+		t.Fatalf("/readyz after upgrade from bundled kinari = %d %q, want 200", recReady.Code, recReady.Body.String())
+	}
+	recHome := httptest.NewRecorder()
+	h.ServeHTTP(recHome, httptest.NewRequest(http.MethodGet, "/", nil))
+	if recHome.Code != http.StatusOK || !strings.Contains(recHome.Body.String(), "/themes/default/assets/css/style.css") {
+		t.Fatalf("GET / after upgrade from bundled kinari = %d, expected default fallback stylesheet", recHome.Code)
+	}
+
+	// 2. Separately installed user kinari package in pkgstore takes precedence and remains untouched.
+	pStore := pkgstore.NewStore(database, storage, cfg.EffectiveWorkDir())
+	loader := theme.NewLoader(cfg.ThemesDir, siteSvc, nil)
+	loader.PkgStore = pStore
+	kinariZip := buildZipBytes(t, map[string][]byte{
+		"kinari/theme.json":           []byte(`{"name":"Kinari User Package","version":"1.2.0"}`),
+		"kinari/assets/css/style.css": []byte("body { background: #fbfaf7; }\n"),
+		"kinari/layouts/home.html":    []byte(`{% extends "base.html" %}{% block content %}<main class="kinari-user-pkg">Custom Kinari Installed</main>{% endblock %}`),
+	})
+	if _, _, err := loader.InstallZip(kinariZip, "kinari", false, "admin"); err != nil {
+		t.Fatalf("InstallZip user kinari: %v", err)
+	}
+
+	h2, err := buildAppHandler(cfg, database, slog.Default())
+	if err != nil {
+		t.Fatalf("buildAppHandler with user kinari: %v", err)
+	}
+	recReadyUser := httptest.NewRecorder()
+	h2.ServeHTTP(recReadyUser, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+	if recReadyUser.Code != http.StatusOK {
+		t.Fatalf("/readyz with user-installed kinari = %d %q, want 200", recReadyUser.Code, recReadyUser.Body.String())
+	}
+	recHomeUser := httptest.NewRecorder()
+	h2.ServeHTTP(recHomeUser, httptest.NewRequest(http.MethodGet, "/", nil))
+	if recHomeUser.Code != http.StatusOK || !strings.Contains(recHomeUser.Body.String(), "Custom Kinari Installed") {
+		t.Fatalf("GET / with user-installed kinari = %d, expected user kinari template", recHomeUser.Code)
+	}
+}

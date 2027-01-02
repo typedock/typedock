@@ -409,18 +409,14 @@ func TestKnowledgeBaseDocsTemplatesFAQAndPageSearchE2E(t *testing.T) {
 		}
 	}
 
-	// 10. Switch to kinari theme and verify page-docs.html renders cleanly
-	siteSvc := content.NewSiteService(database)
-	if err := siteSvc.Set("theme.active", "kinari", "theme"); err != nil {
-		t.Fatalf("activate kinari: %v", err)
-	}
+	// 10. Verify default theme page-docs.html renders cleanly with entry-content
 	resp, err = client.Get(base + "/docs/install/bunny")
 	if err != nil || resp.StatusCode != 200 {
-		t.Fatalf("GET /sub/docs/install/bunny on kinari: %v %d", err, resp.StatusCode)
+		t.Fatalf("GET /sub/docs/install/bunny on default: %v %d", err, resp.StatusCode)
 	}
-	kinariBytes, _ := io.ReadAll(resp.Body)
+	docsBytes, _ := io.ReadAll(resp.Body)
 	resp.Body.Close()
-	if !strings.Contains(string(kinariBytes), "td-docs-layout") || !strings.Contains(string(kinariBytes), "entry-content") {
-		t.Errorf("expected kinari page-docs.html to render cleanly")
+	if !strings.Contains(string(docsBytes), "td-docs-layout") || !strings.Contains(string(docsBytes), "entry-content") {
+		t.Errorf("expected default page-docs.html to render cleanly")
 	}
 }

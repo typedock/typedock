@@ -213,7 +213,7 @@ func GenerateS3BackupPrefix(now time.Time) string {
 
 // Bundled directory names that can optionally be skipped to keep archives lean.
 var (
-	bundledThemes  = map[string]bool{"default": true, "kinari": true}
+	bundledThemes  = map[string]bool{"default": true}
 	bundledPlugins = map[string]bool{
 		"advanced-blocks":      true,
 		"form":                 true,

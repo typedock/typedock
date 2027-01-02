@@ -12,6 +12,7 @@ import (
 	"net/http/cookiejar"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -35,8 +36,42 @@ func extractCSRF(t *testing.T, body string) string {
 func TestInstallPublishAndThemeSwitchE2E(t *testing.T) {
 	wd, _ := filepath.Abs(".")
 	tmp := t.TempDir()
+
+	// Build an isolated themes directory containing the real bundled default theme
+	// plus a minimal custom theme fixture so we exercise a genuine theme transition.
+	themesDir := filepath.Join(tmp, "themes")
+	if err := os.MkdirAll(themesDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(wd, "themes", "default"), filepath.Join(themesDir, "default")); err != nil {
+		t.Fatal(err)
+	}
+	customDir := filepath.Join(themesDir, "test-custom")
+	if err := os.MkdirAll(filepath.Join(customDir, "assets", "css"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(customDir, "theme.json"), []byte(`{
+		"name": "Test Custom",
+		"version": "1.0.0",
+		"description": "Minimal E2E theme switch fixture",
+		"settings": {
+			"colors": {
+				"label": "Colors",
+				"fields": {
+					"accent": { "type": "color", "label": "Accent", "default": "#225588" }
+				}
+			}
+		}
+	}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(customDir, "assets", "css", "style.css"), []byte("body { background: #fff; }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
 	cfg := core.DefaultConfig(wd)
 	cfg.DataDir = tmp
+	cfg.ThemesDir = themesDir
 	cfg.DBSQLitePath = filepath.Join(tmp, "cms.db")
 	cfg.AppBasePath = "/sub"
 	if err := cfg.EnsureDirs(); err != nil {
@@ -77,7 +112,7 @@ func TestInstallPublishAndThemeSwitchE2E(t *testing.T) {
 		"_csrf_token":      {csrf},
 		"site_name":        {"TypeDock Site"},
 		"site_description": {"Single binary CMS"},
-		"theme":            {"kinari"},
+		"theme":            {"test-custom"},
 		"admin_name":       {"Alice"},
 		"admin_email":      {"alice@example.com"},
 		"admin_password":   {"supersecret123"},
@@ -92,15 +127,17 @@ func TestInstallPublishAndThemeSwitchE2E(t *testing.T) {
 		t.Fatalf("expected redirect to dashboard, got:\n%s", string(dashBody)[:min(len(dashBody), 400)])
 	}
 
-	// 2. Public home (kinari theme + demo post)
+	// 2. Public home (test-custom theme + demo post)
 	resp, err = client.Get(base + "/")
 	if err != nil || resp.StatusCode != 200 {
 		t.Fatalf("GET /: status=%v err=%v", resp.StatusCode, err)
 	}
 	homeHTML, _ := io.ReadAll(resp.Body)
 	resp.Body.Close()
-	if !strings.Contains(string(homeHTML), "Welcome to TypeDock") || !strings.Contains(string(homeHTML), "--td-colors-accent:") {
-		t.Fatalf("home HTML missing demo post or kinari CSS vars")
+	if !strings.Contains(string(homeHTML), "Welcome to TypeDock") ||
+		!strings.Contains(string(homeHTML), "--td-colors-accent: #225588;") ||
+		!strings.Contains(string(homeHTML), "/sub/themes/test-custom/assets/css/style.css?v=") {
+		t.Fatalf("home HTML missing demo post, custom theme CSS vars, or custom stylesheet")
 	}
 
 	// 3. Single post + Markdown export
@@ -127,7 +164,7 @@ func TestInstallPublishAndThemeSwitchE2E(t *testing.T) {
 		"/author/admin",
 		"/search?q=TypeDock",
 		"/about",
-		"/themes/kinari/assets/css/style.css",
+		"/themes/test-custom/assets/css/style.css",
 		"/admin/dist/editor.bundle.js",
 		"/admin/assets/css/admin.css",
 	} {
@@ -219,6 +256,9 @@ func TestInstallPublishAndThemeSwitchE2E(t *testing.T) {
 	resp.Body.Close()
 	if !strings.Contains(string(defaultHome), "/sub/themes/default/assets/css/style.css?v=") {
 		t.Errorf("expected default theme CSS after activation")
+	}
+	if strings.Contains(string(defaultHome), "/sub/themes/test-custom/assets/css/style.css") {
+		t.Errorf("previous test-custom theme CSS still rendered after switching to default")
 	}
 	if !strings.Contains(string(defaultHome), "<title>TypeDock Site</title>") {
 		t.Errorf("expected default theme home <title> to be site name without Posts prefix, got:\n%s", string(defaultHome)[:min(len(defaultHome), 800)])
