@@ -1,4 +1,26 @@
 <div class="site-footer-inner container">
-    {{ slot("footer_widgets") }}
-    <p class="copyright">&copy; {{ current_year|default:"2026" }} {{ site.name }}. {{ t('footer.credit') }}</p>
+    <div class="site-footer-top">
+        <div class="site-footer-brand">
+            <a href="{{ url('/') }}" class="site-footer-name">{{ site.name }}</a>
+            {% if site.description %}<p class="site-footer-desc">{{ site.description }}</p>{% endif %}
+        </div>
+        {% with footer_items=menu("footer") %}
+        {% if footer_items %}
+        <nav class="footer-nav" aria-label="{{ t('nav.secondary') }}">
+            <ul class="footer-menu-list">
+                {% for item in footer_items %}
+                    <li><a href="{{ item.url }}">{{ item.label }}</a></li>
+                {% endfor %}
+            </ul>
+        </nav>
+        {% endif %}
+        {% endwith %}
+    </div>
+    <div class="footer-widgets">
+        {{ slot("footer_widgets") }}
+    </div>
+    <div class="site-footer-bottom">
+        <p class="copyright">&copy; {{ current_year|default:"2027" }} {{ site.name }}</p>
+        <p class="footer-credit">{{ t('footer.credit') }}</p>
+    </div>
 </div>

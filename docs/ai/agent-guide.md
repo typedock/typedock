@@ -2,7 +2,7 @@
 
 TypeDock is designed so coding agents can build custom client themes, small extensions, and content migrations **safely against an explicit contract** — without risking server compromise or brittle runtime hacks.
 
-Give this guide (along with `themes/kinari/theme.json` or `plugins/social/plugin.js`) as context when asking an AI coding agent to scaffold a TypeDock theme or plugin. For migrating existing WordPress sites (including custom post types and theme-specific blocks) via REST API v1, see the [AI-Assisted WordPress Migration Guide](wordpress-migration.md).
+Give this guide (along with `themes/default/theme.json` or `plugins/social/plugin.js`) as context when asking an AI coding agent to scaffold a TypeDock theme or plugin. For migrating existing WordPress sites (including custom post types and theme-specific blocks) via REST API v1, see the [AI-Assisted WordPress Migration Guide](wordpress-migration.md).
 
 ---
 
@@ -22,8 +22,7 @@ Place flat string dictionaries in `locales/en.json`, `locales/ja.json`, and othe
 For each key, TypeDock looks for the exact locale and the primary language in the active theme, then in the default theme. It checks the active and default English dictionaries last and displays the key itself if no dictionary contains it.
 
 ### Suggested Starting Point
-- Inspect `themes/default/` for the complete set of layout templates (`base.html`, `archive.html`, `single.html`, `page.html`, `author.html`, `search.html`, `404.html`).
-- Inspect `themes/kinari/` for a full example of `theme.json` settings, CSS variables, and slot-driven header/footer layouts.
+- Inspect `themes/default/` for the complete reference implementation — `theme.json` settings, `--td-*` CSS custom properties, slot-driven layouts, and the full set of templates (`base.html`, `home.html`, `archive.html`, `single.html`, `page.html`, `page-docs.html`, `author.html`, `search.html`, `404.html`).
 
 ---
 

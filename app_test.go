@@ -77,7 +77,7 @@ func TestInstallPublishAndThemeSwitchE2E(t *testing.T) {
 		"_csrf_token":      {csrf},
 		"site_name":        {"TypeDock Site"},
 		"site_description": {"Single binary CMS"},
-		"theme":            {"kinari"},
+		"theme":            {"default"},
 		"admin_name":       {"Alice"},
 		"admin_email":      {"alice@example.com"},
 		"admin_password":   {"supersecret123"},
@@ -92,7 +92,7 @@ func TestInstallPublishAndThemeSwitchE2E(t *testing.T) {
 		t.Fatalf("expected redirect to dashboard, got:\n%s", string(dashBody)[:min(len(dashBody), 400)])
 	}
 
-	// 2. Public home (kinari theme + demo post)
+	// 2. Public home (default theme + demo post)
 	resp, err = client.Get(base + "/")
 	if err != nil || resp.StatusCode != 200 {
 		t.Fatalf("GET /: status=%v err=%v", resp.StatusCode, err)
@@ -100,7 +100,7 @@ func TestInstallPublishAndThemeSwitchE2E(t *testing.T) {
 	homeHTML, _ := io.ReadAll(resp.Body)
 	resp.Body.Close()
 	if !strings.Contains(string(homeHTML), "Welcome to TypeDock") || !strings.Contains(string(homeHTML), "--td-colors-accent:") {
-		t.Fatalf("home HTML missing demo post or kinari CSS vars")
+		t.Fatalf("home HTML missing demo post or default theme CSS vars")
 	}
 
 	// 3. Single post + Markdown export
@@ -127,7 +127,7 @@ func TestInstallPublishAndThemeSwitchE2E(t *testing.T) {
 		"/author/admin",
 		"/search?q=TypeDock",
 		"/about",
-		"/themes/kinari/assets/css/style.css",
+		"/themes/default/assets/css/style.css",
 		"/admin/dist/editor.bundle.js",
 		"/admin/assets/css/admin.css",
 	} {

@@ -191,7 +191,7 @@ func (h *Handler) buildInstallViewData(r *http.Request, overrides map[string]any
 		"site_description":      "Fast, declarative CMS powered by Go",
 		"site_language":         "en",
 		"common_public_locales": i18n.CommonPublicLocales,
-		"selected_theme":        "kinari",
+		"selected_theme":        "default",
 		"admin_name":            "Admin",
 		"admin_email":           "",
 		"with_demo":             true,

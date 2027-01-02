@@ -121,7 +121,7 @@ func TestInstallerExternalStorageAndHotReload(t *testing.T) {
 		"db_driver":              {"sqlite"},
 		"site_name":              {"Secure External Storage Site"},
 		"site_description":       {"DB lives outside public_html"},
-		"theme":                  {"kinari"},
+		"theme":                  {"default"},
 		"admin_name":             {"Admin User"},
 		"admin_email":            {"admin@example.com"},
 		"admin_password":         {"StrongPass123!"},
@@ -275,7 +275,7 @@ func TestInstallWizardBackupChunkedUploadAndRestore(t *testing.T) {
 	}
 	srcSite := content.NewSiteService(srcDB)
 	_ = srcSite.Set("site.name", "Restored Wizard Journal", "general")
-	_ = srcSite.Set("theme.active", "kinari", "theme")
+	_ = srcSite.Set("theme.active", "default", "theme")
 	if err := srcDB.AddTranslationGroup("tg-w1", "post"); err != nil {
 		t.Fatal(err)
 	}

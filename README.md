@@ -36,7 +36,10 @@ TypeDock is an open-source, single-binary CMS written in pure Go (`CGO_ENABLED=0
 </p>
 
 <details>
-<summary>More screenshots: Sandboxed JS Plugins &amp; Capabilities UI</summary>
+<summary>More screenshots: Default Editorial Theme &amp; Sandboxed JS Plugins</summary>
+<p align="center">
+  <img src="docs/assets/readme-theme.webp" alt="TypeDock Default Theme — 2027 Editorial Frontend" width="100%">
+</p>
 <p align="center">
   <img src="docs/assets/readme-plugins.webp" alt="TypeDock Admin — Sandboxed Goja JavaScript Plugins" width="100%">
 </p>

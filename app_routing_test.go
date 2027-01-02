@@ -365,7 +365,7 @@ func TestStaticHomePageRedirectAndSitemapE2E(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("SeedInitial: %v", err)
 	}
-	if err := database.UpsertSiteOption("theme.active", "kinari", "theme"); err != nil {
+	if err := database.UpsertSiteOption("theme.active", "default", "theme"); err != nil {
 		t.Fatalf("UpsertSiteOption theme.active: %v", err)
 	}
 
@@ -495,7 +495,7 @@ func TestStaticHomePageRedirectAndSitemapE2E(t *testing.T) {
 		t.Fatalf("GET /sub/ status = %d, want 200", resp.StatusCode)
 	}
 	if !strings.Contains(homeHTML, "Static Home Content Body") || !strings.Contains(homeHTML, "hero--home") || !strings.Contains(homeHTML, `class="home page `) {
-		t.Fatalf("expected kinari home.html layout on /sub/, got:\n%s", homeHTML)
+		t.Fatalf("expected default home.html layout on /sub/, got:\n%s", homeHTML)
 	}
 
 	// 4. Logged-in admin GET /sub/home?preview=1 -> 200 with home.html + preview banner (no redirect)
@@ -694,7 +694,7 @@ func TestUntranslatedContentFallbackE2E(t *testing.T) {
 		t.Fatal(err)
 	}
 	adminID, err := database.SeedInitial(db.SeedOptions{
-		AdminEmail: "admin@example.test", AdminPassword: "fallback-test-password", SiteLanguage: "en", ActiveTheme: "kinari",
+		AdminEmail: "admin@example.test", AdminPassword: "fallback-test-password", SiteLanguage: "en", ActiveTheme: "default",
 	})
 	if err != nil {
 		t.Fatal(err)

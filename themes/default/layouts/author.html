@@ -1,30 +1,38 @@
 {% extends "base.html" %}
 {% block title %}{{ author.name }} - {{ site.name }}{% endblock %}
 {% block content %}
-<div class="container">
+<div class="container editorial-layout">
     <div class="content-area">
+        {% include "../partials/breadcrumb.html" %}
         <header class="author-archive-header">
             {{ component("author_profile") }}
         </header>
         {% if not posts %}
             <p class="no-posts">{{ t('archive.empty') }}</p>
         {% else %}
-            <div class="post-list">
+            <div class="post-stream post-list">
                 {% for post in posts %}
-                <article class="post-card">
+                <article class="post-card{% if post.thumbnail %} has-thumb{% endif %}">
                     {% if post.thumbnail %}
-                        <a class="post-card-thumb" href="{{ post.url }}"><img src="{{ post.thumbnail }}" alt="{{ post.title }}" loading="lazy"></a>
+                        <a class="post-card-thumb" href="{{ post.url }}" aria-label="{{ t('article.read_title', 'title', post.title) }}">
+                            <img src="{{ post.thumbnail }}" alt="{{ post.title }}" loading="lazy">
+                        </a>
                     {% endif %}
-                    <h2 class="post-card-title"><a href="{{ post.url }}">{{ post.title }}</a></h2>
-                    {% if post.excerpt %}<p class="post-card-excerpt">{{ post.excerpt }}</p>{% elif post.body_text %}<p class="post-card-excerpt">{{ post.body_text|excerpt:140 }}</p>{% endif %}
-                    {% if post.date %}<time class="post-card-date" datetime="{{ post.published_at }}">{{ post.date }}</time>{% endif %}
+                    <div class="post-card-content">
+                        <div class="post-card-meta">
+                            {% if post.date %}<time class="post-card-date" datetime="{{ post.published_at }}">{{ post.date }}</time>{% endif %}
+                        </div>
+                        <h2 class="post-card-title"><a href="{{ post.url }}">{{ post.title }}</a></h2>
+                        {% if post.excerpt %}<p class="post-card-excerpt">{{ post.excerpt }}</p>{% elif post.body_text %}<p class="post-card-excerpt">{{ post.body_text|excerpt:140 }}</p>{% endif %}
+                        <a href="{{ post.url }}" class="post-card-more">{{ t('article.read') }}</a>
+                    </div>
                 </article>
                 {% endfor %}
             </div>
             {% include "../partials/pagination.html" %}
         {% endif %}
     </div>
-    <aside class="sidebar">
+    <aside class="sidebar" aria-label="{{ t('nav.sidebar') }}">
         {{ slot("sidebar") }}
     </aside>
 </div>

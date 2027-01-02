@@ -174,7 +174,7 @@ ctx.registerRoute("GET", "/check", function () {
 	}
 
 	const fallbackMarker = `id="fallback-probe">true:en:ja`
-	for _, theme := range []string{"default", "kinari"} {
+	for _, theme := range []string{"default"} {
 		if err := site.Set("theme.active", theme, "theme"); err != nil {
 			t.Fatal(err)
 		}

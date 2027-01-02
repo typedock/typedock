@@ -222,12 +222,8 @@
                     {% endfor %}
                 {% else %}
                     <label class="choice-card">
-                        <div class="choice-title"><input type="radio" name="theme" value="kinari" checked> Kinari</div>
-                        <div class="choice-desc">Magazine theme with customizable CSS variables</div>
-                    </label>
-                    <label class="choice-card">
-                        <div class="choice-title"><input type="radio" name="theme" value="default"> Default</div>
-                        <div class="choice-desc">Clean starter blog theme</div>
+                        <div class="choice-title"><input type="radio" name="theme" value="default" checked> Default</div>
+                        <div class="choice-desc">Editorial-first default theme with declarative CSS variables</div>
                     </label>
                 {% endif %}
             </div>
@@ -485,7 +481,7 @@
         escapeHTML(i18n.summaryStorage) + ': <code>' + escapeHTML(storagePath) + '</code>';
       return;
     }
-    const theme = form.querySelector('input[name="theme"]:checked')?.value || 'kinari';
+    const theme = form.querySelector('input[name="theme"]:checked')?.value || 'default';
     const siteName = document.getElementById('site_name').value || '';
     document.getElementById('summary-body').innerHTML =
       escapeHTML(i18n.summarySite) + ': <strong>' + escapeHTML(siteName) + '</strong> / ' +

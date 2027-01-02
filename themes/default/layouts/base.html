@@ -14,16 +14,23 @@
     {{ seo_head|safe }}
     {% block head %}{% endblock %}
 </head>
-<body class="{{ body_class|default:'' }}">
-<header class="site-header">
+<body class="{{ body_class|default:'' }} sidebar--{{ theme.sidebar|default:'right' }} width--{{ theme.width|default:'normal' }} font-style--{{ theme.font_family|default:'sans' }}">
+<a class="skip-link" href="#main">{{ t('nav.skip') }}</a>
+
+<header class="site-header header--{{ theme.header_layout|default:'left' }}{% if theme.header_sticky %} is-sticky{% endif %}">
     {% include "../partials/header.html" %}
 </header>
+
 {% include "../partials/translation-fallback.html" %}
-<main class="site-main">
+
+<main id="main" class="site-main">
     {% block content %}{% endblock %}
 </main>
+
 <footer class="site-footer">
     {% include "../partials/footer.html" %}
 </footer>
+
+<script src="{{ asset('js/main.js') }}" defer></script>
 </body>
 </html>
